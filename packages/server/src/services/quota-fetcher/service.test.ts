@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProviderUsage } from "../../server/messages.js";
+import { pickWorkerAccount } from "../../server/agent/account-pool/worker-account.js";
 import type { ProviderUsageFetcher } from "./provider.js";
 import {
   ANTIGRAVITY_MIN_POLL_INTERVAL_MS,
@@ -1932,6 +1933,57 @@ describe("ClaudeQuotaProvider scoped limit reconciliation", () => {
     }).fetchUsage();
     return usage.windows;
   }
+
+  it.each([
+    ["Opus", null, "opus"],
+    ["Opus", "opus", "opus"],
+    ["Opus!", null, undefined],
+    ["Sonnet", "opus", undefined],
+    ["Opus", "opaque-42", undefined],
+  ])("preserves quota scope evidence for %s with id %s", async (name, id, expected) => {
+    const windows = await windowsFor({ limits: [scoped(model(name!, id ?? null), 100)] });
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.claudeModelFamily).toBe(expected);
+  });
+  it.each([
+    ["model and surface", { ...model("Opus"), surface: { display_name: "X" } }],
+    ["extra dimension", { ...model("Opus"), region: "X" }],
+    ["extra model field", { model: { display_name: "Opus", variant: "X" } }],
+    ["only unknown dimensions", { region: "X" }],
+  ])("keeps exhausted %s limits binding in both response orders", async (_, scope) => {
+    const exhausted = scoped(scope, 100);
+    const opus = scoped(model("Opus"), 20);
+    for (const limits of [
+      [exhausted, opus],
+      [opus, exhausted],
+    ]) {
+      const windows = await windowsFor({ seven_day: { utilization: 10 }, limits });
+      expect(windows.find((row) => row.usedPct === 100)?.claudeModelFamily).toBeUndefined();
+      expect(windows.find((row) => row.usedPct === 20)?.claudeModelFamily).toBe("opus");
+      const decision = await pickWorkerAccount({
+        launchModel: "claude-sonnet-5",
+        providerType: "claude",
+        defaultProvider: "claude",
+        priority: "normal",
+        nowMs: Date.parse(RESETS),
+        settings: { providers: {} },
+        ready: [{ provider: "claude", enabled: true, status: "ready" }],
+        usage: {
+          fetchedAt: RESETS,
+          providers: [
+            {
+              providerId: "claude",
+              displayName: "Claude",
+              status: "available",
+              planLabel: null,
+              windows,
+            },
+          ],
+        },
+      });
+      expect(decision.reason).toBe("quota-below-floor");
+    }
+  });
 
   it("which representation carries the limit: legacy only", async () => {
     const windows = await windowsFor({

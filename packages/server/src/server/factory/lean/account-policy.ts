@@ -5,6 +5,7 @@ import {
   type WorkerAccountPick,
 } from "../../agent/account-pool/worker-account.js";
 import { ACCOUNT_READING_MAX_AGE_MS } from "../project/account-choice.js";
+import { profileLaunchModel } from "../../agent/create-agent/profile.js";
 import { installationProviderReference } from "@getpaseo/protocol/installation-settings";
 import { resolveLaunchHomes } from "../../system-project/launch-selection.js";
 import {
@@ -91,6 +92,8 @@ export function createFactoryAccountPolicy(
         enabled: entry.enabled && admitted(entry.provider),
       })),
       providerType: selection.providerType,
+      launchModel: (provider) =>
+        profileLaunchModel(provider, selection.profileId, snapshot.settings),
       nowMs,
       requireMeasured: selection.role === "reviewer",
       deprioritizeProviders: builderAliases,
@@ -273,6 +276,9 @@ async function policyChoice(
   const choice: Choice = {
     candidates: candidateEvidence(candidates, selected),
     account: selected.placed,
+    ...(selected.evidence?.expectedQuotaModel
+      ? { expectedQuotaModel: selected.evidence.expectedQuotaModel }
+      : {}),
     accountDefinition: selected.definition,
     providerType,
     profileId,

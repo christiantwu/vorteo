@@ -10,6 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { AgentProfileSkillsRow } from "./agent-profile-skills-row";
 import { AgentProfileAppearanceField } from "./agent-profile-appearance-field";
 import type {
+  AgentProfileFormDisplay,
   AgentProfileFormModel,
   AgentProfileFormState,
   AgentProfileFormOption,
@@ -93,6 +94,7 @@ function TextField({
 function ChoiceField({
   label,
   value,
+  selectedDisplay,
   options,
   onChange,
   disabled,
@@ -101,14 +103,17 @@ function ChoiceField({
   hint?: string;
   label: string;
   value: string;
+  selectedDisplay?: AgentProfileFormDisplay | null;
   options: AgentProfileFormOption[];
   onChange: (value: string, display: { label: string }) => void;
   disabled: boolean;
 }) {
-  const display = useMemo(
-    () => ({ label: options.find((option) => option.value === value)?.label ?? value }),
-    [options, value],
-  );
+  const display = useMemo(() => {
+    if (selectedDisplay) return selectedDisplay;
+    const match = options.find((option) => option.value === value);
+    if (match) return { label: match.label };
+    return value ? { label: value } : null;
+  }, [options, selectedDisplay, value]);
   return (
     <SelectField
       label={label}
@@ -458,6 +463,7 @@ export function AgentProfileForm({
           <ChoiceField
             label="Provider"
             value={state.provider}
+            selectedDisplay={state.providerDisplay}
             options={state.providerOptions}
             onChange={model.setProvider}
             disabled={disabled}
@@ -467,6 +473,7 @@ export function AgentProfileForm({
           label="Model"
           hint={state.compatibilityWarnings.join(" ")}
           value={state.modelId}
+          selectedDisplay={state.modelDisplay}
           options={state.modelOptions}
           onChange={model.setModel}
           disabled={disabled}
@@ -474,17 +481,21 @@ export function AgentProfileForm({
         <ChoiceField
           label="Mode"
           value={state.modeId}
+          selectedDisplay={state.modeDisplay}
           options={state.modeOptions}
           onChange={model.setMode}
           disabled={disabled}
         />
-        <ChoiceField
-          label="Thinking"
-          value={state.thinkingOptionId}
-          options={state.thinkingOptions}
-          onChange={model.setThinking}
-          disabled={disabled}
-        />
+        {state.disclosure.showThinkingField ? (
+          <ChoiceField
+            label="Thinking"
+            value={state.thinkingOptionId}
+            selectedDisplay={state.thinkingDisplay}
+            options={state.thinkingOptions}
+            onChange={model.setThinking}
+            disabled={disabled}
+          />
+        ) : null}
         <ScrollView style={styles.features} contentContainerStyle={styles.featureContent}>
           {state.features.map((feature) => (
             <FeatureField key={feature.id} feature={feature} model={model} disabled={disabled} />

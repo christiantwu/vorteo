@@ -299,6 +299,34 @@ const cases: Case[] = [
 ];
 
 describe("quota-picked worker account", () => {
+  it.each([
+    ["claude", "claude-sonnet-5", "weekly_model_opus", true],
+    ["claude", "claude-opus-5", "weekly_model_opus", false],
+    ["claude", "claude-sonnet-5", "weekly", false],
+    ["claude", "claude-sonnet-5", "weekly_surface_opus", false],
+    ["claude", "claude-sonnet-5", "weekly_model_unrecognized", false],
+    ["claude", undefined, "weekly_model_opus", false],
+    ["claude", "custom-alias", "weekly_model_opus", false],
+    ["codex", "claude-sonnet-5", "weekly_model_opus", false],
+  ] as const)("applies %s limits for %s with %s", async (provider, launchModel, id, eligible) => {
+    const report = reading(provider, [[80], [0, soon]]);
+    report.windows[1]!.id = id;
+    if (id === "weekly_model_opus") report.windows[1]!.claudeModelFamily = "opus";
+    const decision = await pickWorkerAccount({
+      settings: { providers: {} },
+      ready: [{ provider, enabled: true, status: "ready" }],
+      providerType: provider,
+      defaultProvider: provider,
+      priority: "normal",
+      nowMs: Date.parse(now),
+      launchModel,
+      usage: { fetchedAt: now, providers: [report] },
+    });
+    expect(decision.provider).toBe(eligible ? provider : null);
+    expect(decision.candidates[0]?.remainingPct).toBe(eligible ? 80 : 0);
+    expect(decision.earliestResetAt).toBe(eligible ? null : soon);
+    expect(report.windows).toHaveLength(2);
+  });
   it.each(cases)(
     "$title",
     async ({ readings, settings, avoidProvider, options, evidence, result }) => {

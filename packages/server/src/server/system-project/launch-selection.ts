@@ -12,6 +12,8 @@ import { resolveProviderType, sharedProfileId } from "@getpaseo/protocol/provide
 
 import type { ProviderSnapshotEntry } from "../agent/agent-sdk-types.js";
 import { launchCodexHome } from "../agent/create-agent/create.js";
+import { profileLaunchModel } from "../agent/create-agent/profile.js";
+import { usageForLaunchModel } from "../agent/account-pool/model-windows.js";
 import { claudeConfigDir } from "../agent/providers/claude/project-dir.js";
 import type { ProviderSnapshotManager } from "../agent/provider-snapshot-manager.js";
 
@@ -19,6 +21,8 @@ import type { ProviderSnapshotManager } from "../agent/provider-snapshot-manager
 export interface Launch {
   provider: string;
   profileId?: string;
+  /** Ranking omitted a window for this model; the launched profile must still select it. */
+  expectedQuotaModel?: string;
 }
 
 /** Ready providers grouped by what their usage reading says about the sign in. */
@@ -107,7 +111,9 @@ export function selectLaunch(provider: string, settings: MutableDaemonConfig): L
 
 /** Launches to try in order: the selected profile, then the bare provider if a profile fails. */
 export function launchAttempts(launch: Launch): Launch[] {
-  return launch.profileId ? [launch, { provider: launch.provider }] : [launch];
+  return launch.profileId && !launch.expectedQuotaModel
+    ? [launch, { provider: launch.provider }]
+    : [launch];
 }
 
 export function safeProviderType(provider: string, settings: MutableDaemonConfig): string {
@@ -300,40 +306,51 @@ export function automaticPlacementExclusions(
  * TODO(#657): apply accountQuotaPolicy floors here once something enforces them; a pick below
  * its floor should stop being a candidate, like an exhausted window.
  */
-export function rankAutomaticCandidates(
+function rankAutomaticCandidates(
   ready: readonly Pick<ProviderSnapshotEntry, "provider">[],
   usage: readonly ProviderUsage[],
   settings: MutableDaemonConfig,
   homes: LaunchHomes,
-): string[] {
+  bareProviderOnly = false,
+): Launch[] {
   const groups = classifyProviders(ready, usage);
   const confirmed = new Set([...groups.signedIn, ...groups.unmetered]);
   const preferred = settings.sharedProviderPreferences?.defaultProvider;
   const excluded = automaticPlacementExclusions(settings, homes);
   const candidates = ready.flatMap(({ provider }, order) => {
     if (!confirmed.has(provider) || excluded(provider)) return [];
-    const remaining = remainingQuota(usage.find((item) => item.providerId === provider));
+    const launch = selectLaunch(provider, settings);
+    const reading = usage.find((item) => item.providerId === provider);
+    const model =
+      reading && !bareProviderOnly
+        ? profileLaunchModel(provider, launch.profileId, settings)
+        : undefined;
+    const scoped =
+      reading && usageForLaunchModel(reading, safeProviderType(provider, settings), model);
+    const bare = remainingQuota(reading);
+    const remaining = remainingQuota(scoped) ?? bare;
     if (remaining !== null && remaining <= 0) return [];
-    return [{ provider, remaining, order }];
+    if (model && scoped !== reading) launch.expectedQuotaModel = model;
+    return [{ launch, remaining, order }];
   });
   candidates.sort((left, right) => {
     const metered = Number(right.remaining !== null) - Number(left.remaining !== null);
     if (metered !== 0) return metered;
     const quota = (right.remaining ?? 0) - (left.remaining ?? 0);
     if (quota !== 0) return quota;
-    const byDefault = Number(right.provider === preferred) - Number(left.provider === preferred);
+    const byDefault =
+      Number(right.launch.provider === preferred) - Number(left.launch.provider === preferred);
     return byDefault !== 0 ? byDefault : left.order - right.order;
   });
-  return candidates.map((candidate) => candidate.provider);
+  return candidates.map((candidate) => candidate.launch);
 }
 
 /** Each daemon's last Automatic pick, keyed by its provider snapshot, so system threads stay put. */
 const automaticPicks = new WeakMap<object, string>();
 
 /** Automatic keeps its last pick while that account remains a candidate. */
-function chooseAutomatic(ranked: readonly string[], last: string | undefined): string | null {
-  if (last !== undefined && ranked.includes(last)) return last;
-  return ranked[0] ?? null;
+function chooseAutomatic(ranked: readonly Launch[], last: string | undefined): Launch | null {
+  return ranked.find((candidate) => candidate.provider === last) ?? ranked[0] ?? null;
 }
 
 /**
@@ -355,11 +372,13 @@ export async function previewAutomaticPrimary(input: {
     automaticPicks.get(input.providers),
   );
   if (pick === null) return null;
-  const label = ready.find((entry) => entry.provider === pick)?.label ?? pick;
-  return { providerId: pick, label };
+  const label = ready.find((entry) => entry.provider === pick.provider)?.label ?? pick.provider;
+  return { providerId: pick.provider, label };
 }
 
 interface LaunchOptions {
+  /** The caller discards the preset and uses only the provider. */
+  bareProviderOnly?: boolean;
   wait?: boolean;
   refreshUsage?: (readyKey: string) => boolean;
 }
@@ -373,7 +392,7 @@ async function readUsableProviders(
   input: DefaultLaunchInput,
   options: LaunchOptions,
   only?: string,
-): Promise<{ confirmed: string[]; possible: string[]; automatic: string | null }> {
+): Promise<{ confirmed: string[]; possible: string[]; automatic: Launch | null }> {
   const entries = await input.providers.listProviders({ wait: options.wait ?? false });
   const wanted = entries.filter((entry) => entry.enabled && (!only || entry.provider === only));
   const ready = wanted.filter((entry) => entry.status === "ready");
@@ -387,7 +406,7 @@ async function readUsableProviders(
     confirmed: usableProviders(ready, usage.providers, settings),
     possible: usableProviders(ready, usage.providers, settings, { includeUnconfirmed: true }),
     automatic: chooseAutomatic(
-      rankAutomaticCandidates(ready, usage.providers, settings, homes),
+      rankAutomaticCandidates(ready, usage.providers, settings, homes, options.bareProviderOnly),
       automaticPicks.get(input.providers),
     ),
   };
@@ -413,7 +432,8 @@ export async function resolveDefaultLaunch(
     const before = selectionState(input.getSettings());
     const launch = await selectDefaultLaunch(input, options);
     if (selectionState(input.getSettings()) === before) {
-      if (launch?.automatic) automaticPicks.set(input.providers, launch.automatic);
+      if (launch?.automatic && !options.bareProviderOnly)
+        automaticPicks.set(input.providers, launch.automatic);
       return launch?.launch ?? null;
     }
   }
@@ -448,7 +468,7 @@ async function selectDefaultLaunch(
   // COMPAT(primaryConnectionAutomatic): an older coordinator still asks the owner to choose.
   if (!automaticPrimarySupported(before)) return null;
   const { automatic } = await readUsableProviders(input, options);
-  return automatic ? { launch: selectLaunch(automatic, input.getSettings()), automatic } : null;
+  return automatic ? { launch: automatic, automatic: automatic.provider } : null;
 }
 
 /**

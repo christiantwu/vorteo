@@ -7560,6 +7560,8 @@ export const ProviderUsageToneSchema = z.enum(["default", "ok", "warning", "dang
 export const ProviderUsageStatusSchema = z.enum(["available", "unavailable", "error"]);
 
 export const ProviderUsageWindowSchema = z.object({
+  /** Exact, unambiguous family from a Claude model-scoped limit. Absent for older or ambiguous reports. */
+  claudeModelFamily: z.enum(["opus", "sonnet", "haiku", "fable", "mythos"]).optional(),
   id: z.string(),
   label: z.string(),
   /**

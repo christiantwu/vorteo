@@ -1270,3 +1270,86 @@ if (args.includes("-p") && args.includes("/usage")) {
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 });
+
+it("adds legacy thinking aliases during discovery only for non-empty legacy levels without shadowing existing model IDs", async () => {
+  const { directory, launch } = await launchAgent(`
+    const { createInterface } = require("node:readline");
+    const levels = (...values) => values.map((value) => ({ value, name: value }));
+    const thinking = {
+      "gemini-4-neon": { currentValue: "high", options: levels("low", "medium", "high", "custom") },
+      "claude-opus-5-5": { currentValue: "medium", options: levels("low", "medium", "high") },
+    };
+    const configOptions = () => [
+      { id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "gemini-4-neon-medium", name: "Gemini 4 Neon Medium" },
+        { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ] },
+      ...((model) =>
+        thinking[model] ? [{ id: "thought_level", name: "Thinking", category: "thought_level", type: "select", ...thinking[model] }] : [])("gemini-4-neon"),
+    ];
+    let currentModel = "gemini-4-neon";
+    const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+    createInterface({ input: process.stdin }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      if (method === "session/new") {
+        currentModel = "gemini-4-neon";
+        send({ id, result: { sessionId: "native", configOptions: configOptions() } });
+      }
+      if (method === "session/set_config_option") {
+        if (params.configId === "model") currentModel = params.value;
+        const modelThinking = thinking[currentModel];
+        send({
+          id,
+          result: {
+            configOptions: [
+              { id: "model", name: "Model", category: "model", type: "select", currentValue: currentModel, options: [
+                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                { value: "gemini-4-neon-medium", name: "Gemini 4 Neon Medium" },
+                { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+              ] },
+              ...(modelThinking ? [{ id: "thought_level", name: "Thinking", category: "thought_level", type: "select", ...modelThinking }] : []),
+            ],
+          },
+        });
+      }
+      if (method === "session/close") send({ id, result: {} });
+    });
+  `);
+  const provider = createAntigravityProvider();
+  expect(await provider.getCatalogCacheKey?.({ scope: "global", launch })).toMatch(
+    /:antigravity\/2$/,
+  );
+
+  const connection = await provider.connect({
+    launch,
+    versions: [1],
+    capabilities: ["session.configure"],
+  });
+  const events: ProviderEvent[] = [];
+  connection.onEvent((event) => events.push(event));
+  try {
+    await connection.send({ type: "catalog", requestId: "catalog", cwd: directory });
+    await expect
+      .poll(() =>
+        events.find((event) => event.type === "catalog" || event.type === "request.failed"),
+      )
+      .toMatchObject({ type: "catalog" });
+    const catalog = events.find((event) => event.type === "catalog");
+    if (catalog?.type !== "catalog") throw new Error("Expected a catalog");
+    const aliasesByModel = Object.fromEntries(
+      catalog.catalog.models.map((model) => [model.id, model.aliases]),
+    );
+    expect(aliasesByModel).toEqual({
+      "gemini-4-neon": ["gemini-4-neon-low", "gemini-4-neon-high"],
+      "gemini-4-neon-medium": undefined,
+      "gemini-pro-orchestrator-neon": undefined,
+      "claude-opus-5-5": ["claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"],
+    });
+  } finally {
+    await connection.close();
+  }
+});

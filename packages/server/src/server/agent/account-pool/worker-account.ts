@@ -16,12 +16,15 @@ import {
 } from "../../system-project/launch-selection.js";
 import type { ProviderSnapshotEntry } from "../agent-sdk-types.js";
 import { evaluateFloor, resolveFloor } from "./floor.js";
+import { usageForLaunchModel } from "./model-windows.js";
 
 export interface WorkerAccountInput {
   settings: MutableDaemonConfig;
   ready: readonly Pick<ProviderSnapshotEntry, "provider" | "enabled" | "status">[];
   usage: UsageList;
   providerType: string;
+  /** A frozen launch model or the profile model resolved for each destination account. */
+  launchModel?: string | ((provider: string) => string | undefined);
   defaultProvider: string | null;
   priority: string;
   nowMs: number;
@@ -65,6 +68,8 @@ type ExclusionReason =
   | "invalid-capacity";
 
 export interface WorkerAccountCandidate {
+  /** Required at launch when selection omitted a window for this model. */
+  expectedQuotaModel?: string;
   provider: string;
   installationDefinitionId: string | null;
   accountRef: string;
@@ -101,6 +106,21 @@ export type WorkerAccountPick = { candidates: WorkerAccountCandidate[] } & (
 
 /** Uses destination-local usage, readiness and settings for admission and recovery. */
 export async function pickWorkerAccount(input: WorkerAccountInput): Promise<WorkerAccountPick> {
+  const { launchModel } = input;
+  const scopedModels = new Map<string, string>();
+  if (launchModel) {
+    const providers = input.usage.providers.map((reading) => {
+      const model = typeof launchModel === "string" ? launchModel : launchModel(reading.providerId);
+      const scoped = usageForLaunchModel(
+        reading,
+        safeProviderType(reading.providerId, input.settings),
+        model,
+      );
+      if (model && scoped !== reading) scopedModels.set(reading.providerId, model);
+      return scoped;
+    });
+    input = { ...input, usage: { ...input.usage, providers } };
+  }
   const parsed = AccountQuotaPolicyV1Schema.safeParse(input.settings.accountQuotaPolicy);
   const policy = parsed.success ? parsed.data : null;
   const invalidPolicy = Boolean(input.settings.accountQuotaPolicy && !policy);
@@ -111,7 +131,12 @@ export async function pickWorkerAccount(input: WorkerAccountInput): Promise<Work
     if (!entries.has(provider))
       entries.set(provider, { provider, enabled: true, status: "unavailable" });
   }
-  const candidates = [...entries.values()].map((entry) => assessAccount(input, context, entry));
+  const candidates = [...entries.values()].map((entry) => {
+    const candidate = assessAccount(input, context, entry);
+    const model = scopedModels.get(entry.provider);
+    if (model) candidate.expectedQuotaModel = model;
+    return candidate;
+  });
   candidates.sort((a, b) => compareAccounts(a, b, input.defaultProvider, context.deprioritized));
 
   if (invalidPolicy) return refusal("quota-policy-unresolved", candidates, null);

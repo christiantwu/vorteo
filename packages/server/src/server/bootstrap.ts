@@ -1729,7 +1729,7 @@ export async function createPaseoDaemon(
   };
 
   const createAgentCommandDependencies: CreateAgentCommandDependencies = {
-    pickTeamWorkerAccount: async ({ worker, requestedProvider, avoidProvider }) => {
+    pickTeamWorkerAccount: async ({ worker, launchModel, requestedProvider, avoidProvider }) => {
       const settings = daemonConfigStore.get();
       const [ready, usage, limits] = await Promise.all([
         providerSnapshotManager.listProviders({ wait: false }),
@@ -1746,6 +1746,7 @@ export async function createPaseoDaemon(
         usage,
         providerType: resolveProviderType(worker.provider, settings.providers ?? {}),
         defaultProvider: worker.provider,
+        launchModel,
         avoidProvider,
         usageLimitedUntilByProvider: Object.fromEntries(limits),
         priority: "normal",
@@ -2286,7 +2287,7 @@ export async function createPaseoDaemon(
         switchAgentProfileCommand(
           { ...createAgentCommandDependencies, providerSnapshotManager },
           { agentId, provider: launch.provider, profileId: launch.profileId, reason: "manual" },
-          { standingInstructions },
+          { standingInstructions, expectedQuotaModel: launch.expectedQuotaModel },
         ),
     },
     defaultLaunch: () =>

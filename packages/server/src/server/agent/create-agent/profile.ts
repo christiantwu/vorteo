@@ -74,9 +74,14 @@ function resolveWorkerProfile(
   return snapshot;
 }
 
+type ProfileSelectionConfig = Pick<
+  AgentSessionConfig,
+  "provider" | "profileId" | "model" | "thinkingOptionId"
+>;
+
 function applySharedSelection(
   profile: AgentProfile,
-  config: AgentSessionConfig,
+  config: ProfileSelectionConfig,
   preferences: SharedProviderPreferences | undefined,
 ): void {
   if (profile.provider !== config.provider)
@@ -93,7 +98,7 @@ function applySharedSelection(
 }
 
 function resolveProfileSelection(
-  config: AgentSessionConfig,
+  config: ProfileSelectionConfig,
   profiles: readonly AgentProfile[],
   settings?: MutableDaemonConfig,
 ) {
@@ -129,6 +134,25 @@ function resolveProfileSelection(
   if (shared) applySharedSelection(profile, config, preferences);
 
   return { profile, candidates, provenance, shared };
+}
+
+/** Resolves the same model as profile launch; an unresolved preset gives no quota exemption. */
+export function profileLaunchModel(
+  provider: string,
+  profileId: string | null | undefined,
+  settings: MutableDaemonConfig,
+): string | undefined {
+  if (!profileId) return undefined;
+  try {
+    const { profile } = resolveProfileSelection(
+      { provider, profileId },
+      settings.agentProfiles ?? [],
+      settings,
+    );
+    return profile.provider === provider ? profile.model?.trim() : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function resolveSharedReference(
