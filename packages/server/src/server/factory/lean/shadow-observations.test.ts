@@ -425,7 +425,9 @@ it.each(["dry-run", "review-rehearsal"] as const)(
         await projects.mutate((data) => {
           data.projects[projectId]!.paused = true;
         });
-        await bootstrap.mode.stop(projectId, "pause");
+        await expect(bootstrap.mode.stop(projectId, "pause")).rejects.toThrow(
+          "lacks verified authority to release its owned leases",
+        );
         expect(await ledger.read(projectId)).toEqual(before);
         expect(await view()).toMatchObject({
           shadow: history,

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, renameSync, statSync, constants } from "node:fs";
 import {
   chmod,
@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
+import type { FactoryOrphanClose } from "./protocol.js";
 
 /**
  * Where a release keeps the session host entrypoint; a release without it has no support. Kept
@@ -504,4 +505,83 @@ export function createSessionHostAuditLog(input: {
     }
     append(line);
   };
+}
+
+type FactoryCloseScope = Omit<FactoryOrphanClose, "hostId">;
+
+function factoryCloseReceipt(directory: string, close: FactoryCloseScope): string {
+  const { providerId, accountKey, boundary } = close.binding;
+  const digest = createHash("sha256")
+    .update(JSON.stringify([close.sessionId, close.pauseId, providerId, accountKey, boundary]))
+    .digest("hex");
+  return path.join(directory, `factory-close-${digest}.json`);
+}
+
+/** The authenticated session Host writes the original generation to its owner-private directory. */
+export async function readFactoryCloseHost(directory: string, close: FactoryCloseScope) {
+  return readFactoryCloseEvidence(directory, factoryCloseReceipt(directory, close));
+}
+
+export async function readFactoryCloseIntent(directory: string, close: FactoryCloseScope) {
+  return readFactoryCloseEvidence(directory, factoryCloseReceipt(directory, close) + ".intent");
+}
+
+async function readFactoryCloseEvidence(directory: string, file: string) {
+  let text: string;
+  try {
+    const parent = await lstat(directory);
+    if (!parent.isDirectory() || parent.uid !== currentUid() || (parent.mode & 0o077) !== 0)
+      throw new SessionHostFileError(
+        directory,
+        "The Factory close receipt directory is not private.",
+      );
+    ({ text } = await retentionFile(file, 1024));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const hostId: unknown = JSON.parse(text);
+  if (typeof hostId !== "string" || hostId.length !== 36)
+    throw new SessionHostFileError(
+      file,
+      "Invalid session Host identity in the Factory close receipt.",
+    );
+  return hostId;
+}
+
+export async function writeFactoryCloseReceipt(directory: string, close: FactoryOrphanClose) {
+  await writeFactoryCloseEvidence(directory, factoryCloseReceipt(directory, close), close.hostId);
+}
+
+export async function writeFactoryCloseIntent(directory: string, close: FactoryOrphanClose) {
+  const file = factoryCloseReceipt(directory, close) + ".intent";
+  const previous = await readFactoryCloseEvidence(directory, file);
+  if (previous && previous !== close.hostId)
+    throw new SessionHostFileError(
+      file,
+      "The Factory close intent names a different session Host.",
+    );
+  await writeFactoryCloseEvidence(directory, file, close.hostId);
+}
+
+async function writeFactoryCloseEvidence(directory: string, file: string, hostId: string) {
+  const temporary = path.join(directory, `.factory-close-${randomUUID()}`);
+  const handle = await open(temporary, "wx", FILE_MODE);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify(hostId));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, file);
+    const parent = await open(directory, "r");
+    try {
+      await parent.sync();
+    } finally {
+      await parent.close();
+    }
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }

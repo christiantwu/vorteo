@@ -97,6 +97,7 @@ type RunnerServices = Omit<
 >;
 
 export interface LeanBootstrapDependencies {
+  pauseSessions?: import("../../session-host/hosted-agent-client.js").HostedSessionRouting;
   builderPublication?(projectId: string, repository: string): Options["builderPublication"];
   managedBuilderPublication?(
     projectId: string,
@@ -983,7 +984,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       startups.set(projectId, entry);
       if (!entry.retry) await startAttempt(projectId, entry);
     },
-    async stop(projectId, reason) {
+    async stop(projectId, reason, recovery) {
       const entry = startups.get(projectId);
       startups.delete(projectId);
       if (entry?.retry) clearTimeout(entry.retry);
@@ -998,7 +999,11 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         () => engine.stop(projectId, reason),
         async (failed) => {
           if (reason !== "pause") return;
+          if (failed && recovery)
+            throw new Error("Finish stopping the project before resolving a hosted runner.");
           await recoverPausedLean({
+            recovery,
+            sessions: deps.pauseSessions,
             projectId,
             paseoHome: deps.paseoHome,
             serverId: deps.serverId,

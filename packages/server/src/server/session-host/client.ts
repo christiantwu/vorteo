@@ -10,9 +10,10 @@ import {
   type LoggedHistoryPage,
   MAX_FRAME_BYTES,
   SESSION_HOST_PROTOCOL_VERSION,
-  FACTORY_CODEX_HELLO_SUFFIX,
+  FACTORY_CLOSE_HELLO_SUFFIX,
   SELF_PROBE_RELEASE,
   type FactoryManagedCodexBinding,
+  type FactoryOrphanClose,
   SessionHostReplySchema,
   type AttachResult,
   type HelloRequest,
@@ -80,6 +81,7 @@ export function isSessionHostFrameTooLargeError(
 export type HostedEventListener = (event: JsonValue, seq: number) => void;
 
 interface Greeting {
+  factoryOrphanClose?: true;
   factoryManagedCodex?: true;
   host: HostIdentity;
   mcpToken: string;
@@ -115,6 +117,7 @@ export interface SessionHostClient {
   readonly factoryManagedCodex?: true;
   /** True once the connection has ended. */
   readonly closed: boolean;
+  closeFactoryOrphan?(input: FactoryOrphanClose): Promise<void>;
   /** Every session the host runs, so a starting worker can decide which ones to attach. */
   list(): Promise<HostedSessionSummary[]>;
   open(input: {
@@ -215,6 +218,7 @@ export async function connectSessionHost(
           host: reply.host,
           mcpToken: reply.mcpToken,
           factoryManagedCodex: reply.factoryManagedCodex,
+          factoryOrphanClose: reply.factoryOrphanClose,
         });
         greeted = null;
         return;
@@ -318,7 +322,7 @@ export async function connectSessionHost(
   }
 
   const connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
-  const { host, mcpToken, factoryManagedCodex } = await new Promise<Greeting>((resolve, reject) => {
+  const greeting = await new Promise<Greeting>((resolve, reject) => {
     const timer = setTimeout(
       () =>
         terminate(new SessionHostClientError("timeout", "Session host did not answer in time.")),
@@ -339,12 +343,14 @@ export async function connectSessionHost(
           release:
             options.release === SELF_PROBE_RELEASE
               ? options.release
-              : (options.release ?? "").slice(0, 200 - FACTORY_CODEX_HELLO_SUFFIX.length) +
-                FACTORY_CODEX_HELLO_SUFFIX,
+              : (options.release ?? "").slice(0, 200 - FACTORY_CLOSE_HELLO_SUFFIX.length) +
+                FACTORY_CLOSE_HELLO_SUFFIX,
         },
       }),
     );
   });
+
+  const { host, mcpToken, factoryManagedCodex, factoryOrphanClose } = greeting;
 
   function hosted(sessionId: string, channel: SessionChannel, attach: AttachResult): HostedSession {
     return {
@@ -438,6 +444,17 @@ export async function connectSessionHost(
     host,
     mcpToken,
     factoryManagedCodex,
+    closeFactoryOrphan: factoryOrphanClose
+      ? async (input) => {
+          const value = await call((requestId) => ({
+            ...input,
+            type: "closeFactoryOrphan",
+            requestId,
+          }));
+          if (value !== null)
+            throw new SessionHostClientError("invalid_frame", "Invalid Factory close reply.");
+        }
+      : undefined,
     async list() {
       const value = await call((requestId) => ({ type: "list", requestId }));
       const parsed = SessionListSchema.safeParse(value);

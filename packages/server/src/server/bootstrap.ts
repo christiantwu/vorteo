@@ -197,6 +197,7 @@ import { ProjectFactoryService } from "./factory/project/service.js";
 import { createFactoryHomeClient } from "./execution-installation/factory-home.js";
 import { daemonFactoryAccounts } from "./factory/project/account-choice.js";
 import { initializeRunnerProvenance } from "./factory/lean/runner-provenance.js";
+import { createFactoryOrphanRetention } from "./factory/lean/pause.js";
 import { createLeanBootstrap } from "./factory/lean/bootstrap.js";
 import { createNativeDeliveryProvider } from "./factory/lean/delivery-native.js";
 import {
@@ -2065,6 +2066,11 @@ export async function createPaseoDaemon(
     routing: sessionHostRouting,
     agents: agentStorage,
     logger,
+    retainFactoryOrphan: createFactoryOrphanRetention(
+      config.paseoHome,
+      workspaceRegistry,
+      factoryHome,
+    ),
   }).catch((error: unknown) => {
     logger.warn(
       { err: error, adoptions: sessionHostRouting.adoptions.size },
@@ -2177,6 +2183,7 @@ export async function createPaseoDaemon(
     })());
   }
   leanFactory = openLeanFactory({
+    pauseSessions: sessionHostRouting,
     delivery: createNativeDeliveryProvider({
       paseoHome: config.paseoHome,
       projects: projectRegistry,

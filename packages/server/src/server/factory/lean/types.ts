@@ -379,12 +379,22 @@ export class RevisionConflictError extends Error {
 // W1: mode, facts, stages and dispatch (1.2, 1.3)
 // ---------------------------------------------------------------------------------------------
 
+export interface PausedRunnerRecovery {
+  pauseId: string;
+  requestId: string;
+  agentId: string;
+}
+
 export interface LeanModePort {
   validateRepositoryMode?(repository: string): Promise<void>;
   /** Starts the reconcile loop for a lean project. Idempotent. */
   start(projectId: string): Promise<void>;
   /** Stops it. "pause" and "disable" release this installation's leases after runners push. */
-  stop(projectId: string, reason: "disable" | "pause" | "switch"): Promise<void>;
+  stop(
+    projectId: string,
+    reason: "disable" | "pause" | "switch",
+    recovery?: PausedRunnerRecovery,
+  ): Promise<void>;
 }
 
 /** What `deriveStages` needs from GitHub for one admitted or claimed issue. */

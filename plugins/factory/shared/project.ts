@@ -155,6 +155,7 @@ export const ProjectFactoryIssueAgentHostSchema = z.object({
 export type ProjectFactoryIssueAgentHost = z.infer<typeof ProjectFactoryIssueAgentHostSchema>;
 
 export const ProjectFactoryStateSchema = z.object({
+  cleanupPending: z.object({ pauseId: z.string().uuid() }).optional(),
   schemaVersion: z.literal(1),
   serverId: z.string().min(1),
   projectId,
@@ -317,6 +318,23 @@ export const factoryProjectPause = defineRpc({
   output: ProjectFactoryStateSchema,
 });
 
+/** A one-use local operator request, scoped to the native daemon home. */
+export function pausedRunnerRequestFile(requestId: string): string {
+  return ".factory-pause-" + z.string().uuid().parse(requestId);
+}
+
+/** Retries a single fenced pause without changing its drain or resuming intake. */
+export const factoryProjectRetryCleanup = defineRpc({
+  name: "factory.project.retry_cleanup",
+  input: z.strictObject({
+    projectId,
+    pauseId: z.string().uuid(),
+    requestId: z.string().uuid(),
+    agentId: z.string().min(1).max(256),
+  }),
+  output: ProjectFactoryStateSchema,
+});
+
 export const factoryProjectResume = defineRpc({
   name: "factory.project.resume",
   input: projectInput,
@@ -369,6 +387,7 @@ export const ProjectFactoryListSchema = z.object({
       state: z.enum(["off", "on", "paused", "unavailable"]),
       repository: ProjectFactoryRepositorySchema.nullable(),
       paused: z.boolean(),
+      cleanupPending: z.object({ pauseId: z.string().uuid() }).optional(),
       /** Set while pause_all holds this project; resume_all releases exactly these. */
       drain: ProjectFactoryDrainSchema.nullable(),
     }),
@@ -612,6 +631,7 @@ export const PROJECT_FACTORY_RPCS = [
   factoryProjectQueue,
   factoryProjectEnable,
   factoryProjectPause,
+  factoryProjectRetryCleanup,
   factoryProjectResume,
   factoryProjectDisable,
   factoryProjectConfigure,

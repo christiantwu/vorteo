@@ -159,6 +159,7 @@ interface PausedLeaseRelease {
   here: string;
   state: LeanStateStore;
   now: Date;
+  operatorRetry: boolean;
   requirePaused(): Promise<void>;
 }
 
@@ -194,22 +195,26 @@ export async function releasePausedLease(backend: FactoryGitHub, ctx: PausedLeas
       throw new Error("Factory pause lease source changed.");
   }
   const observed = await readPausedLease(backend, repository, source.comment);
-  if (prior) {
-    if (observed !== body)
-      throw new Error("Factory pause is waiting for confirmation of its saved lease release.");
-  } else {
+  if (prior && observed !== body && !ctx.operatorRetry)
+    throw new Error("Factory pause is waiting for confirmation of its saved lease release.");
+  if (!prior || observed !== body) {
     if (observed !== source.previous)
       throw new Error("Factory pause lease body differs from the saved lease.");
     await ctx.requirePaused();
-    await state.mutate(projectId, (current: CommentLedger) => {
-      verifySource(current);
-      const pending = (current.pausedLeaseReleases ??= {});
-      if (pending[receipt]) throw new Error("Factory pause already recorded a lease release.");
-      // A lost acknowledgment is recovered by observing this exact body, never by resending.
-      pending[receipt] = intent;
-    });
+    if (!prior) {
+      await state.mutate(projectId, (current: CommentLedger) => {
+        verifySource(current);
+        const pending = (current.pausedLeaseReleases ??= {});
+        if (pending[receipt]) throw new Error("Factory pause already recorded a lease release.");
+        pending[receipt] = intent;
+      });
+    }
+    // Reuse the same body on retry and refuse edits visible before dispatch.
+    // GitHub's updateIssueComment has no body precondition, so an edit during
+    // the request can still be overwritten. The readback only confirms our result.
     if ((await readPausedLease(backend, repository, source.comment)) !== source.previous)
       throw new Error("Factory pause lease body changed before release.");
+    verifySource(await state.read(projectId));
     await ctx.requirePaused();
     const updated = await updateLeaseComment(backend, source.comment.nodeId, body);
     const response = z.object({
