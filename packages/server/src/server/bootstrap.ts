@@ -13,8 +13,6 @@ import {
   deferBootstrapReview,
 } from "./execution-installation/coordinator-bootstrap-launch.js";
 import { mountInstallationAccountConsumers } from "./execution-installation/accounts/consumers.js";
-import { resolveFactoryCodexAccount } from "./execution-installation/accounts/codex-signin-consumer.js";
-import { findDefaultCodexBinary } from "./agent/providers/codex-app-server-agent.js";
 import { ScheduleStore } from "./schedule/store.js";
 import {
   assertSystemThreadArchiveAllowed,
@@ -178,7 +176,7 @@ import {
   type PaseoToolHostDependencies,
 } from "./agent/tools/paseo-tools.js";
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
-import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
+import { createAgentProviderRuntime, factoryAccountRouting } from "./agent/provider-runtime.js";
 import { createSessionHostConnector } from "./session-host/connector.js";
 import type { HostedSessionRouting } from "./session-host/hosted-agent-client.js";
 import { sessionHostPaths } from "./session-host/host-files.js";
@@ -1301,17 +1299,8 @@ export async function createPaseoDaemon(
     paseoHome: config.paseoHome,
     logger,
     snapshotManager: {
+      ...factoryAccountRouting(factoryHome, daemonConfigStore, config.paseoHome, serverId),
       sessionHost: sessionHostRouting,
-      resolveFactoryManagedCodexAccount: async (providerId: string) =>
-        factoryHome?.environment === "host"
-          ? resolveFactoryCodexAccount(
-              daemonConfigStore,
-              config.paseoHome,
-              serverId,
-              providerId,
-              findDefaultCodexBinary,
-            )
-          : null,
       refreshTimeoutMs: config.providerCatalogRefreshTimeoutMs,
       runtimeSettings: config.agentProviderSettings,
       providerOverrides: config.providerOverrides,
@@ -2976,13 +2965,13 @@ export async function createPaseoDaemon(
     quotaPreflight.stop();
     // Close ingress before waiting for metadata processes or other teardown.
     wsServer?.prepareForShutdown();
-    await stopFactory(step);
     agentManager.prepareForShutdown();
     // Revoke remote execution authority before asynchronous fork teardown.
     step("hub relationships");
     try {
       await hubRelationships.stop();
     } finally {
+      await stopFactory(step);
       step("dashboard sampling");
       await dashboardStopped;
     }
