@@ -1383,12 +1383,19 @@ export async function createPaseoDaemon(
     agentStorage,
   );
   await agentStorage.initialize();
-  await initializeRunnerProvenance(
+  const openLeanFactory = await initializeRunnerProvenance(
     config.paseoHome,
     agentStorage,
     agentManager,
     archiveWorkspaceRegistry,
     logger,
+  ).then(
+    () => createLeanBootstrap,
+    (err: unknown) => {
+      agentManager.setFactoryHostRunnerLookup(async () => null);
+      logger.warn({ err }, "Lean Factory disabled because runner provenance recovery failed");
+      return () => null;
+    },
   );
   const reserveRecoveryStops = await reconcileQuotaReserveStartup(agentStorage);
   logger.info({ reserveRecoveryStops }, "Quota reserve startup reconciliation completed");
@@ -2175,7 +2182,7 @@ export async function createPaseoDaemon(
       ]);
     })());
   }
-  leanFactory = createLeanBootstrap({
+  leanFactory = openLeanFactory({
     delivery: createNativeDeliveryProvider({
       paseoHome: config.paseoHome,
       projects: projectRegistry,
@@ -2249,7 +2256,9 @@ export async function createPaseoDaemon(
     projects: projectRegistry,
     workspaces: workspaceRegistry,
     agentStorage,
-    lean: leanFactory.mode,
+    get lean() {
+      return leanFactory?.mode;
+    },
     async canOpenLeanConversation(projectId, repository) {
       return (await leanFactory?.canOpenConversation(projectId, repository)) === true;
     },

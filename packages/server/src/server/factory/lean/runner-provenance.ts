@@ -63,7 +63,7 @@ export async function initializeRunnerProvenance(
     return localRunnerBinding(await ledgerStore.read(projectId), id, workspace);
   });
   const records = new Map((await storage.list()).map((record) => [record.id, record]));
-  const pool = join(await realpath(home), "factory", "lean", "runner-workspaces");
+  let pool = join(resolve(home), "factory", "lean", "runner-workspaces");
   function privateCheckout(cwd: string) {
     const parts = relative(pool, resolve(cwd)).split(sep);
     return (
@@ -72,6 +72,13 @@ export async function initializeRunnerProvenance(
       /^(builder|reviewer|foreman-op)-/u.test(parts[1]!)
     );
   }
+  // Preserve restrictions even if canonicalizing the home or loading workspaces fails.
+  for (const record of records.values()) {
+    if (record.factoryRunnerProjectId || privateCheckout(record.cwd)) {
+      manager.trackFactoryHostRunner(record.id, record.factoryRunnerProjectId ?? null);
+    }
+  }
+  pool = join(await realpath(home), "factory", "lean", "runner-workspaces");
   const projectsToRecover = new Set<string>();
   const workspaceRows = await workspaces.list();
   const projectByWorkspace = new Map(workspaceRows.map((row) => [row.workspaceId, row.projectId]));

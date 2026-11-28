@@ -32,6 +32,7 @@ import { DaemonClient } from "./test-utils/daemon-client.js";
 import { isPlatform } from "../test-utils/platform.js";
 import { findFreePort } from "./service-proxy.js";
 import * as leanFactoryBootstrap from "./factory/lean/bootstrap.js";
+import * as runnerProvenance from "./factory/lean/runner-provenance.js";
 import * as builderProvisioning from "./factory/lean/builder-provisioning.js";
 import {
   configureGitProcessPolicy,
@@ -112,6 +113,28 @@ describe("paseo daemon bootstrap", () => {
       );
       const health = await fetch(`http://127.0.0.1:${handle.port}/api/health`);
       expect(health.ok).toBe(true);
+    } finally {
+      await handle.close();
+    }
+  });
+
+  test("keeps ordinary agents available when Factory provenance recovery fails", async () => {
+    vi.spyOn(runnerProvenance, "initializeRunnerProvenance").mockRejectedValueOnce(
+      new Error("Cannot resolve Factory home"),
+    );
+    const openFactory = vi.spyOn(leanFactoryBootstrap, "createLeanBootstrap");
+    const handle = await createTestPaseoDaemon({ systemProjectEnabled: false });
+    try {
+      const manager = handle.daemon.agentManager;
+      const config = { provider: "claude" as const, cwd: os.tmpdir() };
+      expect((await fetch(`http://127.0.0.1:${handle.port}/api/health`)).ok).toBe(true);
+      const options = { workspaceId: undefined };
+      const ordinary = await manager.createAgent(config, undefined, options);
+      expect(manager.getAgent(ordinary.id)).toBeTruthy();
+      await expect(
+        manager.createAgent({ ...config, factoryReviewHead: "a".repeat(40) }, undefined, options),
+      ).rejects.toThrow(/authenticated runner record/);
+      expect(openFactory).not.toHaveBeenCalled();
     } finally {
       await handle.close();
     }
