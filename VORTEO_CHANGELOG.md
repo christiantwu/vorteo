@@ -2,6 +2,20 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.11.2800 - 2026-11-28
+
+### Maintenance
+
+- Prepare release 26.11.2800 with the approval escalation timer repair and four browser test corrections, preserving the beta-only 26.11.2700 entry.
+- The shared queue browser test for a media edit after another device's change follows the edit hold and the superseded edit recovery.
+- The queue recovery browser test follows the current recovery path for an edit whose message left the queue.
+- The account recovery browser test now presses Retry after restoring a missing transcript and verifies that switching accounts preserves the conversation.
+- The Host version browser spec opens Diagnostics in Host details before reading the version, since #665 folded transport, version, process and commits into Diagnostics until asked for (#656).
+
+### Fixes
+
+- A pending approval now always reaches the owner after the escalation bound. When the escalation timer fired while the system clock still read a little short of the bound, the approval was skipped and, with no timer left, stayed unescalated until something else changed in its thread, so a waiting thread's approval could miss the owner's Open questions (#646).
+
 ## 26.11.2700 - 2026-11-27
 
 ### Maintenance
