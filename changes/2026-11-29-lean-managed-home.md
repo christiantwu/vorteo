@@ -4,4 +4,4 @@
 
 ## Maintenance review
 
-The project service checks the installation home before activation. The two-daemon test exercises Dev refusal and subsequent Host activation with the coordinator.
+The two-daemon test verifies that a refused Dev activation leaves no saved project and that the Host can then claim the repository.
