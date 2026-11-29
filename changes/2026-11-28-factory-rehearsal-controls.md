@@ -6,3 +6,4 @@
 ## Maintenance review
 
 The optional observation history extends the existing Lean view. An older daemon can omit the field.
+Runner recovery keeps a private checkout restricted if the workspace registry is unreadable, including when the daemon home is a symlink.

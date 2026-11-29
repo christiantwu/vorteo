@@ -85,13 +85,16 @@ export async function initializeRunnerProvenance(
       Boolean(record.config?.factoryCodexBoundary || record.config?.factoryReviewHead)
     );
   }
-  // Preserve restrictions even if canonicalizing the home or loading workspaces fails.
-  for (const record of records.values()) {
-    if (record.factoryRunnerProjectId || needsRecovery(record)) {
-      manager.trackFactoryHostRunner(record.id, record.factoryRunnerProjectId ?? null);
+  try {
+    pools.add(join(await realpath(home), "factory", "lean", "runner-workspaces"));
+  } finally {
+    // Preserve restrictions even if canonicalizing the home or loading workspaces fails.
+    for (const record of records.values()) {
+      if (record.factoryRunnerProjectId || needsRecovery(record)) {
+        manager.trackFactoryHostRunner(record.id, record.factoryRunnerProjectId ?? null);
+      }
     }
   }
-  pools.add(join(await realpath(home), "factory", "lean", "runner-workspaces"));
   const projectsToRecover = new Set<string>();
   const workspaceRows = await workspaces.list();
   const projectByWorkspace = new Map(workspaceRows.map((row) => [row.workspaceId, row.projectId]));

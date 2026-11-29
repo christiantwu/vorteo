@@ -3881,6 +3881,8 @@ The daemon stores Builder plans and review feedback privately. It uses saved lau
 
 Owners can read recent dry-run discoveries and rehearsal decisions through the Lean view after a pause or restart. Pausing stops verified local issue runners and reconciles the installation’s own lease receipts. Rehearsal comments are limited to the assigned issue. Re-enabling a saved Lean project requires an explicit mode selection and matching repository settings.
 
+Recovery recognizes both the configured daemon home and its resolved path before reading the workspace registry. A runner identified by its private checkout stays restricted if that read fails.
+
 ### Factory wire contracts
 
 The daemon imports the project and Lean Factory contracts through separate package exports. The app can bundle the same contract sources with Metro.

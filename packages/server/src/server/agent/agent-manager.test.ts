@@ -5671,12 +5671,14 @@ test("Factory runner recovery keeps both daemon home paths and parks a reserved 
   mkdirSync(logical, { recursive: true });
   mkdirSync(canonical, { recursive: true });
   const storage = new AgentStorage(join(home, "agents"), logger);
-  const host = new AgentManager({
-    registry: storage,
-    logger,
-    clients: { claude: new TestAgentClient("claude") },
-    providerDefinitions: { claude: { enabled: true, derivedFromProviderId: null } },
-  });
+  const makeHost = () =>
+    new AgentManager({
+      registry: storage,
+      logger,
+      clients: { claude: new TestAgentClient("claude") },
+      providerDefinitions: { claude: { enabled: true, derivedFromProviderId: null } },
+    });
+  const host = makeHost();
   const ledger = createLeanStateStore(alias);
   const reads = vi.spyOn(ledger, "read");
   const reserved = vi.spyOn(host, "reserveFactoryWorkspace");
@@ -5719,6 +5721,25 @@ test("Factory runner recovery keeps both daemon home paths and parks a reserved 
       }),
     ).rejects.toThrow("verified project reservation");
   }
+  const damaged = makeHost();
+  await expect(
+    initializeRunnerProvenance(
+      alias,
+      storage,
+      damaged,
+      {
+        list: async () => {
+          throw new Error("Workspace registry is unreadable");
+        },
+        get: async () => null,
+      },
+      logger,
+      ledger,
+    ),
+  ).rejects.toThrow("Workspace registry is unreadable");
+  await expect(
+    damaged.createAgent({ provider: "claude", cwd: home, toolAccess: "none" }, records[1]!.id, {}),
+  ).rejects.toThrow("verified project reservation");
 });
 
 test("Factory Reviewer authority pins its session across creation, mode changes, and reload", async () => {
