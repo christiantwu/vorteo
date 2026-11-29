@@ -311,6 +311,7 @@ describe("quota-picked worker account", () => {
   ] as const)("applies %s limits for %s with %s", async (provider, launchModel, id, eligible) => {
     const report = reading(provider, [[80], [0, soon]]);
     report.windows[1]!.id = id;
+    if (id === "weekly_model_opus") report.windows[1]!.claudeModelFamily = "opus";
     const decision = await pickWorkerAccount({
       settings: { providers: {} },
       ready: [{ provider, enabled: true, status: "ready" }],

@@ -139,7 +139,22 @@ function buildClaudePlan(
  * this one representation so the two shapes are reconciled exactly once, in
  * `reconcileScopedLimits`, rather than at each place a window is built.
  */
+function modelFamily(name: string | null | undefined): ProviderUsageWindow["claudeModelFamily"] {
+  const family = name?.toLowerCase();
+  switch (family) {
+    case "opus":
+    case "sonnet":
+    case "haiku":
+    case "fable":
+    case "mythos":
+      return family;
+    default:
+      return undefined;
+  }
+}
+
 interface ScopedLimit {
+  family?: ProviderUsageWindow["claudeModelFamily"];
   dimension: "model" | "surface";
   /** The API's own identifier. Null on every response observed so far. */
   id: string | null;
@@ -222,6 +237,7 @@ function reconcileScopedLimits(
     const twin = reconciled[index];
     reconciled[index] = {
       ...limit,
+      family: twin?.family === limit.family ? limit.family : undefined,
       usedPct: limit.usedPct ?? twin?.usedPct ?? null,
       resetsAt: limit.resetsAt ?? twin?.resetsAt ?? null,
     };
@@ -237,6 +253,7 @@ function scopedLimitFromLegacy(
     dimension: "model",
     id: null,
     name: spec.name,
+    family: modelFamily(spec.name),
     usedPct: window.utilization,
     resetsAt: window.resets_at ?? null,
   };
@@ -253,6 +270,12 @@ function scopedLimitFromEntry(limit: ClaudeLimit): ScopedLimit | null {
         dimension,
         id,
         name,
+        family:
+          dimension === "model" &&
+          !limit.scope?.surface &&
+          (!id || modelFamily(id) === modelFamily(name))
+            ? modelFamily(name)
+            : undefined,
         usedPct: limit.percent ?? null,
         resetsAt: limit.resets_at ?? null,
       };
@@ -316,7 +339,7 @@ function scopedWindows(limits: ScopedLimit[]): ProviderUsageWindow[] {
     taken.add(id);
     // Emitted even at 0% and inactive: a zero bar answers "how much of this model have I
     // used", and the bar must not come and go between refreshes.
-    return windowFromUsedPct({
+    const window = windowFromUsedPct({
       id,
       label: `Weekly \u00b7 ${limit.name}`,
       utilizationPct: limit.usedPct,
@@ -324,6 +347,7 @@ function scopedWindows(limits: ScopedLimit[]): ProviderUsageWindow[] {
       windowMs: WEEK_MS,
       tone: toneFromUsedPct(limit.usedPct),
     });
+    return limit.family ? { ...window, claudeModelFamily: limit.family } : window;
   });
 }
 

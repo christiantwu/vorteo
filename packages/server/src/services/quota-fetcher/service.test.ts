@@ -1933,6 +1933,17 @@ describe("ClaudeQuotaProvider scoped limit reconciliation", () => {
     return usage.windows;
   }
 
+  it.each([
+    ["Opus", null, "opus"],
+    ["Opus", "opus", "opus"],
+    ["Opus!", null, undefined],
+    ["Sonnet", "opus", undefined],
+    ["Opus", "opaque-42", undefined],
+  ])("preserves quota scope evidence for %s with id %s", async (name, id, expected) => {
+    const windows = await windowsFor({ limits: [scoped(model(name!, id ?? null), 100)] });
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.claudeModelFamily).toBe(expected);
+  });
   it("which representation carries the limit: legacy only", async () => {
     const windows = await windowsFor({
       seven_day_omelette: { utilization: 12, resets_at: RESETS },

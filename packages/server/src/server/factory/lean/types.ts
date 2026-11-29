@@ -543,6 +543,7 @@ export interface RunnerPort {
 }
 
 export interface AccountChoice {
+  expectedQuotaModel?: string;
   /** The destination's local account id. */
   account: string | null;
   accountDefinition: string | null;

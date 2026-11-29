@@ -67,6 +67,7 @@ it.each([
   { role: "lead", provider: "claude", remaining: 36, buffer: 10, starts: true },
   { role: "lead", provider: "codex", remaining: 26, buffer: 0, starts: true },
   { role: "reviewer", provider: "claude", remaining: 26, buffer: 0, starts: true },
+  { role: "foreman-op", provider: "claude", remaining: 26, buffer: 0, starts: true },
   { role: "reviewer", provider: "claude", remaining: 25, buffer: 0, starts: false },
 ] as const)(
   "applies a $buffer point buffer for $role on $provider at $remaining percent",
@@ -98,7 +99,14 @@ it.each([
             windows: [
               { id: "weekly", label: "Weekly", remainingPct: remaining },
               ...(provider === "claude"
-                ? [{ id: "weekly_model_fable", label: "Fable", remainingPct: 0 }]
+                ? [
+                    {
+                      id: "weekly_model_fable",
+                      label: "Fable",
+                      remainingPct: 0,
+                      claudeModelFamily: "fable" as const,
+                    },
+                  ]
                 : []),
             ],
           },
@@ -121,6 +129,8 @@ it.each([
     const decision = "parked" in result ? result.parked.accountPolicy : result.accountPolicy;
     expect(decision?.candidates[0]).toMatchObject({ floorPct: 25, reservedHeadroomPct: buffer });
     expect(decision?.provider).toBe(starts ? provider : null);
+    if (starts && provider === "claude")
+      expect(result).toHaveProperty("expectedQuotaModel", "claude-sonnet-5");
   },
 );
 

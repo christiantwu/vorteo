@@ -21,8 +21,8 @@ import type { ProviderSnapshotManager } from "../agent/provider-snapshot-manager
 export interface Launch {
   provider: string;
   profileId?: string;
-  /** The bare provider has an exhausted window that this profile does not use. */
-  requiresProfile?: true;
+  /** Ranking omitted a window for this model; the launched profile must still select it. */
+  expectedQuotaModel?: string;
 }
 
 /** Ready providers grouped by what their usage reading says about the sign in. */
@@ -111,7 +111,7 @@ export function selectLaunch(provider: string, settings: MutableDaemonConfig): L
 
 /** Launches to try in order: the selected profile, then the bare provider if a profile fails. */
 export function launchAttempts(launch: Launch): Launch[] {
-  return launch.profileId && !launch.requiresProfile
+  return launch.profileId && !launch.expectedQuotaModel
     ? [launch, { provider: launch.provider }]
     : [launch];
 }
@@ -321,18 +321,16 @@ function rankAutomaticCandidates(
     if (!confirmed.has(provider) || excluded(provider)) return [];
     const launch = selectLaunch(provider, settings);
     const reading = usage.find((item) => item.providerId === provider);
+    const model =
+      reading && !bareProviderOnly
+        ? profileLaunchModel(provider, launch.profileId, settings)
+        : undefined;
     const scoped =
-      reading && launch.profileId && !bareProviderOnly
-        ? usageForLaunchModel(
-            reading,
-            safeProviderType(provider, settings),
-            profileLaunchModel(provider, launch.profileId, settings),
-          )
-        : reading;
+      reading && usageForLaunchModel(reading, safeProviderType(provider, settings), model);
     const bare = remainingQuota(reading);
     const remaining = remainingQuota(scoped) ?? bare;
     if (remaining !== null && remaining <= 0) return [];
-    if (bare !== null && bare <= 0) launch.requiresProfile = true;
+    if (model && scoped !== reading) launch.expectedQuotaModel = model;
     return [{ launch, remaining, order }];
   });
   candidates.sort((left, right) => {

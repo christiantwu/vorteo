@@ -2287,7 +2287,7 @@ export async function createPaseoDaemon(
         switchAgentProfileCommand(
           { ...createAgentCommandDependencies, providerSnapshotManager },
           { agentId, provider: launch.provider, profileId: launch.profileId, reason: "manual" },
-          { standingInstructions },
+          { standingInstructions, expectedQuotaModel: launch.expectedQuotaModel },
         ),
     },
     defaultLaunch: () =>

@@ -7,6 +7,7 @@ import type { AgentProfile } from "@getpaseo/protocol/messages";
 import type { AgentStorage, StoredAgentRecord } from "../agent-storage.js";
 import { ProfileSwitchError } from "../agent-manager.js";
 import {
+  sourceSwitchModel,
   type ProfileSwitchDependencies,
   type ProfileSwitchOptions,
   type ProfileSwitchTarget,
@@ -30,6 +31,7 @@ interface RecoveryDependencies extends Pick<
   "getSharedProviderConfig" | "pickTeamWorkerAccount"
 > {
   agentStorage: Pick<AgentStorage, "get">;
+  getLiveAgent: ProfileSwitchDependencies["agentManager"]["getAgent"];
   switchProfile(
     target: ProfileSwitchTarget,
     options: ProfileSwitchOptions & { includeResult: true },
@@ -50,9 +52,10 @@ export async function reopenWorkerAfterUsageLimit(
   if (!hold || hold.releasedAt) return { outcome: "refused", reason: "no-usage-stop" };
   if (hold.optOut) return { outcome: "refused", reason: "owner-opted-out" };
   const settings = dependencies.getSharedProviderConfig?.();
+  const launchModel = sourceSwitchModel(dependencies.getLiveAgent(record.id), record);
   const pick = await pickAccount({
     worker: teamProfile,
-    launchModel: record.config?.model ?? undefined,
+    launchModel,
     supervisorProvider: supervisor.provider,
     avoidProvider: record.provider,
     settings,
@@ -81,6 +84,7 @@ export async function reopenWorkerAfterUsageLimit(
       includeResult: true,
       actor: { kind: "agent", id: input.supervisorId },
       workerRecovery: true,
+      expectedQuotaModel: launchModel,
       validateScope: async (source) => {
         const current = await authorizedWorker(dependencies.agentStorage, input);
         const sameSource = isDeepStrictEqual(source, {

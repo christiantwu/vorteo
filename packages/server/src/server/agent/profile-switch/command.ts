@@ -87,6 +87,7 @@ export type ProfileSwitchDependencies = CreateAgentCommandDependencies & {
 };
 
 export interface ProfileSwitchOptions {
+  expectedQuotaModel?: string;
   /** Instructions retained ahead of the carried context, such as a daemon role charter. */
   standingInstructions?: string;
   actor?: { kind: "agent" | "principal"; id: string; label?: string };
@@ -353,7 +354,7 @@ async function prepareCommand(
       preservedSettings
         ? {
             sourceProvider: sourceConfig.provider,
-            sourceModel: sourceSwitchModel(sourceConfig, expectedSource, record),
+            sourceModel: sourceSwitchModel(expectedSource, record),
             settings: preservedSettings,
             frozenWorker,
           }
@@ -372,6 +373,11 @@ async function prepareCommand(
         context,
       }),
   };
+  if (options.expectedQuotaModel && input.config.model !== options.expectedQuotaModel)
+    throw new ProfileSwitchError(
+      "The model changed after quota selection. Select the account again.",
+      "source-changed",
+    );
   return { dryRun: false as const, input, record, settings };
 }
 
@@ -439,11 +445,13 @@ function effectiveSwitchSettings(
   };
 }
 
-function sourceSwitchModel(
-  config: AgentSessionConfig,
-  source: AgentProfileSwitchInput["expectedSource"],
+export function sourceSwitchModel(
+  live:
+    | Pick<NonNullable<AgentProfileSwitchInput["expectedSource"]>, "config" | "runtimeInfo">
+    | null
+    | undefined,
   record: StoredAgentRecord,
-): string | null | undefined {
-  const runtime = source ? source.runtimeInfo : record.runtimeInfo;
-  return config.model ?? runtime?.model;
+): string | undefined {
+  const source = live ?? record;
+  return source.config?.model ?? source.runtimeInfo?.model ?? undefined;
 }

@@ -193,6 +193,7 @@ async function createOptimizerAgent(
       await input.createAgent({
         kind: "mcp",
         provider: launch.provider,
+        expectedQuotaModel: launch.expectedQuotaModel,
         ...(launch.profileId ? { profileId: launch.profileId } : {}),
         title: OPTIMIZER_AGENT_TITLE,
         cwd: target.workspace.cwd,

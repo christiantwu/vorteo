@@ -184,7 +184,10 @@ export interface CreateAgentFromMcpInput {
   };
 }
 
-export type CreateAgentCommandInput = CreateAgentFromSessionInput | CreateAgentFromMcpInput;
+export type CreateAgentCommandInput = (CreateAgentFromSessionInput | CreateAgentFromMcpInput) & {
+  /** Internal quota admission constraint, checked after authoritative profile resolution. */
+  expectedQuotaModel?: string;
+};
 export type CreateAgentPromptFailureMode = "throw" | "log" | "return-error";
 
 export interface CreateAgentCommandResult {
@@ -627,6 +630,8 @@ async function admitAgent(
       ? await resolveSessionCreateAgent(dependencies, input)
       : await resolveMcpCreateAgent(dependencies, input);
 
+  if (input.expectedQuotaModel && resolved.config.model !== input.expectedQuotaModel)
+    throw new Error("The launch model changed after quota selection. Select the account again.");
   await validateSharedLaunch(dependencies, resolved.config);
   await captureLaunchPolicy(dependencies, resolved.config, {
     requestedProfileId: input.kind === "session" ? input.config.profileId : input.profileId,

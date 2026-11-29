@@ -87,6 +87,7 @@ describe("resolveDefaultLaunch", () => {
   test("Automatic admits a standing profile without retrying an exhausted bare account", async () => {
     const reading = metered("claude", 80, 0);
     reading.windows[1]!.id = "weekly_model_opus";
+    reading.windows[1]!.claudeModelFamily = "opus";
     const launch = launchInput(
       automaticInstallation({
         sharedProviderPreferences: {

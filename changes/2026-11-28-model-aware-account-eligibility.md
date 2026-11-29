@@ -4,4 +4,4 @@
 
 ## Maintenance review
 
-Model-aware ranking uses the projected profile for local Factory launches, the frozen worker preset for dispatch and the saved execution model for recovery. Bare provider selections continue to consider every quota window.
+Factory verifies the model used for quota selection before launching the first prompt. Worker recovery uses the current session configuration and falls back to the recorded runtime model. Ambiguous Claude limits and reports from older daemons apply to every model.

@@ -1,7 +1,7 @@
 import type { ProviderUsage } from "@getpaseo/protocol/messages";
 import { normalizeClaudeManifestModelId } from "../providers/claude/model-manifest.js";
 
-/** Only the Claude adapter declares single-family limits with these IDs. */
+/** Display IDs may be lossy. Only the adapter's explicit family can exempt a window. */
 export function usageForLaunchModel(
   reading: ProviderUsage,
   providerType: string,
@@ -11,9 +11,8 @@ export function usageForLaunchModel(
   const canonical = normalizeClaudeManifestModelId(model);
   if (!canonical) return reading;
   const family = canonical.split("-")[1];
-  const windows = reading.windows.filter(({ id }) => {
-    const scoped = /^weekly_model_(opus|sonnet|haiku|fable|mythos)$/.exec(id);
-    return !scoped || scoped[1] === family;
-  });
+  const windows = reading.windows.filter(
+    ({ claudeModelFamily }) => !claudeModelFamily || claudeModelFamily === family,
+  );
   return windows.length === reading.windows.length ? reading : { ...reading, windows };
 }

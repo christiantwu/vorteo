@@ -2239,6 +2239,7 @@ function createToolCatalog(
       const result = await reopenWorkerAfterUsageLimit(
         {
           agentStorage,
+          getLiveAgent: (id) => agentManager.getAgent(id),
           getSharedProviderConfig: dependencies.getSharedProviderConfig,
           pickTeamWorkerAccount: dependencies.pickTeamWorkerAccount,
           switchProfile: (target, settings) =>

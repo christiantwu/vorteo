@@ -77,6 +77,7 @@ describe("supervisor usage-stop recovery", () => {
           return null;
         },
       },
+      getLiveAgent: () => null,
       pickTeamWorkerAccount: vi.fn(async () => choice),
       switchProfile: vi.fn(async (target, options) => {
         await options.validateScope?.({
@@ -121,6 +122,20 @@ describe("supervisor usage-stop recovery", () => {
     );
   });
 
+  it("binds a runtime-only saved model to both recovery selection and switch admission", async () => {
+    const child = workerRecord(governance);
+    delete child.config!.model;
+    child.runtimeInfo = { provider: child.provider, sessionId: null, model: "runtime-model" };
+    const dependencies = recoveryHarness(child);
+    await reopenWorkerAfterUsageLimit(dependencies, input);
+    expect(dependencies.pickTeamWorkerAccount).toHaveBeenCalledWith(
+      expect.objectContaining({ launchModel: "runtime-model" }),
+    );
+    expect(dependencies.switchProfile).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ expectedQuotaModel: "runtime-model" }),
+    );
+  });
   it("refuses another supervisor even when its roster contains the same worker profile", async () => {
     const dependencies = recoveryHarness(workerRecord(governance));
     expect(

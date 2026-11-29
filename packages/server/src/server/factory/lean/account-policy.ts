@@ -276,6 +276,9 @@ async function policyChoice(
   const choice: Choice = {
     candidates: candidateEvidence(candidates, selected),
     account: selected.placed,
+    ...(selected.evidence?.expectedQuotaModel
+      ? { expectedQuotaModel: selected.evidence.expectedQuotaModel }
+      : {}),
     accountDefinition: selected.definition,
     providerType,
     profileId,
