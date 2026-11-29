@@ -1721,6 +1721,7 @@ export class ProjectFactoryService {
         await this.input.createAgent({
           kind: "mcp",
           provider: attempt.provider,
+          expectedQuotaModel: attempt.expectedQuotaModel,
           ...(attempt.profileId ? { profileId: attempt.profileId } : {}),
           title: role.title,
           cwd: record.rootPath,

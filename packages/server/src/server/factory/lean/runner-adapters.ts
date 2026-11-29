@@ -359,6 +359,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     try {
       const result = await deps.createAgent({
         kind: "session",
+        expectedQuotaModel: choice.expectedQuotaModel,
         agentId: identity.agentId,
         provisionalTitle: binding.title ?? runnerTitle(input.role, input.issue),
         workspaceId: workspace.workspaceId,
@@ -389,6 +390,8 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
           ) {
             throw new Error("The daemon did not apply the verified Host runner tool boundary.");
           }
+          if (choice.expectedQuotaModel && agent.config.model !== choice.expectedQuotaModel)
+            throw new Error("The runner's model changed after quota selection.");
           if (getParentAgentIdFromLabels(agent.labels)) {
             throw new Error(
               "A Factory runner must be a new daemon-created session with no parent.",
