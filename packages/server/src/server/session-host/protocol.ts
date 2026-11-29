@@ -32,6 +32,8 @@ const LabelSchema = z.string().max(200);
 // COMPAT(factory-managed-codex): protocol v1 peers strictly parse hello. Opt in through
 // its existing free-form release label so older peers still accept ordinary connections.
 export const FACTORY_CODEX_HELLO_SUFFIX = " [factory-managed-codex-v1]";
+// COMPAT(factory-orphan-close): keep the managed Codex suffix last for older Hosts.
+export const FACTORY_CLOSE_HELLO_SUFFIX = ` [factory-orphan-close-v1]${FACTORY_CODEX_HELLO_SUFFIX}`;
 export const FactoryCodexBoundarySchema = z.enum(["checkout-write", "no-tool-effects"]);
 export const FactoryCodexPlacementSchema = z
   .object({
@@ -45,6 +47,16 @@ export const FactoryManagedCodexBindingSchema = FactoryCodexPlacementSchema.exte
   codexBinary: z.string().min(1).max(4096),
 }).strict();
 export type FactoryManagedCodexBinding = z.infer<typeof FactoryManagedCodexBindingSchema>;
+
+export const FactoryOrphanCloseSchema = z
+  .object({
+    hostId: IdSchema,
+    sessionId: IdSchema,
+    pauseId: z.uuid(),
+    binding: FactoryManagedCodexBindingSchema,
+  })
+  .strict();
+export type FactoryOrphanClose = z.infer<typeof FactoryOrphanCloseSchema>;
 
 export const SessionHostErrorCodeSchema = z.enum([
   /** Missing or wrong token, or a frame before hello. The host closes the connection. */
@@ -139,6 +151,10 @@ export const SessionHostRequestSchema = z.discriminatedUnion("type", [
     .strict(),
   /** Every hosted session, so a starting worker can decide which ones to attach. */
   z.object({ type: z.literal("list"), requestId: IdSchema }).strict(),
+  FactoryOrphanCloseSchema.extend({
+    type: z.literal("closeFactoryOrphan"),
+    requestId: IdSchema,
+  }),
   /** The worker lets go of a session it attached but will not drive; the session keeps running. */
   z.object({ type: z.literal("release"), sessionId: IdSchema }).strict(),
 ]);
@@ -219,6 +235,7 @@ export const SessionHostReplySchema = z.discriminatedUnion("type", [
        */
       mcpToken: z.string().min(1).max(512),
       factoryManagedCodex: z.literal(true).optional(),
+      factoryOrphanClose: z.literal(true).optional(),
     })
     .strict(),
   z.object({ type: z.literal("result"), requestId: IdSchema, value: JsonSchema }).strict(),

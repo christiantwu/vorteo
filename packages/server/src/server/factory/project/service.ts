@@ -21,6 +21,7 @@ import {
   factoryProjectInstructionsSet,
   factoryProjectList,
   factoryProjectPause,
+  factoryProjectRetryCleanup,
   factoryProjectPauseAll,
   factoryProjectResumeAll,
   factoryProjectResume,
@@ -137,6 +138,17 @@ import {
   readLeanConversation,
   type LeanConversationKind,
 } from "../lean/conversation.js";
+
+function markLeanCleanup(project: ProjectState) {
+  project.leanPauseId ??= randomUUID();
+  project.cleanupPending = true;
+}
+
+function pendingCleanup(project?: ProjectState) {
+  return project?.cleanupPending && project.leanPauseId
+    ? { cleanupPending: { pauseId: project.leanPauseId } }
+    : {};
+}
 
 const leanRoles = [
   { id: "factory-intake", kind: "lead" },
@@ -296,7 +308,7 @@ export class ProjectFactoryService {
           const record = await this.input.projects.get(projectId);
           if (record && !record.archivedAt && project.enabled) {
             if (project.paused) {
-              await this.input.lean?.stop(projectId, "pause").catch((error: unknown) => {
+              await this.finishLeanPause(projectId).catch((error: unknown) => {
                 this.logger.warn(
                   { err: error, projectId },
                   "Lean Factory pause recovery is pending",
@@ -402,6 +414,16 @@ export class ProjectFactoryService {
         return this.enable(factoryProjectEnable.input.parse(rawInput));
       case factoryProjectPause.name:
         return this.setPaused(factoryProjectPause.input.parse(rawInput).projectId, true);
+      case factoryProjectRetryCleanup.name: {
+        const { projectId, ...recovery } = factoryProjectRetryCleanup.input.parse(rawInput);
+        return this.serialize(async () => {
+          const project = await this.readProject(projectId);
+          if (!project?.cleanupPending || project.leanPauseId !== recovery.pauseId)
+            throw new ProjectFactoryError("The requested cleanup is no longer pending.");
+          await this.finishLeanPause(projectId, recovery);
+          return this.get(projectId);
+        });
+      }
       case factoryProjectResume.name:
         return this.setPaused(factoryProjectResume.input.parse(rawInput).projectId, false);
       case factoryProjectDisable.name:
@@ -675,7 +697,7 @@ export class ProjectFactoryService {
     if (request.adopt && Object.keys(request.adopt).length > 0)
       throw new ProjectFactoryError("Lean Factory creates a dedicated Lead conversation.");
     await lean.validateRepositoryMode(repository);
-    if (existing?.enabled && existing.paused) await lean.stop(request.projectId, "pause");
+    if (existing?.enabled && existing.paused) await this.finishLeanPause(request.projectId);
   }
 
   private setPaused(projectId: string, paused: boolean): Promise<ProjectFactoryState> {
@@ -685,11 +707,13 @@ export class ProjectFactoryService {
       const configured = await this.mutateProject(projectId, (project) => {
         if (!project.enabled) throw new ProjectFactoryError("Factory is off for this project.");
         project.paused = paused;
-        // A manual pause or resume takes the project out of any pause_all drain.
+        if (paused && project.mode === "lean") markLeanCleanup(project);
+        else delete project.leanPauseId;
+        // Manual intent takes effect even if cleanup fails or the daemon restarts.
         delete project.drain;
       });
       if (configured.mode === "lean") {
-        if (paused) await this.input.lean?.stop(projectId, "pause");
+        if (paused) await this.finishLeanPause(projectId);
         else await this.startLean(record);
       } else if (paused) this.stopTimers(projectId);
       else this.startTimers(projectId);
@@ -703,7 +727,7 @@ export class ProjectFactoryService {
     const lean = this.input.lean;
     if (!lean?.validateRepositoryMode)
       throw new ProjectFactoryError("Lean Factory is unavailable on this daemon.");
-    await lean.stop(projectId, "pause");
+    await this.finishLeanPause(projectId);
     await lean.validateRepositoryMode(project.repository);
   }
 
@@ -714,7 +738,7 @@ export class ProjectFactoryService {
       const project = await this.readProject(projectId);
       if (!project) return this.describe(record, undefined, null);
       if (project.mode === "lean") {
-        if (project.paused) await this.input.lean?.stop(projectId, "pause");
+        if (project.paused) await this.finishLeanPause(projectId);
         await this.input.lean?.stop(projectId, "disable");
       }
       const installationId = projectFactoryInstallationId(projectId);
@@ -747,6 +771,7 @@ export class ProjectFactoryService {
       await this.mutateProject(projectId, (current) => {
         current.enabled = false;
         current.paused = false;
+        delete current.leanPauseId;
         delete current.drain;
       });
       await this.reconcileOptimizerReview(projectId, await this.readProject(projectId));
@@ -769,6 +794,7 @@ export class ProjectFactoryService {
         state: unavailable ?? factoryState(project, null),
         repository: project.repository || null,
         paused: project.paused,
+        ...pendingCleanup(project),
         drain: project.drain
           ? { id: project.drain.id, reason: project.drain.reason, pausedAt: project.drain.pausedAt }
           : null,
@@ -800,6 +826,7 @@ export class ProjectFactoryService {
           const project = projects.get(projectId);
           if (!project || project.state === "unavailable" || project.state === "off")
             return "unavailable";
+          if (project.cleanupPending) return "draining";
           if (project.drain) return "draining";
           if (project.paused) return "paused";
           return project.state === "on" ? "running" : "unavailable";
@@ -826,13 +853,14 @@ export class ProjectFactoryService {
         if (entry.state === "on") {
           const configured = await this.mutateProject(entry.projectId, (project) => {
             project.paused = true;
+            if (project.mode === "lean") markLeanCleanup(project);
             project.drain = { id: `drain-${randomUUID()}`, reason, pausedAt };
             const foreman = project.roles["factory-intake"];
             if (foreman) foreman.status = null;
           });
           if (configured.mode === "lean") await this.stopDrainedLean(entry.projectId);
           else this.stopTimers(entry.projectId);
-        } else if (entry.state === "paused" && entry.drain) {
+        } else if (entry.state === "paused" && (entry.drain || entry.cleanupPending)) {
           if ((await this.readProject(entry.projectId))?.mode === "lean")
             await this.stopDrainedLean(entry.projectId);
         }
@@ -842,11 +870,27 @@ export class ProjectFactoryService {
     });
   }
 
+  private async finishLeanPause(
+    projectId: string,
+    recovery?: import("../lean/types.js").PausedRunnerRecovery,
+  ): Promise<void> {
+    await this.mutateProject(projectId, (project) => {
+      if (!project.paused || !project.enabled || project.mode !== "lean")
+        throw new ProjectFactoryError("Lean cleanup requires a paused project.");
+      markLeanCleanup(project);
+    });
+    if (!this.input.lean)
+      throw new ProjectFactoryError("Lean Factory is unavailable on this daemon.");
+    if (recovery) await this.input.lean.stop(projectId, "pause", recovery);
+    else await this.input.lean.stop(projectId, "pause");
+    await this.mutateProject(projectId, (project) => {
+      delete project.cleanupPending;
+    });
+  }
+
   private async stopDrainedLean(projectId: string): Promise<void> {
     try {
-      if (!this.input.lean)
-        throw new ProjectFactoryError("Lean Factory is unavailable on this daemon.");
-      await this.input.lean.stop(projectId, "pause");
+      await this.finishLeanPause(projectId);
     } catch (err) {
       this.logger.warn({ err, projectId }, "Lean Factory remains paused with cleanup pending");
     }
@@ -914,6 +958,7 @@ export class ProjectFactoryService {
     }
     await this.mutateProject(projectId, (project) => {
       project.paused = false;
+      delete project.leanPauseId;
       delete project.drain;
     });
     try {
@@ -922,6 +967,7 @@ export class ProjectFactoryService {
       await this.mutateProject(projectId, (project) => {
         project.paused = true;
         project.drain = previousDrain;
+        markLeanCleanup(project);
       });
       this.logger.warn({ err, projectId }, "Lean Factory start failed; restored its drain");
       await this.stopDrainedLean(projectId);
@@ -2070,6 +2116,7 @@ export class ProjectFactoryService {
     const state = factoryState(project, unavailable);
     return {
       schemaVersion: 1,
+      ...pendingCleanup(project),
       ...(project?.mode ? { mode: project.mode } : {}),
       serverId: this.input.serverId,
       projectId: record.projectId,

@@ -1,8 +1,22 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  pausedRunnerRequestFile,
+  projectFactoryClaimBranch,
+} from "@getpaseo/server/factory-project";
+import { createFactoryOrphanRetention, recoverPausedLean } from "../factory/lean/pause.js";
+import { createLeanStateStore } from "../factory/lean/state.js";
+import { LEAN_PROTOCOL_MAJOR, type LeanLedger } from "../factory/lean/types.js";
+import {
+  ProjectFactoryStateStore,
+  projectFactoryStatePath,
+  type ClaimState,
+} from "../factory/project/state.js";
+import { createPersistedWorkspaceRecord } from "../workspace-registry.js";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type {
   AgentClient,
   AgentSessionConfig,
@@ -23,6 +37,7 @@ import type { HostedAdoption } from "./hosted-agent-client.js";
 import { createHostedAgentClient } from "./hosted-agent-client.js";
 import { HostedAgentSession } from "./hosted-agent-session.js";
 import { rotateSessionHostToken, sessionHostPaths } from "./host-files.js";
+import * as hostFiles from "./host-files.js";
 import { startSessionHost } from "./host.js";
 import { createProviderSessionFactory, type HostedClientFactory } from "./provider-sessions.js";
 
@@ -133,10 +148,12 @@ async function codexFixture(
       routing: { connector: workerConnector, isEnabled: () => true, logger },
     });
   return {
+    home,
     client: newWorker(connector),
     hosted,
     local,
     factoryInputs,
+    host,
     connector,
     paths,
     newWorker,
@@ -459,3 +476,325 @@ test("without goal support the hosted session exposes no goals and refuses /goal
   expect(session.tryHandleOutOfBand!("/goal anything")).toBeNull();
   expect(session.tryHandleOutOfBand!("/compact")).not.toBeNull();
 });
+
+const closeBoundaries = [
+  "lost reply",
+  "graceful shutdown",
+  "original Host death",
+  "provider failure before graceful shutdown",
+] as const;
+test.each(closeBoundaries)(
+  "paused orphan recovery after %s at the close boundary",
+  recoverAtCloseBoundary,
+);
+
+async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]) {
+  const fixture = await codexFixture({ managed: true, resolve: async () => managedAccount });
+  const agentId = "saved-factory-agent";
+  const projectId = "paused-project";
+  const repository = "example/repo";
+  const serverId = "fixture";
+  const workspaceId = "sealed-workspace";
+  const at = new Date().toISOString();
+  const recovery = { pauseId: randomUUID(), requestId: randomUUID(), agentId };
+  const row = {
+    agentId,
+    role: "lead" as const,
+    issue: 1,
+    workspaceId,
+    serverId: null,
+    attempt: 1,
+    account: managedAccount.providerId,
+    accountDefinition: managedAccount.accountKey,
+    providerType: "codex",
+    openedAt: at,
+    closedAt: null,
+    closeReason: null,
+  };
+  const state = createLeanStateStore(fixture.home);
+  const installation = `${serverId}/${projectId}`;
+  const branch = projectFactoryClaimBranch(1);
+  const comment = {
+    id: 11,
+    nodeId: "comment-11",
+    authorId: 22,
+    issueUrl: `https://api.github.com/repos/${repository}/issues/1`,
+  };
+  await state.mutate(
+    projectId,
+    (
+      ledger: LeanLedger & {
+        runtimeClaims?: Record<string, ClaimState>;
+        rehearsalLeaseComments?: Record<string, typeof comment>;
+      },
+    ) => {
+      ledger.runners[agentId] = row;
+      ledger.leases[1] = {
+        issue: 1,
+        branch,
+        installation,
+        protocol: LEAN_PROTOCOL_MAJOR,
+        expiresAt: at,
+        renewedAt: at,
+        seenUnchangedSince: at,
+        released: false,
+      };
+      ledger.runtimeClaims = {
+        1: {
+          branch,
+          status: "held",
+          attemptId: "claim-1",
+          baseSha: "base",
+          startedAt: at,
+          archivesAtClaim: [],
+        },
+      };
+      ledger.rehearsalLeaseComments = {
+        [JSON.stringify([repository, installation, 1])]: comment,
+      };
+    },
+  );
+  let remoteBody = [
+    "(AI Generated)",
+    "",
+    `<!-- factory-lease v1 installation=${installation} protocol=${LEAN_PROTOCOL_MAJOR} expires=${at} -->`,
+    "Factory holds the issue lease.",
+  ].join("\n");
+  const update = vi
+    .fn<(body: string) => Promise<never>>()
+    .mockRejectedValueOnce(new Error("lease write failed"))
+    .mockImplementationOnce(async (body) => {
+      remoteBody = body;
+      throw new Error("lease reply lost");
+    });
+  const github: Parameters<typeof recoverPausedLean>[0]["github"] = {
+    async rest(method, endpoint, payload) {
+      if (method === "POST" && endpoint === "graphql") {
+        const body = (payload as { variables: { body: string } }).variables.body;
+        return update(body);
+      }
+      if (endpoint === "user")
+        return { status: 200, body: { id: comment.authorId, login: "owner" } };
+      if (endpoint === `repos/${repository}`)
+        return { status: 200, body: { owner: { login: "owner", type: "User" } } };
+      if (endpoint.includes("/contents/")) return { status: 404, body: null };
+      if (endpoint.endsWith("/issues/comments/11"))
+        return {
+          status: 200,
+          body: {
+            id: comment.id,
+            node_id: comment.nodeId,
+            issue_url: comment.issueUrl,
+            user: { id: comment.authorId },
+            body: remoteBody,
+          },
+        };
+      throw new Error(`Unexpected GitHub call: ${method} ${endpoint}`);
+    },
+  };
+  const unknownOrphan = boundary === "lost reply" ? "unidentified-managed-agent" : null;
+  await fixture.client.createSession(confined, { agentId });
+  if (unknownOrphan) await fixture.client.createSession(confined, { agentId: unknownOrphan });
+  fixture.connector.close();
+  const connector = fixture.newConnector();
+  const client = (await connector.connect())!;
+  await expect.poll(async () => (await client.list())[0]?.attached).toBe(false);
+  const workspace = createPersistedWorkspaceRecord({
+    projectId,
+    workspaceId,
+    cwd: fixture.home,
+    kind: "directory",
+    displayName: "fixture",
+    createdAt: at,
+    updatedAt: at,
+  });
+  const input: Parameters<typeof recoverPausedLean>[0] = {
+    projectId,
+    serverId,
+    paseoHome: fixture.home,
+    state,
+    environment: "host",
+    readProject: async () => ({
+      enabled: true,
+      paused: true,
+      mode: "lean",
+      repository,
+      roles: {},
+      home: { projectId, environment: "host" },
+      workers: {
+        planning: false,
+        plannerProfileId: null,
+        workerProfileId: null,
+        reviewerProfileId: null,
+      },
+      cleanupPending: true,
+      leanPauseId: recovery.pauseId,
+    }),
+    sessions: {
+      connector,
+      isEnabled: () => true,
+      logger,
+      resolveFactoryManagedCodexAccount: async () => managedAccount,
+    },
+    runner: {
+      agentStorage: { get: async () => null },
+      agentManager: {
+        getAgent: () => null,
+        hasInFlightRun: () => false,
+        cancelAgentRun: vi.fn(),
+        closeAgent: vi.fn(),
+      },
+    },
+    workspaces: { get: async () => workspace },
+    now: () => new Date(at),
+    github,
+    canReleaseLeases: async () => true,
+  };
+  // No stored agent exists even on the first pause. No local Factory process gets created to stop it.
+  await expect(recoverPausedLean(input)).rejects.toThrow("could not stop");
+  const resolve = () => recoverPausedLean({ ...input, recovery });
+  await expect(resolve()).rejects.toThrow();
+  async function writeTicket() {
+    writeFileSync(
+      join(fixture.home, pausedRunnerRequestFile(recovery.requestId)),
+      JSON.stringify({
+        ...recovery,
+        projectId,
+        serverId,
+        repository,
+        runner: (await state.read(projectId)).runners[agentId],
+      }),
+      { mode: 0o600 },
+    );
+  }
+  await writeTicket();
+  const applied = createAppliedSeqStore(fixture.paths);
+  const projectState = new ProjectFactoryStateStore(projectFactoryStatePath(fixture.home));
+  const project = (await input.readProject())!;
+  await projectState.mutate((file) => {
+    file.projects[projectId] = project;
+  });
+  const retainFactoryOrphan = createFactoryOrphanRetention(fixture.home, input.workspaces, {
+    environment: "host",
+  });
+  const boot = () =>
+    planHostedStartup({
+      routing: { ...input.sessions!, applied, adoptions: new Map() },
+      agents: input.runner.agentStorage,
+      retainFactoryOrphan,
+      logger,
+    });
+  await applied.write(agentId, { hostId: "different-host", lastAppliedSeq: 0 });
+  await expect(resolve()).rejects.toThrow("original authenticated");
+  expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+  await applied.write(agentId, { hostId: client.host.id, lastAppliedSeq: 0 });
+  if (unknownOrphan) {
+    await applied.write(unknownOrphan, { hostId: client.host.id, lastAppliedSeq: 0 });
+  }
+  expect((await boot()).closed).toEqual(unknownOrphan ? [unknownOrphan] : []);
+  expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
+  expect(await applied.read(agentId)).toMatchObject({ hostId: client.host.id });
+  const binding = { ...managedAccount, boundary: "checkout-write" as const };
+  const close = {
+    hostId: client.host.id,
+    sessionId: agentId,
+    pauseId: recovery.pauseId,
+    binding,
+  };
+  const requestClose = client.closeFactoryOrphan!;
+  await expect(requestClose({ ...close, hostId: "different-host" })).rejects.toThrow(
+    "different session Host",
+  );
+  await expect(
+    requestClose({
+      ...close,
+      binding: { ...binding, accountKey: "different-account" },
+    }),
+  ).rejects.toThrow("account binding changed");
+  await expect(requestClose({ ...close, sessionId: "missing-agent" })).rejects.toThrow(
+    "not hosted",
+  );
+  const providerClose = vi
+    .spyOn(fixture.hosted[0]!, "close")
+    .mockRejectedValueOnce(new Error("provider refused close"));
+  await expect(resolve()).rejects.toThrow("provider refused close");
+  expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
+  expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+  if (boundary === "provider failure before graceful shutdown") {
+    expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBeNull();
+    await fixture.host.close();
+  } else {
+    const writeEvidence = vi
+      .spyOn(hostFiles, "writeFactoryCloseReceipt")
+      .mockRejectedValueOnce(new Error("close evidence write failed"));
+    try {
+      await expect(resolve()).rejects.toThrow("close evidence write failed");
+      expect(await hostFiles.readFactoryCloseIntent(fixture.paths.directory, close)).toBe(
+        client.host.id,
+      );
+      expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBeNull();
+      expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
+      expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+      if (boundary === "lost reply") {
+        vi.spyOn(client, "closeFactoryOrphan").mockImplementationOnce(async (request) => {
+          await requestClose(request);
+          throw new Error("close reply lost");
+        });
+        await expect(resolve()).rejects.toThrow("close reply lost");
+        expect(await client.list()).toEqual([]);
+        expect((await boot()).lost).toEqual([agentId]);
+        expect(await applied.read(agentId)).toBeNull();
+      }
+      if (boundary === "original Host death") {
+        // Discard the original Host's in-memory completion without publishing a receipt.
+        writeEvidence.mockRejectedValueOnce(new Error("original Host unavailable"));
+      }
+      await fixture.host.close();
+    } finally {
+      writeEvidence.mockRestore();
+    }
+  }
+  expect(providerClose).toHaveBeenCalledTimes(2);
+  if (boundary === "original Host death") {
+    const successor = await startSessionHost({
+      socketPath: fixture.paths.socketPath,
+      token: () => rotateSessionHostToken(fixture.paths),
+      mcpToken: "successor-mcp-token",
+      factoryManagedCodex: true,
+      openSession: async () => {
+        throw new Error("Unexpected provider open");
+      },
+    });
+    cleanups.push(() => successor.close());
+    expect((await boot()).lost).toEqual([agentId]);
+    expect(await applied.read(agentId)).toBeNull();
+    await expect(resolve()).rejects.toThrow("original authenticated session Host");
+    expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+    expect((await state.read(projectId)).leases[1].released).toBe(false);
+    expect(update).not.toHaveBeenCalled();
+    return;
+  }
+  expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBe(client.host.id);
+  vi.spyOn(state, "mutate").mockRejectedValueOnce(new Error("ledger write failed"));
+  await expect(resolve()).rejects.toThrow("ledger write failed");
+  expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+  // A fresh operator ticket carries the same pause and launch with a new request ID.
+  recovery.requestId = randomUUID();
+  await writeTicket();
+  await expect(resolve()).rejects.toThrow("lease write failed");
+  expect((await state.read(projectId)).runners[agentId]).toEqual({
+    ...row,
+    closedAt: at,
+    closeReason: expect.stringContaining(client.host.id),
+  });
+  recovery.requestId = randomUUID();
+  await writeTicket();
+  await expect(resolve()).rejects.toThrow("lease reply lost");
+  await resolve();
+  expect((await state.read(projectId)).leases[1].released).toBe(true);
+  expect(update).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
+  expect(providerClose).toHaveBeenCalledTimes(2);
+  expect(fixture.factoryInputs).toHaveLength(unknownOrphan ? 2 : 1);
+  expect(fixture.local).toHaveLength(0);
+}

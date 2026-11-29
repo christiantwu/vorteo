@@ -43,6 +43,7 @@ import { addJsonAndDaemonHostOptions } from "../../utils/command-options.js";
 
 import {
   createHostPublisherCommand,
+  createRecoverStoppedRunnerCommand,
   readHostPublisherStatus,
   type HostPublisherStatus,
 } from "./host-publisher.js";
@@ -51,6 +52,10 @@ type Client = Awaited<ReturnType<typeof connectToDaemon>>;
 interface Rpc<Output> {
   name: string;
   output: { parse(value: unknown): Output };
+}
+
+function cleanupLines(state: ProjectFactoryState): string[] {
+  return state.cleanupPending ? ["Runner cleanup pending."] : [];
 }
 
 const stateSchema: OutputSchema<ProjectFactoryState> = {
@@ -76,6 +81,7 @@ const stateSchema: OutputSchema<ProjectFactoryState> = {
     return [
       `Project: ${state.projectId}`,
       `Factory: ${state.state}${state.reason ? ` (${state.reason})` : ""}`,
+      ...cleanupLines(state),
       `Repository: ${state.repository ?? "none"}`,
       ...(publisher
         ? [
@@ -134,6 +140,7 @@ const listSchema: OutputSchema<ListedProject> = {
     { header: "STATE", field: "state" },
     { header: "REPOSITORY", field: (value) => value.repository ?? "-" },
     { header: "PAUSED", field: "paused" },
+    { header: "CLEANUP", field: (value) => (value.cleanupPending ? "pending" : "-") },
     {
       header: "DRAIN",
       field: (value) =>
@@ -319,6 +326,7 @@ export function createFactoryProjectCommand(): Command {
       projectId: id,
     })),
   );
+  project.addCommand(createRecoverStoppedRunnerCommand(stateSchema));
   project.addCommand(createHostPublisherCommand("enable"));
   project.addCommand(createHostPublisherCommand("disable"));
   project.addCommand(

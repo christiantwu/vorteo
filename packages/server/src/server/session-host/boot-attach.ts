@@ -129,6 +129,7 @@ export async function planHostedStartup(input: {
   routing: StartupRouting;
   agents: StoredAgentLookup;
   logger: Logger;
+  retainFactoryOrphan?(agentId: string, binding: FactoryManagedCodexBinding): Promise<boolean>;
   /** Overrides for tests: checks run at once and the deadline for all of them. */
   checks?: { concurrency?: number; deadlineMs?: number };
 }): Promise<HostedStartupPlan> {
@@ -163,6 +164,20 @@ export async function planHostedStartup(input: {
   });
   type Outcome = "closed" | "adopted" | "background" | "deadline" | null;
 
+  async function retainIdentifiedFactoryOrphan(
+    agentId: string,
+    stored: Awaited<ReturnType<StoredAgentLookup["get"]>>,
+    binding: FactoryManagedCodexBinding | undefined,
+  ) {
+    return (
+      !stored &&
+      binding &&
+      connected.closeFactoryOrphan &&
+      records.get(agentId)?.hostId === connected.host.id &&
+      (await input.retainFactoryOrphan?.(agentId, binding))
+    );
+  }
+
   async function decide(summary: (typeof summaries)[number]): Promise<Outcome> {
     const agentId = summary.sessionId;
     try {
@@ -179,6 +194,7 @@ export async function planHostedStartup(input: {
         snapshot.data.activeTurnId !== null ||
         snapshot.data.pendingPermissions.length > 0;
       const record = records.get(agentId);
+      if (await retainIdentifiedFactoryOrphan(agentId, stored, factoryManagedCodex)) return null;
       const afterSeq = record && record.hostId === connected.host.id ? record.lastAppliedSeq : 0;
       // A turn that finished while no worker was attached, as during a long Host update, left
       // events no worker applied: the end of its output. Closing it here would lose them, so such
