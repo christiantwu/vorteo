@@ -3922,4 +3922,6 @@ Lean Factory Builders can return approved file paths to the daemon for a commit,
 
 Lean Factory Host projects can enroll secondary installations in the repository's machine roster for issue claims. The primary retains the project lanes and the private plan approval flow. A shared GitHub write authority is required for coordinated claims. Production Dev dispatch remains fenced.
 
+Signed gate receipts protect against forgery by Dev containers. Agents running as the Host user can read the machine signing key.
+
 Factory charges GitHub API mutations and private Git pushes against one allowance per authenticated viewer on each daemon. The allowance accounts for known enrolled machines, including paused projects and offline installations. Each daemon maintains its own history.

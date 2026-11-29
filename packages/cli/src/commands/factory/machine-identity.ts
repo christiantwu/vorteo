@@ -1,6 +1,9 @@
 import { Command } from "commander";
 import { fileURLToPath } from "node:url";
-import type { FactoryMachineIdentity, manageFactoryMachineIdentity } from "@getpaseo/server";
+import type {
+  FactoryMachineIdentity,
+  manageFactoryMachineIdentity,
+} from "@getpaseo/server/factory-machine-identity";
 import {
   withOutput,
   type CommandOptions,
@@ -72,7 +75,7 @@ async function runIdentity(
     factoryProjectAllowsMachineKeys,
     resolveInstalledFactoryHost,
     verifyFactoryMachineOverlap,
-  } = await import("@getpaseo/server");
+  } = await import("@getpaseo/server/factory-machine-identity");
   const host = await resolveInstalledFactoryHost(fileURLToPath(import.meta.url));
   if (process.env.PASEO_HOME && process.env.PASEO_HOME !== host.paseoHome) {
     throw new Error("The selected home differs from the installed native Host daemon home.");

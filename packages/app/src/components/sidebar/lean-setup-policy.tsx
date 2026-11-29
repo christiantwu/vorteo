@@ -6,7 +6,7 @@ import {
   FACTORY_CONFIG_PATH,
   factoryLeanConfigPropose,
   factoryLeanConfigRead,
-} from "@getpaseo/server/factory-lean";
+} from "../../../../../plugins/factory/shared/lean";
 import { requestInstallationOwner } from "@/execution-installation/client";
 import { useInstallationOwnerAccess } from "@/execution-installation/panel";
 import {

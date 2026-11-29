@@ -4,8 +4,83 @@ import { pluginSettings } from "./plugin-settings";
 
 export const es: TranslationResources = {
   previewStatus: previewStatus.es,
-  projectFactory: en.projectFactory,
-  factorySetup: en.factorySetup,
+  projectFactory: {
+    ...en.projectFactory,
+    lean: {
+      privateFollowUps: {
+        title: "Seguimientos privados",
+        locked:
+          "Desbloquea los controles de propietario de la instalación para ver los hallazgos que los revisores mantuvieron privados.",
+        unlock: "Desbloquear",
+        empty: "No hay seguimientos privados.",
+        finding: "Incidencia #{{issue}} · {{commit}}",
+        older: "Mostrar anteriores",
+        expired:
+          "El acceso de propietario caducó. Desbloquea para volver a ver los seguimientos privados.",
+        unavailable: "No se pudieron leer los seguimientos privados.",
+      },
+      issues: "Incidencias",
+      deliveries: "Entregas",
+      activity: "Actividad",
+      health: "Estado",
+      machine: "{{freshness}} · {{open}} de {{max}} ejecutores",
+      freshness: {
+        fresh: "En línea",
+        stale: "Visto anteriormente",
+        offline: "Sin conexión",
+      },
+      deliveryKinds: {
+        beta: "Beta",
+        promote: "Promoción",
+        rollback: "Reversión",
+      },
+      deliveryStates: {
+        pending: "Pendiente",
+        running: "En ejecución",
+        "awaiting-approval": "Esperando aprobación",
+        verifying: "Verificando",
+        failed: "Fallida",
+      },
+      stages: {
+        queued: "En cola",
+        claimed: "Asignada",
+        planning: "Planificando",
+        "plan-ready": "Lista para construir",
+        deferred: "Aplazada",
+        building: "Construyendo",
+        checks: "Comprobando",
+        review: "En revisión",
+        repair: "Necesita reparación",
+        accepting: "Esperando aceptación",
+        "sent-back": "Devuelta",
+        approved: "Aprobada",
+        merged: "Fusionada",
+        parked: "Aparcada",
+        blocked: "Bloqueada",
+        foreign: "Asignada a otra máquina",
+      },
+      policy: "Política del repositorio",
+      policyHint: "Lean Factory lee su política desde la rama predeterminada.",
+      defaultBranch: "Rama predeterminada",
+    },
+  },
+  factorySetup: {
+    reading: "Comprobando la política de Factory fusionada…",
+    policyUnavailable: "Este daemon no pudo verificar la política del repositorio.",
+    policyReady: "{{repository}} tiene una política de Lean Factory aprobada.",
+    policyNeeded:
+      "Propón establecer el modo Lean en la política del repositorio y, después, revisa y fusiona la pull request.",
+    manualPolicy:
+      "Usa GitHub para proponer este borrador en una rama nueva. Comprueba primero el commit base y, después, abre y fusiona la pull request.",
+    policyBase: "{{repository}} en {{commit}}. Archivo de política {{path}}",
+    unlockOwner:
+      "Desbloquea los controles de propietario de la instalación en el Host gestionado para proponer esta política.",
+    openGitHubEditor: "Abrir el editor de GitHub",
+    reviewProposal: "Revisar la pull request de política #{{number}}",
+    proposing: "Abriendo la pull request de política…",
+    propose: "Proponer el modo Lean",
+    checkPolicy: "Comprobar la política fusionada",
+  },
   projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
   // Draft English until the wording is approved, then translated.

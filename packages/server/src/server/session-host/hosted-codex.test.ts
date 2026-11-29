@@ -580,14 +580,28 @@ test.each(["exact", "other Host", "changed account", "admitted turn", "legacy at
         ledgerStore,
       );
       const authorizeTurn = vi.fn(async () => true);
-      await expect(
+      const startPrompt = () =>
         manager.startFactoryDeliveryPrompt(
           agentId,
           "assigned notes",
           async () => true,
           authorizeTurn,
-        ),
-      ).resolves.toBe(true);
+        );
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      try {
+        Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+        await expect(startPrompt()).rejects.toThrow(
+          "The Factory Codex runner has no verified tool boundary.",
+        );
+        expect(authorizeTurn).not.toHaveBeenCalled();
+        expect(adoptions.get(agentId)).toBe(held);
+
+        // The controlled provider models native macOS Codex, even on a Linux test runner.
+        Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+        await expect(startPrompt()).resolves.toBe(true);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
       expect(authorizeTurn).toHaveBeenCalledOnce();
       expect(fixture.hosted[0]?.calls.filter((call) => call.startsWith("startTurn:"))).toEqual([
         "startTurn:assigned notes",

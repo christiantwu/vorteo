@@ -10,7 +10,7 @@ const dependencies = vi.hoisted(() => ({
   factoryProjectAllowsMachineKeys: vi.fn(async () => true),
   verifyFactoryMachineOverlap: vi.fn(async () => true),
 }));
-vi.mock("@getpaseo/server", async () => ({
+vi.mock("@getpaseo/server/factory-machine-identity", async () => ({
   ...(await import("../../../../server/src/server/factory/lean/machines/machine-identity.js")),
   ...dependencies,
 }));
