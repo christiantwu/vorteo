@@ -634,6 +634,7 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
   let loaded = true;
   let updates = 0;
   let releaseAllowed = false;
+  const canReleaseLeases = vi.fn(async () => releaseAllowed);
   const githubPort: FactoryGitHub = {
     async rest(method, route, body) {
       if (method === "GET" && route === "user")
@@ -685,7 +686,7 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
         state,
         workspaces,
         github: githubPort,
-        canReleaseLeases: async () => releaseAllowed,
+        canReleaseLeases,
         now: () => clock,
         runner: {
           agentStorage: { get: async () => (recordAvailable ? builder : null) },
@@ -709,10 +710,21 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
   const factory = service(undefined, { lean });
   const pause = () => factory.invoke("factory.project.pause", { projectId: PROJECT });
   const originalBody = ownedComment.body;
-  await pause();
+  await expect(pause()).rejects.toThrow(
+    "Factory pause lacks verified authority to release its owned leases.",
+  );
   expect(loaded || running).toBe(false);
   expect(ownedComment.body).toBe(originalBody);
   expect((await state.read(PROJECT)).leases[issue]?.released).toBe(false);
+  const pending = (await factory.get(PROJECT)).cleanupPending;
+  expect(pending?.pauseId).toBeTruthy();
+  const withoutAuthority = service(undefined, { lean });
+  await withoutAuthority.start();
+  expect(await withoutAuthority.get(PROJECT)).toMatchObject({
+    state: "paused",
+    cleanupPending: pending,
+  });
+  expect(updates).toBe(0);
   releaseAllowed = true;
   recordAvailable = false;
   await expect(pause()).rejects.toThrow("Factory pause could not stop every owned runner.");
@@ -737,12 +749,28 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
   ownedComment.body = releaseBody;
   const restarted = service(undefined, { lean });
   await restarted.start();
-  expect((await restarted.get(PROJECT)).state).toBe("paused");
+  const recovered = await restarted.get(PROJECT);
+  expect(recovered.state).toBe("paused");
+  expect(recovered.cleanupPending).toBeUndefined();
   expect(start).not.toHaveBeenCalled();
   expect((await state.read(PROJECT)).leases[issue]?.released).toBe(true);
   expect((await state.read(PROJECT)).leases[18]?.released).toBe(false);
   expect(foreignComment.body).toBe(initialForeign);
   expect(updates).toBe(1);
+
+  releaseAllowed = false;
+  canReleaseLeases.mockClear();
+  await pause();
+  expect((await factory.get(PROJECT)).cleanupPending).toBeUndefined();
+  expect((await state.read(PROJECT)).leases[18]?.released).toBe(false);
+  await state.mutate(PROJECT, (ledger) => {
+    ledger.leases = {};
+  });
+  await pause();
+  expect((await factory.get(PROJECT)).cleanupPending).toBeUndefined();
+  expect(canReleaseLeases).not.toHaveBeenCalled();
+  expect(updates).toBe(1);
+
   await expect(restarted.invoke("factory.project.resume", { projectId: PROJECT })).rejects.toThrow(
     "Repository selects Crew",
   );

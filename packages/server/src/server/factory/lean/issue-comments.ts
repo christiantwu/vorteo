@@ -209,7 +209,9 @@ export async function releasePausedLease(backend: FactoryGitHub, ctx: PausedLeas
         pending[receipt] = intent;
       });
     }
-    // Reuse the same release body on retry, and never overwrite an intervening lease edit.
+    // Reuse the same body on retry and refuse edits visible before dispatch.
+    // GitHub's updateIssueComment has no body precondition, so an edit during
+    // the request can still be overwritten. The readback only confirms our result.
     if ((await readPausedLease(backend, repository, source.comment)) !== source.previous)
       throw new Error("Factory pause lease body changed before release.");
     verifySource(await state.read(projectId));

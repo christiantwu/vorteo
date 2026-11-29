@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { pausedRunnerRequestFile } from "@getpaseo/server/factory-project";
 import type { HostedSessionRouting } from "../../session-host/hosted-agent-client.js";
-import { FactoryManagedCodexBindingSchema } from "../../session-host/protocol.js";
+import {
+  FactoryManagedCodexBindingSchema,
+  type FactoryManagedCodexBinding,
+} from "../../session-host/protocol.js";
 import type { AgentManager } from "../../agent/agent-manager.js";
 import type { AgentStorage } from "../../agent/agent-storage.js";
 import { createAppliedSeqStore } from "../../session-host/applied-store.js";
@@ -16,11 +19,16 @@ import {
 import { HostedAgentSession } from "../../session-host/hosted-agent-session.js";
 import type { WorkspaceRegistry } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
-import type { ProjectState } from "../project/state.js";
+import {
+  ProjectFactoryStateStore,
+  projectFactoryStatePath,
+  type ProjectState,
+} from "../project/state.js";
 import { releasePausedLease } from "./issue-comments.js";
 import type { LaunchLedger } from "./runners.js";
 import type { SecurityLedger } from "./security-runtime.js";
 import type { LeanStateStore, PausedRunnerRecovery, RunnerRef } from "./types.js";
+import { createLeanStateStore } from "./state.js";
 import { isRunnerRepository } from "./runner-workspaces.js";
 
 export async function settleLeanStop(
@@ -95,17 +103,82 @@ function sealedRunner(ledger: LaunchLedger, agentId: string) {
     !Number.isFinite(Date.parse(runner.openedAt)) ||
     (runner.closedAt !== null && !Number.isFinite(Date.parse(runner.closedAt)))
   )
-    throw new Error("No sealed local Codex launch matches this agent.");
+    return null;
   return { ...runner, workspaceId: runner.workspaceId, account: runner.account };
+}
+
+type RecoveryLedger = LaunchLedger & SecurityLedger;
+
+function hasPendingLaunch(ledger: RecoveryLedger, agentId: string): boolean {
+  return (
+    Object.values(ledger.pendingRunnerLaunches ?? {}).some(
+      (row) => row.runner.agentId === agentId,
+    ) ||
+    Object.values(ledger.runtimeSecurityLaunches ?? {}).some(
+      (row) => row.binding.runner.agentId === agentId,
+    )
+  );
+}
+
+function runnerBoundary(role: RunnerRef["role"]) {
+  return role === "lead" ? "checkout-write" : "no-tool-effects";
+}
+
+/** Startup preserves only a managed orphan the native operator can recover later. */
+export function createFactoryOrphanRetention(
+  paseoHome: string,
+  workspaces: Pick<WorkspaceRegistry, "get">,
+  installation: { environment: "host" | "container" } | null,
+) {
+  if (installation?.environment !== "host") return undefined;
+  const projects = new ProjectFactoryStateStore(projectFactoryStatePath(paseoHome));
+  const state = createLeanStateStore(paseoHome);
+  let candidates: Promise<Array<{ projectId: string; ledger: RecoveryLedger }>> | undefined;
+
+  async function readCandidates() {
+    const { projects: entries } = await projects.read();
+    const native = Object.entries(entries).filter(
+      ([projectId, project]) =>
+        project.enabled &&
+        project.mode === "lean" &&
+        project.home?.environment === "host" &&
+        project.home.projectId === projectId,
+    );
+    return Promise.all(
+      native.map(async ([projectId]) => ({
+        projectId,
+        ledger: await state.read(projectId),
+      })),
+    );
+  }
+
+  return async (agentId: string, binding: FactoryManagedCodexBinding) => {
+    candidates ??= readCandidates();
+    const applicable: string[] = [];
+    for (const { projectId, ledger } of await candidates) {
+      const runner = sealedRunner(ledger, agentId);
+      if (
+        runner?.closedAt !== null ||
+        runner.account !== binding.providerId ||
+        runner.accountDefinition !== binding.accountKey ||
+        runnerBoundary(runner.role) !== binding.boundary ||
+        hasPendingLaunch(ledger, agentId)
+      )
+        continue;
+      const workspace = await workspaces.get(runner.workspaceId);
+      if (workspace?.projectId === projectId && !workspace.archivedAt) applicable.push(projectId);
+    }
+    return applicable.length === 1;
+  };
 }
 
 async function hostedBinding(
   sessions: HostedSessionRouting,
-  runner: ReturnType<typeof sealedRunner>,
+  runner: NonNullable<ReturnType<typeof sealedRunner>>,
 ) {
   const placement = {
     providerId: runner.account,
-    boundary: runner.role === "lead" ? "checkout-write" : "no-tool-effects",
+    boundary: runnerBoundary(runner.role),
   };
   const account = await sessions.resolveFactoryManagedCodexAccount?.(placement.providerId);
   const binding = FactoryManagedCodexBindingSchema.parse({
@@ -152,18 +225,14 @@ async function resolveHostedOrphan(
     const project = await input.readProject();
     const ledger: LaunchLedger & SecurityLedger = await state.read(projectId);
     const runner = sealedRunner(ledger, agentId);
+    if (!runner) throw new Error("No sealed local Codex launch matches this agent.");
     if (
       !project?.cleanupPending ||
       project.leanPauseId !== pauseId ||
       project.home?.environment !== "host" ||
       project.home.projectId !== projectId ||
       !isDeepStrictEqual(ticket, { ...recovery, projectId, serverId, repository, runner }) ||
-      Object.values(ledger.pendingRunnerLaunches ?? {}).some(
-        (row) => row.runner.agentId === agentId,
-      ) ||
-      Object.values(ledger.runtimeSecurityLaunches ?? {}).some(
-        (row) => row.binding.runner.agentId === agentId,
-      )
+      hasPendingLaunch(ledger, agentId)
     )
       throw new Error(
         "The paused project or sealed runner identity differs from the operator request.",
@@ -315,7 +384,9 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
       .filter((lease) => lease.installation === installation && !lease.released)
       .map((lease) => lease.issue),
   );
-  if (!issues.size || !(await input.canReleaseLeases(repository))) return;
+  if (!issues.size) return;
+  if (!(await input.canReleaseLeases(repository)))
+    throw new Error("Factory pause lacks verified authority to release its owned leases.");
   for (const issue of issues) {
     await releasePausedLease(github, {
       state,

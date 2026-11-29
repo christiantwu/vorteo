@@ -3,10 +3,14 @@ import {
   pausedRunnerRequestFile,
   projectFactoryClaimBranch,
 } from "@getpaseo/server/factory-project";
-import { recoverPausedLean } from "../factory/lean/pause.js";
+import { createFactoryOrphanRetention, recoverPausedLean } from "../factory/lean/pause.js";
 import { createLeanStateStore } from "../factory/lean/state.js";
 import { LEAN_PROTOCOL_MAJOR, type LeanLedger } from "../factory/lean/types.js";
-import type { ClaimState } from "../factory/project/state.js";
+import {
+  ProjectFactoryStateStore,
+  projectFactoryStatePath,
+  type ClaimState,
+} from "../factory/project/state.js";
 import { createPersistedWorkspaceRecord } from "../workspace-registry.js";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -588,7 +592,9 @@ async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]
       throw new Error(`Unexpected GitHub call: ${method} ${endpoint}`);
     },
   };
+  const unknownOrphan = boundary === "lost reply" ? "unidentified-managed-agent" : null;
   await fixture.client.createSession(confined, { agentId });
+  if (unknownOrphan) await fixture.client.createSession(confined, { agentId: unknownOrphan });
   fixture.connector.close();
   const connector = fixture.newConnector();
   const client = (await connector.connect())!;
@@ -663,17 +669,30 @@ async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]
   }
   await writeTicket();
   const applied = createAppliedSeqStore(fixture.paths);
+  const projectState = new ProjectFactoryStateStore(projectFactoryStatePath(fixture.home));
+  const project = (await input.readProject())!;
+  await projectState.mutate((file) => {
+    file.projects[projectId] = project;
+  });
+  const retainFactoryOrphan = createFactoryOrphanRetention(fixture.home, input.workspaces, {
+    environment: "host",
+  });
   const boot = () =>
     planHostedStartup({
       routing: { ...input.sessions!, applied, adoptions: new Map() },
       agents: input.runner.agentStorage,
+      retainFactoryOrphan,
       logger,
     });
   await applied.write(agentId, { hostId: "different-host", lastAppliedSeq: 0 });
   await expect(resolve()).rejects.toThrow("original authenticated");
   expect((await state.read(projectId)).runners[agentId]).toEqual(row);
   await applied.write(agentId, { hostId: client.host.id, lastAppliedSeq: 0 });
-  expect((await boot()).closed).toEqual([]);
+  if (unknownOrphan) {
+    await applied.write(unknownOrphan, { hostId: client.host.id, lastAppliedSeq: 0 });
+  }
+  expect((await boot()).closed).toEqual(unknownOrphan ? [unknownOrphan] : []);
+  expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
   expect(await applied.read(agentId)).toMatchObject({ hostId: client.host.id });
   const binding = { ...managedAccount, boundary: "checkout-write" as const };
   const close = {
@@ -776,6 +795,6 @@ async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]
   expect(update).toHaveBeenCalledTimes(2);
   expect(update.mock.calls[1]).toEqual(update.mock.calls[0]);
   expect(providerClose).toHaveBeenCalledTimes(2);
-  expect(fixture.factoryInputs).toHaveLength(1);
+  expect(fixture.factoryInputs).toHaveLength(unknownOrphan ? 2 : 1);
   expect(fixture.local).toHaveLength(0);
 }
