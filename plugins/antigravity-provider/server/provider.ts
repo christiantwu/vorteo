@@ -31,6 +31,10 @@ const builtInCommands = new Set([
   "boost",
 ]);
 
+const LEGACY_THINKING_LEVELS = ["xhigh", "high", "medium", "low", "minimal"] as const;
+const LEGACY_THINKING_LEVEL_SET = new Set<string>(LEGACY_THINKING_LEVELS);
+const LEGACY_MODEL_SUFFIX = new RegExp(`^(.*)-(${LEGACY_THINKING_LEVELS.join("|")})$`);
+
 const antigravity: AcpTransformer = {
   command(command) {
     return { ...command, kind: builtInCommands.has(command.name) ? "command" : "skill" };
@@ -47,10 +51,29 @@ const antigravity: AcpTransformer = {
           : undefined,
     };
   },
+  discover(catalog) {
+    const existingIds = new Set(catalog.models.map((model) => model.id));
+    return {
+      ...catalog,
+      models: catalog.models.map((model) => {
+        const thinkingOptions = model.thinkingOptions ?? [];
+        // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
+        const thinkingAliases = thinkingOptions
+          .filter((option) => LEGACY_THINKING_LEVEL_SET.has(option.id))
+          .map((option) => `${model.id}-${option.id}`)
+          .filter((alias) => !existingIds.has(alias));
+        if (thinkingAliases.length === 0) return model;
+        return {
+          ...model,
+          aliases: [...new Set([...(model.aliases ?? []), ...thinkingAliases])],
+        };
+      }),
+    };
+  },
   async configure(change, { apply, catalog }) {
     // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
     if (change.target === "model" && change.value) {
-      const legacyModel = /^(.*)-(xhigh|high|medium|low|minimal)$/.exec(change.value);
+      const legacyModel = LEGACY_MODEL_SUFFIX.exec(change.value);
       if (legacyModel) {
         const { models } = catalog();
         const [, model, effort] = legacyModel;
@@ -212,6 +235,14 @@ export function createAntigravityProvider(usage?: AntigravityUsage): ProviderReg
   });
   return {
     ...provider,
+    ...(provider.getCatalogCacheKey
+      ? {
+          async getCatalogCacheKey(options) {
+            const key = await provider.getCatalogCacheKey?.(options);
+            return key ? `${key}:antigravity/2` : undefined;
+          },
+        }
+      : {}),
     async connect(request) {
       if (request.launch) usage?.remember(request.launch);
       return provider.connect(request);

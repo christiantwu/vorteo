@@ -1,6 +1,10 @@
 import type { AgentProfile, ProviderPreferences } from "@getpaseo/protocol/messages";
 import type { ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
-import { filterSelectableModels, findModelByReference } from "@/provider-selection/model-catalog";
+import {
+  filterSelectableModels,
+  findModelByReference,
+  impliedThinkingOptionId,
+} from "@/provider-selection/model-catalog";
 import { formatThinkingOptionLabel } from "@/agent-controls/labels";
 
 export interface LaunchChoices {
@@ -167,6 +171,7 @@ export function effectiveReasoning(input: {
   const model = effectiveModel(input.entry, input.model);
   const id =
     input.thinkingOptionId?.trim() ||
+    impliedThinkingOptionId(model, input.model) ||
     model?.defaultThinkingOptionId ||
     model?.thinkingOptions?.find((option) => option.isDefault)?.id;
   if (!id) return null;
