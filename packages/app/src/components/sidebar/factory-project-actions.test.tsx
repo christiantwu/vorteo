@@ -14,15 +14,23 @@ const fixture = vi.hoisted(() => {
     error: vi.fn(),
     confirm: vi.fn(),
     lean: false,
+    clients: [] as string[],
     t: (key: string) => key,
   };
 });
-vi.mock("@/plugins/registry", () => ({ useInstalledPlugins: () => [fixture.plugin] }));
+vi.mock("@/plugins/registry", () => ({
+  useInstalledPlugins: () => [fixture.plugin, { ...fixture.plugin, serverId: "dev" }],
+}));
 vi.mock("@/components/ui/menu", () => ({ useMenuContext: () => ({ open: true }) }));
 vi.mock("@/runtime/host-features", () => ({ useHostFeature: () => fixture.lean }));
 vi.mock("./factory-instructions", () => ({ openFactoryInstructions: vi.fn() }));
 vi.mock("@/runtime/host-runtime", () => ({
-  getHostRuntimeStore: () => ({ getClient: () => ({ getCheckoutStatus: fixture.checkout }) }),
+  getHostRuntimeStore: () => ({
+    getClient: (serverId: string) => {
+      fixture.clients.push(serverId);
+      return { getCheckoutStatus: fixture.checkout };
+    },
+  }),
 }));
 vi.mock("@/contexts/toast-context", () => ({ useToast: () => ({ error: fixture.error }) }));
 vi.mock("@/utils/confirm-dialog", () => ({ confirmDialog: fixture.confirm }));
@@ -96,16 +104,28 @@ beforeEach(() => {
   fixture.checkout.mockReset();
   fixture.confirm.mockReset();
   fixture.lean = false;
+  fixture.clients = [];
 });
 afterEach(cleanup);
-function renderActions(showDialog = false) {
-  const client = new QueryClient();
-  return render(
+function actionsTree(
+  showDialog = false,
+  settingsTarget: { serverId: string; projectId: string } = target,
+  projectPath = "/project",
+  client = new QueryClient(),
+) {
+  return (
     <QueryClientProvider client={client}>
-      <FactoryProjectActions surface="dropdown" settingsTarget={target} projectPath="/project" />
+      <FactoryProjectActions
+        surface="dropdown"
+        settingsTarget={settingsTarget}
+        projectPath={projectPath}
+      />
       {showDialog ? <ProjectFactoryDialog /> : null}
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+}
+function renderActions(showDialog = false) {
+  return render(actionsTree(showDialog));
 }
 it("shows a disabled loading item while reading Factory state", () => {
   fixture.invoke.mockReturnValue(new Promise(() => {}));
@@ -358,4 +378,55 @@ it("sends one enable when confirm is pressed twice in the same batch", async () 
     confirm.click();
   });
   expect(fixture.invoke).toHaveBeenCalledTimes(1);
+});
+
+it("reads the Lean repository from the selected server's own checkout path", async () => {
+  fixture.lean = true;
+  fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/dev.git" });
+  fixture.invoke.mockResolvedValue({ ...off, serverId: "dev" });
+  render(actionsTree(true, { serverId: "dev", projectId: "project" }, "/home/paseo/dev-checkout"));
+  fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
+  await screen.findByTestId("factory-lean-where");
+  expect(fixture.clients).toEqual(["dev"]);
+  expect(fixture.checkout).toHaveBeenCalledWith("/home/paseo/dev-checkout");
+  expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
+    "owner/dev",
+  );
+});
+
+it("a project saved off in Lean offers only the explicit Lean action", async () => {
+  fixture.lean = true;
+  fixture.invoke.mockResolvedValue({ ...off, mode: "lean", repository: "owner/repo" });
+  renderActions();
+  await screen.findByText("projectFactory.enableLeanMenu");
+  expect(screen.queryByText("projectFactory.enableMenu")).toBeNull();
+  cleanup();
+  // Without Lean on the daemon, a saved Lean project offers no turn-on action at all.
+  fixture.lean = false;
+  fixture.invoke.mockResolvedValue({ ...off, mode: "lean" });
+  renderActions();
+  await waitFor(() => expect(fixture.invoke).toHaveBeenCalled());
+  expect(screen.queryByText("projectFactory.enableMenu")).toBeNull();
+  expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
+});
+
+it("a menu switched from project A to B shows neither A's state nor A's late pause", async () => {
+  let finishPause: (state: unknown) => void = () => {};
+  fixture.invoke.mockImplementation((method: string, input: { projectId: string }) => {
+    if (method === "factory.project.pause")
+      return new Promise((resolve) => (finishPause = resolve));
+    // A reads as on; B's read never answers, so anything B shows came from A.
+    return input.projectId === "a"
+      ? Promise.resolve({ ...off, projectId: "a", state: "on" })
+      : new Promise(() => {});
+  });
+  const client = new QueryClient();
+  const view = render(actionsTree(false, { serverId: "host", projectId: "a" }, "/a", client));
+  fireEvent.click(await screen.findByText("projectFactory.pauseMenu"));
+  view.rerender(actionsTree(false, { serverId: "host", projectId: "b" }, "/b", client));
+  expect(screen.queryByText("projectFactory.pauseMenu")).toBeNull();
+  expect(screen.getByText("projectFactory.loading")).toBeTruthy();
+  await act(async () => finishPause({ ...off, projectId: "a", state: "paused" }));
+  expect(screen.queryByText("projectFactory.resumeMenu")).toBeNull();
+  expect(screen.getByText("projectFactory.loading")).toBeTruthy();
 });

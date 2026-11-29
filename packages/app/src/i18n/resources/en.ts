@@ -141,7 +141,7 @@ export const en = {
     enableLeanMenu: "Turn on Lean Factory…",
     enableLean: "Turn on Lean Factory",
     leanWhere:
-      "Lean Factory runs only on the Host. Its Builders run on the Host Mac as the user its daemon runs as, not on the device showing this page, and work on {{repository}}.",
+      "Builders work on {{repository}} and run where its Factory settings place them, not on the device showing this page. With runners.placement set to host, they run repository code on the Host Mac as the user its daemon runs as. Until placement is set, Lean Factory waits and starts no Builders; Dev placement is not supported yet.",
     leanProject: "Project: {{project}}",
     leanOn: "Lean Factory: on",
     leanPaused: "Lean Factory: paused",

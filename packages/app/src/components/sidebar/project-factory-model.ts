@@ -11,6 +11,19 @@ export function factoryActions(
   if (state === "paused") return ["resume", "disable"];
   return [];
 }
+/**
+ * Turn-on actions for a project whose Factory is off, given whether its daemon offers Lean. A
+ * project saved off in Lean offers only the explicit Lean action, since a generic enable sends no
+ * mode and the daemon refuses it; crew and unset modes keep the generic action.
+ */
+export function factoryOffActions(
+  mode: string | undefined,
+  leanEligible: boolean,
+): ("enable" | "enableLean")[] {
+  if (mode === "lean") return leanEligible ? ["enableLean"] : [];
+  return leanEligible ? ["enable", "enableLean"] : ["enable"];
+}
+
 export function factoryRepositoryFromRemote(remote: string | null | undefined) {
   return remote ? (parseGitHubRemoteUrl(remote)?.repo ?? "") : "";
 }

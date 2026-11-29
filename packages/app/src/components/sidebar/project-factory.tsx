@@ -15,6 +15,7 @@ import type { ProjectFactoryState } from "./factory-state";
 export {
   validFactoryRepository,
   factoryActions,
+  factoryOffActions,
   factoryRepositoryFromRemote,
 } from "./project-factory-model";
 import { validFactoryRepository, factoryRepositoryFromRemote } from "./project-factory-model";

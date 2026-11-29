@@ -8,23 +8,44 @@ import { useHostFeature } from "@/runtime/host-features";
 import { factoryListQueryKey } from "@/screens/factory/factory-reads";
 import { checkProjectResume, projectResume } from "@/screens/factory/resume-confirm";
 import { openFactoryInstructions } from "./factory-instructions";
-import { openFactoryDialog, factoryActions, type ProjectFactoryState } from "./project-factory";
+import {
+  openFactoryDialog,
+  factoryActions,
+  factoryOffActions,
+  type ProjectFactoryState,
+} from "./project-factory";
 import { ProjectMenuItem, type ProjectMenuSurface } from "./project-menu-item";
 
 type FactoryMenuAction = "enable" | "enableLean" | "pause" | "resume" | "disable";
 
-export function FactoryProjectActions({
-  surface,
-  settingsTarget,
-  projectPath,
-  projectName,
-}: {
+interface FactoryProjectActionsProps {
   surface: ProjectMenuSurface;
   settingsTarget: { serverId: string; projectId: string } | null;
   projectPath: string;
   /** Named in the Lean confirmation, so the owner sees which project they are turning on. */
   projectName?: string;
-}) {
+}
+
+/**
+ * Keyed by the exact server and project, so a menu that switches project starts empty: an
+ * earlier project's state, error or late result lands only on its own unmounted instance.
+ */
+export function FactoryProjectActions(props: FactoryProjectActionsProps) {
+  const target = props.settingsTarget;
+  return (
+    <ProjectFactoryActions
+      key={target ? `${target.serverId}/${target.projectId}` : "none"}
+      {...props}
+    />
+  );
+}
+
+function ProjectFactoryActions({
+  surface,
+  settingsTarget,
+  projectPath,
+  projectName,
+}: FactoryProjectActionsProps) {
   const { t } = useTranslation();
   const toast = useToast();
   const plugins = useInstalledPlugins();
@@ -32,9 +53,10 @@ export function FactoryProjectActions({
     (plugin) => plugin.id === "factory" && plugin.serverId === settingsTarget?.serverId,
   );
   const factoryScreenAvailable = !!factoryPlugin;
-  // Lean is offered only by a daemon that advertises it; pause, resume and turn off already
-  // handle a lean project through the same methods as crew.
-  const leanAvailable = useHostFeature(settingsTarget?.serverId, "factoryLean");
+  // Lean is offered by any daemon that advertises it; where Builders run is the repository's
+  // runner placement, which the confirmation explains. The dialog reads the repository from this
+  // same server and project path. Pause, resume and turn off already handle a lean project.
+  const leanEligible = useHostFeature(settingsTarget?.serverId, "factoryLean");
   const { open: factoryMenuOpen } = useMenuContext("ProjectMenuItems");
   const factoryQueryClient = useQueryClient();
   const [factoryState, setFactoryState] = useState<ProjectFactoryState | null>(null);
@@ -138,12 +160,12 @@ export function FactoryProjectActions({
     ],
   );
   const held = projectResume(factoryState?.drain) === "hidden";
-  const actions: FactoryMenuAction[] = factoryState
-    ? [
-        ...factoryActions(factoryState.state),
-        ...(factoryState.state === "off" && leanAvailable ? (["enableLean"] as const) : []),
-      ]
-    : [];
+  let actions: FactoryMenuAction[] = [];
+  if (factoryState)
+    actions =
+      factoryState.state === "off"
+        ? factoryOffActions(factoryState.mode, leanEligible)
+        : factoryActions(factoryState.state);
   const openInstructions = useCallback(() => {
     if (settingsTarget) openFactoryInstructions(settingsTarget);
   }, [settingsTarget]);
