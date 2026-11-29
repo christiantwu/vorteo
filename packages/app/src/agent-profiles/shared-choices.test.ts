@@ -306,3 +306,26 @@ test("resolves alias-implied reasoning before model default while keeping explic
     label: "Low",
   });
 });
+
+test("ignores non-Antigravity alias suffixes when resolving effective reasoning", () => {
+  const entry = {
+    models: [
+      {
+        provider: "other-plugin",
+        id: "alpha",
+        label: "Alpha",
+        isDefault: true,
+        aliases: ["alpha-high"],
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+    ],
+  };
+  expect(effectiveReasoning({ entry, model: "alpha-high" })).toEqual({
+    id: "low",
+    label: "Low",
+  });
+});

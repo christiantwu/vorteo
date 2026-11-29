@@ -955,3 +955,40 @@ it("keeps inherited thinking unset in shared workflows while naming the alias-im
   expect(model.getState().thinkingDisplay).toEqual({ label: "Model default (Extra high)" });
   expect(model.getState().submitValue?.thinkingOptionId).toBeUndefined();
 });
+
+it("keeps non-Antigravity model aliases on their model default thinking level", () => {
+  const OTHER_PROVIDER: ProviderSnapshotEntry = {
+    provider: "other-plugin",
+    status: "ready",
+    enabled: true,
+    label: "Other Plugin",
+    modes: [{ id: "default", label: "Default" }],
+    models: [
+      {
+        provider: "other-plugin",
+        id: "alpha",
+        label: "Alpha",
+        isDefault: true,
+        aliases: ["alpha-high"],
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+    ],
+  };
+  const model = openAgentProfileForm({
+    mode: "edit",
+    profile: {
+      id: "other-alias",
+      name: "Other Alias",
+      provider: "other-plugin",
+      model: "alpha-high",
+    },
+  });
+  model.applyProviderCatalog([OTHER_PROVIDER]);
+  expect(model.getState().thinkingOptionId).toBe("low");
+  model.setName("Other Alias Edited");
+  expect(model.getState().submitValue?.thinkingOptionId).toBe("low");
+});
