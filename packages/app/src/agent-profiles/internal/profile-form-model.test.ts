@@ -897,14 +897,14 @@ it("offers Model default to clear a stale saved thinking option on a fixed-budge
   expect(model.getState().disclosure.showThinkingField).toBe(false);
 });
 
-it("resolves legacy model aliases for display and thinking options", () => {
+it("resolves legacy model aliases for display and thinking options while preserving alias-implied effort", () => {
   const model = openAgentProfileForm({
     mode: "edit",
     profile: {
-      id: "neon-high",
-      name: "Neon High",
+      id: "neon-xhigh",
+      name: "Neon Max",
       provider: "antigravity",
-      model: "gemini-4-neon-high",
+      model: "gemini-4-neon-xhigh",
     },
   });
   model.applyProviderCatalog([ANTIGRAVITY]);
@@ -914,5 +914,44 @@ it("resolves legacy model aliases for display and thinking options", () => {
     "high",
     "xhigh",
   ]);
+  expect(model.getState().thinkingOptionId).toBe("xhigh");
+  expect(model.getState().thinkingDisplay).toEqual({ label: "Extra high" });
   expect(model.getState().disclosure.showThinkingField).toBe(true);
+
+  model.setName("Neon Max Edited");
+  expect(model.getState().submitValue?.thinkingOptionId).toBe("xhigh");
+});
+
+it("keeps an explicit saved thinkingOptionId authoritative over an alias-implied effort", () => {
+  const model = openAgentProfileForm({
+    mode: "edit",
+    profile: {
+      id: "neon-override",
+      name: "Neon Override",
+      provider: "antigravity",
+      model: "gemini-4-neon-xhigh",
+      thinkingOptionId: "low",
+    },
+  });
+  model.applyProviderCatalog([ANTIGRAVITY]);
+  expect(model.getState().thinkingOptionId).toBe("low");
+  expect(model.getState().thinkingDisplay).toEqual({ label: "Low" });
+  expect(model.getState().submitValue?.thinkingOptionId).toBe("low");
+});
+
+it("keeps inherited thinking unset in shared workflows while naming the alias-implied effort", () => {
+  const model = openAgentProfileForm({
+    mode: "edit",
+    inheritThinking: true,
+    profile: {
+      id: "neon-shared",
+      name: "Neon Shared",
+      provider: "antigravity",
+      model: "gemini-4-neon-xhigh",
+    },
+  });
+  model.applyProviderCatalog([ANTIGRAVITY]);
+  expect(model.getState().thinkingOptionId).toBe("");
+  expect(model.getState().thinkingDisplay).toEqual({ label: "Model default (Extra high)" });
+  expect(model.getState().submitValue?.thinkingOptionId).toBeUndefined();
 });

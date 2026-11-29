@@ -1,5 +1,10 @@
 import { expect, test } from "vitest";
-import { profileCatalogState, profileLaunchSummary, sharedChoiceState } from "./shared-choices";
+import {
+  effectiveReasoning,
+  profileCatalogState,
+  profileLaunchSummary,
+  sharedChoiceState,
+} from "./shared-choices";
 
 test("keeps shared reasoning visible but unavailable on a limited account", () => {
   const full = {
@@ -267,4 +272,37 @@ test("summarizes a profile with its explicit or model-default reasoning", () => 
   expect(profileLaunchSummary({ entry, profile: { thinkingOptionId: "ultracode" } })).toMatch(
     /^Fable 5\.2 · Ultra code$/i,
   );
+});
+
+test("resolves alias-implied reasoning before model default while keeping explicit levels authoritative", () => {
+  const entry = {
+    models: [
+      {
+        provider: "antigravity",
+        id: "gemini-4-neon",
+        label: "Gemini 4 Neon",
+        isDefault: true,
+        aliases: ["gemini-4-neon-xhigh"],
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "Extra high" },
+        ],
+      },
+    ],
+  };
+  expect(effectiveReasoning({ entry, model: "gemini-4-neon-xhigh" })).toEqual({
+    id: "xhigh",
+    label: "Extra high",
+  });
+  expect(profileLaunchSummary({ entry, profile: { model: "gemini-4-neon-xhigh" } })).toBe(
+    "Gemini 4 Neon · Extra high",
+  );
+  expect(
+    effectiveReasoning({ entry, model: "gemini-4-neon-xhigh", thinkingOptionId: "low" }),
+  ).toEqual({
+    id: "low",
+    label: "Low",
+  });
 });

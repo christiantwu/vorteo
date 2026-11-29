@@ -19,3 +19,18 @@ export function filterSelectableModels(
 ): AgentModelDefinition[] | null {
   return models?.filter((model) => model.isSelectable !== false) ?? null;
 }
+
+// COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
+export function impliedThinkingOptionId(
+  model: AgentModelDefinition | null,
+  modelId: string | null | undefined,
+): string | null {
+  if (!model || !modelId) return null;
+  const normalizedModelId = modelId.trim();
+  if (!normalizedModelId || normalizedModelId === model.id) return null;
+  if (!model.aliases?.includes(normalizedModelId)) return null;
+  const prefix = `${model.id}-`;
+  if (!normalizedModelId.startsWith(prefix)) return null;
+  const candidate = normalizedModelId.slice(prefix.length);
+  return model.thinkingOptions?.some((option) => option.id === candidate) ? candidate : null;
+}

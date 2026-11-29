@@ -10,7 +10,11 @@ import type {
 import type { AgentProfile } from "@getpaseo/protocol/messages";
 import { formatAgentModeLabel, formatThinkingOptionLabel } from "@/agent-controls/labels";
 import { applyFeatureValues, pruneFeatureValues } from "@/hooks/feature-preferences";
-import { filterSelectableModels, findModelByReference } from "@/provider-selection/model-catalog";
+import {
+  filterSelectableModels,
+  findModelByReference,
+  impliedThinkingOptionId,
+} from "@/provider-selection/model-catalog";
 
 /**
  * The persisted profile minus the id; the list owns identity.
@@ -279,8 +283,8 @@ function buildThinkingOptions(options: readonly AgentSelectOption[]): AgentProfi
 }
 
 /** Names the level an unset reasoning choice resolves to, such as "Model default (Medium)". */
-function modelDefaultThinkingLabel(model: AgentModelDefinition | null): string {
-  const id = defaultThinkingOptionId(model);
+function modelDefaultThinkingLabel(model: AgentModelDefinition | null, modelId = ""): string {
+  const id = defaultThinkingOptionId(model, modelId);
   const option = model?.thinkingOptions?.find((entry) => entry.id === id);
   return id ? `Model default (${formatThinkingOptionLabel(option ?? { id })})` : "Model default";
 }
@@ -296,7 +300,10 @@ function deriveThinkingFields(input: {
   const hasStaleThinking = thinking.length === 0 && Boolean(state.thinkingOptionId);
   const inherited =
     (input.inheritThinking && thinking.length > 0) || hasStaleThinking
-      ? modelDefaultThinkingOption(resolveEffectiveModel(input.models, state.modelId))
+      ? modelDefaultThinkingOption(
+          resolveEffectiveModel(input.models, state.modelId),
+          state.modelId,
+        )
       : null;
   const thinkingOptions = [...(inherited ? [inherited] : []), ...buildThinkingOptions(thinking)];
   if (inherited && !state.thinkingOptionId) {
@@ -313,11 +320,14 @@ function deriveThinkingFields(input: {
   };
 }
 
-function modelDefaultThinkingOption(model: AgentModelDefinition | null): AgentProfileFormOption {
+function modelDefaultThinkingOption(
+  model: AgentModelDefinition | null,
+  modelId = "",
+): AgentProfileFormOption {
   return {
     id: "model-default",
     value: "",
-    label: modelDefaultThinkingLabel(model),
+    label: modelDefaultThinkingLabel(model, modelId),
     testID: "agent-profile-thinking-option-model-default",
   };
 }
@@ -341,7 +351,11 @@ function defaultModeId(entry: ProviderSnapshotEntry | null, modes: readonly Agen
   return entry?.defaultModeId ?? modes[0]?.id ?? "";
 }
 
-function defaultThinkingOptionId(model: AgentModelDefinition | null): string {
+function defaultThinkingOptionId(model: AgentModelDefinition | null, modelId = ""): string {
+  const implied = impliedThinkingOptionId(model, modelId);
+  if (implied) {
+    return implied;
+  }
   const options = model?.thinkingOptions ?? [];
   return (
     model?.defaultThinkingOptionId ??
@@ -366,7 +380,7 @@ function seedSelections(
     next.thinkingOptionId ||
     (input.inheritThinking
       ? ""
-      : defaultThinkingOptionId(resolveEffectiveModel(input.models, modelId)));
+      : defaultThinkingOptionId(resolveEffectiveModel(input.models, modelId), modelId));
   if (
     modelId === next.modelId &&
     modeId === next.modeId &&
