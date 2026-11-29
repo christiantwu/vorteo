@@ -303,3 +303,59 @@ it("keeps the later project's dialog when an earlier remote lookup finishes last
     "owner/second",
   );
 });
+
+it("a pending submit that finishes after a new open keeps the new dialog and its own fields", async () => {
+  let finishFirst: (state: unknown) => void = () => {};
+  fixture.invoke.mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
+  const firstResult = vi.fn();
+  const open = (serverId: string, repository: string, onResult = vi.fn()) =>
+    openFactoryDialog({
+      serverId,
+      projectId: "project",
+      projectPath: "/project",
+      repository,
+      action: "enable",
+      mode: "lean",
+      invoke: fixture.invoke,
+      onResult,
+    });
+  await act(async () => {
+    await open("host", "owner/first", firstResult);
+  });
+  render(<ProjectFactoryDialog />);
+  fireEvent.click(screen.getByText("projectFactory.enableLean"));
+  // Same project and action on another server, opened while the first submit is pending.
+  await act(async () => {
+    await open("dev", "owner/second");
+  });
+  expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
+    "owner/second",
+  );
+  await act(async () => finishFirst({ ...off, state: "on", mode: "lean" }));
+  expect(firstResult).toHaveBeenCalledTimes(1);
+  expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
+    "owner/second",
+  );
+});
+
+it("sends one enable when confirm is pressed twice in the same batch", async () => {
+  fixture.invoke.mockReturnValue(new Promise(() => {}));
+  await act(async () => {
+    await openFactoryDialog({
+      ...target,
+      projectPath: "/project",
+      repository: "owner/repo",
+      action: "enable",
+      mode: "lean",
+      invoke: fixture.invoke,
+      onResult: vi.fn(),
+    });
+  });
+  render(<ProjectFactoryDialog />);
+  const confirm = screen.getByText("projectFactory.enableLean");
+  act(() => {
+    confirm.click();
+    confirm.click();
+  });
+  expect(fixture.invoke).toHaveBeenCalledTimes(1);
+});

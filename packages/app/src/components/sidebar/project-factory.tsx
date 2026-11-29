@@ -1,7 +1,7 @@
 import { FormTextInput } from "@/components/ui/form-field";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { StyleSheet } from "react-native-unistyles";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { Text } from "react-native";
 import { create } from "zustand";
 import { useTranslation } from "react-i18next";
@@ -33,12 +33,14 @@ interface Request {
   mode?: "lean";
   /** The project's display name, shown in the Lean confirmation; the path's last part if absent. */
   projectName?: string;
+  /** Which open this is. The dialog keys on it and closes the store only while it still owns it. */
+  openId: number;
 }
 const dialog = create<{ request: Request | null }>(() => ({ request: null }));
 // Each open takes a number; a slow remote lookup for an earlier open never replaces a later one.
 let latestOpen = 0;
 export async function openFactoryDialog(
-  request: Omit<Request, "repository"> & {
+  request: Omit<Request, "repository" | "openId"> & {
     serverId: string;
     projectPath: string;
     repository: string | null;
@@ -58,16 +60,17 @@ export async function openFactoryDialog(
   }
   if (open !== latestOpen) return;
   const projectName = request.projectName ?? request.projectPath.split(/[\\/]/).findLast(Boolean);
-  dialog.setState({ request: { ...request, repository, ...(projectName ? { projectName } : {}) } });
+  dialog.setState({
+    request: { ...request, repository, openId: open, ...(projectName ? { projectName } : {}) },
+  });
+}
+/** Closes the dialog only if this open still owns it; a later open is left alone. */
+function closeIfOwned(openId: number) {
+  if (dialog.getState().request?.openId === openId) dialog.setState({ request: null });
 }
 export function ProjectFactoryDialog() {
   const request = dialog((s) => s.request);
-  return request ? (
-    <FactoryDialog
-      key={`${request.projectId}:${request.action}:${request.mode ?? ""}`}
-      request={request}
-    />
-  ) : null;
+  return request ? <FactoryDialog key={request.openId} request={request} /> : null;
 }
 function FactoryDialog({ request }: { request: Request }) {
   const compact = useIsCompactFormFactor();
@@ -75,11 +78,15 @@ function FactoryDialog({ request }: { request: Request }) {
   const [repository, setRepository] = useState(request.repository);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // State lags within one render batch; the ref stops a second press sending a second request.
+  const submitting = useRef(false);
   const close = useCallback(() => {
-    if (!pending) dialog.setState({ request: null });
-  }, [pending]);
+    if (!pending) closeIfOwned(request.openId);
+  }, [pending, request.openId]);
   const submit = useCallback(async () => {
-    if (pending || (request.action === "enable" && !validFactoryRepository(repository))) return;
+    if (submitting.current || (request.action === "enable" && !validFactoryRepository(repository)))
+      return;
+    submitting.current = true;
     setPending(true);
     setError(null);
     try {
@@ -92,12 +99,13 @@ function FactoryDialog({ request }: { request: Request }) {
           : {}),
       });
       request.onResult(state as ProjectFactoryState);
-      dialog.setState({ request: null });
+      closeIfOwned(request.openId);
     } catch (e) {
       setError(e instanceof Error ? e.message : t("projectFactory.failed"));
+      submitting.current = false;
       setPending(false);
     }
-  }, [pending, request, repository, t]);
+  }, [request, repository, t]);
   const onSubmit = useCallback(() => void submit(), [submit]);
   const adopting = request.action === "enable" && !!request.adoptForeman;
   const lean = request.action === "enable" && request.mode === "lean";
