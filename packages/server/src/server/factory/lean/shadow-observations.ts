@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Logger } from "pino";
 import {
   FactoryShadowObservationSchema,
   type FactoryShadowObservation,
@@ -31,25 +32,32 @@ function identity(entry: FactoryShadowObservation): string {
   ]);
 }
 
+interface ShadowObservationStoreOptions {
+  home: string;
+  now: () => Date;
+  logger: Pick<Logger, "warn">;
+}
+
 /** Separate from the operational ledger so observing cannot advance its revision or acquire authority. */
-export function createShadowObservationStore(home: string, now: () => Date) {
+export function createShadowObservationStore({ home, now, logger }: ShadowObservationStoreOptions) {
   const tails = new Map<string, Promise<void>>();
   function file(projectId: string, repository: string) {
     if (!/^[\w.-]+$/u.test(projectId)) throw new Error("Invalid Factory project ID.");
     const repositoryKey = createHash("sha256").update(repository.toLowerCase()).digest("hex");
     return join(home, "factory", "lean", "shadow", `${projectId}-${repositoryKey}.json`);
   }
-  async function read(path: string): Promise<FactoryShadowObservation[]> {
+  async function read(path: string): Promise<FactoryShadowObservation[] | null> {
     try {
       return storedObservations.parse(JSON.parse(await readFile(path, "utf8")));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+      logger.warn("Factory shadow observations could not be read");
+      return null;
     }
   }
   return {
-    list(projectId: string, repository: string) {
-      return read(file(projectId, repository));
+    async list(projectId: string, repository: string) {
+      return (await read(file(projectId, repository))) ?? [];
     },
     writer(
       projectId: string,
@@ -59,27 +67,32 @@ export function createShadowObservationStore(home: string, now: () => Date) {
       const path = file(projectId, repository);
       return async (mode, observations) => {
         if (!observations.length) return;
-        const result = (tails.get(path) ?? Promise.resolve()).then(async () => {
-          const existing = await read(path);
-          const known = new Set(existing.map(identity));
-          const fresh: FactoryShadowObservation[] = [];
-          const observedAt = now().toISOString();
-          for (const draft of observations.slice(0, maxEntries)) {
-            const entry = FactoryShadowObservationSchema.parse({ ...draft, mode, observedAt });
-            const key = identity(entry);
-            if (known.has(key)) continue;
-            known.add(key);
-            fresh.push(entry);
-          }
-          if (fresh.length && (await isCurrent(mode))) {
-            return writeJsonFileAtomic(path, [...fresh, ...existing].slice(0, maxEntries));
-          }
-          return undefined;
-        });
-        const tail = result.catch(() => {});
+        const tail = (tails.get(path) ?? Promise.resolve())
+          .then(async () => {
+            const existing = await read(path);
+            // Preserve an unreadable file for inspection and recovery.
+            if (existing === null) return;
+            const known = new Set(existing.map(identity));
+            const fresh: FactoryShadowObservation[] = [];
+            const observedAt = now().toISOString();
+            for (const draft of observations.slice(0, maxEntries)) {
+              const entry = FactoryShadowObservationSchema.parse({ ...draft, mode, observedAt });
+              const key = identity(entry);
+              if (known.has(key)) continue;
+              known.add(key);
+              fresh.push(entry);
+            }
+            if (fresh.length && (await isCurrent(mode))) {
+              return writeJsonFileAtomic(path, [...fresh, ...existing].slice(0, maxEntries));
+            }
+            return undefined;
+          })
+          .catch(() => {
+            logger.warn("Factory shadow observations could not be recorded");
+          });
         tails.set(path, tail);
         try {
-          await result;
+          await tail;
         } finally {
           if (tails.get(path) === tail) tails.delete(path);
         }

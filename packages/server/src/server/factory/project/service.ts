@@ -828,16 +828,26 @@ export class ProjectFactoryService {
             const foreman = project.roles["factory-intake"];
             if (foreman) foreman.status = null;
           });
-          if (configured.mode === "lean") await this.input.lean?.stop(entry.projectId, "pause");
+          if (configured.mode === "lean") await this.stopDrainedLean(entry.projectId);
           else this.stopTimers(entry.projectId);
         } else if (entry.state === "paused" && entry.drain) {
           if ((await this.readProject(entry.projectId))?.mode === "lean")
-            await this.input.lean?.stop(entry.projectId, "pause");
+            await this.stopDrainedLean(entry.projectId);
         }
         if (entry.state !== "unavailable") await this.sendDrainNotice(entry.projectId);
       }
       return this.list();
     });
+  }
+
+  private async stopDrainedLean(projectId: string): Promise<void> {
+    try {
+      if (!this.input.lean)
+        throw new ProjectFactoryError("Lean Factory is unavailable on this daemon.");
+      await this.input.lean.stop(projectId, "pause");
+    } catch (err) {
+      this.logger.warn({ err, projectId }, "Lean Factory remains paused with cleanup pending");
+    }
   }
 
   private async sendDrainNotice(projectId: string): Promise<void> {
@@ -873,19 +883,47 @@ export class ProjectFactoryService {
         // An unavailable project keeps its drain, so restoring it leaves the record intact.
         if (!entry.drain || entry.state === "unavailable") continue;
         const resume = entry.state === "paused";
-        if (resume) await this.prepareLeanResume(entry.projectId);
+        const pausedProject = resume ? await this.readProject(entry.projectId) : undefined;
+        if (pausedProject?.mode === "lean" && pausedProject.drain) {
+          await this.resumeDrainedLean(entry.projectId, pausedProject.drain);
+          continue;
+        }
         const drain = await this.mutateProject(entry.projectId, (project) => {
           if (resume) project.paused = false;
           delete project.drain;
         });
-        if (resume && drain.mode === "lean") {
-          await this.startLean(await this.requireActiveProject(entry.projectId));
-        } else if (resume) this.startTimers(entry.projectId);
+        if (resume) this.startTimers(entry.projectId);
         const foreman = drain.mode === "lean" ? null : drain.roles["factory-intake"]?.agentId;
         if (resume && foreman) await this.notifyForeman(entry.projectId, foreman, DRAIN_ENDED);
       }
       return this.list();
     });
+  }
+
+  private async resumeDrainedLean(
+    projectId: string,
+    previousDrain: NonNullable<ProjectState["drain"]>,
+  ): Promise<void> {
+    try {
+      await this.prepareLeanResume(projectId);
+    } catch (err) {
+      this.logger.warn({ err, projectId }, "Lean Factory could not resume after drain");
+      return;
+    }
+    await this.mutateProject(projectId, (project) => {
+      project.paused = false;
+      delete project.drain;
+    });
+    try {
+      await this.startLean(await this.requireActiveProject(projectId));
+    } catch (err) {
+      await this.mutateProject(projectId, (project) => {
+        project.paused = true;
+        project.drain = previousDrain;
+      });
+      this.logger.warn({ err, projectId }, "Lean Factory start failed; restored its drain");
+      await this.stopDrainedLean(projectId);
+    }
   }
 
   private configure(request: {

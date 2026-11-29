@@ -40,7 +40,7 @@ import { createSecurityRuntime, readExactReviewEvidence } from "./security-runti
 import { createLeanStateStore } from "./state.js";
 import { createShadowObservationStore } from "./shadow-observations.js";
 import { localRunnerBinding } from "./runner-provenance.js";
-import { recoverPausedLean } from "./pause.js";
+import { recoverPausedLean, settleLeanStop } from "./pause.js";
 import { isRunnerRepository } from "./runner-workspaces.js";
 import type { Lane, LeanLedger, LeanModePort, RunnerRole } from "./types.js";
 
@@ -152,7 +152,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
   const pinnedConfigs = new Map<string, { commit: string; config: Config | null }>();
   const conversationAuthorities = new Map<string, BootstrapOptions["canOpenConversation"]>();
   const now = () => new Date();
-  const shadow = createShadowObservationStore(deps.paseoHome, now);
+  const shadow = createShadowObservationStore({ home: deps.paseoHome, now, logger: deps.logger });
   const usage = cachedUsage(deps, now);
   let closing = false;
   let activate: () => void = () => {};
@@ -984,18 +984,23 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       if (!entry.retry) await startAttempt(projectId, entry);
     },
     async stop(projectId, reason) {
-      deliveries.get(projectId)?.stop();
       const entry = startups.get(projectId);
       startups.delete(projectId);
       if (entry?.retry) clearTimeout(entry.retry);
-      try {
-        if (reason === "pause" && deps.delivery) await pauseLiveDelivery(projectId);
-      } finally {
-        await entry?.pending;
-        await engine.stop(projectId, reason);
-        if (reason === "pause")
+      await settleLeanStop([
+        () => deliveries.get(projectId)?.stop(),
+        async () => {
+          if (reason === "pause" && deps.delivery) await pauseLiveDelivery(projectId);
+        },
+        async () => {
+          await entry?.pending;
+        },
+        () => engine.stop(projectId, reason),
+        async (failed) => {
+          if (reason !== "pause") return;
           await recoverPausedLean({
             projectId,
+            paseoHome: deps.paseoHome,
             serverId: deps.serverId,
             environment: deps.localEnvironment,
             readProject: async () => (await projects.read()).projects[projectId],
@@ -1004,6 +1009,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             state,
             github,
             async canReleaseLeases(repository) {
+              if (failed) return false;
               const config = await readConfig(repository);
               if (config?.mode !== "lean" || config.shadow === "dry-run") return false;
               const primary = configuredPrimary(config);
@@ -1016,7 +1022,8 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             },
             now,
           });
-      }
+        },
+      ]);
     },
   };
   return {

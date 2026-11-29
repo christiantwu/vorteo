@@ -1,16 +1,21 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
 import { expect, it, vi } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import { createPersistedProjectRecord } from "../../workspace-registry.js";
+import {
+  createPersistedProjectRecord,
+  createPersistedWorkspaceRecord,
+} from "../../workspace-registry.js";
 import { ProjectFactoryStateStore, projectFactoryStatePath } from "../project/state.js";
 import { createLeanBootstrap, type LeanBootstrapDependencies } from "./bootstrap.js";
 import type { LeanGitHubFacts } from "./github.js";
 import { createLeanHandlers } from "./handlers.js";
 import type { IssueLedger } from "./issue-state.js";
+import { createShadowObservationStore } from "./shadow-observations.js";
+import { recoverPausedLean, settleLeanStop } from "./pause.js";
 import { createLeanStateStore } from "./state.js";
 import { LEAN_PROTOCOL_MAJOR, type RunnerRef } from "./types.js";
 
@@ -42,6 +47,105 @@ const branch = `factory/issue-${issue}`;
 const planRevision = "3".repeat(64);
 const privateText = "SYNTHETIC_PRIVATE_SENTINEL";
 const date = new Date().toISOString();
+
+it("attempts the engine stop and paused runner cleanup after earlier failures", async () => {
+  const pending = new Error("startup failed");
+  const engine = new Error("engine stop failed");
+  const close = vi.fn();
+  await expect(
+    settleLeanStop([
+      () => Promise.reject(pending),
+      () => Promise.reject(engine),
+      (failed) => close(failed),
+    ]),
+  ).rejects.toMatchObject({ errors: [pending, engine] });
+  expect(close).toHaveBeenCalledExactlyOnceWith(true);
+});
+
+it("attempts an acknowledged hosted close after interruption fails and retains the lease", async () => {
+  const home = await mkdtemp(join(tmpdir(), "factory-pause-"));
+  try {
+    const state = createLeanStateStore(home);
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId: "saved-workspace",
+      projectId,
+      cwd: home,
+      kind: "directory",
+      displayName: "Fixture",
+      title: "Fixture",
+      createdAt: date,
+      updatedAt: date,
+    });
+    const lease = fixtureFacts("review-rehearsal").leases[0]!;
+    await state.mutate(projectId, (ledger) => {
+      ledger.leases[issue] = lease;
+      ledger.runners.runner = {
+        agentId: "runner",
+        role: "lead",
+        serverId: null,
+        account: "codex",
+        accountDefinition: null,
+        providerType: "codex",
+        issue,
+        attempt: 1,
+        openedAt: date,
+        closedAt: null,
+        closeReason: null,
+      };
+    });
+    const close = vi.fn(async () => {
+      throw new Error("Host is reconnecting");
+    });
+    const release = vi.fn(async () => true);
+    await expect(
+      recoverPausedLean({
+        projectId,
+        serverId,
+        paseoHome: home,
+        state,
+        readProject: async () => ({
+          enabled: true,
+          paused: true,
+          mode: "lean",
+          repository,
+          roles: {},
+          workers: {
+            planning: true,
+            workerProfileId: null,
+            reviewerProfileId: null,
+            plannerProfileId: null,
+          },
+        }),
+        workspaces: { get: async () => workspace },
+        runner: {
+          agentManager: {
+            getAgent: () => ({
+              workspaceId: workspace.workspaceId,
+              provider: "codex",
+              session: { isDurablyHosted: () => true },
+            }),
+            hasInFlightRun: () => true,
+            cancelAgentRun: async () => ({ status: "refused" }),
+            closeAgent: close,
+          },
+          agentStorage: { get: async () => null },
+        },
+        github: {
+          rest: async () => {
+            throw new Error("Unexpected GitHub call");
+          },
+        },
+        canReleaseLeases: release,
+        now: () => new Date(date),
+      }),
+    ).rejects.toThrow("Factory pause could not stop every owned runner.");
+    expect(close).toHaveBeenCalledExactlyOnceWith("runner", { onlyIfIdle: true });
+    expect(release).not.toHaveBeenCalled();
+    expect((await state.read(projectId)).leases[issue]).toEqual(lease);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 function fixtureFacts(mode: "dry-run" | "review-rehearsal"): LeanGitHubFacts {
   const entry = {
@@ -351,3 +455,46 @@ it.each(["dry-run", "review-rehearsal"] as const)(
     }
   },
 );
+
+it("preserves damaged shadow evidence and recovers from a failed write", async () => {
+  const home = await mkdtemp(join(tmpdir(), "factory-shadow-damage-"));
+  const warn = vi.fn();
+  const store = createShadowObservationStore({ home, now: () => new Date(date), logger: { warn } });
+  const write = store.writer(projectId, repository, async () => true);
+  const observation = [
+    { issue, head, decision: "discovered", reason: "ready", decidedAt: null },
+  ] as const;
+  try {
+    await write("dry-run", observation);
+    const directory = join(home, "factory", "lean", "shadow");
+    const [name] = await readdir(directory);
+    const path = join(directory, name!);
+    const damaged = `{"incomplete":"${privateText}"`;
+    await writeFile(path, damaged);
+
+    await expect(store.list(projectId, repository)).resolves.toEqual([]);
+    await expect(write("dry-run", observation)).resolves.toBeUndefined();
+    expect(await readFile(path, "utf8")).toBe(damaged);
+
+    await rm(path);
+    const blockedWrite = store.writer(projectId, repository, async () => {
+      await mkdir(path);
+      return true;
+    });
+    await expect(blockedWrite("dry-run", observation)).resolves.toBeUndefined();
+    expect(await readdir(directory)).toEqual([name]);
+    expect(warn.mock.calls).toEqual([
+      ["Factory shadow observations could not be read"],
+      ["Factory shadow observations could not be read"],
+      ["Factory shadow observations could not be recorded"],
+    ]);
+
+    await rm(path, { recursive: true });
+    await write("dry-run", observation);
+    await expect(store.list(projectId, repository)).resolves.toEqual([
+      { ...observation[0], mode: "dry-run", observedAt: date },
+    ]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

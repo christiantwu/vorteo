@@ -559,6 +559,8 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
   const foreign = "another/installation";
   const issue = 17;
   const workspaceId = "saved-builder-worktree";
+  const builder = agents.add({ id: "builder", workspaceId });
+  let recordAvailable = true;
   await addWorkspace(workspaceId);
   await projectsOnDisk.mutate((file) => {
     file.projects[PROJECT] = {
@@ -686,7 +688,7 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
         canReleaseLeases: async () => releaseAllowed,
         now: () => clock,
         runner: {
-          agentStorage: { get: async () => null },
+          agentStorage: { get: async () => (recordAvailable ? builder : null) },
           agentManager: {
             getAgent: (id) =>
               id === "builder" && loaded ? { workspaceId, provider: "codex" } : null,
@@ -697,6 +699,7 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
             },
             async closeAgent() {
               loaded = false;
+              builder.lastStatus = "closed";
             },
           },
         },
@@ -711,6 +714,10 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
   expect(ownedComment.body).toBe(originalBody);
   expect((await state.read(PROJECT)).leases[issue]?.released).toBe(false);
   releaseAllowed = true;
+  recordAvailable = false;
+  await expect(pause()).rejects.toThrow("Factory pause could not stop every owned runner.");
+  expect(updates).toBe(0);
+  recordAvailable = true;
   ownedComment.user.id = 99;
   await expect(pause()).rejects.toThrow("exact lease comment and author");
   ownedComment.user.id = 77;
@@ -1543,6 +1550,37 @@ describe("list, pause_all and resume_all", () => {
     const twice = byId(await factory.invoke("factory.project.resume_all", {}));
     expect(twice[PROJECT]).toMatchObject({ state: "on", drain: null });
     expect(twice.prj_paused).toMatchObject({ state: "paused" });
+  });
+
+  test("a failed Lean cleanup or resume keeps its drain and lets Crew finish both operations", async () => {
+    const stop = vi.fn(async () => {}).mockRejectedValueOnce(new Error("runner unavailable"));
+    const validateRepositoryMode = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(new Error("repository unavailable"));
+    const start = vi.fn(async () => {}).mockRejectedValueOnce(new Error("start unavailable"));
+    const factory = service(undefined, { lean: { start, stop, validateRepositoryMode } });
+    await enable(factory);
+    const store = new ProjectFactoryStateStore(projectFactoryStatePath(home));
+    await store.mutate((file) => {
+      file.projects[PROJECT].mode = "lean";
+    });
+    const crew = "prj_crew";
+    await addProject(crew);
+    await factory.invoke("factory.project.enable", { projectId: crew, repository: "acme/crew" });
+    const paused = byId(await factory.invoke("factory.project.pause_all", { reason: "upgrade" }));
+    expect(stop).toHaveBeenCalledWith(PROJECT, "pause");
+    expect(paused[PROJECT].drain).toBeTruthy();
+    expect(paused[crew].state).toBe("paused");
+    expect(factory.hasTimer(crew, "factory-intake")).toBe(false);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const resumed = byId(await factory.invoke("factory.project.resume_all", {}));
+      expect(resumed[PROJECT]).toMatchObject({ paused: true, drain: paused[PROJECT].drain });
+      expect(resumed[crew]).toMatchObject({ state: "on", drain: null });
+      expect(factory.hasTimer(crew, "factory-intake")).toBe(true);
+    }
+    expect(start).toHaveBeenCalledTimes(1);
+    const recovered = byId(await factory.invoke("factory.project.resume_all", {}));
+    expect(recovered[PROJECT]).toMatchObject({ state: "on", drain: null });
   });
 
   test("a manual pause or resume takes a project out of the drain", async () => {
