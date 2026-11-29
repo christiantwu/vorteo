@@ -67,6 +67,7 @@ it.each([
   { role: "lead", provider: "claude", remaining: 36, buffer: 10, starts: true },
   { role: "lead", provider: "codex", remaining: 26, buffer: 0, starts: true },
   { role: "reviewer", provider: "claude", remaining: 26, buffer: 0, starts: true },
+  { role: "foreman-op", provider: "claude", remaining: 26, buffer: 0, starts: true },
   { role: "reviewer", provider: "claude", remaining: 25, buffer: 0, starts: false },
 ] as const)(
   "applies a $buffer point buffer for $role on $provider at $remaining percent",
@@ -75,7 +76,11 @@ it.each([
     const policy = localAccountPolicy(
       {
         serverId: "host",
-        settings: () => MutableDaemonConfigSchema.parse({ mcp: { injectIntoAgents: false } }),
+        settings: () =>
+          MutableDaemonConfigSchema.parse({
+            mcp: { injectIntoAgents: false },
+            agentProfiles: [{ id: "runner", name: "Runner", provider, model: "claude-sonnet-5" }],
+          }),
         readAuthority: async () => null,
         providerSnapshot: async () => [{ provider, enabled: true, status: "ready" }],
         runner: { agentManager: { usageLimitsByProvider: async () => new Map() } },
@@ -91,7 +96,19 @@ it.each([
             displayName: provider,
             planLabel: null,
             status: "available",
-            windows: [{ id: "weekly", label: "Weekly", remainingPct: remaining }],
+            windows: [
+              { id: "weekly", label: "Weekly", remainingPct: remaining },
+              ...(provider === "claude"
+                ? [
+                    {
+                      id: "weekly_model_fable",
+                      label: "Fable",
+                      remainingPct: 0,
+                      claudeModelFamily: "fable" as const,
+                    },
+                  ]
+                : []),
+            ],
           },
         ],
       }),
@@ -101,7 +118,7 @@ it.each([
       serverId: null,
       role,
       providerType: provider,
-      profileId: null,
+      profileId: "runner",
       candidates: [
         { local: provider, placed: provider, definition: null, reason: null, until: NaN },
       ],
@@ -112,6 +129,8 @@ it.each([
     const decision = "parked" in result ? result.parked.accountPolicy : result.accountPolicy;
     expect(decision?.candidates[0]).toMatchObject({ floorPct: 25, reservedHeadroomPct: buffer });
     expect(decision?.provider).toBe(starts ? provider : null);
+    if (starts && provider === "claude")
+      expect(result).toHaveProperty("expectedQuotaModel", "claude-sonnet-5");
   },
 );
 

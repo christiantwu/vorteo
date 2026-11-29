@@ -8,7 +8,7 @@ import {
   type ProviderUsage,
 } from "@getpaseo/protocol/messages";
 
-import { resolveDefaultLaunch } from "./launch-selection.js";
+import { launchAttempts, resolveDefaultLaunch } from "./launch-selection.js";
 
 const installation = {
   installationId: "4c07b582-7d41-4be4-9725-36f975708983",
@@ -84,6 +84,39 @@ const automaticInstallation = (patch: Partial<MutableDaemonConfig> = {}) =>
   });
 
 describe("resolveDefaultLaunch", () => {
+  test("Automatic admits a standing profile without retrying an exhausted bare account", async () => {
+    const reading = metered("claude", 80, 0);
+    reading.windows[1]!.id = "weekly_model_opus";
+    reading.windows[1]!.claudeModelFamily = "opus";
+    const launch = launchInput(
+      automaticInstallation({
+        sharedProviderPreferences: {
+          version: 1,
+          revision: 1,
+          installation,
+          legacyProfiles: {},
+          providers: {
+            claude: {
+              preferredModels: [],
+              preferredThinkingOptions: [],
+              defaults: { model: "claude-sonnet-5" },
+              workflows: [{ id: "writer", name: "Writer", provider: "claude" }],
+              defaultWorkflowId: "writer",
+            },
+          },
+        },
+      }),
+      ["claude", "codex"],
+      [reading, metered("codex", 40)],
+    );
+    const selected = await resolveDefaultLaunch(launch.input);
+    expect(selected?.profileId).toBe("shared-profile/claude/writer");
+    expect(launchAttempts(selected!)).toEqual([selected]);
+    expect(await resolveDefaultLaunch(launch.input, { bareProviderOnly: true })).toEqual({
+      provider: "codex",
+    });
+  });
+
   test("launches with the installation's primary connection, not the first usable provider", async () => {
     const { input } = launchInput(
       settings({

@@ -396,6 +396,57 @@ test("mcp create accepts provider-only internal input and leaves model undefined
   );
 });
 
+test("Factory session admission rejects a changed profile model before registration or the first prompt", async () => {
+  const createAgent = vi.fn();
+  const settingsFor = (model: string) =>
+    MutableDaemonConfigSchema.parse({
+      mcp: { injectIntoAgents: false },
+      sharedProviderPreferences: {
+        installation: {
+          installationId: "00000000-0000-4000-8000-000000000001",
+          environment: "host",
+          serverId: "host",
+          revision: 1,
+        },
+        version: 1,
+        revision: 1,
+        legacyProfiles: {},
+        providers: {
+          claude: {
+            defaults: {},
+            preferredModels: [],
+            preferredThinkingOptions: [],
+            defaultWorkflowId: null,
+            workflows: [{ provider: "claude", id: "decision", name: "Decision", model }],
+          },
+        },
+      },
+    });
+  const projected = settingsFor("claude-sonnet-5");
+  const authoritative = settingsFor("claude-opus-5").sharedProviderPreferences!;
+  const dependencies = {
+    getSharedProviderConfig: () => projected,
+    installationProfileReader: { read: async () => authoritative },
+    agentManager: { createAgent } as unknown as AgentManager,
+    agentStorage: {} as AgentStorage,
+    logger,
+    providerSnapshotManager: createProviderSnapshotManagerStub().manager,
+  };
+  await expect(
+    createAgentCommand(dependencies, {
+      kind: "session",
+      config: { provider: "claude", cwd: "/tmp", profileId: "shared-profile/claude/decision" },
+      expectedQuotaModel: "claude-sonnet-5",
+      workspaceId: "ws-source",
+      labels: {},
+      provisionalTitle: null,
+      firstAgentContext: { prompt: "Review" },
+      initialPrompt: "Review",
+    }),
+  ).rejects.toThrow("model changed after quota selection");
+  expect(createAgent).not.toHaveBeenCalled();
+});
+
 test("session create stamps the requested workspaceId when no worktree setup runs", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "create-agent-test-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
@@ -1013,7 +1064,7 @@ test("team dispatch uses the chosen account and preserves the frozen worker sett
       accountChoice: { provider: "backup", reason: result.accountChoiceReason },
     });
     expect(pickTeamWorkerAccount).toHaveBeenCalledWith(
-      expect.objectContaining({ worker, supervisorProvider: "codex" }),
+      expect.objectContaining({ worker, launchModel: worker.model, supervisorProvider: "codex" }),
     );
     await expect(
       createAgentCommand(dependencies, { ...launch, callerAgentId: result.snapshot.id }),
