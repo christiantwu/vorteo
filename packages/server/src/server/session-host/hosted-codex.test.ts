@@ -473,7 +473,12 @@ test("without goal support the hosted session exposes no goals and refuses /goal
   expect(session.tryHandleOutOfBand!("/compact")).not.toBeNull();
 });
 
-const closeBoundaries = ["lost reply", "graceful shutdown", "original Host death"] as const;
+const closeBoundaries = [
+  "lost reply",
+  "graceful shutdown",
+  "original Host death",
+  "provider failure before graceful shutdown",
+] as const;
 test.each(closeBoundaries)(
   "paused orphan recovery after %s at the close boundary",
   recoverAtCloseBoundary,
@@ -696,34 +701,39 @@ async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]
   await expect(resolve()).rejects.toThrow("provider refused close");
   expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
   expect((await state.read(projectId)).runners[agentId]).toEqual(row);
-  const writeEvidence = vi
-    .spyOn(hostFiles, "writeFactoryCloseReceipt")
-    .mockRejectedValueOnce(new Error("close evidence write failed"));
-  try {
-    await expect(resolve()).rejects.toThrow("close evidence write failed");
-    expect(await hostFiles.readFactoryCloseIntent(fixture.paths.directory, close)).toBe(
-      client.host.id,
-    );
+  if (boundary === "provider failure before graceful shutdown") {
     expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBeNull();
-    expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
-    expect((await state.read(projectId)).runners[agentId]).toEqual(row);
-    if (boundary === "lost reply") {
-      vi.spyOn(client, "closeFactoryOrphan").mockImplementationOnce(async (request) => {
-        await requestClose(request);
-        throw new Error("close reply lost");
-      });
-      await expect(resolve()).rejects.toThrow("close reply lost");
-      expect(await client.list()).toEqual([]);
-      expect((await boot()).lost).toEqual([agentId]);
-      expect(await applied.read(agentId)).toBeNull();
-    }
-    if (boundary === "original Host death") {
-      // Discard the original Host's in-memory completion without publishing a receipt.
-      writeEvidence.mockRejectedValueOnce(new Error("original Host unavailable"));
-    }
     await fixture.host.close();
-  } finally {
-    writeEvidence.mockRestore();
+  } else {
+    const writeEvidence = vi
+      .spyOn(hostFiles, "writeFactoryCloseReceipt")
+      .mockRejectedValueOnce(new Error("close evidence write failed"));
+    try {
+      await expect(resolve()).rejects.toThrow("close evidence write failed");
+      expect(await hostFiles.readFactoryCloseIntent(fixture.paths.directory, close)).toBe(
+        client.host.id,
+      );
+      expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBeNull();
+      expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
+      expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+      if (boundary === "lost reply") {
+        vi.spyOn(client, "closeFactoryOrphan").mockImplementationOnce(async (request) => {
+          await requestClose(request);
+          throw new Error("close reply lost");
+        });
+        await expect(resolve()).rejects.toThrow("close reply lost");
+        expect(await client.list()).toEqual([]);
+        expect((await boot()).lost).toEqual([agentId]);
+        expect(await applied.read(agentId)).toBeNull();
+      }
+      if (boundary === "original Host death") {
+        // Discard the original Host's in-memory completion without publishing a receipt.
+        writeEvidence.mockRejectedValueOnce(new Error("original Host unavailable"));
+      }
+      await fixture.host.close();
+    } finally {
+      writeEvidence.mockRestore();
+    }
   }
   expect(providerClose).toHaveBeenCalledTimes(2);
   if (boundary === "original Host death") {

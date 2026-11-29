@@ -615,7 +615,7 @@ export async function startSessionHost(options: SessionHostOptions): Promise<Ses
     if (recovery.close.pauseId !== pauseId)
       throw new HostError("conflict", "The runner is closing for another Factory pause.");
     state.closing = true;
-    recovery.pending = completeFactoryClose();
+    recovery.pending = completeFactoryClose(state, recovery, connection.id);
     try {
       await recovery.pending;
       return null;
@@ -623,19 +623,26 @@ export async function startSessionHost(options: SessionHostOptions): Promise<Ses
       state.closing = false;
       delete recovery.pending;
     }
+  }
 
-    async function completeFactoryClose() {
-      if (!recovery.providerClosed) {
-        await writeFactoryCloseIntent(path.dirname(options.socketPath), close);
-        await state.port.close();
-        recovery.providerClosed = true;
-      }
-      // Keep the stopped runner reserved until the receipt is safely published.
-      await writeFactoryCloseReceipt(path.dirname(options.socketPath), close);
-      recoveredFactorySessions.add(sessionId);
-      removeSession(sessionId, state);
-      audit({ event: "session_closed", connectionId: connection.id, sessionId });
+  async function completeFactoryClose(
+    state: HostedSessionState,
+    recovery: NonNullable<HostedSessionState["factoryClose"]>,
+    connectionId?: string,
+  ) {
+    const { close } = recovery;
+    const { sessionId } = close;
+    const directory = path.dirname(options.socketPath);
+    if (!recovery.providerClosed) {
+      await writeFactoryCloseIntent(directory, close);
+      await state.port.close();
+      recovery.providerClosed = true;
     }
+    // Keep the stopped runner reserved until the receipt is safely published.
+    await writeFactoryCloseReceipt(directory, close);
+    recoveredFactorySessions.add(sessionId);
+    removeSession(sessionId, state);
+    audit({ event: "session_closed", connectionId, sessionId });
   }
 
   function acknowledge(connection: Connection, sessionId: string, seq: number): void {
@@ -1049,15 +1056,10 @@ export async function startSessionHost(options: SessionHostOptions): Promise<Ses
               return;
             }
           }
-          if (recovery?.providerClosed) {
-            // Retry with the original Host's knowledge while it still owns this directory.
-            const write = writeFactoryCloseReceipt(
-              path.dirname(options.socketPath),
-              recovery.close,
-            );
-            const outcome = await settleWithin(write, limits.closeTimeoutMs);
+          if (recovery) {
+            const completion = completeFactoryClose(state, recovery);
+            const outcome = await settleWithin(completion, limits.closeTimeoutMs);
             if (outcome !== "closed") audit({ event: `close_${outcome}`, sessionId });
-            removeSession(sessionId, state);
             return;
           }
           removeSession(sessionId, state);
