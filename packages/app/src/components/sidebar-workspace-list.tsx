@@ -835,7 +835,6 @@ function ProjectMenuItems({
           <FactoryProjectActions
             surface={surface}
             settingsTarget={settingsTarget}
-            projectPath={projectPath}
             projectName={projectName}
           />
         </>

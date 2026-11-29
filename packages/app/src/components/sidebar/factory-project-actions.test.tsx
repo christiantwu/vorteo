@@ -104,6 +104,8 @@ vi.mock("@/components/ui/form-field", () => ({
   },
 }));
 const target = { serverId: "host", projectId: "project" };
+/** The menu target with the project's folder on that server. */
+const hostTarget = { ...target, projectPath: "/project" };
 const off = {
   schemaVersion: 1,
   ...target,
@@ -132,17 +134,12 @@ beforeEach(() => {
 afterEach(cleanup);
 function actionsTree(
   showDialog = false,
-  settingsTarget: { serverId: string; projectId: string } = target,
-  projectPath = "/project",
+  settingsTarget: { serverId: string; projectId: string; projectPath: string } = hostTarget,
   client = new QueryClient(),
 ) {
   return (
     <QueryClientProvider client={client}>
-      <FactoryProjectActions
-        surface="dropdown"
-        settingsTarget={settingsTarget}
-        projectPath={projectPath}
-      />
+      <FactoryProjectActions surface="dropdown" settingsTarget={settingsTarget} />
       {showDialog ? <ProjectFactoryDialog /> : null}
     </QueryClientProvider>
   );
@@ -412,13 +409,15 @@ it("in an installation offers Lean only from the Host, reading its own checkout 
   fixture.lean = true;
   // Dev: enabling there would claim the repository's home for Dev and block the Host.
   fixture.invoke.mockResolvedValue({ ...off, serverId: "dev" });
-  render(actionsTree(false, { serverId: "dev", projectId: "project" }, "/home/paseo/dev"));
+  render(
+    actionsTree(false, { serverId: "dev", projectId: "project", projectPath: "/home/paseo/dev" }),
+  );
   await screen.findByText("projectFactory.enableMenu");
   expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
   cleanup();
   fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/host.git" });
   fixture.invoke.mockResolvedValue(off);
-  render(actionsTree(true, target, "/Users/owner/host-checkout"));
+  render(actionsTree(true, { ...target, projectPath: "/Users/owner/host-checkout" }));
   fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
   await screen.findByTestId("factory-lean-where");
   expect(fixture.clients).toEqual(["host"]);
@@ -431,7 +430,7 @@ it("in an installation offers Lean only from the Host, reading its own checkout 
 it("keeps a Dev Lean project's readback and Resume while offering no Lean enable", async () => {
   fixture.lean = true;
   fixture.invoke.mockResolvedValue({ ...off, serverId: "dev", state: "paused", mode: "lean" });
-  render(actionsTree(false, { serverId: "dev", projectId: "project" }));
+  render(actionsTree(false, { serverId: "dev", projectId: "project", projectPath: "/project" }));
   await screen.findByText("projectFactory.leanPaused");
   expect(screen.getByText("projectFactory.resumeMenu")).toBeTruthy();
 });
@@ -463,9 +462,13 @@ it("a menu switched from project A to B shows neither A's state nor A's late pau
       : new Promise(() => {});
   });
   const client = new QueryClient();
-  const view = render(actionsTree(false, { serverId: "host", projectId: "a" }, "/a", client));
+  const view = render(
+    actionsTree(false, { serverId: "host", projectId: "a", projectPath: "/a" }, client),
+  );
   fireEvent.click(await screen.findByText("projectFactory.pauseMenu"));
-  view.rerender(actionsTree(false, { serverId: "host", projectId: "b" }, "/b", client));
+  view.rerender(
+    actionsTree(false, { serverId: "host", projectId: "b", projectPath: "/b" }, client),
+  );
   expect(screen.queryByText("projectFactory.pauseMenu")).toBeNull();
   expect(screen.getByText("projectFactory.loading")).toBeTruthy();
   await act(async () => finishPause({ ...off, projectId: "a", state: "paused" }));
@@ -497,4 +500,22 @@ it("offers Lean on a verified standalone daemon and describes that computer", as
     server: "Studio Mac",
     repository: "owner/solo",
   });
+});
+
+it("makes no remote lookup when the target has no folder, and keeps manual entry", async () => {
+  fixture.lean = true;
+  fixture.invoke.mockResolvedValue(off);
+  // A Host-only project seen from an app whose local daemon is Dev: the Host's folder is unknown.
+  render(actionsTree(true, { ...target, projectPath: "" }));
+  fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
+  await screen.findByTestId("factory-lean-where");
+  expect(fixture.checkout).not.toHaveBeenCalled();
+  const field = screen.getByLabelText("projectFactory.repository") as HTMLInputElement;
+  expect(field.value).toBe("");
+  const confirm = screen.getByText("projectFactory.enableLean") as HTMLButtonElement;
+  expect(confirm.disabled).toBe(true);
+  fireEvent.change(field, { target: { value: "not a repo" } });
+  expect(confirm.disabled).toBe(true);
+  fireEvent.change(field, { target: { value: "fixture/lean-browser" } });
+  expect((screen.getByText("projectFactory.enableLean") as HTMLButtonElement).disabled).toBe(false);
 });

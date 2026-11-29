@@ -57,7 +57,8 @@ export async function openFactoryDialog(
 ) {
   const open = ++latestOpen;
   let repository = request.repository ?? "";
-  if (request.action === "enable" && !repository) {
+  // A blank path would make the daemon read its own working directory's remote, so skip it.
+  if (request.action === "enable" && !repository && request.projectPath.trim()) {
     try {
       const status = await getHostRuntimeStore()
         .getClient(request.serverId)

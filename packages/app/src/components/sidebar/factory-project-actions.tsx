@@ -25,8 +25,8 @@ type FactoryMenuAction = "enable" | "enableLean" | "pause" | "resume" | "disable
 
 interface FactoryProjectActionsProps {
   surface: ProjectMenuSurface;
-  settingsTarget: { serverId: string; projectId: string } | null;
-  projectPath: string;
+  /** `projectPath` is the project's folder on that server; the remote lookup reads only it. */
+  settingsTarget: { serverId: string; projectId: string; projectPath?: string } | null;
   /** Named in the Lean confirmation, so the owner sees which project they are turning on. */
   projectName?: string;
 }
@@ -48,7 +48,6 @@ export function FactoryProjectActions(props: FactoryProjectActionsProps) {
 function ProjectFactoryActions({
   surface,
   settingsTarget,
-  projectPath,
   projectName,
 }: FactoryProjectActionsProps) {
   const { t } = useTranslation();
@@ -132,7 +131,7 @@ function ProjectFactoryActions({
               }
             : {}),
           ...settingsTarget,
-          projectPath,
+          projectPath: settingsTarget.projectPath ?? "",
           ...(projectName ? { projectName } : {}),
           repository: factoryState?.repository ?? null,
           invoke: factoryPlugin.invoke,
@@ -179,7 +178,6 @@ function ProjectFactoryActions({
       factoryPlugin,
       settingsTarget,
       factoryPending,
-      projectPath,
       projectName,
       serverLabel,
       leanPlacement,
