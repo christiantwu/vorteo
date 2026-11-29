@@ -43,7 +43,9 @@ interface Request {
   /** Which open this is. The dialog keys on it and closes the store only while it still owns it. */
   openId: number;
 }
-const dialog = create<{ request: Request | null }>(() => ({ request: null }));
+// Named as a hook: the React Compiler memoizes calls to anything else, which cached this read
+// and the dialog's first empty render, so the dialog never opened in production builds.
+const useFactoryDialog = create<{ request: Request | null }>(() => ({ request: null }));
 // Each open takes a number; a slow remote lookup for an earlier open never replaces a later one.
 let latestOpen = 0;
 export async function openFactoryDialog(
@@ -67,16 +69,17 @@ export async function openFactoryDialog(
   }
   if (open !== latestOpen) return;
   const projectName = request.projectName ?? request.projectPath.split(/[\\/]/).findLast(Boolean);
-  dialog.setState({
+  useFactoryDialog.setState({
     request: { ...request, repository, openId: open, ...(projectName ? { projectName } : {}) },
   });
 }
 /** Closes the dialog only if this open still owns it; a later open is left alone. */
 function closeIfOwned(openId: number) {
-  if (dialog.getState().request?.openId === openId) dialog.setState({ request: null });
+  if (useFactoryDialog.getState().request?.openId === openId)
+    useFactoryDialog.setState({ request: null });
 }
 export function ProjectFactoryDialog() {
-  const request = dialog((s) => s.request);
+  const request = useFactoryDialog((s) => s.request);
   return request ? <FactoryDialog key={request.openId} request={request} /> : null;
 }
 function FactoryDialog({ request }: { request: Request }) {
