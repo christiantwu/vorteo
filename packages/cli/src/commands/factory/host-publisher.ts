@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   access,
@@ -13,7 +14,12 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { Command } from "commander";
-import { factoryProjectGet, type ProjectFactoryState } from "@getpaseo/server/factory-project";
+import {
+  factoryProjectGet,
+  factoryProjectRetryCleanup,
+  pausedRunnerRequestFile,
+  type ProjectFactoryState,
+} from "@getpaseo/server/factory-project";
 import { z } from "zod";
 
 import { withOutput, type CommandOptions, type OutputSchema } from "../../output/index.js";
@@ -319,5 +325,93 @@ export function createHostPublisherCommand(action: Action): Command {
         await client.close().catch(() => undefined);
       }
     }),
+  );
+}
+
+/** The RPC accepts only a nonce. The protected local file records the operator's exact target. */
+export function createRecoverStoppedRunnerCommand(
+  schema: OutputSchema<ProjectFactoryState>,
+): Command {
+  return addLocalDaemonOptions(
+    addJsonOption(
+      new Command("recover-stopped-runner")
+        .description(
+          "Close a recorded orphan on its original session Host and retry paused cleanup",
+        )
+        .argument("<project>")
+        .argument("<agent>")
+        .allowExcessArguments(false),
+    ),
+  ).action(
+    withOutput(
+      async (projectId: string, agentId: string, options: CommandOptions, _command: Command) => {
+        projectKey.parse(projectId);
+        const target = options.daemonTarget;
+        const uid = process.getuid?.();
+        if (target.kind !== "instance" || uid === undefined || process.platform !== "darwin")
+          throw new Error("Recovery requires the local native Host operator.");
+        const home = await realpath(target.home);
+        if (!(await privateDirectory(home, uid, 0o077, false)))
+          throw new Error("Private native Host home required.");
+        const client = await connectToDaemon({ target });
+        try {
+          const serverId = client.getLastServerInfoMessage()?.serverId;
+          const project = factoryProjectGet.output.parse(
+            await client.invokePluginRpc("factory", factoryProjectGet.name, { projectId }),
+          );
+          if (
+            !serverId ||
+            projectId !== project.projectId ||
+            !nativeProject({ project, target, serverId }) ||
+            project.state !== "paused" ||
+            !project.cleanupPending
+          )
+            throw new Error("The native project must be paused with cleanup pending.");
+          const directory = join(home, "factory", "lean");
+          if (
+            !(await privateDirectory(join(home, "factory"), uid, 0o022, false)) ||
+            !(await privateDirectory(directory, uid, 0o022, false))
+          )
+            throw new Error("The protected Factory ledger is unavailable.");
+          const ledger = await open(
+            join(directory, projectId + ".json"),
+            constants.O_NOFOLLOW | constants.O_RDONLY | constants.O_NONBLOCK,
+          );
+          let runner: unknown;
+          try {
+            const file = await ledger.stat();
+            if (!file.isFile() || file.uid !== uid || file.mode & 0o022)
+              throw new Error("Invalid Factory ledger.");
+            const rows = JSON.parse(await ledger.readFile("utf8")).runners;
+            if (!Object.hasOwn(rows, agentId)) throw new Error("No saved launch for this agent.");
+            runner = rows[agentId];
+          } finally {
+            await ledger.close();
+          }
+          const request = {
+            projectId,
+            agentId,
+            requestId: randomUUID(),
+            pauseId: project.cleanupPending.pauseId,
+          };
+          const path = join(home, pausedRunnerRequestFile(request.requestId));
+          const ticket = await open(path, "wx", 0o600);
+          try {
+            await ticket.writeFile(
+              JSON.stringify({ ...request, serverId, repository: project.repository, runner }),
+            );
+            const data = factoryProjectRetryCleanup.output.parse(
+              await client.invokePluginRpc("factory", factoryProjectRetryCleanup.name, request),
+            );
+            return { type: "single" as const, data, schema };
+          } finally {
+            await ticket.close();
+            await unlink(path);
+          }
+        } finally {
+          await client.close();
+        }
+      },
+    ),
   );
 }

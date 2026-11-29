@@ -748,6 +748,13 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
   );
   expect((await restarted.get(PROJECT)).state).toBe("paused");
   expect(start).not.toHaveBeenCalled();
+  lean.validateRepositoryMode = async () => {};
+  const createdBeforeResume = agents.created;
+  await restarted.invoke("factory.project.resume", { projectId: PROJECT });
+  expect((await restarted.get(PROJECT)).state).toBe("on");
+  expect(start).toHaveBeenCalledTimes(1);
+  expect(agents.created).toBe(createdBeforeResume);
+  expect(updates).toBe(1);
 });
 
 test("re-enabling saved Lean requires explicit owner mode and repository validation", async () => {
@@ -1570,6 +1577,11 @@ describe("list, pause_all and resume_all", () => {
     const paused = byId(await factory.invoke("factory.project.pause_all", { reason: "upgrade" }));
     expect(stop).toHaveBeenCalledWith(PROJECT, "pause");
     expect(paused[PROJECT].drain).toBeTruthy();
+    expect(paused[PROJECT].cleanupPending?.pauseId).toBeTruthy();
+    const reopened = service(undefined, { lean: { start, stop, validateRepositoryMode } });
+    expect(byId(await reopened.list())[PROJECT].cleanupPending).toEqual(
+      paused[PROJECT].cleanupPending,
+    );
     expect(paused[crew].state).toBe("paused");
     expect(factory.hasTimer(crew, "factory-intake")).toBe(false);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1581,6 +1593,11 @@ describe("list, pause_all and resume_all", () => {
     expect(start).toHaveBeenCalledTimes(1);
     const recovered = byId(await factory.invoke("factory.project.resume_all", {}));
     expect(recovered[PROJECT]).toMatchObject({ state: "on", drain: null });
+    expect(recovered[PROJECT].cleanupPending).toBeUndefined();
+    const created = agents.created;
+    await factory.invoke("factory.project.resume_all", {});
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(agents.created).toBe(created);
   });
 
   test("a manual pause or resume takes a project out of the drain", async () => {

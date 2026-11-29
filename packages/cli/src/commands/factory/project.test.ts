@@ -319,7 +319,14 @@ describe("paseo factory project drain", () => {
     expect(invoke).toHaveBeenLastCalledWith("factory", "factory.project.pause_all", {
       reason: "drain before restart",
     });
+    invoke.mockResolvedValue({
+      projects: listed.projects.map((row) => ({
+        ...row,
+        cleanupPending: { pauseId: "00000000-0000-4000-8000-000000000001" },
+      })),
+    });
     await run("pause-all", "--reason", "upgrade to 26.11.300");
+    expect(stdout.join("")).toContain("pending");
     expect(invoke).toHaveBeenLastCalledWith("factory", "factory.project.pause_all", {
       reason: "upgrade to 26.11.300",
     });

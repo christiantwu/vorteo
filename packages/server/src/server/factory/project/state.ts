@@ -98,6 +98,8 @@ const ProjectStateSchema = z.object({
   repository: z.string(),
   enabled: z.boolean(),
   paused: z.boolean(),
+  cleanupPending: z.boolean().optional(),
+  leanPauseId: z.string().uuid().optional(),
   workers: z.object({
     plannerProfileId: nullableId.default(null),
     planning: z.boolean().default(true),

@@ -1,3 +1,10 @@
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { pausedRunnerRequestFile } from "@getpaseo/server/factory-project";
+import type { HostedSessionRouting } from "../../session-host/hosted-agent-client.js";
+import { FactoryManagedCodexBindingSchema } from "../../session-host/protocol.js";
 import type { AgentManager } from "../../agent/agent-manager.js";
 import type { AgentStorage } from "../../agent/agent-storage.js";
 import { createAppliedSeqStore } from "../../session-host/applied-store.js";
@@ -9,7 +16,7 @@ import type { ProjectState } from "../project/state.js";
 import { releasePausedLease } from "./issue-comments.js";
 import type { LaunchLedger } from "./runners.js";
 import type { SecurityLedger } from "./security-runtime.js";
-import type { LeanStateStore, RunnerRef } from "./types.js";
+import type { LeanStateStore, PausedRunnerRecovery, RunnerRef } from "./types.js";
 import { isRunnerRepository } from "./runner-workspaces.js";
 
 export async function settleLeanStop(
@@ -28,6 +35,8 @@ export async function settleLeanStop(
 }
 
 interface PauseRecovery {
+  recovery?: PausedRunnerRecovery;
+  sessions?: HostedSessionRouting;
   projectId: string;
   paseoHome?: string;
   serverId: string;
@@ -50,6 +59,162 @@ interface PauseRecovery {
   now(): Date;
 }
 
+async function readOperatorRequest(paseoHome: string, requestId: string): Promise<unknown> {
+  const uid = process.getuid?.();
+  const dir = await lstat(paseoHome);
+  if (uid === undefined || dir.uid !== uid || !dir.isDirectory() || dir.mode & 0o077)
+    throw new Error("Recovery requires an owner-private Host home.");
+  const file = await open(
+    join(paseoHome, pausedRunnerRequestFile(requestId)),
+    constants.O_NOFOLLOW | constants.O_RDONLY | constants.O_NONBLOCK,
+  );
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== uid || info.mode & 0o077 || info.size > 65536)
+      throw new Error("Invalid local recovery request.");
+    return JSON.parse(await file.readFile("utf8"));
+  } finally {
+    await file.close();
+  }
+}
+
+function sealedRunner(ledger: LaunchLedger, agentId: string) {
+  const runner = ledger.runners[agentId];
+  if (
+    !runner?.workspaceId ||
+    runner.agentId !== agentId ||
+    runner.serverId !== null ||
+    runner.closedAt !== null ||
+    !runner.account ||
+    runner.providerType !== "codex" ||
+    !Number.isSafeInteger(runner.attempt) ||
+    runner.attempt < 1 ||
+    !Number.isFinite(Date.parse(runner.openedAt))
+  )
+    throw new Error("No open, sealed local Codex launch matches this agent.");
+  return { ...runner, workspaceId: runner.workspaceId, account: runner.account };
+}
+
+async function hostedBinding(
+  client: import("../../session-host/client.js").SessionHostClient,
+  sessions: HostedSessionRouting,
+  runner: ReturnType<typeof sealedRunner>,
+) {
+  const agentId = runner.agentId;
+  const matches = (await client.list()).filter((row) => row.sessionId === agentId);
+  const placement = {
+    providerId: runner.account,
+    boundary: runner.role === "lead" ? "checkout-write" : "no-tool-effects",
+  };
+  if (
+    matches.length !== 1 ||
+    matches[0].attached ||
+    matches[0].provider !== "codex" ||
+    !isDeepStrictEqual(matches[0].factoryCodexPlacement, placement)
+  )
+    throw new Error("The hosted session does not match the recorded Factory runner.");
+  const account = await sessions.resolveFactoryManagedCodexAccount?.(placement.providerId);
+  const binding = FactoryManagedCodexBindingSchema.parse({
+    ...account,
+    boundary: placement.boundary,
+  });
+  if (
+    binding.providerId !== placement.providerId ||
+    binding.accountKey !== runner.accountDefinition
+  )
+    throw new Error("The Factory provider binding changed.");
+  return binding;
+}
+
+async function requireMissingAgent(input: PauseRecovery, workspaceId: string, agentId: string) {
+  const workspace = await input.workspaces.get(workspaceId);
+  if (
+    !workspace ||
+    workspace.projectId !== input.projectId ||
+    workspace.archivedAt ||
+    input.runner.agentManager.getAgent(agentId) ||
+    input.runner.agentManager.hasInFlightRun(agentId) ||
+    (await input.runner.agentStorage.get(agentId))
+  )
+    throw new Error("The agent record or workspace differs from the sealed launch.");
+}
+
+/** An absent agent record never authorizes clearing a launch. Require the original host's close reply. */
+async function resolveHostedOrphan(
+  input: PauseRecovery,
+  repository: string,
+  requirePaused: () => Promise<void>,
+) {
+  const { recovery, paseoHome, sessions, state, projectId, serverId } = input;
+  if (!recovery || !sessions || !paseoHome || input.environment !== "host")
+    throw new Error("Missing native Host recovery authority.");
+  const { agentId, pauseId, requestId } = recovery;
+  const ticket = await readOperatorRequest(paseoHome, requestId);
+  const applied = createAppliedSeqStore(sessionHostPaths(paseoHome));
+  const hostId = (await applied.read(agentId))?.hostId;
+  const verify = async () => {
+    await requirePaused();
+    const project = await input.readProject();
+    const ledger: LaunchLedger & SecurityLedger = await state.read(projectId);
+    const runner = sealedRunner(ledger, agentId);
+    if (
+      !project?.cleanupPending ||
+      project.leanPauseId !== pauseId ||
+      project.home?.environment !== "host" ||
+      project.home.projectId !== projectId ||
+      !isDeepStrictEqual(ticket, { ...recovery, projectId, serverId, repository, runner }) ||
+      Object.values(ledger.pendingRunnerLaunches ?? {}).some(
+        (row) => row.runner.agentId === agentId,
+      ) ||
+      Object.values(ledger.runtimeSecurityLaunches ?? {}).some(
+        (row) => row.binding.runner.agentId === agentId,
+      )
+    )
+      throw new Error(
+        "The paused project or sealed runner identity differs from the operator request.",
+      );
+    await requireMissingAgent(input, runner.workspaceId, agentId);
+    if (
+      sessions.adoptions?.has(agentId) ||
+      !hostId ||
+      (await applied.read(agentId))?.hostId !== hostId
+    )
+      throw new Error("Cannot verify the original session Host.");
+    return runner;
+  };
+  const runner = await verify();
+  const client = await sessions.connector.connect({ force: true });
+  if (!client || client.closed || client.host.id !== hostId || !client.factoryManagedCodex)
+    throw new Error("The original authenticated session Host is unavailable.");
+  const binding = await hostedBinding(client, sessions, runner);
+  await verify();
+  const channel = await client.attach({
+    sessionId: agentId,
+    afterSeq: null,
+    factoryManagedCodex: binding,
+  });
+  try {
+    await verify();
+    if (
+      channel.sessionId !== agentId ||
+      channel.attach.provider !== "codex" ||
+      client.closed ||
+      (await channel.call({ method: "close" })) !== null
+    )
+      throw new Error("The session Host did not acknowledge closing this runner.");
+    await requirePaused();
+    await state.mutate(projectId, (ledger) => {
+      const current = ledger.runners[agentId];
+      if (!isDeepStrictEqual(current, runner))
+        throw new Error("The saved launch changed during close.");
+      current.closedAt = input.now().toISOString();
+      current.closeReason = `Owner recovery: session Host ${hostId} acknowledged close during pause ${pauseId}.`;
+    });
+  } finally {
+    channel.release();
+  }
+}
+
 export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
   const { projectId, serverId, environment, readProject, workspaces, state, github, now } = input;
   const record = await readProject();
@@ -58,8 +223,10 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
     !record.paused ||
     record.mode !== "lean" ||
     (environment && record.home?.environment !== environment)
-  )
+  ) {
+    if (input.recovery) throw new Error("Local recovery requires the original paused project.");
     return;
+  }
   const { repository } = record;
   if (!isRunnerRepository(repository))
     throw new Error("Factory pause requires its saved repository.");
@@ -74,6 +241,7 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
     )
       throw new Error("Factory pause authority changed during cleanup.");
   }
+  if (input.recovery) await resolveHostedOrphan(input, repository, requirePaused);
   const ledger: LaunchLedger & SecurityLedger = await state.read(projectId);
   const { agentManager, agentStorage } = input.runner;
   const hostedApplied = input.paseoHome && createAppliedSeqStore(sessionHostPaths(input.paseoHome));

@@ -2176,6 +2176,7 @@ export async function createPaseoDaemon(
     })());
   }
   leanFactory = openLeanFactory({
+    pauseSessions: sessionHostRouting,
     delivery: createNativeDeliveryProvider({
       paseoHome: config.paseoHome,
       projects: projectRegistry,
