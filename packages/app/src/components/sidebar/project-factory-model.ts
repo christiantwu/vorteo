@@ -24,6 +24,26 @@ export function factoryOffActions(
   return leanEligible ? ["enable", "enableLean"] : ["enable"];
 }
 
+/**
+ * Where Lean may be turned on from `serverId`. Enabling claims the repository's Factory home for
+ * the enabling environment, so only this installation's verified Host may do it: a Dev claim would
+ * keep the Host from turning Lean on later. Without the installation descriptor nothing proves the
+ * daemon is standalone (it could be a Dev daemon reached another way), so that case is
+ * `unverified` and offers no enable; no daemon field reports standalone today.
+ */
+export function leanEnablePlacement(
+  installation: { environments: readonly { kind: string; serverId: string }[] } | null,
+  serverId: string | undefined,
+): "host" | "unverified" | "not-host" {
+  if (!serverId) return "not-host";
+  if (!installation) return "unverified";
+  return installation.environments.some(
+    (environment) => environment.kind === "host" && environment.serverId === serverId,
+  )
+    ? "host"
+    : "not-host";
+}
+
 export function factoryRepositoryFromRemote(remote: string | null | undefined) {
   return remote ? (parseGitHubRemoteUrl(remote)?.repo ?? "") : "";
 }

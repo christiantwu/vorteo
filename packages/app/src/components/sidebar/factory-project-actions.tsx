@@ -5,6 +5,8 @@ import { useToast } from "@/contexts/toast-context";
 import { useInstalledPlugins } from "@/plugins/registry";
 import { useMenuContext } from "@/components/ui/menu";
 import { useHostFeature } from "@/runtime/host-features";
+import { useHosts } from "@/runtime/host-runtime";
+import { normalizeHostLabel } from "@/types/host-connection";
 import { factoryListQueryKey } from "@/screens/factory/factory-reads";
 import { checkProjectResume, projectResume } from "@/screens/factory/resume-confirm";
 import { openFactoryInstructions } from "./factory-instructions";
@@ -12,8 +14,10 @@ import {
   openFactoryDialog,
   factoryActions,
   factoryOffActions,
+  leanEnablePlacement,
   type ProjectFactoryState,
 } from "./project-factory";
+import { readExecutionInstallation } from "@/execution-installation/policy";
 import { ProjectMenuItem, type ProjectMenuSurface } from "./project-menu-item";
 
 type FactoryMenuAction = "enable" | "enableLean" | "pause" | "resume" | "disable";
@@ -53,10 +57,23 @@ function ProjectFactoryActions({
     (plugin) => plugin.id === "factory" && plugin.serverId === settingsTarget?.serverId,
   );
   const factoryScreenAvailable = !!factoryPlugin;
-  // Lean is offered by any daemon that advertises it; where Builders run is the repository's
-  // runner placement, which the confirmation explains. The dialog reads the repository from this
-  // same server and project path. Pause, resume and turn off already handle a lean project.
-  const leanEligible = useHostFeature(settingsTarget?.serverId, "factoryLean");
+  // Lean is offered where its daemon advertises it and enabling may claim the repository's
+  // Factory home: the installation's Host, or a standalone daemon. Where Builders run is the
+  // repository's runner placement, which the confirmation explains. The dialog reads the
+  // repository from this same server and project path. Reads, pause, resume and turn off stay
+  // available everywhere.
+  const leanAdvertised = useHostFeature(settingsTarget?.serverId, "factoryLean");
+  const leanPlacement = leanAdvertised
+    ? leanEnablePlacement(readExecutionInstallation(), settingsTarget?.serverId)
+    : "not-host";
+  const leanEligible = leanPlacement === "host";
+  const hosts = useHosts();
+  const serverLabel = settingsTarget
+    ? normalizeHostLabel(
+        hosts.find((host) => host.serverId === settingsTarget.serverId)?.label,
+        settingsTarget.serverId,
+      )
+    : "";
   const { open: factoryMenuOpen } = useMenuContext("ProjectMenuItems");
   const factoryQueryClient = useQueryClient();
   const [factoryState, setFactoryState] = useState<ProjectFactoryState | null>(null);
@@ -101,7 +118,7 @@ function ProjectFactoryActions({
       if (action === "enable" || action === "enableLean" || action === "disable") {
         void openFactoryDialog({
           action: action === "disable" ? "disable" : "enable",
-          ...(action === "enableLean" ? { mode: "lean" as const } : {}),
+          ...(action === "enableLean" ? { mode: "lean" as const, leanServer: serverLabel } : {}),
           ...settingsTarget,
           projectPath,
           ...(projectName ? { projectName } : {}),
@@ -152,6 +169,7 @@ function ProjectFactoryActions({
       factoryPending,
       projectPath,
       projectName,
+      serverLabel,
       factoryState,
       factoryQueryClient,
       toast,
@@ -179,6 +197,7 @@ function ProjectFactoryActions({
           surface={surface}
           state={factoryState}
           held={held}
+          leanUnverified={leanPlacement === "unverified"}
           onInstructions={settingsTarget ? openInstructions : null}
           onModels={settingsTarget ? openModels : null}
         />
@@ -211,12 +230,15 @@ function FactoryStateItems({
   surface,
   state,
   held,
+  leanUnverified,
   onInstructions,
   onModels,
 }: {
   surface: ProjectMenuSurface;
   state: ProjectFactoryState;
   held: boolean;
+  /** Lean is advertised but nothing proves this daemon may claim the repository's home. */
+  leanUnverified: boolean;
   onInstructions: (() => void) | null;
   onModels: (() => void) | null;
 }) {
@@ -226,6 +248,11 @@ function FactoryStateItems({
   const configured = state.state !== "off" && state.state !== "unavailable";
   return (
     <>
+      {leanUnverified && state.state === "off" ? (
+        <ProjectMenuItem surface={surface} disabled>
+          {t("projectFactory.leanUnverified")}
+        </ProjectMenuItem>
+      ) : null}
       {lean && running ? (
         <ProjectMenuItem surface={surface} disabled>
           {t(state.state === "paused" ? "projectFactory.leanPaused" : "projectFactory.leanOn")}

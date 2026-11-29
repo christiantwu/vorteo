@@ -16,6 +16,7 @@ export {
   validFactoryRepository,
   factoryActions,
   factoryOffActions,
+  leanEnablePlacement,
   factoryRepositoryFromRemote,
 } from "./project-factory-model";
 import { validFactoryRepository, factoryRepositoryFromRemote } from "./project-factory-model";
@@ -34,6 +35,8 @@ interface Request {
   mode?: "lean";
   /** The project's display name, shown in the Lean confirmation; the path's last part if absent. */
   projectName?: string;
+  /** Lean only: the label of the server that receives the enable, this installation's Host. */
+  leanServer?: string;
   /** Which open this is. The dialog keys on it and closes the store only while it still owns it. */
   openId: number;
 }
@@ -156,7 +159,8 @@ function FactoryDialog({ request }: { request: Request }) {
           ) : null}
           {lean ? (
             <Text style={textStyles.text} testID="factory-lean-where">
-              {t("projectFactory.leanWhere", {
+              {t("projectFactory.leanWhereHost", {
+                server: request.leanServer ?? "",
                 repository: validFactoryRepository(repository) ? repository : "owner/name",
               })}
             </Text>

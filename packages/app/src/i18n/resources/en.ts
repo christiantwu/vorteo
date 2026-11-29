@@ -140,8 +140,9 @@ export const en = {
     retained: "Factory heartbeats will be removed. Workspaces, agents and history stay.",
     enableLeanMenu: "Turn on Lean Factory…",
     enableLean: "Turn on Lean Factory",
-    leanWhere:
-      "Builders work on {{repository}} and run where its Factory settings place them, not on the device showing this page. With runners.placement set to host, they run repository code on the Host Mac as the user its daemon runs as. Until placement is set, Lean Factory waits and starts no Builders; Dev placement is not supported yet.",
+    leanWhereHost:
+      "This turns on Lean Factory on {{server}}, this installation's Host, for {{repository}}. Builders start only when the repository's Factory settings set runners.placement to host; then they run repository code on the Host Mac as the user its daemon runs as, not on the device showing this page. Until then Lean Factory waits and starts none.",
+    leanUnverified: "Lean Factory: open this app from your installation to turn it on",
     leanProject: "Project: {{project}}",
     leanOn: "Lean Factory: on",
     leanPaused: "Lean Factory: paused",

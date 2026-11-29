@@ -14,8 +14,9 @@ const fixture = vi.hoisted(() => {
     error: vi.fn(),
     confirm: vi.fn(),
     lean: false,
+    installation: null as { environments: { kind: string; serverId: string }[] } | null,
     clients: [] as string[],
-    t: (key: string) => key,
+    t: vi.fn((key: string, _values?: Record<string, unknown>) => key),
   };
 });
 vi.mock("@/plugins/registry", () => ({
@@ -23,8 +24,12 @@ vi.mock("@/plugins/registry", () => ({
 }));
 vi.mock("@/components/ui/menu", () => ({ useMenuContext: () => ({ open: true }) }));
 vi.mock("@/runtime/host-features", () => ({ useHostFeature: () => fixture.lean }));
+vi.mock("@/execution-installation/policy", () => ({
+  readExecutionInstallation: () => fixture.installation,
+}));
 vi.mock("./factory-instructions", () => ({ openFactoryInstructions: vi.fn() }));
 vi.mock("@/runtime/host-runtime", () => ({
+  useHosts: () => [{ serverId: "host", label: "Studio Mac" }],
   getHostRuntimeStore: () => ({
     getClient: (serverId: string) => {
       fixture.clients.push(serverId);
@@ -105,6 +110,12 @@ beforeEach(() => {
   fixture.confirm.mockReset();
   fixture.lean = false;
   fixture.clients = [];
+  fixture.installation = {
+    environments: [
+      { kind: "host", serverId: "host" },
+      { kind: "container", serverId: "dev" },
+    ],
+  };
 });
 afterEach(cleanup);
 function actionsTree(
@@ -277,6 +288,11 @@ it("sends mode lean explicitly for the named repository and says where Builders 
   fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
   await screen.findByTestId("factory-lean-where");
   expect(screen.getByTestId("factory-lean-project")).toBeTruthy();
+  // The consent names the receiving server, the verified Host, and the repository.
+  expect(fixture.t).toHaveBeenCalledWith("projectFactory.leanWhereHost", {
+    server: "Studio Mac",
+    repository: "owner/repo",
+  });
   fireEvent.click(screen.getByText("projectFactory.enableLean"));
   await screen.findByText("projectFactory.leanOn");
   expect(fixture.invoke).toHaveBeenLastCalledWith("factory.project.enable", {
@@ -380,18 +396,32 @@ it("sends one enable when confirm is pressed twice in the same batch", async () 
   expect(fixture.invoke).toHaveBeenCalledTimes(1);
 });
 
-it("reads the Lean repository from the selected server's own checkout path", async () => {
+it("in an installation offers Lean only from the Host, reading its own checkout path", async () => {
   fixture.lean = true;
-  fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/dev.git" });
+  // Dev: enabling there would claim the repository's home for Dev and block the Host.
   fixture.invoke.mockResolvedValue({ ...off, serverId: "dev" });
-  render(actionsTree(true, { serverId: "dev", projectId: "project" }, "/home/paseo/dev-checkout"));
+  render(actionsTree(false, { serverId: "dev", projectId: "project" }, "/home/paseo/dev"));
+  await screen.findByText("projectFactory.enableMenu");
+  expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
+  cleanup();
+  fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/host.git" });
+  fixture.invoke.mockResolvedValue(off);
+  render(actionsTree(true, target, "/Users/owner/host-checkout"));
   fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
   await screen.findByTestId("factory-lean-where");
-  expect(fixture.clients).toEqual(["dev"]);
-  expect(fixture.checkout).toHaveBeenCalledWith("/home/paseo/dev-checkout");
+  expect(fixture.clients).toEqual(["host"]);
+  expect(fixture.checkout).toHaveBeenCalledWith("/Users/owner/host-checkout");
   expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
-    "owner/dev",
+    "owner/host",
   );
+});
+
+it("keeps a Dev Lean project's readback and Resume while offering no Lean enable", async () => {
+  fixture.lean = true;
+  fixture.invoke.mockResolvedValue({ ...off, serverId: "dev", state: "paused", mode: "lean" });
+  render(actionsTree(false, { serverId: "dev", projectId: "project" }));
+  await screen.findByText("projectFactory.leanPaused");
+  expect(screen.getByText("projectFactory.resumeMenu")).toBeTruthy();
 });
 
 it("a project saved off in Lean offers only the explicit Lean action", async () => {
@@ -429,4 +459,14 @@ it("a menu switched from project A to B shows neither A's state nor A's late pau
   await act(async () => finishPause({ ...off, projectId: "a", state: "paused" }));
   expect(screen.queryByText("projectFactory.resumeMenu")).toBeNull();
   expect(screen.getByText("projectFactory.loading")).toBeTruthy();
+});
+
+it("without the installation descriptor says Lean is unverified and offers no Lean enable", async () => {
+  fixture.lean = true;
+  fixture.installation = null;
+  fixture.invoke.mockResolvedValue(off);
+  renderActions();
+  await screen.findByText("projectFactory.enableMenu");
+  expect(screen.getByText("projectFactory.leanUnverified")).toBeTruthy();
+  expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
 });
