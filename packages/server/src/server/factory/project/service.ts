@@ -707,17 +707,12 @@ export class ProjectFactoryService {
         project.paused = paused;
         if (paused && project.mode === "lean") markLeanCleanup(project);
         else delete project.leanPauseId;
-        // Keep the drain until a manual pause has actually finished stopping Lean.
-        if (!paused || project.mode !== "lean") delete project.drain;
+        // Manual intent takes effect even if cleanup fails or the daemon restarts.
+        delete project.drain;
       });
       if (configured.mode === "lean") {
-        if (paused) {
-          await this.finishLeanPause(projectId);
-          if (configured.drain)
-            await this.mutateProject(projectId, (project) => {
-              delete project.drain;
-            });
-        } else await this.startLean(record);
+        if (paused) await this.finishLeanPause(projectId);
+        else await this.startLean(record);
       } else if (paused) this.stopTimers(projectId);
       else this.startTimers(projectId);
       return this.describe(record, await this.readProject(projectId), null);

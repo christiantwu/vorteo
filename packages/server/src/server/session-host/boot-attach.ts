@@ -167,6 +167,8 @@ export async function planHostedStartup(input: {
     const agentId = summary.sessionId;
     try {
       const stored = await input.agents.get(agentId);
+      // A managed orphan needs an owner-authorized close with durable evidence.
+      if (!stored && summary.factoryCodexPlacement && connected.closeFactoryOrphan) return null;
       const factoryManagedCodex = await startupFactoryBinding(
         summary.factoryCodexPlacement,
         stored,

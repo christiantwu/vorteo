@@ -3899,7 +3899,7 @@ The daemon stores Builder plans and review feedback privately. It uses saved lau
 
 Owners can read recent dry-run discoveries and rehearsal decisions through the Lean view after a pause or restart. Pausing stops verified local issue runners and reconciles the installation’s own lease receipts. Rehearsal comments are limited to the assigned issue. Re-enabling a saved Lean project requires an explicit mode selection and matching repository settings.
 
-During an installation drain, a Lean project that cannot stop or resume stays paused for retry. Other projects continue their own drain or resume.
+During an installation drain, a Lean project that cannot stop or resume stays paused for retry. Other projects continue their own drain or resume. A manual pause takes effect even if cleanup fails. Retrying orphan recovery can use the original session Host’s saved close evidence after a restart and finish releasing the recorded lease.
 
 Recovery recognizes both the configured daemon home and its resolved path before reading the workspace registry. A runner identified by its private checkout stays restricted if that read fails.
 

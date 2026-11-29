@@ -1600,6 +1600,37 @@ describe("list, pause_all and resume_all", () => {
     expect(agents.created).toBe(created);
   });
 
+  test("a manual Lean pause overrides a drain even if cleanup fails before restart", async () => {
+    const stop = vi.fn(async () => {});
+    const start = vi.fn(async () => {});
+    const validateRepositoryMode = vi.fn(async () => {});
+    const lean = { start, stop, validateRepositoryMode };
+    const factory = service(undefined, { lean });
+    await enable(factory);
+    const store = new ProjectFactoryStateStore(projectFactoryStatePath(home));
+    await store.mutate((file) => {
+      file.projects[PROJECT].mode = "lean";
+    });
+    stop.mockRejectedValueOnce(new Error("drain cleanup failed"));
+    const drained = byId(await factory.invoke("factory.project.pause_all", { reason: "upgrade" }));
+    expect(drained[PROJECT].drain).toBeTruthy();
+    stop.mockRejectedValueOnce(new Error("manual cleanup failed"));
+    await expect(factory.invoke("factory.project.pause", { projectId: PROJECT })).rejects.toThrow(
+      "manual cleanup failed",
+    );
+    const reopened = service(undefined, { lean });
+    expect(byId(await reopened.list())[PROJECT]).toMatchObject({
+      paused: true,
+      drain: null,
+      cleanupPending: drained[PROJECT].cleanupPending,
+    });
+    await reopened.start();
+    const resumed = byId(await reopened.invoke("factory.project.resume_all", {}));
+    expect(resumed[PROJECT]).toMatchObject({ paused: true, drain: null });
+    expect(resumed[PROJECT].cleanupPending).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+  });
+
   test("a manual pause or resume takes a project out of the drain", async () => {
     const factory = service();
     await threeProjects(factory);
