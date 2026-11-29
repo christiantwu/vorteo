@@ -2,13 +2,16 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   createMergeGate,
+  recordForeignReview,
   type MergeEvidence,
   type MergeGateDeps,
   type MergeIntent,
 } from "./merge-gate.js";
 import { createLeanDeliveryHostGate } from "./delivery-host-gate.js";
+import type { IssueLedger } from "./issue-state.js";
 import { emptyLedger } from "./state.js";
 import { LEAN_PROTOCOL_MAJOR, type RunnerRef } from "./types.js";
+import { hostPlanRevision, type HostSubmissionProof } from "./review-evidence.js";
 
 const headSha = "a".repeat(40);
 const nextHead = "b".repeat(40);
@@ -73,8 +76,64 @@ function openEvidence(): Extract<MergeEvidence, { kind: "open" }> {
   };
 }
 
-function fixture() {
+function foreignEvidence(host = false) {
   const open = openEvidence();
+  if (!open.lease || !open.reviewer) throw new Error("Missing fixture evidence.");
+  const remote = "studio/project";
+  open.lease.installation = remote;
+  open.reviewer.installation = here;
+  if (open.acceptanceSession) open.acceptanceSession.installation = here;
+  open.lead = null;
+  open.reviewPolicy = { configCommit: nextHead, providerType: "codex", placement: "host" };
+  open.foreignReview = {
+    submission: {
+      installation: remote,
+      generation: "7bdf4309-0c14-4791-9b34-6a31dd017a4e",
+      head: headSha,
+      builderProviderType: "claude",
+    },
+    launch: {
+      issue: 7,
+      headSha,
+      claimGeneration: "7bdf4309-0c14-4791-9b34-6a31dd017a4e",
+      at: now,
+      daemonCreated: true,
+      clean: true,
+      nonChild: true,
+      freshSession: true,
+      reviewerAgentId: open.reviewer.agentId,
+      reviewerAccount: "second",
+      reviewerAccountDefinition: "second",
+      candidates: [{ accountDefinition: "second", reason: "selected" }],
+    },
+  };
+  if (host) {
+    delete open.foreignReview.submission.builderProviderType;
+    const hostProof: HostSubmissionProof = {
+      repository: "owner/repo",
+      issue: 7,
+      pullNumber: open.pull.number,
+      head: headSha,
+      baseSha: nextHead,
+      configCommit: nextHead,
+      planRevision: "d".repeat(64),
+      installation: remote,
+      generation: open.foreignReview.submission.generation,
+    };
+    open.foreignReview.hostProof = hostProof;
+    open.foreignReview.launch.hostProof = { ...hostProof };
+  }
+  saveReview(open);
+  return open;
+}
+
+function saveReview(open: ReturnType<typeof openEvidence>) {
+  const record = recordForeignReview(7, open.pull, open, here);
+  if (!open.foreignReview || !record) throw new Error("Missing fixture outcome.");
+  open.foreignReview = { ...open.foreignReview, recorded: record };
+}
+
+function fixture(open = openEvidence(), requireIndependentHostProof?: true) {
   const state: {
     evidence: MergeEvidence;
     fence: boolean;
@@ -91,6 +150,7 @@ function fixture() {
   const merged: MergeEvidence = { kind: "merged", pull: open.pull, mergeSha };
   const deps: MergeGateDeps = {
     here,
+    requireIndependentHostProof,
     async read() {
       return state.evidence;
     },
@@ -121,6 +181,133 @@ function fixture() {
   };
   return { open, state, merged, deps, gate: createMergeGate(deps) };
 }
+
+describe("foreign merge approvals", () => {
+  it("persists signed-provider independence and recovers after the claim disappears", async () => {
+    const { open, state, deps, gate } = fixture(foreignEvidence());
+    expect(await gate.evaluate(7)).toMatchObject({
+      ready: true,
+      foreignIndependence: "different-provider",
+    });
+    const submit = deps.submit;
+    deps.submit = async (target, expectedForeign) => {
+      expect(expectedForeign).toEqual(open.foreignReview?.submission);
+      await submit(target);
+      return { kind: "queued" };
+    };
+    if (!open.verdict || !open.acceptance) throw new Error("Missing fixture approval.");
+    expect(await gate.merge(7, open.pull, open.verdict, open.acceptance)).toHaveProperty("refused");
+    expect(state.intent?.foreignIndependence).toBe("different-provider");
+    expect(await createMergeGate(deps).recoverMerged(7, open.pull)).toEqual({ mergeSha });
+    if (state.intent) delete state.intent.foreignIndependence;
+    expect(await createMergeGate(deps).recoverMerged(7, open.pull)).toHaveProperty(
+      "code",
+      "merge-inconsistent",
+    );
+  });
+
+  it("requires exact-head signed evidence and a Reviewer on the pinned provider", async () => {
+    const open = foreignEvidence();
+    const foreign = open.foreignReview;
+    if (!foreign || !open.reviewPolicy) throw new Error("Missing fixture policy.");
+    const { gate } = fixture(open);
+    open.foreignReview = undefined;
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+    open.foreignReview = foreign;
+    foreign.submission.head = nextHead;
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+    foreign.submission.head = headSha;
+    open.reviewPolicy.providerType = "claude";
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+  });
+
+  it("records same-provider foreign independence as unverified with policy and exclusions", async () => {
+    const open = foreignEvidence();
+    const foreign = open.foreignReview;
+    if (!foreign || !open.reviewPolicy) throw new Error("Missing fixture policy.");
+    const { gate } = fixture(open);
+    foreign.submission.builderProviderType = "codex";
+    saveReview(open);
+    open.foreignReview = { ...foreign, recorded: open.foreignReview?.recorded };
+    expect(await gate.evaluate(7)).toMatchObject({
+      ready: true,
+      foreignIndependence: "unverified-foreign",
+    });
+    open.reviewPolicy.allowForeignSameProvider = false;
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+    open.reviewPolicy.allowForeignSameProvider = true;
+    open.foreignReview.launch.candidates = [
+      ...foreign.launch.candidates,
+      { accountDefinition: "other", reason: "lower-headroom" },
+    ];
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+  });
+});
+
+describe("unsigned Host dispatch", () => {
+  it("binds approval to the approved proposal content even if comment identity is reused", () => {
+    const proposal = {
+      commentId: 8,
+      postedAt: now,
+      files: ["src/a.ts"],
+      heavy: false,
+      contentDigest: "a".repeat(64),
+    };
+    expect(hostPlanRevision({ ...proposal, contentDigest: "b".repeat(64) })).not.toBe(
+      hostPlanRevision(proposal),
+    );
+  });
+
+  it("submits and recovers with independent Host proof and unknown independence", async () => {
+    const { open, state, deps, gate } = fixture(foreignEvidence(true), true);
+    const proof = open.foreignReview?.hostProof;
+    if (!proof || !open.verdict || !open.acceptance)
+      throw new Error("Missing Host fixture evidence.");
+    expect(await gate.evaluate(7)).toMatchObject({
+      ready: true,
+      foreignIndependence: "unverified-foreign",
+    });
+    const submit = deps.submit;
+    deps.submit = async (target, signed, verified) => {
+      expect(signed).toBeUndefined();
+      expect(verified).toEqual(proof);
+      await submit(target);
+      return { kind: "queued" };
+    };
+    expect(await gate.merge(7, open.pull, open.verdict, open.acceptance)).toHaveProperty("refused");
+    expect(state.intent?.approval.foreignReview?.recorded?.independence).toBe("unverified-foreign");
+    expect(await createMergeGate(deps).recoverMerged(7, open.pull)).toEqual({ mergeSha });
+    expect(state.events.at(-1)).toMatchObject(["complete", { headSha, hostProof: proof }]);
+    if (!state.intent?.approval.foreignReview) throw new Error("Missing merge intent.");
+    delete state.intent.approval.foreignReview.hostProof;
+    expect(await createMergeGate(deps).recoverMerged(7, open.pull)).toHaveProperty(
+      "code",
+      "merge-inconsistent",
+    );
+  });
+
+  it("requires primary proof, exact plan identity, explicit placement and a local Reviewer", async () => {
+    expect(await fixture(foreignEvidence(), true).gate.evaluate(7)).toHaveProperty("ready", false);
+    const open = foreignEvidence(true);
+    const foreign = open.foreignReview;
+    if (!foreign?.hostProof || !open.reviewer || !open.reviewPolicy || !open.verdict)
+      throw new Error("Missing Host fixture evidence.");
+    const { gate } = fixture(open, true);
+    foreign.hostProof = { ...foreign.hostProof, planRevision: "e".repeat(64) };
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+    foreign.hostProof = foreign.launch.hostProof;
+    delete open.reviewPolicy.placement;
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+    open.reviewPolicy.placement = "host";
+    open.reviewer.serverId = "dev";
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+    open.reviewer.serverId = null;
+    open.verdict.approved = false;
+    open.verdict.findings = "Use the approved API.";
+    expect(recordForeignReview(7, open.pull, open, here)?.independence).toBe("unverified-foreign");
+    expect(await gate.evaluate(7)).toHaveProperty("ready", false);
+  });
+});
 
 type OpenEvidence = ReturnType<typeof openEvidence>;
 const refusals: Array<[string, (evidence: OpenEvidence) => void]> = [
@@ -473,8 +660,13 @@ describe("Lean Factory Host delivery checkpoints", () => {
     receiptPaths?: string[];
     merger?: string;
     addedDelegate?: string;
+    historyUnavailable?: () => boolean;
+    factoryMerge?: { intent: MergeIntent; readPrimary: () => Promise<string | null> };
   }) {
-    const ledger = emptyLedger();
+    const ledger: IssueLedger & {
+      mergeIntents?: Record<string, MergeIntent>;
+      runtimeMerges?: Record<string, { head: string; mergeSha: string; settled: boolean }>;
+    } = emptyLedger();
     const parent = options.fromIntermediate ? intermediate : checkpoint;
     const routes = new Map<string, unknown>();
     const root = `repos/${repository}`;
@@ -546,6 +738,7 @@ describe("Lean Factory Host delivery checkpoints", () => {
         encoding: "base64",
         content: Buffer.from(text).toString("base64"),
       });
+      return tree;
     }
     function diff(before: string, after: string, paths: string[]) {
       bind(`/compare/${before}...${after}?per_page=1`, {
@@ -556,7 +749,7 @@ describe("Lean Factory Host delivery checkpoints", () => {
     }
     commit(checkpoint, null);
     commit(intermediate, checkpoint);
-    commit(target, parent, options.configured);
+    const targetTree = commit(target, parent, options.configured);
     diff(parent, target, options.paths);
     diff(checkpoint, intermediate, ["src/unattributed.ts"]);
     bind("", {
@@ -573,6 +766,53 @@ describe("Lean Factory Host delivery checkpoints", () => {
       merged_by: { login: options.merger ?? "owner" },
       base: { ref: "main", repo: { full_name: repository } },
     });
+    if (options.factoryMerge) {
+      const { intent } = options.factoryMerge;
+      const { lead, reviewer, verdict, acceptance, acceptanceSession, reviewAccountSelection } =
+        intent.approval;
+      if (!lead || !reviewer || !verdict || !acceptance || !acceptanceSession)
+        throw new Error("The historical fixture needs the original approved sessions.");
+      for (const agent of [lead, reviewer, acceptanceSession]) {
+        ledger.runners[agent.agentId] = {
+          ...agent,
+          issue: intent.issue,
+          closedAt: null,
+          closeReason: null,
+        };
+      }
+      Object.assign(ledger.runners[reviewer.agentId], { reviewAccountSelection });
+      ledger.localVerdicts = { [intent.issue]: verdict };
+      ledger.acceptances[intent.issue] = [acceptance];
+      ledger.runtimeMerges = {
+        [intent.issue]: { head: intent.headSha, mergeSha: target, settled: true },
+      };
+      ledger.mergeIntents = {
+        [JSON.stringify([intent.issue, intent.number, intent.headSha])]: intent,
+      };
+      bind(`/git/commits/${intent.headSha}`, {
+        sha: intent.headSha,
+        tree: { sha: targetTree },
+        parents: [{ sha: parent }],
+      });
+      diff(parent, intent.headSha, options.paths);
+      bind(`/pulls/${intent.number}`, {
+        number: intent.number,
+        merged: true,
+        merged_at: now,
+        merge_commit_sha: target,
+        changed_files: options.paths.length,
+        head: {
+          sha: intent.headSha,
+          ref: `factory/issue-${intent.issue}`,
+          repo: { full_name: repository },
+        },
+        base: { ref: "main", repo: { full_name: repository } },
+      });
+      bind(
+        `/pulls/${intent.number}/files?per_page=100&page=1`,
+        options.paths.map((filename) => ({ filename, status: "modified" })),
+      );
+    }
     if (options.delivered || options.receiptPaths) {
       ledger.delivery.receipts.push({
         jobId: "delivery",
@@ -593,6 +833,7 @@ describe("Lean Factory Host delivery checkpoints", () => {
       repository,
       projectId: "project",
       initialDeliveredCommit: checkpoint,
+      readPrimary: options.factoryMerge?.readPrimary,
       state: {
         async read() {
           return ledger;
@@ -604,11 +845,56 @@ describe("Lean Factory Host delivery checkpoints", () => {
       github: {
         async rest(method, route) {
           if (method !== "GET") throw new Error("Host gate wrote GitHub");
+          if (route === root + `/git/commits/${target}` && options.historyUnavailable?.())
+            return { status: 503, body: null };
           return { status: routes.has(route) ? 200 : 404, body: routes.get(route) };
         },
       },
     });
   }
+
+  it("checks a recorded merge against the current verified primary and preserves legacy proofs", async () => {
+    const open = openEvidence();
+    open.reviewer!.providerType = "claude";
+    open.reviewAccountSelection = {
+      mode: "different-account",
+      issue: 7,
+      headSha,
+      at: now,
+      builderAgentId: "lead",
+      builderAccount: "first",
+      builderAccountDefinition: "first",
+      reviewerAgentId: "reviewer",
+      reviewerAccount: "second",
+      reviewerAccountDefinition: "second",
+      daemonCreated: true,
+      clean: true,
+      nonChild: true,
+      freshSession: true,
+      candidates: [{ account: "second", accountDefinition: "second", reason: "selected" }],
+    };
+    const { gate, state } = fixture(open);
+    const decision = await gate.evaluate(7);
+    if (!decision.ready) throw new Error(decision.waitingOn);
+    expect(await gate.merge(7, decision.pr, decision.verdict, decision.acceptance)).toEqual({
+      mergeSha,
+    });
+    const intent = state.intent!;
+    expect(intent.hostGate?.primary).toBe(here);
+    let primary: string | null = here;
+    const readPrimary = async () => primary;
+    const paths = ["src/accepted.ts"];
+    const check = history({ paths, factoryMerge: { intent, readPrimary } });
+    expect(await check(target)).toMatchObject({ trust: { passed: true, sha: target } });
+    primary = "another/project";
+    expect(await check(target)).toMatchObject({ trust: { passed: false, sha: target } });
+    primary = null;
+    expect(await check(target)).toMatchObject({ trust: { passed: false, sha: target } });
+    const legacy = { ...intent, hostGate: undefined };
+    expect(
+      await history({ paths, factoryMerge: { intent: legacy, readPrimary } })(target),
+    ).toMatchObject({ trust: { passed: true, sha: target } });
+  });
 
   it.each([
     { name: "a trusted settings-only PR", paths: [settings], passed: true },
@@ -649,6 +935,20 @@ describe("Lean Factory Host delivery checkpoints", () => {
     if (!passed) expect(result?.reason).toContain(target.slice(0, 12));
   });
 
+  it("marks an unavailable verified Git read as retryable while the Host gate stays closed", async () => {
+    let unavailable = true;
+    const read = history({ paths: [settings], historyUnavailable: () => unavailable });
+    expect(await read(target)).toMatchObject({
+      commit: target,
+      retryable: true,
+      trust: { passed: false },
+      verdict: { passed: false },
+      ownerOnly: { passed: false },
+    });
+    unavailable = false;
+    expect(await read(target)).toMatchObject({ trust: { passed: true } });
+  });
+
   it("uses the newer trusted checkpoint and cannot rewind to a stale setting", async () => {
     const newerOwner = history({
       paths: [settings],
@@ -679,5 +979,16 @@ describe("Lean Factory Host delivery checkpoints", () => {
     expect(blocked?.trust.passed).toBe(false);
     expect(blocked?.reason).toContain(target.slice(0, 12));
     expect(blocked?.reason).toContain(intermediate.slice(0, 12));
+  });
+
+  it("can verify a pinned historical owner recipe without moving the delivery checkpoint", async () => {
+    const read = history({ paths: [settings], configured: checkpoint, delivered: target });
+    expect(await read(checkpoint, checkpoint)).toMatchObject({ trust: { passed: false } });
+    expect(await read(checkpoint, checkpoint, true)).toMatchObject({
+      trust: { passed: true, sha: checkpoint },
+      checkpoint,
+    });
+    expect(await read(intermediate, checkpoint, true)).toMatchObject({ trust: { passed: false } });
+    expect(await read(target, checkpoint, true)).toMatchObject({ checkpoint: target });
   });
 });

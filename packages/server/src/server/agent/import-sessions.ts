@@ -210,6 +210,12 @@ async function importProviderSessionNow(
     provider,
     providerHandleId,
   );
+  if (
+    matchingRecords.some(
+      (record) => record.factoryPrivateAcceptance || isPrivateAcceptanceWorkspace(record.cwd),
+    )
+  )
+    throw new Error("Private Factory Acceptance sessions cannot be imported.");
   const activeRecord = matchingRecords.find((record) => !record.archivedAt);
   if (activeRecord) {
     throw new Error(`Provider session is already imported: ${providerHandleId}`);
@@ -367,7 +373,11 @@ async function collectImportedProviderSessions(
   }
 
   for (const record of records) {
-    if (record.archivedAt) {
+    if (
+      record.archivedAt &&
+      !record.factoryPrivateAcceptance &&
+      !isPrivateAcceptanceWorkspace(record.cwd)
+    ) {
       continue;
     }
     collect(record.provider, record.persistence);
@@ -400,3 +410,4 @@ function collectProviderSessionHandleKeys(
     target.add(toProviderSessionHandleKey(provider, persistence.nativeHandle));
   }
 }
+import { isPrivateAcceptanceWorkspace } from "./private-acceptance-workspace.js";

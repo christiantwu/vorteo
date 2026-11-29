@@ -1,9 +1,18 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   pausedRunnerRequestFile,
   projectFactoryClaimBranch,
 } from "@getpaseo/server/factory-project";
 import { createFactoryOrphanRetention, recoverPausedLean } from "../factory/lean/pause.js";
+import {
+  createHostedDeliveryRetention,
+  initializeRunnerProvenance,
+} from "../factory/lean/runner-provenance.js";
+import type { DeliveryLedger, DeliveryRun } from "../factory/lean/delivery/executor.js";
+import { AgentManager } from "../agent/agent-manager.js";
+import { AgentStorage } from "../agent/agent-storage.js";
+import { createRunnerPort } from "../factory/lean/runners.js";
 import { createLeanStateStore } from "../factory/lean/state.js";
 import { LEAN_PROTOCOL_MAJOR, type LeanLedger } from "../factory/lean/types.js";
 import {
@@ -12,7 +21,18 @@ import {
   type ClaimState,
 } from "../factory/project/state.js";
 import { createPersistedWorkspaceRecord } from "../workspace-registry.js";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
@@ -33,7 +53,7 @@ import type { DaemonConfigStore } from "../daemon-config-store.js";
 import type { FactoryManagedCodexAccount } from "../agent/providers/codex/factory-boundary.js";
 import { createAppliedSeqStore } from "./applied-store.js";
 import { planHostedStartup } from "./boot-attach.js";
-import type { HostedAdoption } from "./hosted-agent-client.js";
+import type { HostedAdoption, HostedSessionRouting } from "./hosted-agent-client.js";
 import { createHostedAgentClient } from "./hosted-agent-client.js";
 import { HostedAgentSession } from "./hosted-agent-session.js";
 import { rotateSessionHostToken, sessionHostPaths } from "./host-files.js";
@@ -139,13 +159,16 @@ async function codexFixture(
       return true;
     },
   };
-  const newWorker = (workerConnector: ReturnType<typeof newConnector>) =>
+  const newWorker = (
+    workerConnector: ReturnType<typeof newConnector>,
+    routing: Partial<HostedSessionRouting> = {},
+  ) =>
     createHostedAgentClient({
       inner,
       runtimeSettings: { env: { CODEX_HOME: "/accounts/codex-1" } },
       customProvider: CUSTOM_PROVIDER,
       factoryManagedAccount: options.resolve,
-      routing: { connector: workerConnector, isEnabled: () => true, logger },
+      routing: { connector: workerConnector, isEnabled: () => true, logger, ...routing },
     });
   return {
     home,
@@ -331,6 +354,258 @@ test("startup attaches a confined turn only after verifying the saved provider a
   );
 });
 
+test.each(["exact", "other Host", "changed account", "admitted turn", "legacy attempt"] as const)(
+  "hosted Delivery only resumes the untouched original (%s)",
+  async (outcome) => {
+    const fixture = await codexFixture({ managed: true, resolve: async () => managedAccount });
+    const agentId = randomUUID();
+    const workspaceId = `wks_delivery_${agentId.replaceAll("-", "")}`;
+    const projectId = "delivery-project";
+    const serverId = "native-host";
+    const installation = `${serverId}/${projectId}`;
+    const cwd = join(
+      realpathSync(fixture.home),
+      "factory",
+      "lean",
+      "delivery-runners",
+      workspaceId,
+    );
+    mkdirSync(cwd, { recursive: true });
+    const delivery = {
+      provider: CUSTOM_PROVIDER.id,
+      cwd,
+      modeId: "auto",
+      factoryCodexBoundary: "no-tool-effects" as const,
+    };
+    const at = new Date(0).toISOString();
+    const storage = new AgentStorage(join(fixture.home, "agents"), logger);
+    await storage.upsert({
+      id: agentId,
+      provider: delivery.provider,
+      cwd,
+      workspaceId,
+      createdAt: at,
+      updatedAt: at,
+      lastStatus: "idle",
+      labels: {},
+      config: delivery,
+    });
+    await storage.recordFactoryRunnerProject(agentId, projectId);
+    const workspace = { workspaceId, projectId, cwd, archivedAt: null };
+    const workspaces = {
+      get: async (id: string) => (id === workspaceId ? workspace : null),
+      list: async () => [workspace],
+    };
+    const projectState = new ProjectFactoryStateStore(projectFactoryStatePath(fixture.home));
+    await projectState.mutate((state) => {
+      state.projects[projectId] = {
+        enabled: true,
+        paused: false,
+        mode: "lean",
+        repository: "fixture/delivery",
+        roles: {},
+        home: { projectId, environment: "host" },
+        workers: {
+          planning: false,
+          plannerProfileId: null,
+          workerProfileId: null,
+          reviewerProfileId: null,
+        },
+      };
+    });
+    const ledgerStore = createLeanStateStore(fixture.home);
+    const runId = randomUUID();
+    const commit = "a".repeat(40);
+    const accountDefinition = managedAccount.accountKey;
+    await ledgerStore.mutate(projectId, (ledger: DeliveryLedger) => {
+      const runner = {
+        agentId,
+        workspaceId,
+        runId,
+        accountDefinition,
+        account: delivery.provider,
+        providerType: "codex" as const,
+        profileId: null,
+        commit,
+        kind: "beta" as const,
+        laneEpoch: 1,
+        approvalId: null,
+        releaseEventId: null,
+        expectedProduction: null,
+        ...(outcome === "legacy attempt"
+          ? {}
+          : {
+              providerCreateFence: true as const,
+              providerCreateStartedAt: at,
+            }),
+        openAttemptedAt: at,
+        readyAt: null,
+        closedAt: null,
+        ...(outcome === "admitted turn" ? { firstTurnStartedAt: at } : {}),
+      };
+      ledger.delivery.runs = {
+        [runId]: {
+          id: runId,
+          commit,
+          kind: "beta",
+          state: "running",
+          runnerRequired: true,
+          runner,
+          releaseEventId: null,
+          approval: null,
+        } as DeliveryRun,
+      };
+      ledger.delivery.lock = {
+        job: {
+          id: runId,
+          kind: "cut-beta",
+          commits: [commit],
+          releaseEventId: null,
+          ownerAction: null,
+        },
+        holder: { kind: "executor", installation },
+        laneEpoch: 1,
+        takenAt: at,
+        expiresAt: at,
+      };
+      ledger.runners[agentId] = {
+        agentId,
+        workspaceId,
+        role: "delivery",
+        issue: null,
+        serverId: null,
+        installation,
+        account: delivery.provider,
+        accountDefinition,
+        providerType: "codex",
+        openedAt: at,
+        attempt: 1,
+        closedAt: null,
+        closeReason: null,
+      };
+    });
+    const first = await fixture.client.createSession(
+      { ...delivery, provider: "codex" },
+      { agentId },
+    );
+    await first.setMode("auto");
+    fixture.connector.close();
+
+    const connector = fixture.newConnector();
+    const client = (await connector.connect())!;
+    const applied = createAppliedSeqStore(fixture.paths);
+    if (outcome === "other Host") {
+      await applied.write(agentId, { hostId: "other-host", lastAppliedSeq: 0 });
+    }
+    const adoptions = new Map<string, HostedAdoption>();
+    const routing = {
+      connector,
+      applied,
+      adoptions,
+      isEnabled: () => true,
+      logger,
+      resolveFactoryManagedCodexAccount: async () =>
+        outcome === "changed account"
+          ? { ...managedAccount, accountKey: "another-account" }
+          : managedAccount,
+    };
+    const retention = createHostedDeliveryRetention(fixture.home, serverId, workspaces, storage, {
+      environment: "host",
+    });
+    if (outcome === "exact") {
+      expect(await storage.get(agentId)).toMatchObject({
+        factoryRunnerProjectId: projectId,
+        cwd,
+        provider: delivery.provider,
+        config: { modeId: "auto", factoryCodexBoundary: "no-tool-effects" },
+      });
+      expect((await projectState.read()).projects[projectId]).toMatchObject({
+        enabled: true,
+        home: { projectId, environment: "host" },
+      });
+      expect((await ledgerStore.read(projectId)).delivery.lock?.holder).toMatchObject({
+        kind: "executor",
+        installation,
+      });
+      await expect(
+        retention?.(agentId, { ...managedAccount, boundary: "no-tool-effects" }),
+      ).resolves.toBe("attach");
+      expect(await client.list()).toMatchObject([
+        {
+          sessionId: agentId,
+          lastSeq: 0,
+          provider: "codex",
+          snapshot: { persistence: null, activeTurnId: null, pendingPermissions: [] },
+        },
+      ]);
+    }
+    const startup = await planHostedStartup({
+      routing,
+      agents: storage,
+      logger,
+      retainHostedDelivery: retention,
+    });
+    const worker = fixture.newWorker(connector, routing);
+    expect(startup.adopted).toEqual([]);
+    if (outcome === "exact") {
+      const held = adoptions.get(agentId)!;
+      expect(held).toMatchObject({ hostId: client.host.id, deliveryOnly: true });
+      adoptions.set(agentId, { ...held, hostId: "different-host" });
+      await expect(
+        worker.attachFactoryDeliverySession?.(delivery, { agentId }),
+      ).resolves.toBeNull();
+      adoptions.set(agentId, held);
+      await expect(worker.createSession(delivery, { agentId })).rejects.toThrow("Delivery owns");
+      // Drive the exact attach and prompt, with production workspace and runner enrollment.
+      const manager = new AgentManager({
+        clients: { [delivery.provider]: worker },
+        providerDefinitions: {
+          codex: { enabled: true, derivedFromProviderId: null },
+          [delivery.provider]: { enabled: true, derivedFromProviderId: "codex" },
+        },
+        registry: storage,
+        logger,
+      });
+      cleanups.push(async () => {
+        fixture.hosted[0]?.complete();
+        if (manager.getAgent(agentId)) await manager.closeAgent(agentId);
+        await manager.flush();
+      });
+      await initializeRunnerProvenance(
+        fixture.home,
+        storage,
+        manager,
+        workspaces,
+        logger,
+        ledgerStore,
+      );
+      const authorizeTurn = vi.fn(async () => true);
+      await expect(
+        manager.startFactoryDeliveryPrompt(
+          agentId,
+          "assigned notes",
+          async () => true,
+          authorizeTurn,
+        ),
+      ).resolves.toBe(true);
+      expect(authorizeTurn).toHaveBeenCalledOnce();
+      expect(fixture.hosted[0]?.calls.filter((call) => call.startsWith("startTurn:"))).toEqual([
+        "startTurn:assigned notes",
+      ]);
+      expect(adoptions.has(agentId)).toBe(false);
+    } else {
+      expect(adoptions.has(agentId)).toBe(false);
+      await expect(
+        worker.attachFactoryDeliverySession?.(delivery, { agentId }),
+      ).resolves.toBeNull();
+      expect(fixture.hosted[0]?.calls).not.toContain("startTurn:assigned notes");
+    }
+    expect(startup.closed).toEqual([]);
+    expect(fixture.factoryInputs).toHaveLength(1);
+    expect(fixture.local).toEqual([]);
+  },
+);
+
 test("a Codex session is hosted with its account descriptor and reports its own capabilities", async () => {
   const fixture = await codexFixture();
   const session = await fixture.client.createSession(config, { agentId: "agent-1" });
@@ -476,6 +751,212 @@ test("without goal support the hosted session exposes no goals and refuses /goal
   expect(session.tryHandleOutOfBand!("/goal anything")).toBeNull();
   expect(session.tryHandleOutOfBand!("/compact")).not.toBeNull();
 });
+
+test.each(["original", "conflicting"] as const)(
+  "recovers the immutable close intent after process loss at publication (%s retry)",
+  async (firstRetry) => {
+    const directory = mkdtempSync(join(tmpdir(), "factory-close-intent-"));
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const intent = {
+      sessionId: randomUUID(),
+      pauseId: randomUUID(),
+      hostId: randomUUID(),
+      binding: { ...managedAccount, boundary: "no-tool-effects" as const },
+    };
+
+    const crashed = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "-e",
+        `
+      import fs from "node:fs/promises";
+      import { syncBuiltinESMExports } from "node:module";
+      const publish = fs.link;
+      fs.link = async (...args) => {
+        await publish(...args);
+        process.exit(73);
+      };
+      syncBuiltinESMExports();
+      const [source, directory, intent] = process.argv.slice(1);
+      const { writeFactoryCloseIntent } = await import(source);
+      await writeFactoryCloseIntent(directory, JSON.parse(intent));
+    `,
+        new URL("./host-files.ts", import.meta.url).href,
+        directory,
+        JSON.stringify(intent),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(crashed.status, crashed.stderr).toBe(73);
+    const published = readdirSync(directory).find((name) => name.endsWith(".intent"));
+    if (!published) throw new Error("The child did not publish the close intent.");
+    const evidence = join(directory, published);
+    expect(statSync(evidence).nlink).toBe(2);
+
+    if (firstRetry === "conflicting") {
+      await expect(
+        hostFiles.writeFactoryCloseIntent(directory, { ...intent, hostId: randomUUID() }),
+      ).rejects.toThrow("different session Host");
+    } else {
+      await hostFiles.writeFactoryCloseIntent(directory, intent);
+    }
+    await expect(hostFiles.readFactoryCloseIntent(directory, intent)).resolves.toBe(intent.hostId);
+    await hostFiles.writeFactoryCloseIntent(directory, intent);
+    expect(readdirSync(directory)).toEqual([published]);
+    expect(statSync(evidence).nlink).toBe(1);
+
+    const unrelated = join(directory, "unexpected-alias");
+    linkSync(evidence, unrelated);
+    await expect(hostFiles.readFactoryCloseIntent(directory, intent)).rejects.toThrow(
+      "private file",
+    );
+    unlinkSync(unrelated);
+    chmodSync(evidence, 0o644);
+    await expect(hostFiles.readFactoryCloseIntent(directory, intent)).rejects.toThrow(
+      "private file",
+    );
+    chmodSync(evidence, 0o600);
+    await expect(hostFiles.readFactoryCloseIntent(directory, intent)).resolves.toBe(intent.hostId);
+  },
+);
+
+test.each([
+  { name: "active with stale cleanup", paused: false, cleanupPending: true, retain: false },
+  { name: "paused without pending cleanup", paused: true, cleanupPending: false, retain: false },
+  { name: "paused with pending cleanup", paused: true, cleanupPending: true, retain: true },
+])(
+  "scopes retained hosted Builder custody to $name",
+  async ({ paused, cleanupPending, retain }) => {
+    const fixture = await codexFixture({ managed: true, resolve: async () => managedAccount });
+    const projectId = "fixture-project";
+    const serverId = "fixture-host";
+    const installation = `${serverId}/${projectId}`;
+    const workspaceId = "fixture-builder-worktree";
+    const agentId = randomUUID();
+    const at = new Date().toISOString();
+    const builder = { ...confined, cwd: fixture.home };
+    const projects = new ProjectFactoryStateStore(projectFactoryStatePath(fixture.home));
+    await projects.mutate((data) => {
+      data.projects[projectId] = {
+        enabled: true,
+        mode: "lean",
+        repository: "fixture/project",
+        roles: {},
+        home: { environment: "host", projectId },
+        paused,
+        cleanupPending,
+        workers: {
+          planning: false,
+          plannerProfileId: null,
+          workerProfileId: null,
+          reviewerProfileId: null,
+        },
+      };
+    });
+    const state = createLeanStateStore(fixture.home);
+    await state.mutate(projectId, (ledger) => {
+      ledger.runners[agentId] = {
+        agentId,
+        issue: 3,
+        role: "lead",
+        workspaceId,
+        serverId: null,
+        attempt: 1,
+        account: managedAccount.providerId,
+        accountDefinition: managedAccount.accountKey,
+        providerType: "codex",
+        installation,
+        openedAt: at,
+        closedAt: null,
+        closeReason: null,
+      };
+    });
+    const workspace = createPersistedWorkspaceRecord({
+      workspaceId,
+      projectId,
+      cwd: builder.cwd,
+      displayName: "Builder",
+      kind: "worktree",
+      createdAt: at,
+      updatedAt: at,
+    });
+    await fixture.client.createSession(builder, { agentId });
+    fixture.connector.close();
+    let connector = fixture.newConnector();
+    let client = (await connector.connect())!;
+    const applied = createAppliedSeqStore(fixture.paths);
+    await applied.write(agentId, { hostId: client.host.id, lastAppliedSeq: 0 });
+    const boot = () =>
+      planHostedStartup({
+        routing: {
+          connector,
+          applied,
+          adoptions: new Map(),
+          isEnabled: () => true,
+          logger,
+          resolveFactoryManagedCodexAccount: async () => managedAccount,
+        },
+        agents: { get: async () => null },
+        logger,
+        retainFactoryOrphan: createFactoryOrphanRetention(
+          fixture.home,
+          { get: async (id) => (id === workspaceId ? workspace : null) },
+          { environment: "host" },
+        ),
+      });
+
+    const first = fixture.hosted[0]!;
+    if (!paused) {
+      // A failed stop leaves the sealed Builder reservation in place. Normal runner admission
+      // reuses that reservation and never opens a second writer on its checkout.
+      const close = vi
+        .spyOn(first, "close")
+        .mockRejectedValueOnce(new Error("Provider close failed."));
+      expect((await boot()).closed).toEqual([]);
+      expect(close).toHaveBeenCalledOnce();
+      const launch = vi.fn();
+      const port = createRunnerPort({
+        projectId,
+        installation,
+        state,
+        now: () => new Date(at),
+        accounts: { choose: vi.fn(), park: vi.fn() },
+        place: vi.fn(),
+        createAgent: launch,
+        subscribe: vi.fn(),
+        prompt: vi.fn(),
+        lastReply: vi.fn(),
+        archiveAgent: vi.fn(),
+        checkLeadBranch: vi.fn(),
+      });
+      await expect(
+        port.open({
+          projectId,
+          role: "lead",
+          issue: 3,
+          brief: "Restore the Builder.",
+          worktree: { serverId: null, path: builder.cwd },
+        }),
+      ).resolves.toMatchObject({ agentId });
+      expect(launch).not.toHaveBeenCalled();
+      expect(await client.list()).toMatchObject([{ sessionId: agentId }]);
+      connector.close();
+      connector = fixture.newConnector();
+      client = (await connector.connect())!;
+    }
+
+    expect((await boot()).closed).toEqual(retain ? [] : [agentId]);
+    expect(first.closed).toBe(!retain);
+    expect((await client.list()).map(({ sessionId }) => sessionId)).toEqual(
+      retain ? [agentId] : [],
+    );
+    if (retain) expect(await applied.read(agentId)).toMatchObject({ hostId: client.host.id });
+    else expect(await applied.read(agentId)).toBeNull();
+  },
+);
 
 const closeBoundaries = [
   "lost reply",
@@ -648,6 +1129,7 @@ async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]
     workspaces: { get: async () => workspace },
     now: () => new Date(at),
     github,
+    claimMode: async () => "legacy" as const,
     canReleaseLeases: async () => true,
   };
   // No stored agent exists even on the first pause. No local Factory process gets created to stop it.

@@ -5,6 +5,7 @@ import { pluginSettings } from "./plugin-settings";
 export const ptBR: TranslationResources = {
   previewStatus: previewStatus["pt-BR"],
   projectFactory: en.projectFactory,
+  factorySetup: en.factorySetup,
   projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
   // Draft English until the wording is approved, then translated.

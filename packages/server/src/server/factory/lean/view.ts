@@ -5,12 +5,15 @@ import {
   type FactoryShadowObservation,
 } from "@getpaseo/server/factory-lean";
 import type { LeanLedger } from "./types.js";
+import { productionBetaAt } from "./state.js";
 
 export interface LeanViewReadiness {
   /** Installation ingress can verify owner sessions and this project's intake lane can act. */
   ownerActions: boolean;
   /** The same verified ingress has a live, authorized delivery delegate for this project. */
   deliveryActions: boolean;
+  ownerAnswerRevision?: boolean;
+  ownerPrivateFollowUps?: true;
 }
 
 export type LeanViewDetails = Partial<Pick<FactoryLeanView, "machines" | "previews" | "recipe">>;
@@ -33,6 +36,8 @@ export interface LeanDeliverySnapshot {
   active: LeanDeliveryRun | null;
   needsOwner: LeanDeliveryRun | null;
   queued: readonly LeanDeliveryRun[];
+  resolve?: NonNullable<FactoryLeanView["delivery"]>["resolve"];
+  runnerRecovery?: { jobId: string; commit: string; stage: "creation" | "first-turn" };
 }
 
 function deliveryQueueLine(run: LeanDeliveryRun) {
@@ -45,12 +50,17 @@ function deliveryQueueLine(run: LeanDeliveryRun) {
   };
 }
 
-function deliveryLine(run: LeanDeliveryRun) {
+function deliveryLine(run: LeanDeliveryRun, snapshot: LeanDeliverySnapshot | null | undefined) {
+  const recovery = snapshot?.runnerRecovery;
   return {
     ...deliveryQueueLine(run),
     approvalUrl: run.approvalUrl ?? null,
     failureKind: run.failure?.kind ?? null,
     failureReason: run.failure?.reason ?? null,
+    ...(snapshot?.resolve && { resolve: snapshot.resolve }),
+    ...(recovery?.jobId === run.id && {
+      runnerRecovery: { commit: recovery.commit, stage: recovery.stage },
+    }),
   };
 }
 
@@ -65,6 +75,26 @@ function describePendingBeta(pending: LeanDeliveryRun | null | undefined) {
 }
 
 type ViewLedger = Pick<LeanLedger, "delivery" | "releases">;
+
+export function describeReleaseHistory(ledger: ViewLedger, details?: LeanViewDetails | null) {
+  const { releases } = ledger;
+  // The executor treats the last appended production event as live, even with equal timestamps.
+  const production =
+    releases.findLast((event) => event.kind === "promote" || event.kind === "rollback") ?? null;
+  const events = releases
+    .toReversed()
+    .sort((first, second) => Date.parse(second.at) - Date.parse(first.at));
+  const recipe = details?.recipe ?? {
+    valid: false,
+    error: "A release recipe has not been verified on this daemon.",
+  };
+  return {
+    production,
+    events,
+    recipe,
+    productionBetaAt: production ? productionBetaAt(ledger, production) : null,
+  };
+}
 
 function describeDeliveryLock(lock: ViewLedger["delivery"]["lock"], installation: string) {
   if (!lock) return null;
@@ -96,16 +126,8 @@ export function createLeanView(input: {
   const { status, ledger, details, readiness, deliverySnapshot, shadow } = input;
   const run =
     deliverySnapshot?.needsOwner ?? deliverySnapshot?.active ?? deliverySnapshot?.queued[0];
-  const delivery = run ? deliveryLine(run) : null;
-  const events = [...ledger.releases].sort(
-    (first, second) =>
-      Date.parse(second.at) - Date.parse(first.at) || second.id.localeCompare(first.id),
-  );
-  const production =
-    events.find(
-      (event) =>
-        event.channel === "stable" && (event.kind === "promote" || event.kind === "rollback"),
-    ) ?? null;
+  const delivery = run ? deliveryLine(run, deliverySnapshot) : null;
+  const { production, events, recipe } = describeReleaseHistory(ledger, details);
   const betas = events.filter((event) => event.channel === "beta" && event.kind === "beta");
   const earlier = events.filter(
     (event) => event !== production && !(event.channel === "beta" && event.kind === "beta"),
@@ -124,9 +146,6 @@ export function createLeanView(input: {
     machines: details?.machines ?? [],
     previews: details?.previews ?? [],
     health: { alerts: status.alerts, deliveryLock },
-    recipe: details?.recipe ?? {
-      valid: false,
-      error: "A release recipe has not been verified on this daemon.",
-    },
+    recipe,
   });
 }

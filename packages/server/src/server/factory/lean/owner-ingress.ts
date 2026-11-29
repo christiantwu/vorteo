@@ -1,16 +1,22 @@
 import type { Stats } from "node:fs";
-import { lstat, mkdir, chmod } from "node:fs/promises";
+import { lstat, mkdir, chmod, unlink } from "node:fs/promises";
 import { createServer, request, type IncomingMessage, type Server } from "node:http";
+import { createConnection } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
 import {
   factoryLeanAnswer,
+  factoryLeanConfigPropose,
   factoryLeanIntentSet,
+  factoryLeanPrivateFollowUps,
   factoryLeanRulesAdd,
   factoryLeanRulesList,
   factoryLeanRulesRemove,
 } from "@getpaseo/server/factory-lean";
 import { z } from "zod";
 import { OwnerSessions } from "../../execution-installation/owner-sessions.js";
+import { readInstallationClientConfig } from "../../execution-installation/settings/admission.js";
+import { readBoundedRegularFile } from "../../bounded-file-read.js";
 import { FactoryRefusal } from "../project/owner-writes.js";
 import { leanOwnerDeliveryContracts, type LeanHandlers } from "./handlers.js";
 
@@ -18,11 +24,15 @@ const endpoint = "/lean-owner-action";
 const requestLimit = 64 * 1024;
 const responseLimit = 256 * 1024;
 const timeoutMs = 15_000;
+// A policy proposal may verify the repository and owner several times between GitHub writes.
+const policyProposalReplyTimeoutMs = 60_000;
 const ownerToken = /^[A-Za-z0-9_-]{43}$/u;
 
 const ownerContracts = [
   factoryLeanAnswer,
+  factoryLeanConfigPropose,
   factoryLeanIntentSet,
+  factoryLeanPrivateFollowUps,
   factoryLeanRulesAdd,
   factoryLeanRulesList,
   factoryLeanRulesRemove,
@@ -35,6 +45,16 @@ const forwardedEnvelope = z.strictObject({
   serverId: z.string().min(1),
   localOrigin: z.string().optional(),
   action: envelope,
+});
+
+const coordinatorBinding = z.object({
+  public: z.object({
+    installationId: z.uuid(),
+    environments: z.array(z.object({ kind: z.string(), serverId: z.string() })),
+  }),
+  listenPort: z.number().int().min(1).max(65535),
+  stateDir: z.string().refine(isAbsolute),
+  host: z.object({ startupValidation: z.object({ home: z.string() }) }),
 });
 
 interface HostOwnerScope {
@@ -119,8 +139,9 @@ export function createLeanOwnerIngress(
     ) {
       return failure(403, "This owner request does not belong to the managed Host.");
     }
+    const verifySession = async () => Boolean(await options.sessions.expiresAt(token, localOrigin));
     try {
-      if (!(await options.sessions.expiresAt(token, localOrigin))) {
+      if (!(await verifySession())) {
         return failure(401, "The installation owner session expired or was revoked.");
       }
     } catch {
@@ -134,7 +155,11 @@ export function createLeanOwnerIngress(
     }
 
     try {
-      const output = await options.handlers.invokeOwner(verified.method, verified.input);
+      const output = await options.handlers.invokeOwner(
+        verified.method,
+        verified.input,
+        verifySession,
+      );
       return { status: 200, body: { output: verified.contract.output.parse(output) } };
     } catch (error) {
       if (error instanceof FactoryRefusal) return failure(409, error.message);
@@ -157,12 +182,118 @@ async function readJson(message: IncomingMessage, limit: number): Promise<unknow
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-async function assertPrivatePath(path: string, kind: "directory" | "socket"): Promise<void> {
+async function assertPrivatePath(
+  path: string,
+  kind: "directory" | "socket" | "file",
+): Promise<void> {
   const stat = await lstat(path);
-  const correctKind = kind === "directory" ? stat.isDirectory() : stat.isSocket();
+  const matches = {
+    directory: stat.isDirectory(),
+    socket: stat.isSocket(),
+    file: stat.isFile() && stat.nlink === 1,
+  };
+  const correctKind = matches[kind];
   if (!correctKind || !isOwnerPrivate(stat)) {
     throw new Error("The Lean Factory owner transport is not private.");
   }
+}
+
+interface ManagedOwnerBridgeOptions {
+  clientConfigFile: string;
+  paseoHome: string;
+  serverId: string;
+  handlers: Pick<LeanHandlers, "invokeOwner">;
+  verifyAuthority(scope: HostOwnerScope): Promise<boolean>;
+}
+
+/** Open the same private socket and retained session registry expected by this Host's coordinator. */
+export async function startManagedLeanOwnerBridge(options: ManagedOwnerBridgeOptions) {
+  const { clientConfigFile, paseoHome, serverId, handlers, verifyAuthority } = options;
+  if (!isAbsolute(clientConfigFile))
+    throw new Error("The Host launcher credential path is not absolute.");
+  const directory = dirname(clientConfigFile);
+  const configFile = join(directory, "coordinator.json");
+  await assertPrivatePath(clientConfigFile, "file");
+  await assertPrivatePath(configFile, "file");
+  const client = readInstallationClientConfig(clientConfigFile);
+  const file = await readBoundedRegularFile(configFile, 256 * 1024);
+  if (!file || client?.kind !== "host-agent")
+    throw new Error("A private managed Host configuration is required.");
+  const config = coordinatorBinding.safeParse(JSON.parse(file.text));
+  if (!config.success) throw new Error("The managed coordinator identity could not be verified.");
+  const { public: installation, listenPort, stateDir, host } = config.data;
+  const hostIdentity = installation.environments.find(({ kind }) => kind === "host");
+  const loopbackOrigin = `http://127.0.0.1:${listenPort}`;
+  const localOrigins = new Set([loopbackOrigin, `http://localhost:${listenPort}`]);
+  const managedTarget =
+    hostIdentity?.serverId === serverId && host.startupValidation.home === paseoHome;
+  if (!managedTarget || !localOrigins.has(client.origin))
+    throw new Error("The coordinator is bound to another Host.");
+  const scope = { installationId: installation.installationId, serverId };
+  const sessions = createLeanOwnerSessionRegistry(join(stateDir, "owner-sessions.json"));
+  let open = true;
+  async function ready() {
+    return open && (await verifyAuthority(scope)) && open;
+  }
+  const invoke = createLeanOwnerIngress({
+    ...scope,
+    sessions: {
+      async expiresAt(token, origin) {
+        const expiry = await sessions.expiresAt(token, origin);
+        return expiry && (await ready()) ? expiry : null;
+      },
+    },
+    localOrigins,
+    handlers,
+  });
+  const server = await listenLeanOwnerIngress(leanOwnerSocketPath(paseoHome), invoke);
+  return {
+    ready,
+    async close() {
+      open = false;
+      await promisify(server.close.bind(server))();
+    },
+  };
+}
+
+async function readOwnerSocketPath(path: string): Promise<Stats | null> {
+  return lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+}
+
+// The managed daemon holds the home lock. The listener has already verified the parent directory.
+async function clearStaleOwnerSocket(path: string): Promise<boolean> {
+  const socket = await readOwnerSocketPath(path);
+  if (!socket) return true;
+  if (!socket.isSocket() || socket.uid !== process.getuid?.()) return false;
+  const refused = await new Promise<boolean>((resolve) => {
+    const probe = createConnection(path);
+    function finish(stale: boolean) {
+      probe.destroy();
+      resolve(stale);
+    }
+    probe.once("connect", () => finish(false));
+    probe.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ECONNREFUSED"));
+    probe.setTimeout(500, () => finish(false));
+  });
+  if (!refused) return false;
+  const current = await readOwnerSocketPath(path);
+  if (!current) return true;
+  if (current.dev !== socket.dev || current.ino !== socket.ino || !current.isSocket()) return false;
+  await unlink(path);
+  return true;
+}
+
+function bindOwnerSocket(server: Server, path: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(path, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
 }
 
 /** Only the installed native Host may call this with a verified local session registry. */
@@ -189,13 +320,13 @@ export async function listenLeanOwnerIngress(path: string, invoke: OwnerIngress)
   });
   server.requestTimeout = timeoutMs;
   server.headersTimeout = timeoutMs;
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(path, () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
+  try {
+    await bindOwnerSocket(server, path);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "EADDRINUSE") throw error;
+    if (!(await clearStaleOwnerSocket(path))) throw error;
+    await bindOwnerSocket(server, path);
+  }
   try {
     await chmod(path, 0o600);
     await assertPrivatePath(path, "socket");
@@ -249,7 +380,10 @@ export async function forwardLeanOwnerAction(
             "Content-Type": "application/json",
             "Content-Length": Buffer.byteLength(body),
           },
-          timeout: timeoutMs,
+          timeout:
+            action.method === factoryLeanConfigPropose.name
+              ? policyProposalReplyTimeoutMs
+              : timeoutMs,
         },
         (response) => {
           if (response.statusCode !== 200) {

@@ -11,7 +11,11 @@ import {
   createBuilderIngress,
   createBuilderPublicationVerifier,
 } from "./builder-ingress.js";
-import { BuilderGitRefusal, builderOpenPullInput } from "./builder-git.js";
+import {
+  BuilderGitRefusal,
+  builderOpenPullInput,
+  type BuilderGitDependencies,
+} from "./builder-git.js";
 import { builderGitMethods } from "./builder-git-tools.js";
 import {
   builderUploadRequest,
@@ -81,6 +85,8 @@ export interface BuilderPublicationOptions {
   codexPath: string;
   /** Optional Builder-only GitHub port with protected PR creation; never a shared caller ingress. */
   github?: FactoryGitHub;
+  /** Bound by the daemon after verifying project publication authority. */
+  authorizeGitPush?(): Promise<string>;
 }
 
 interface BuilderRuntimeDependencies {
@@ -92,6 +98,7 @@ interface BuilderRuntimeDependencies {
   state: LeanStateStore;
   now(): Date;
   github: FactoryGitHub;
+  machineClaims?: BuilderGitDependencies["machineClaims"];
   agents: Pick<AgentStorage, "get">;
   workspaces: Pick<WorkspaceRegistry, "get">;
   /** Null unless this installation holds an active publication-capable intake lane. */
@@ -177,6 +184,13 @@ export function createProjectBuilderRuntime(deps: BuilderRuntimeDependencies) {
         now,
         privateRoot: deps.options.privateRoot,
         github: deps.options.github ?? deps.github,
+        machineClaims: deps.machineClaims,
+        async authorizeGitPush() {
+          if (!deps.options.authorizeGitPush) {
+            throw new BuilderGitRefusal("Factory Builder publication lacks a GitHub write budget.");
+          }
+          return deps.options.authorizeGitPush();
+        },
         async allowWrites() {
           return (await deps.readIntakeEpoch()) !== null;
         },

@@ -1,4 +1,5 @@
 import { readDashboardHistory } from "./dashboard-history.js";
+import { isPrivateAcceptanceWorkspace } from "./agent/private-acceptance-workspace.js";
 import { randomBytes } from "node:crypto";
 import { normalizeGitOptions } from "./worktree-session.js";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
@@ -679,6 +680,7 @@ export interface SessionOptions {
     subscribeSettings?(listener: (pluginId: string, settingsId: string) => void): () => void;
     catalog(): Array<{ id: string; clientBundle: string; clientBundleHash?: string }>;
     supportsLeanFactoryReads?(): boolean;
+    supportsLeanFactorySetup?(): boolean;
     invokePluginRpc(
       pluginId: string,
       method: string,
@@ -4662,6 +4664,14 @@ export class Session {
       handle.provider,
       handle.sessionId,
     );
+    if (
+      records.some(
+        (record) => record.factoryPrivateAcceptance || isPrivateAcceptanceWorkspace(record.cwd),
+      )
+    )
+      throw new Error(
+        "Private Factory Acceptance cannot resume through the public session reader.",
+      );
     const matched = records.reduce<StoredAgentRecord | null>((latest, candidate) => {
       if (!latest) {
         return candidate;
@@ -6428,6 +6438,15 @@ export class Session {
     );
     try {
       const matched = await this.unarchiveAgentByHandle(handle);
+      const recorded = matched?.record.persistence;
+      if (
+        !recorded ||
+        (handle.nativeHandle &&
+          handle.nativeHandle !== recorded.nativeHandle &&
+          handle.nativeHandle !== recorded.sessionId)
+      ) {
+        await this.agentManager.assertPublicNativeHistory(handle, overrides?.cwd);
+      }
       const effectiveOverrides = matched
         ? { ...buildConfigOverrides(matched.record), ...overrides }
         : overrides;
@@ -10209,9 +10228,7 @@ export class Session {
     agentPayload: AgentSnapshotPayload;
     fetchedControlTimeline: AgentTimelineFetchResult;
   }> {
-    let live = this.agentManager.getAgent(agentId);
-    const record = live ? null : await this.agentStorage.get(agentId);
-    live ??= this.agentManager.getAgent(agentId);
+    const { live, record } = await this.readControlTimelineSource(agentId);
     const registeredProviders = this.providerSnapshotManager.listRegisteredProviderIds({
       enabledOnly: true,
     });
@@ -10298,6 +10315,16 @@ export class Session {
       agentPayload: await this.buildAgentPayload(agent),
       fetchedControlTimeline: this.agentManager.fetchTimeline(agentId, options),
     };
+  }
+
+  private async readControlTimelineSource(agentId: string) {
+    const current = this.agentManager.getAgent(agentId);
+    const record = current ? null : await this.agentStorage.get(agentId);
+    const live = current ?? this.agentManager.getAgent(agentId);
+    const cwd = live?.cwd ?? record?.cwd;
+    if (record?.factoryPrivateAcceptance || (cwd && isPrivateAcceptanceWorkspace(cwd)))
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
+    return { live, record };
   }
 
   private async handleFetchAgentTimelineRequest(

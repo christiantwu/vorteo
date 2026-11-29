@@ -67,6 +67,8 @@ interface PauseRecovery {
   workspaces: Pick<WorkspaceRegistry, "get">;
   state: LeanStateStore;
   github: FactoryGitHub;
+  claimMode(repository: string): Promise<"legacy" | "machine" | "unverified">;
+  retryMachineClaims?(repository: string): Promise<void>;
   canReleaseLeases(repository: string): Promise<boolean>;
   now(): Date;
 }
@@ -140,6 +142,8 @@ export function createFactoryOrphanRetention(
     const native = Object.entries(entries).filter(
       ([projectId, project]) =>
         project.enabled &&
+        project.paused &&
+        project.cleanupPending &&
         project.mode === "lean" &&
         project.home?.environment === "host" &&
         project.home.projectId === projectId,
@@ -275,6 +279,34 @@ async function resolveHostedOrphan(
   });
 }
 
+function pausedWork(ledger: LaunchLedger & SecurityLedger, installation: string) {
+  const issues = new Set(
+    Object.values(ledger.leases)
+      .filter((lease) => lease.installation === installation && !lease.released)
+      .map((lease) => lease.issue),
+  );
+  const openRunners = Object.values(ledger.runners).filter((runner) => runner.closedAt === null);
+  const pendingLaunches = Object.values(ledger.pendingRunnerLaunches ?? {});
+  const securityLaunches = Object.values(ledger.runtimeSecurityLaunches ?? {});
+  const count = issues.size + openRunners.length + pendingLaunches.length + securityLaunches.length;
+  return { issues, openRunners, pendingLaunches, securityLaunches, count };
+}
+
+async function needsLegacyPause(
+  input: PauseRecovery,
+  repository: string,
+  installation: string,
+): Promise<boolean> {
+  const mode = await input.claimMode(repository);
+  if (mode === "unverified")
+    throw new Error("Factory could not verify the paused repository's cleanup policy.");
+  if (mode === "legacy") return true;
+  await input.retryMachineClaims?.(repository);
+  if (pausedWork(await input.state.read(input.projectId), installation).count)
+    throw new Error("Factory paused with machine claims or runners still in custody.");
+  return false;
+}
+
 export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
   const { projectId, serverId, environment, readProject, workspaces, state, github, now } = input;
   const record = await readProject();
@@ -303,6 +335,12 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
   }
   if (input.recovery) await resolveHostedOrphan(input, repository, requirePaused);
   const ledger: LaunchLedger & SecurityLedger = await state.read(projectId);
+  const installation = `${serverId}/${projectId}`;
+  const { issues, openRunners, pendingLaunches, securityLaunches, count } = pausedWork(
+    ledger,
+    installation,
+  );
+  if (count === 0 || !(await needsLegacyPause(input, repository, installation))) return;
   const { agentManager, agentStorage } = input.runner;
   const hostedApplied = input.paseoHome && createAppliedSeqStore(sessionHostPaths(input.paseoHome));
 
@@ -361,15 +399,9 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
   }
 
   const closings = await Promise.allSettled([
-    ...Object.values(ledger.runners)
-      .filter((runner) => runner.closedAt === null)
-      .map((runner) => close(runner)),
-    ...Object.values(ledger.pendingRunnerLaunches ?? {}).map((launch) =>
-      close(launch.runner, launch.workspaceId),
-    ),
-    ...Object.values(ledger.runtimeSecurityLaunches ?? {}).map((launch) =>
-      close(launch.binding.runner, launch.workspaceId),
-    ),
+    ...openRunners.map((runner) => close(runner)),
+    ...pendingLaunches.map((launch) => close(launch.runner, launch.workspaceId)),
+    ...securityLaunches.map((launch) => close(launch.binding.runner, launch.workspaceId)),
   ]);
   const failures = closings.filter((result) => result.status === "rejected");
   if (failures.length)
@@ -378,12 +410,6 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
       "Factory pause could not stop every owned runner.",
     );
 
-  const installation = `${serverId}/${projectId}`;
-  const issues = new Set(
-    Object.values(ledger.leases)
-      .filter((lease) => lease.installation === installation && !lease.released)
-      .map((lease) => lease.issue),
-  );
   if (!issues.size) return;
   if (!(await input.canReleaseLeases(repository)))
     throw new Error("Factory pause lacks verified authority to release its owned leases.");

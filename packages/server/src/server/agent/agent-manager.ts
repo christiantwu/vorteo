@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { RestartHoldError } from "./restart-hold.js";
 import { pendingCodexAsyncQuestions } from "./providers/codex/async-questions.js";
 import type { HeldRestart } from "@getpaseo/protocol/messages";
@@ -77,6 +78,7 @@ import { hasManagedWorkers, managedWorkerLimit } from "./worker-limit.js";
 import { countRunningWorkers } from "./worker-activity.js";
 import { basename, resolve } from "node:path";
 import { stat } from "node:fs/promises";
+import { isPrivateAcceptanceWorkspace } from "./private-acceptance-workspace.js";
 import { controllerSessionView } from "./controller-session.js";
 import {
   AGENT_LIFECYCLE_STATUSES,
@@ -176,7 +178,11 @@ import {
   type PendingForegroundRun,
 } from "./agent-run-state.js";
 import { invokeRewindCapability, type RewindMode } from "./rewind/rewind.js";
-import { hasArmedFinishNotification, isSystemInjectedEnvelope } from "./agent-prompt.js";
+import {
+  hasArmedFinishNotification,
+  isSystemInjectedEnvelope,
+  waitForAgentRunStartWithTimeout,
+} from "./agent-prompt.js";
 import {
   prependSwitchHistory,
   selectSwitchSegmentEvents,
@@ -502,12 +508,16 @@ function factoryOpeningToolAccess(config: AgentSessionConfig): AgentToolAccessSe
 }
 
 /** Effective tool access reported to the authorization layer. */
+class FactoryDeliveryAttachmentUnavailable extends Error {}
+
 export type AgentToolAccess = "none" | "default";
 
 interface FactoryHostRunnerBinding {
   role: string;
+  privateAcceptance?: true;
   account: string | null;
   head?: string;
+  deliveryClosing?: boolean;
 }
 
 type FactoryHostRunnerLookup = (
@@ -3226,14 +3236,125 @@ export class AgentManager {
   }
 
   private readonly factoryProjects = new Map<string, string | null>();
+  private readonly privateAcceptanceAgents = new Set<string>();
+  private readonly privateAcceptanceOutput = new Map<
+    string,
+    { parts: string[]; length: number; adjacent: boolean }
+  >();
 
   // Only the daemon's sealed launch ledger can supply a project. Null parks an
   // ambiguous legacy session until the installation can verify its reservation.
-  trackFactoryHostRunner(agentId: string, projectId: string | null): void {
+  trackFactoryHostRunner(
+    agentId: string,
+    projectId: string | null,
+    privateAcceptance?: true,
+  ): void {
     const previous = this.factoryProjects.get(agentId);
     if (previous && projectId && previous !== projectId)
       throw new ToolAccessError("The Factory runner belongs to another project.");
     this.factoryProjects.set(agentId, previous ?? projectId);
+    if (privateAcceptance) this.privateAcceptanceAgents.add(agentId);
+  }
+
+  isPrivateFactoryAcceptance(agentId: string): boolean {
+    return this.privateAcceptanceAgents.has(agentId);
+  }
+
+  async readFactoryAcceptanceReply(agentId: string): Promise<string | null> {
+    const binding = await this.factoryHostRunner(agentId);
+    const record = await this.requireRegistry().get(agentId);
+    if (
+      !binding.privateAcceptance ||
+      !this.isPrivateFactoryAcceptance(agentId) ||
+      !record?.factoryPrivateAcceptance ||
+      record.archivedAt
+    )
+      return null;
+    return record.factoryAcceptanceReply ?? null;
+  }
+
+  async assertPublicNativeHistory(handle: AgentPersistenceHandle, cwd: string | undefined) {
+    const client = this.requireClient(handle.provider);
+    if (!client.assertPublicHistory) return;
+    const directory = cwd ?? handle.metadata?.cwd;
+    const identities = new Set([handle.sessionId, handle.nativeHandle].filter(Boolean));
+    for (const id of identities) {
+      await client.assertPublicHistory({
+        ...(typeof directory === "string" && { cwd: directory }),
+        providerHandleId: id!,
+      });
+    }
+  }
+
+  private readonly deliveryCreate = new AsyncLocalStorage<{
+    agentId: string;
+    authorize(): Promise<boolean>;
+    restoreUnstarted?: "claude" | "hosted";
+  }>();
+
+  // Only the Delivery adapter holds callbacks to its fenced executor transaction.
+  async withFactoryDeliveryCreate<T>(
+    agentId: string,
+    authorize: () => Promise<boolean>,
+    create: () => Promise<T>,
+    restoreUnstarted?: "claude" | "hosted",
+  ): Promise<T> {
+    return this.deliveryCreate.run({ agentId, authorize, restoreUnstarted }, create);
+  }
+
+  private readonly deliveryTurn = new AsyncLocalStorage<{
+    agentId: string;
+    prompt: string;
+    authorize(): Promise<boolean>;
+  }>();
+
+  async startFactoryDeliveryPrompt(
+    agentId: string,
+    prompt: string,
+    authorizeRestore: () => Promise<boolean>,
+    authorizeTurn: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const record = await this.requireRegistry().get(agentId);
+    if (!record?.workspaceId || record.archivedAt) return false;
+    const runner = await this.factoryHostRunner(agentId, record.workspaceId);
+    if (runner.role !== "delivery" || runner.account !== record.provider) return false;
+    if (!this.getAgent(agentId)?.session) {
+      if (!(await authorizeRestore())) return false;
+      const load = () =>
+        ensureAgentLoaded(agentId, {
+          agentManager: this,
+          agentStorage: this.requireRegistry(),
+          logger: this.logger,
+        });
+      if (record.persistence?.sessionId) {
+        await load();
+      } else if (this.resolveProviderFamily(record.provider) === TOOL_LESS_PROVIDER_FAMILY) {
+        // Tool-less Claude is local and its pre-turn create only makes a wrapper. With a
+        // saved registration and no admitted first turn, there is no native Claude query.
+        await this.withFactoryDeliveryCreate(agentId, authorizeRestore, load, "claude");
+      } else {
+        try {
+          await this.withFactoryDeliveryCreate(agentId, authorizeRestore, load, "hosted");
+        } catch (error) {
+          if (error instanceof FactoryDeliveryAttachmentUnavailable) return false;
+          throw error;
+        }
+      }
+    }
+    if (this.hasInFlightRun(agentId)) return false;
+    return this.deliveryTurn.run({ agentId, prompt, authorize: authorizeTurn }, async () => {
+      const started = this.runAgent(agentId, prompt, { origin: "agent", clientMessageId: agentId });
+      // A Delivery turn has no steering or automatic re-send path.
+      void started.catch((err: unknown) =>
+        this.logger.warn({ err, agentId }, "Delivery runner turn did not complete"),
+      );
+      await waitForAgentRunStartWithTimeout(this, agentId).catch(async (error: unknown) => {
+        if (this.hasInFlightRun(agentId)) throw error;
+        // A short turn may have settled before the start waiter was installed.
+        await started;
+      });
+      return true;
+    });
   }
 
   private factoryHostRunnerLookup?: FactoryHostRunnerLookup;
@@ -3268,7 +3389,9 @@ export class AgentManager {
       config.toolAccess !== "none" &&
       config.modeId === "plan";
     const toolLess =
-      runner.role === "foreman-op" && config.toolAccess === "none" && config.modeId === "default";
+      (runner.role === "foreman-op" || runner.role === "delivery") &&
+      config.toolAccess === "none" &&
+      config.modeId === "default";
     if (
       (!pinned && !toolLess) ||
       config.provider !== runner.account ||
@@ -3293,7 +3416,7 @@ export class AgentManager {
       return false;
     if (runner.role === "lead") return config.factoryCodexBoundary === "checkout-write";
     if (config.factoryCodexBoundary !== "no-tool-effects") return false;
-    if (runner.role === "foreman-op") return true;
+    if (runner.role === "foreman-op" || runner.role === "delivery") return true;
     return (
       runner.role === "reviewer" &&
       runner.head !== undefined &&
@@ -3326,6 +3449,11 @@ export class AgentManager {
       ? await this.factoryHostRunner(resolvedAgentId, workspaceId)
       : null;
     if (factoryRunner) {
+      if (
+        factoryRunner.privateAcceptance !== true &&
+        this.isPrivateFactoryAcceptance(resolvedAgentId)
+      )
+        throw new ToolAccessError("The private Acceptance reservation cannot be verified.");
       const saved = (await this.registry?.get(resolvedAgentId))?.config;
       if (saved?.factoryReviewHead)
         config = { ...config, factoryReviewHead: saved.factoryReviewHead };
@@ -3338,7 +3466,10 @@ export class AgentManager {
         config.factoryReviewHead === factoryRunner.head
       )
         config = { ...config, modeId: "plan" };
-      if (factoryRunner.role === "foreman-op" && config.toolAccess === "none")
+      if (
+        (factoryRunner.role === "foreman-op" || factoryRunner.role === "delivery") &&
+        config.toolAccess === "none"
+      )
         config = { ...config, modeId: "default" };
       this.assertFactoryHostRunner(factoryRunner, config);
     } else if (config.factoryReviewHead || config.factoryCodexBoundary) {
@@ -3461,6 +3592,8 @@ export class AgentManager {
     loss: "turn" | "background" | "idle" = "turn",
     reason?: string,
   ): Promise<void> {
+    // Factory owns recovery of its private Acceptance runners.
+    if (this.isPrivateFactoryAcceptance(agentId)) return;
     if (loss === "idle") {
       await this.releaseAfterHostedSessionLoss(agentId, reason);
       return;
@@ -3657,6 +3790,7 @@ export class AgentManager {
           );
           return {
             sessions: sessions
+              .filter((session) => !isPrivateAcceptanceWorkspace(session.cwd))
               .filter((session) => matchesImportableSessionQuery(session, options?.query))
               .map((session) => Object.assign(session, { provider })),
             error: null,
@@ -3903,11 +4037,13 @@ export class AgentManager {
 
   getTimeline(id: string): AgentTimelineItem[] {
     this.requireAgent(id);
+    if (this.isPrivateFactoryAcceptance(id)) return [];
     return this.timelineStore.getItems(id);
   }
 
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {
     this.requireAgent(id);
+    if (this.isPrivateFactoryAcceptance(id)) return [];
     if (this.durableTimelineStore) {
       return projectTimelineRows({
         rows: await this.durableTimelineStore.getCommittedRows(id),
@@ -3919,6 +4055,8 @@ export class AgentManager {
 
   fetchTimeline(id: string, options?: AgentTimelineFetchOptions): AgentTimelineFetchResult {
     this.requireAgent(id);
+    if (this.isPrivateFactoryAcceptance(id))
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
     return this.timelineStore.fetch(id, options);
   }
 
@@ -3935,6 +4073,13 @@ export class AgentManager {
     loadLegacyRows?: () => Promise<AgentTimelineRow[]>,
     savedSource?: { useRetainedTimeline: boolean },
   ): Promise<AgentTimelineFetchResult> {
+    const record = await this.registry?.get(id);
+    if (
+      this.isPrivateFactoryAcceptance(id) ||
+      record?.factoryPrivateAcceptance ||
+      (record && isPrivateAcceptanceWorkspace(record.cwd))
+    )
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
     // Reading committed history must not require starting its original provider.
     if (this.durableTimelineStore) return this.durableTimelineStore.fetchCommitted(id, options);
     // A closed runtime can still have rows recorded before it obtained a native handle, and a
@@ -4122,6 +4267,64 @@ export class AgentManager {
     };
   }
 
+  private async deliveryCreationAdmission(
+    agentId: string,
+    config: AgentSessionConfig,
+    workspaceId?: string,
+  ) {
+    if (!this.factoryProjects.has(agentId)) return undefined;
+    if ((await this.factoryHostRunner(agentId, workspaceId)).role !== "delivery") return undefined;
+    const admission = this.deliveryCreate.getStore();
+    if (admission?.agentId !== agentId)
+      throw new ToolAccessError("Delivery creation requires its current run fence.");
+    const saved = await this.registry?.get(agentId);
+    if (this.agents.has(agentId))
+      throw new ToolAccessError("The assigned Delivery session is already live.");
+    if (
+      admission.restoreUnstarted
+        ? !saved ||
+          saved.archivedAt ||
+          saved.persistence ||
+          saved.provider !== config.provider ||
+          saved.workspaceId !== workspaceId ||
+          saved.factoryRunnerProjectId !== this.factoryProjects.get(agentId) ||
+          this.resolveProviderFamily(config.provider) !==
+            (admission.restoreUnstarted === "claude" ? TOOL_LESS_PROVIDER_FAMILY : "codex")
+        : saved
+    )
+      throw new ToolAccessError("Delivery creation does not match its saved registration.");
+    return admission;
+  }
+
+  private async admitDeliveryProviderCall(agentId: string, authorize: () => Promise<boolean>) {
+    try {
+      if (!(await authorize()))
+        throw new ToolAccessError("The Delivery provider call lost its run fence.");
+      this.assertAcceptingAgentRegistrations();
+    } catch (error) {
+      this.paseoToolPolicies.delete(agentId);
+      this.detachPluginTools(agentId);
+      throw error;
+    }
+  }
+
+  private async attachFactoryDelivery(
+    agentId: string,
+    client: AgentClient,
+    config: AgentSessionConfig,
+    context: AgentLaunchContext,
+  ): Promise<AgentSession> {
+    try {
+      const session = await client.attachFactoryDeliverySession?.(config, context);
+      if (!session) throw new FactoryDeliveryAttachmentUnavailable();
+      return session;
+    } catch (error) {
+      this.paseoToolPolicies.delete(agentId);
+      this.detachPluginTools(agentId);
+      throw error;
+    }
+  }
+
   private async createAgentInternal(
     config: AgentSessionConfig,
     agentId: string | undefined,
@@ -4135,9 +4338,14 @@ export class AgentManager {
     this.checkFactoryWorkspace(resolvedAgentId, options.workspaceId);
     if (this.needsFactoryConfig(resolvedAgentId, config))
       config = await this.bindFactoryCreateConfig(config, resolvedAgentId, options.workspaceId);
+    const delivery = await this.deliveryCreationAdmission(
+      resolvedAgentId,
+      config,
+      options.workspaceId,
+    );
     if ((await this.readStoredToolAccess(resolvedAgentId)) === "none")
       config = { ...config, toolAccess: "none" };
-    await this.deleteAgentState(resolvedAgentId);
+    if (!delivery?.restoreUnstarted) await this.deleteAgentState(resolvedAgentId);
     this.assertAcceptingAgentRegistrations();
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       config,
@@ -4180,7 +4388,16 @@ export class AgentManager {
       throw error;
     }
     await this.awaitProviderStart(storedConfig.provider);
-    const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
+    if (delivery) await this.admitDeliveryProviderCall(resolvedAgentId, delivery.authorize);
+    const session =
+      delivery?.restoreUnstarted === "hosted"
+        ? await this.attachFactoryDelivery(
+            resolvedAgentId,
+            client,
+            providerLaunchConfig,
+            launchContext,
+          )
+        : await client.createSession(providerLaunchConfig, launchContext, createOptions);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     const parentId = options.labels?.[PARENT_AGENT_ID_LABEL];
     // A latch that landed while this worker was starting.
@@ -4396,10 +4613,18 @@ export class AgentManager {
     labels?: Record<string, string>;
   }): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
+    if (isPrivateAcceptanceWorkspace(input.cwd))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
     const records = await this.registry?.listByProviderSession(
       input.provider,
       input.providerHandleId,
     );
+    if (
+      records?.some(
+        (record) => record.factoryPrivateAcceptance || isPrivateAcceptanceWorkspace(record.cwd),
+      )
+    )
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
     if (records?.some((record) => record.config?.controllerExecutionId))
       throw new Error("Controller-managed execution cannot be imported as an ordinary agent.");
     const resolvedAgentId = validateAgentId(this.idFactory(), "importProviderSession");
@@ -4489,6 +4714,15 @@ export class AgentManager {
     );
   }
 
+  private async assertFactoryReloadHasHandle(agent: ActiveManagedAgent): Promise<void> {
+    if (
+      !agent.persistence &&
+      this.factoryProjects.has(agent.id) &&
+      (await this.factoryHostRunner(agent.id, agent.workspaceId)).role === "delivery"
+    )
+      throw new ToolAccessError("Delivery has no saved provider session to reload.");
+  }
+
   private async reloadAgentSessionInternal(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
@@ -4496,6 +4730,7 @@ export class AgentManager {
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     let existing = this.requireSessionAgent(agentId);
+    await this.assertFactoryReloadHasHandle(existing);
     if (this.hasInFlightRun(agentId)) {
       await this.cancelAgentRunBefore(agentId, "reload");
       existing = this.requireSessionAgent(agentId);
@@ -4619,6 +4854,8 @@ export class AgentManager {
     history: AsyncIterable<AgentStreamEvent>,
     onProviderSubagent?: (event: ProviderSubagentHistoryEvent) => void,
   ): Promise<AgentTimelineRow[]> {
+    if (record.factoryPrivateAcceptance || this.isPrivateFactoryAcceptance(record.id))
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
     const events: AgentStreamEvent[] = [];
     for await (const event of history) events.push(event);
     if (record.persistence && !events.some((event) => event.type === "timeline"))
@@ -5273,6 +5510,37 @@ export class AgentManager {
     return close;
   }
 
+  async closeFactoryDeliveryAgent(
+    agentId: string,
+    binding: { projectId: string; workspaceId: string; account: string },
+    settle: (detach?: () => Promise<void>) => Promise<boolean>,
+  ): Promise<boolean> {
+    if (this.automaticCloses.has(agentId)) return false;
+    this.automaticCloses.add(agentId);
+    try {
+      return await this.runLifecycleMutation(agentId, async () => {
+        const agent = this.agents.get(agentId);
+        if (
+          !agent?.session.isDurablyHosted ||
+          this.factoryProjects.get(agentId) !== binding.projectId ||
+          agent.workspaceId !== binding.workspaceId ||
+          agent.provider !== binding.account ||
+          agent.config.factoryCodexBoundary !== "no-tool-effects"
+        )
+          return false;
+        return this.closeAgentRuntime(agentId, undefined, async () => {
+          if (!agent.session.isDurablyHosted?.()) return settle();
+          if (!agent.session.detach || !(await agent.session.canStopRuntime?.())) return false;
+          if (this.hasInFlightRun(agentId) || agent.activeTurnId || agent.pendingPermissions.size)
+            return false;
+          return settle(() => agent.session.detach!());
+        });
+      });
+    } finally {
+      this.automaticCloses.delete(agentId);
+    }
+  }
+
   /**
    * Closes an idle agent's provider session so its process exits; the agent reopens on demand
    * the way an unloaded agent does after a restart. Leaves the agent loaded, returning false,
@@ -5334,9 +5602,26 @@ export class AgentManager {
     return !hasQuotaOrControllerHold(agent.config) && !hasLiveGoal(agent.session);
   }
 
+  private async stopAgentSession(
+    agent: LiveManagedAgent,
+    onlyIfIdle: boolean,
+    settleFactoryClose?: () => Promise<boolean>,
+  ) {
+    if (settleFactoryClose) return settleFactoryClose();
+    if (onlyIfIdle) {
+      if (!agent.session.isDurablyHosted?.() || !agent.session.closeIfIdle)
+        throw new Error("Hosted conditional idle close is unavailable.");
+      await agent.session.closeIfIdle();
+    } else {
+      await agent.session.close();
+    }
+    return true;
+  }
+
   private async closeAgentRuntime(
     agentId: string,
     condition?: boolean | (() => boolean),
+    settleFactoryClose?: () => Promise<boolean>,
   ): Promise<boolean> {
     const onlyIfIdle = condition === true;
     const canClose = typeof condition === "function" ? condition : undefined;
@@ -5358,13 +5643,7 @@ export class AgentManager {
     if (canClose && !canClose()) return false;
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
-    if (onlyIfIdle) {
-      if (!agent.session.isDurablyHosted?.() || !agent.session.closeIfIdle)
-        throw new Error("Hosted conditional idle close is unavailable.");
-      await agent.session.closeIfIdle();
-    } else {
-      await agent.session.close();
-    }
+    if (!(await this.stopAgentSession(agent, onlyIfIdle, settleFactoryClose))) return false;
     this.cancelRunningProviderSubagents(agentId);
     const closedAgent = this.prepareAgentForClosure(agent, "agent closed");
     // Kept, a native thread's partial timeline (its history read failed or never ran) would
@@ -6927,6 +7206,22 @@ export class AgentManager {
     });
   }
 
+  private async admitDeliveryFirstTurn(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options?: AgentRunOptions,
+  ) {
+    const delivery = this.deliveryTurn.getStore();
+    if (
+      options?.origin !== "agent" ||
+      options.clientMessageId !== agentId ||
+      delivery?.agentId !== agentId ||
+      delivery.prompt !== prompt ||
+      !(await delivery.authorize())
+    )
+      throw new ToolAccessError("Only Factory can start the assigned Delivery turn.");
+  }
+
   private async startPendingForegroundTurn(params: {
     agent: ActiveManagedAgent;
     agentId: string;
@@ -6941,21 +7236,33 @@ export class AgentManager {
         : null;
       if (factoryRunner)
         this.assertFactoryHostRunner(factoryRunner, agent.config, agent.currentModeId);
+      if (factoryRunner?.role === "delivery")
+        await this.admitDeliveryFirstTurn(agentId, prompt, options);
+      if (this.isPrivateFactoryAcceptance(agentId)) {
+        if (!factoryRunner?.privateAcceptance)
+          throw new ToolAccessError("The private Acceptance reservation cannot be verified.");
+        this.privateAcceptanceOutput.delete(agentId);
+        await this.requireRegistry().recordFactoryAcceptanceReply(agentId, undefined);
+      }
       const result = await agent.session.startTurn(prompt, options);
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
       }
       return result.turnId;
     } catch (error) {
+      const visibleError = this.acceptanceStartError(agentId, error);
       if (pendingRun.settled) {
-        throw error;
+        throw visibleError;
       }
       if (isStaleProviderSessionError(error)) {
-        this.runs.settleForegroundStart(pendingRun, { status: "failed", error: error.message });
+        this.runs.settleForegroundStart(pendingRun, {
+          status: "failed",
+          error: visibleError instanceof Error ? visibleError.message : "Failed to start turn",
+        });
         agent.pendingReplacement = false;
         if (!agent.activeForegroundTurnId) agent.lifecycle = "idle";
         this.runs.settleForegroundRun(agentId, pendingRun.token);
-        throw error;
+        throw visibleError;
       }
       agent.pendingReplacement = false;
       if (isSessionHostFrameTooLargeError(error)) {
@@ -6969,7 +7276,8 @@ export class AgentManager {
         }
         throw error;
       }
-      const errorMsg = error instanceof Error ? error.message : "Failed to start turn";
+      const errorMsg =
+        visibleError instanceof Error ? visibleError.message : "Failed to start turn";
       this.runs.settleForegroundStart(pendingRun, { status: "failed", error: errorMsg });
       try {
         // A terminal rejection belongs after the submitted prompt even though no provider turn exists.
@@ -6989,8 +7297,14 @@ export class AgentManager {
         // A steer waiting on this start is released only once the run is cleared.
         this.runs.settleForegroundRun(agentId, pendingRun.token);
       }
-      throw error;
+      throw visibleError;
     }
+  }
+
+  private acceptanceStartError(agentId: string, error: unknown): unknown {
+    return this.isPrivateFactoryAcceptance(agentId)
+      ? new Error("Private Acceptance could not start.")
+      : error;
   }
 
   private async *streamAfterRuntimeCollection(
@@ -7406,6 +7720,8 @@ export class AgentManager {
         ? await this.factoryHostRunner(agent.id, agent.workspaceId)
         : null;
       if (runner) this.assertFactoryHostRunner(runner, agent.config, agent.currentModeId);
+      if (runner?.role === "delivery")
+        throw new ToolAccessError("Factory Delivery turns cannot be steered.");
       this.assertSteerAdmissionOwnsTurn(agent, expectedTurnId);
       const barrier: SteerEventBarrier = { events: [] };
       this.steerEventBarriers.set(agent.id, barrier);
@@ -7967,6 +8283,7 @@ export class AgentManager {
   }
 
   async getLastAssistantMessage(agentId: string): Promise<string | null> {
+    if (this.isPrivateFactoryAcceptance(agentId)) return null;
     if (!this.timelineStore.has(agentId)) {
       return (await this.durableTimelineStore?.getLastAssistantMessage(agentId)) ?? null;
     }
@@ -8281,12 +8598,7 @@ export class AgentManager {
       await this.restoreGoalPersistence(managed, options);
       // Read history before publishing the agent: a provider failure must leave the
       // session unregistered so the registration catch closes it.
-      const startupHistory: AgentStreamEvent[] = [];
-      if (session.initialTimeline?.length && !managed.historyPrimed) {
-        for await (const event of session.streamHistory()) {
-          startupHistory.push(limitAgentStreamEventContent(event));
-        }
-      }
+      const startupHistory = await this.readRegistrationHistory(managed);
 
       this.assertRegistrationCanFinish();
       this.restoreLatestQuotaReserve(resolvedAgentId, managed.config);
@@ -8309,17 +8621,7 @@ export class AgentManager {
       });
       // Initialize previousStatus to track transitions
       this.previousStatuses.set(resolvedAgentId, managed.lifecycle);
-      if (session.initialTimeline?.length) {
-        if (!managed.historyPrimed) {
-          // Legacy/imported chats need their existing history before startup rows.
-          await this.primeTimelineFromLegacyProviderHistory(managed, false, startupHistory);
-        } else {
-          for (const entry of buildImportedTimelineRows(session.initialTimeline)) {
-            this.recordTimeline(managed.id, entry.item, { timestamp: entry.timestamp });
-          }
-        }
-        this.refreshSessionPersistence(managed);
-      }
+      await this.applyRegistrationHistory(managed, startupHistory);
       await this.refreshRuntimeInfo(managed, { emit: false });
       this.assertAgentRegistrationActive(managed);
       await this.persistSnapshot(managed, {
@@ -8352,6 +8654,38 @@ export class AgentManager {
       }
       throw error;
     }
+  }
+
+  private async readRegistrationHistory(agent: ActiveManagedAgent): Promise<AgentStreamEvent[]> {
+    const history: AgentStreamEvent[] = [];
+    if (
+      this.isPrivateFactoryAcceptance(agent.id) ||
+      agent.historyPrimed ||
+      !agent.session.initialTimeline?.length
+    )
+      return history;
+    for await (const event of agent.session.streamHistory()) {
+      history.push(limitAgentStreamEventContent(event));
+    }
+    return history;
+  }
+
+  private async applyRegistrationHistory(agent: ActiveManagedAgent, history: AgentStreamEvent[]) {
+    if (this.isPrivateFactoryAcceptance(agent.id)) {
+      agent.historyPrimed = true;
+      return;
+    }
+    const initial = agent.session.initialTimeline;
+    if (!initial?.length) return;
+    if (!agent.historyPrimed) {
+      // Legacy/imported chats need their existing history before startup rows.
+      await this.primeTimelineFromLegacyProviderHistory(agent, false, history);
+    } else {
+      for (const entry of buildImportedTimelineRows(initial)) {
+        this.recordTimeline(agent.id, entry.item, { timestamp: entry.timestamp });
+      }
+    }
+    this.refreshSessionPersistence(agent);
   }
 
   private restartHoldWaiters = new Set<() => void>();
@@ -8587,6 +8921,7 @@ export class AgentManager {
   }
 
   private discardRetainedAgentState(agentId: string): void {
+    this.privateAcceptanceOutput.delete(agentId);
     this.completeRetainedTimelines.delete(agentId);
     this.timelineStore.delete(agentId);
     this.paseoToolPolicies.delete(agentId);
@@ -8660,13 +8995,14 @@ export class AgentManager {
   }
 
   private enqueueSessionEvent(agentId: string, event: AgentStreamEvent): void {
+    const privateAcceptance = this.isPrivateFactoryAcceptance(agentId);
     this.logger.trace(
       {
         agentId,
         provider: event.provider,
         sessionId: this.agents.get(agentId)?.persistence?.sessionId ?? undefined,
         turnId: getAgentStreamEventTurnId(event),
-        event,
+        event: privateAcceptance ? event.type : event,
       },
       "agent.manager.enqueue",
     );
@@ -8689,6 +9025,11 @@ export class AgentManager {
           return;
         }
         if (current.session == null) {
+          return;
+        }
+        if (privateAcceptance) {
+          const projected = await this.ingestPrivateAcceptanceEvent(current, event);
+          if (projected) await this.dispatchSessionEvent(current, projected);
           return;
         }
         this.logger.trace(
@@ -8718,6 +9059,77 @@ export class AgentManager {
         this.sessionEventTails.delete(agentId);
       }
     });
+  }
+
+  private async ingestPrivateAcceptanceEvent(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+  ): Promise<AgentStreamEvent | null> {
+    const agentId = agent.id;
+    if (event.type === "thread_started") {
+      this.refreshSessionPersistence(agent);
+      if (agent.persistence) await this.persistSnapshot(agent);
+      return event;
+    }
+    if (event.type === "timeline" || isTurnTerminalEvent(event)) {
+      const receivedTurn = getAgentStreamEventTurnId(event);
+      if (!receivedTurn || receivedTurn !== agent.activeForegroundTurnId) return null;
+    }
+    if (event.type === "timeline") {
+      this.recordPrivateAcceptanceChunk(agentId, event.item);
+      return null;
+    }
+    if (event.type === "turn_completed") {
+      const output = this.privateAcceptanceOutput.get(agentId);
+      this.privateAcceptanceOutput.delete(agentId);
+      if (output && output.length <= 65536) {
+        try {
+          await this.requireRegistry().recordFactoryAcceptanceReply(agentId, output.parts.join(""));
+        } catch {
+          return {
+            type: "turn_failed",
+            provider: event.provider,
+            turnId: event.turnId,
+            error: "Could not retain the private Acceptance reply.",
+          };
+        }
+      }
+      return event;
+    }
+    if (event.type === "turn_failed" || event.type === "turn_canceled") {
+      this.privateAcceptanceOutput.delete(agentId);
+      if (event.type === "turn_canceled")
+        return { ...event, reason: "Private Acceptance was canceled." };
+      const { provider, turnId, code, usageLimit } = event;
+      return {
+        type: "turn_failed",
+        provider,
+        turnId,
+        code,
+        usageLimit,
+        error: "Private Acceptance failed.",
+      };
+    }
+    if (
+      event.type === "turn_started" ||
+      event.type === "usage_updated" ||
+      event.type === "mode_changed" ||
+      event.type === "thinking_option_changed"
+    )
+      return event;
+    return null;
+  }
+
+  private recordPrivateAcceptanceChunk(agentId: string, item: AgentTimelineItem): void {
+    const prior = this.privateAcceptanceOutput.get(agentId);
+    if (item.type !== "assistant_message") {
+      if (prior) prior.adjacent = false;
+      return;
+    }
+    const output = prior?.adjacent ? prior : { parts: [], length: 0, adjacent: true };
+    output.length += item.text.length;
+    if (output.length <= 65536) output.parts.push(item.text);
+    this.privateAcceptanceOutput.set(agentId, output);
   }
 
   /**
@@ -8839,7 +9251,12 @@ export class AgentManager {
   ): Promise<void> | undefined {
     const project = this.factoryProjects.get(agent.id);
     const saveProject = () =>
-      this.requireRegistry().recordFactoryRunnerProject(agent.id, project!, { agent, title });
+      this.requireRegistry().recordFactoryRunnerProject(
+        agent.id,
+        project!,
+        { agent, title },
+        this.isPrivateFactoryAcceptance(agent.id) ? true : undefined,
+      );
     if (options?.workerGovernance) {
       const worker = this.persistWorkerGovernance(agent, title, options);
       return project ? worker.then(saveProject) : worker;
@@ -8992,6 +9409,10 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     options?: HydrateTimelineOptions,
   ): Promise<void> {
+    if (this.isPrivateFactoryAcceptance(agent.id)) {
+      agent.historyPrimed = true;
+      return;
+    }
     if (agent.historyPrimed && !options?.force) {
       return;
     }
@@ -9763,6 +10184,7 @@ export class AgentManager {
       queuedMessage?: QueueItem;
     },
   ): void {
+    if (this.isPrivateFactoryAcceptance(agent.id)) return;
     const outcome = typeof outcomeOrOptions === "string" ? outcomeOrOptions : "accepted";
     const options =
       (typeof outcomeOrOptions === "string" ? suppliedOptions : outcomeOrOptions) ?? {};
@@ -10432,6 +10854,14 @@ export class AgentManager {
     }
   }
 
+  private assertFactoryProviderOpen(
+    runner: FactoryHostRunnerBinding,
+    purpose?: AgentResumePurpose,
+  ) {
+    if (runner.deliveryClosing && purpose !== "history")
+      throw new ToolAccessError("The Delivery session is waiting for verified close retirement.");
+  }
+
   private async prepareFactoryConfig(
     config: AgentSessionConfig,
     agentId: string,
@@ -10448,6 +10878,7 @@ export class AgentManager {
     if (!runner && (head || codex))
       throw new ToolAccessError("The Factory Reviewer has no authenticated runner record.");
     if (!runner) return null;
+    this.assertFactoryProviderOpen(runner, options.purpose);
     if (codex) return this.prepareFactoryCodexConfig(config, runner, codex, head, options);
     if (head) return this.prepareFactoryReviewConfig(config, runner, head, agentId, options);
     if (options.purpose !== "history") this.assertFactoryHostRunner(runner, config);
@@ -10633,6 +11064,18 @@ export class AgentManager {
       : next;
   }
 
+  private privateAcceptanceRequirement(
+    agentId: string,
+    cwd: string,
+    client: AgentClient,
+  ): true | undefined {
+    const privateAcceptance =
+      this.isPrivateFactoryAcceptance(agentId) || isPrivateAcceptanceWorkspace(cwd);
+    if (privateAcceptance && client.supportsHostedPrivateAcceptance !== true)
+      throw new Error("Private Factory Acceptance requires a compatible Session Host.");
+    return privateAcceptance ? true : undefined;
+  }
+
   private async buildLaunchContext(
     agentId: string,
     client: AgentClient,
@@ -10649,6 +11092,7 @@ export class AgentManager {
       toolAccess?: AgentToolAccessSetting;
     },
   ): Promise<AgentLaunchContext> {
+    const requirePrivateAcceptance = this.privateAcceptanceRequirement(agentId, cwd, client);
     // A plugin changing during this open must still make the resulting session stale.
     const generation = this.sessionOpenGeneration;
     this.detachPluginTools(agentId);
@@ -10681,6 +11125,7 @@ export class AgentManager {
     }
     const context: AgentLaunchContext = {
       agentId,
+      requirePrivateAcceptance,
       mcpServers,
       mcpServerOwners,
       env: {

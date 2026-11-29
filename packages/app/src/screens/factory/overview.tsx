@@ -52,6 +52,8 @@ import { useAllFactories, useFactoryHosts, useProjectNames, useStopAll } from ".
 import { factoryListQueryKey } from "./factory-reads";
 import { projectFactoryOverviewRoute, projectFactorySettingsRoute } from "./routes";
 import { useFactoryPlugin, type FactoryAvailability } from "./availability";
+import { useIsLeanFactory } from "./lean/lean-factory-queries";
+import { LeanFactoryOverview } from "./lean/lean-overview";
 import {
   factoryQueueRefreshInterval,
   loadFactoryQueue,
@@ -175,7 +177,7 @@ function ProjectOverview({ serverId, projectId }: Target) {
         </View>
       ) : null}
       {factory.data && factory.data.state !== "off" && plugin && focused ? (
-        <ProjectContent
+        <LiveProjectContent
           serverId={serverId}
           projectId={projectId}
           name={name}
@@ -186,6 +188,15 @@ function ProjectOverview({ serverId, projectId }: Target) {
       ) : null}
     </PageLayout>
   );
+}
+
+function LiveProjectContent(props: Parameters<typeof ProjectContent>[0]) {
+  const { serverId, projectId, state } = props;
+  const lean = useIsLeanFactory(serverId, state.mode);
+  if (lean) {
+    return <LeanFactoryOverview key={JSON.stringify([serverId, projectId])} {...props} />;
+  }
+  return <ProjectContent {...props} />;
 }
 
 /** Opens one live Factory's settings. All Factories and the Sample Factory have none. */

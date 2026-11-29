@@ -79,9 +79,7 @@ export function createRunnerWorkspaceResolver(deps: RunnerWorkspaceDependencies)
     await fetchAuthorizedHead(repository, ref, stage.headSha);
 
     const lead = stage.role === "lead";
-    const key = lead
-      ? `builder-${stage.issue}`
-      : `${stage.role}-${stage.issue ?? "project"}-${stage.headSha}`;
+    const key = runnerWorkspaceKey(stage, input.privateAcceptance);
     const cwd = join(pool, key);
     const workspaceId = `wks_${hash(`${deps.projectId}/${key}`).slice(0, 16)}`;
     const existing = await deps.workspaces.get(workspaceId);
@@ -180,6 +178,12 @@ export function runnerTitle(role: RunnerRole, issue: number | null, issueTitle?:
   return title ? `#${issue} ${name}: ${title}` : `Factory ${name} for #${issue}`;
 }
 
+function runnerWorkspaceKey(stage: AuthorizedRunnerStage, privateAcceptance: true | undefined) {
+  if (stage.role === "lead") return `builder-${stage.issue}`;
+  const role = privateAcceptance ? "acceptance-private" : stage.role;
+  return `${role}-${stage.issue ?? "project"}-${stage.headSha}`;
+}
+
 export function isRunnerRepository(repository: string): boolean {
   return repositoryPattern.test(repository) && !/\/\.{1,2}$/.test(repository);
 }
@@ -228,6 +232,17 @@ async function optionalDirectory(path: string): Promise<boolean> {
     }
     throw error;
   }
+}
+
+/** This bare repository contains daemon bookkeeping only and has no runner worktrees. */
+export async function openMachineRepository(
+  paseoHome: string,
+  projectId: string,
+  repository: string,
+) {
+  if (!isRunnerRepository(repository)) throw new Error("Invalid machine repository.");
+  const pool = await isolatedPool(paseoHome, hash(`machine/${projectId}/${repository}`));
+  return openRepository(pool, `https://github.com/${repository}.git`, repository);
 }
 
 async function isolatedPool(paseoHome: string, projectKey: string): Promise<string> {

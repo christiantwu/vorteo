@@ -1,7 +1,7 @@
 /**
  * Deterministic delivery: a persisted daemon state machine that runs a project's release recipe
- * from the accepted commit and writes its own receipts. No agent session is held at any point,
- * including while a tracked lifecycle request waits for approval.
+ * from the accepted commit and writes its own receipts. A restricted session prepares the
+ * batch's notes. Only the daemon can authorize recipe effects or dispatch a lifecycle request.
  *
  * A run executes an ordered plan of steps, each with its own receipt:
  *   prepare:<where>  the daemon-owned delivery checkout, detached at the commit to run
@@ -32,8 +32,20 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { FactoryReleaseEvent, ReleaseRecipeV1 } from "@getpaseo/server/factory-lean";
+import type {
+  FactoryLeanView,
+  FactoryReleaseEvent,
+  ReleaseRecipeV1,
+} from "@getpaseo/server/factory-lean";
+import { productionBetaAt } from "../state.js";
+import type { LaunchLedger } from "../runners.js";
+import {
+  DeliveryNotesSchema,
+  type DeliveryRunnerBinding,
+  type DeliveryRunnerPort,
+} from "./runner.js";
 import type {
   DeliveryJob,
   DeliveryLock,
@@ -102,6 +114,8 @@ export interface StepReceipt {
   lifecycleRequest: string | null;
   /** A short fact the step settled: the prepared head, a lockfile blob, a tag name. */
   detail: string | null;
+  /** Exact immutable objects supplied to an attempted atomic tag push. */
+  attemptedTags?: TagRef[];
 }
 
 export interface DeliveryFailure {
@@ -184,8 +198,25 @@ export interface DeliveryRun {
   gates: PlannedGate[];
   /** Notes supplied by the caller; null uses the batch's merged pull request titles. */
   notes: string | null;
+  runnerRequired?: true;
+  runnerWait?: "account" | "notes" | "close";
+  rollbackPreparationDeadline?: string;
+  rollbackPreparationTimeout?: {
+    effects: "none";
+    runnerClosure: "none" | "observed" | "unknown";
+  };
+  runner?: DeliveryRunnerBinding & {
+    openAttemptedAt: string | null;
+    providerCreateFence?: true;
+    providerCreateStartedAt?: string;
+    firstTurnStartedAt?: string;
+    readyAt: string | null;
+    closedAt: string | null;
+  };
   /** The beta being promoted, or the release being restored. */
   releaseEventId: string | null;
+  /** Production the owner saw when approving a runner-backed action. */
+  expectedProduction?: string | null;
   approval: OwnerApproval | null;
   queuedAt: string;
   notBefore: string | null;
@@ -217,6 +248,65 @@ export interface DeliveryRun {
   /** Why the run is not moving, for the owner. */
   waitingOn: string | null;
   finishedAt: string | null;
+}
+
+export function boundDeliveryRunner(
+  run: DeliveryRun,
+  lock: DeliveryLock | null,
+  installation: string,
+  epoch: number,
+) {
+  const runner = run.runner;
+  if (
+    !lock ||
+    !("kind" in lock.holder) ||
+    lock.holder.kind !== "executor" ||
+    lock.holder.installation !== installation ||
+    lock.laneEpoch !== epoch ||
+    !matchesDeliveryJob(run, lock.job)
+  )
+    return null;
+  if (
+    !runner ||
+    runner.laneEpoch !== epoch ||
+    runner.runId !== run.id ||
+    runner.kind !== run.kind ||
+    runner.commit !== run.commit ||
+    runner.approvalId !== lock.job.ownerAction ||
+    runner.releaseEventId !== lock.job.releaseEventId ||
+    runner.expectedProduction !== (run.expectedProduction ?? null)
+  )
+    return null;
+  return runner;
+}
+
+function matchesDeliveryJob(run: DeliveryRun, job: DeliveryJob): boolean {
+  return (
+    job.id === run.id &&
+    job.kind === JOB_KIND[run.kind] &&
+    job.commits.length === 1 &&
+    job.commits[0] === run.commit &&
+    job.ownerAction === (run.approval?.actionId ?? null) &&
+    job.releaseEventId === run.releaseEventId
+  );
+}
+
+function sameRunner(
+  left: DeliveryRun["runner"],
+  right: NonNullable<DeliveryRun["runner"]>,
+): boolean {
+  return Boolean(
+    left &&
+    isDeepStrictEqual(
+      { ...left, openAttemptedAt: null, providerCreateStartedAt: null, firstTurnStartedAt: null },
+      {
+        ...right,
+        openAttemptedAt: null,
+        providerCreateStartedAt: null,
+        firstTurnStartedAt: null,
+      },
+    ),
+  );
 }
 
 /** The ledger with this module's records, until `delivery.runs` lands in types.ts. */
@@ -285,8 +375,19 @@ export interface RecordsCommitRequest {
   records: readonly string[];
   /** Fixed: names the release version and the run. */
   message: string;
+  /** Exact commit from a durable prior push receipt, if the owner requested recovery. */
+  previousPush?: string;
+  /** Other exact attempts that could still be present in the remote history. */
+  earlierPushes?: readonly string[];
+  /** Only an explicit owner rerun may push again after reconciling prior attempts. */
+  retryAbsent?: boolean;
   /** Called with the built commit immediately before the push; push nothing when false. */
-  authorizePush(input: { commit: string; parent: string; expectedHead: string }): Promise<boolean>;
+  authorizePush(input: {
+    commit: string;
+    parent: string;
+    expectedHead: string;
+    replaces?: string;
+  }): Promise<boolean>;
 }
 
 export interface CheckoutLink {
@@ -304,11 +405,17 @@ export interface PrepareRequest {
 
 export interface TagsPushRequest {
   names: readonly string[];
+  recovery?: { tags: readonly TagRef[]; retryAbsent: boolean };
   /** Called with the exact tags immediately before the push; push nothing when false. */
   authorizePush(tags: readonly TagRef[]): Promise<boolean>;
 }
 
-export type TagsPushResult = { pushed: TagRef[] } | { refused: string } | { withheld: true };
+export type TagsPushResult =
+  | { pushed: TagRef[] }
+  | { recovered: TagRef[] }
+  | { unknown: string }
+  | { refused: string }
+  | { withheld: true };
 
 /** The daemon-owned delivery checkout for one place. Nobody else moves it. */
 export interface DeliveryCheckoutPort {
@@ -338,7 +445,13 @@ export interface DeliveryCheckoutPort {
   commitRecords(request: RecordsCommitRequest): Promise<RecordsCommitResult>;
 }
 
-export type RecordsCommitResult = RecordsCommit | { refused: string } | { withheld: true } | null;
+export type RecordsCommitResult =
+  | RecordsCommit
+  | { recovered: RecordsCommit }
+  | { unknown: string }
+  | { refused: string }
+  | { withheld: true }
+  | null;
 
 /** Verified default-branch facts from the daemon's GitHub client; never a runner's word. */
 export interface BranchEvidencePort {
@@ -359,6 +472,7 @@ export interface HostGateRecord {
   ownerOnly: HostGateCheck;
   /** The merge gate's own sentence when a check did not pass. */
   reason?: string;
+  retryable?: true;
 }
 
 export type LifecycleStatus =
@@ -399,6 +513,7 @@ export interface BetaNotice {
 export interface RecipeAtCommit {
   recipe: ReleaseRecipeV1 | null;
   error: string | null;
+  retryable?: true;
 }
 
 export interface DeliveryExecutorDeps {
@@ -411,9 +526,10 @@ export interface DeliveryExecutorDeps {
   branch: BranchEvidencePort;
   lifecycle: LifecyclePort | null;
   checks: CheckPort | null;
+  deliveryRunner?: DeliveryRunnerPort;
   /** The recipe in `.github/vorteo-factory.json` at exactly this commit. */
   recipeAt(commit: string): Promise<RecipeAtCommit>;
-  hostGate(commit: string): Promise<HostGateRecord | null>;
+  hostGate(commit: string, historicalRecipe?: boolean): Promise<HostGateRecord | null>;
   /** The delivery lane epoch this installation holds now, or null. */
   fence(): Promise<number | null>;
   /** A last live check by the composition right before a deploy or a push; false blocks it. */
@@ -446,8 +562,8 @@ export interface RollbackInput {
   targetEventId: string;
   expectedProduction: string;
   approval: OwnerApproval | null;
-  /** The recipe's name for the target release, such as Mira's `release-63`. */
-  target: string;
+  /** Explicit target for existing trusted callers restoring a prior production event. */
+  target?: string;
 }
 
 export interface Queued {
@@ -463,16 +579,19 @@ export interface Refused {
 }
 
 export type ResolveAction = "verify-only" | "rerun" | "abandon";
+export type ResolveAvailability = NonNullable<NonNullable<FactoryLeanView["delivery"]>["resolve"]>;
 
 export interface DeliverySnapshot {
   /** A beta in its notice window; `hold` cancels it. */
   pendingBeta: DeliveryRun | null;
   /** The run holding the delivery lock now. */
   active: DeliveryRun | null;
-  /** A run whose step outcome is unknown; nothing ships until the owner resolves it. */
+  /** A failed run retaining custody until the owner resolves it. */
   needsOwner: DeliveryRun | null;
+  resolve: ResolveAvailability;
   /** Every unfinished run, oldest first. */
   queued: DeliveryRun[];
+  runnerRecovery?: { jobId: string; commit: string; stage: "creation" | "first-turn" };
 }
 
 interface StepCompletion {
@@ -634,6 +753,49 @@ function unfinished(ledger: DeliveryLedger): DeliveryRun[] {
 function production(ledger: ReleaseHistory): FactoryReleaseEvent | null {
   const stable = ledger.releases.filter((e) => e.kind === "promote" || e.kind === "rollback");
   return stable.at(-1) ?? null;
+}
+
+function rollbackArgument(
+  ledger: DeliveryLedger,
+  event: FactoryReleaseEvent,
+  mode: ReleaseRecipeV1["steps"]["rollback"]["target"],
+): string | null {
+  if (mode === "artifact") return event.artifact;
+  if (mode !== "release-number") return event.version;
+  // The production release number names a promotion, not the corresponding beta.
+  if (event.kind === "beta") return null;
+  const run = ledger.delivery.runs?.[event.id];
+  if (run?.kind === "rollback") {
+    const target = run.values.target;
+    return target && /^release-\d+$/u.test(target) ? target : null;
+  }
+  const number = run?.values.number;
+  return number && /^\d+$/u.test(number) ? `release-${number}` : null;
+}
+
+function rollbackSelection(
+  ledger: DeliveryLedger,
+  current: FactoryReleaseEvent,
+  input: RollbackInput,
+  rollback: ReleaseRecipeV1["steps"]["rollback"],
+): Refused | { event: FactoryReleaseEvent; argument: string } {
+  const event = ledger.releases.find(({ id }) => id === input.targetEventId);
+  if (!event || event.id === current.id || event.version === current.version)
+    return { refused: "Choose an earlier accepted release to roll back to." };
+  if (event.kind === "beta") {
+    const liveBetaAt = productionBetaAt(ledger, current);
+    const earlierBeta = liveBetaAt && Date.parse(event.at) < Date.parse(liveBetaAt);
+    if (!earlierBeta || !event.artifact)
+      return {
+        refused: "Choose a successful frozen beta older than the beta currently in production.",
+      };
+  } else if (event.kind !== "promote" && event.kind !== "rollback") {
+    return { refused: "Choose an earlier accepted release to roll back to." };
+  }
+  const explicit = event.kind === "beta" ? undefined : input.target;
+  const argument = explicit ?? rollbackArgument(ledger, event, rollback.target);
+  if (!argument) return { refused: "The pinned production recipe cannot restore that release." };
+  return { event, argument };
 }
 
 function emptyValues(commit: string): ReleaseValues {
@@ -808,8 +970,20 @@ function approvalRefusal(approval: OwnerApproval, event: FactoryReleaseEvent): s
 /** Promote and rollback re-check the owner's approval against the release at every launch. */
 function recordedApprovalRefusal(run: DeliveryRun, ledger: ReleaseHistory): string | null {
   if (run.releaseEventId === null) return null;
+  if (
+    run.expectedProduction !== undefined &&
+    (production(ledger)?.id ?? null) !== run.expectedProduction
+  )
+    return "Production changed after this delivery was approved.";
   const event = ledger.releases.find((e) => e.id === run.releaseEventId);
   if (!event) return "The release this run acts on is no longer recorded.";
+  if (
+    run.values.artifact !== event.artifact ||
+    (run.kind === "promote" && run.commit !== event.commit) ||
+    (run.kind === "rollback" && run.commit !== production(ledger)?.commit)
+  ) {
+    return "The selected artifact or its authorized release recipe changed.";
+  }
   return run.approval ? approvalRefusal(run.approval, event) : NO_APPROVAL;
 }
 
@@ -876,7 +1050,10 @@ function releaseEvent(run: DeliveryRun, report: ReleaseReport, at: string): Fact
     commit: run.commit,
     artifact: run.kind === "beta" ? report.artifact : run.values.artifact,
     at,
-    by: { runner: null, ownerAction: run.approval?.actionId ?? null },
+    by: {
+      runner: run.runner?.readyAt ? run.runner.agentId : null,
+      ownerAction: run.approval?.actionId ?? null,
+    },
     contents: run.contents,
     gates: gateResults(run),
   };
@@ -931,15 +1108,39 @@ function failRun(ledger: DeliveryLedger, run: DeliveryRun, failure: DeliveryFail
   run.failure = failure;
   run.finishedAt = failure.at;
   run.waitingOn = null;
-  // An unknown outcome keeps the lock: the process may still be running on the target.
-  const keepsLock = failure.kind === "unknown";
+  delete run.runnerWait;
+  // Once deployment may have affected the target, retain custody through verification failures.
+  const keepsLock = failure.kind === "unknown" || canVerifyDeploy(run);
   if (!keepsLock && ledger.delivery.lock?.job.id === run.id) ledger.delivery.lock = null;
   // A beta that verified is live even if its records commit failed; that is not a failed beta.
-  const verified = run.receipts.verify?.status === "succeeded";
+  const verified =
+    run.receipts.verify?.status === "succeeded" && (!run.requiresDigest || !!run.artifactEvidence);
   const finalBetaFailure = failure.kind === "step-failed" || failure.kind === "refused";
   if (run.kind === "beta" && finalBetaFailure && !verified) {
     ledger.releases.push(failedBetaEvent(run, failure.at));
   }
+}
+
+function canVerifyDeploy(run: DeliveryRun): boolean {
+  const status = run.receipts.deploy?.status;
+  return status === "succeeded" || status === "unknown";
+}
+
+function resolutionRefusal(run: DeliveryRun): string | null {
+  if (run.state !== "failed" || run.failure?.kind === "cancelled")
+    return "Only a failed delivery can be retried.";
+  if (run.rollbackPreparationTimeout?.runnerClosure === "unknown")
+    return "Factory must verify the previous Delivery runner closed before retrying or abandoning.";
+  return null;
+}
+
+function resolveAvailability(run: DeliveryRun | null, ledger: DeliveryLedger): ResolveAvailability {
+  if (!run || resolutionRefusal(run)) return { rerun: false, verifyOnly: false, abandon: false };
+  return {
+    rerun: !run.rollbackPreparationTimeout || !recordedApprovalRefusal(run, ledger),
+    verifyOnly: canVerifyDeploy(run),
+    abandon: true,
+  };
 }
 
 function cancelPendingBetas(ledger: DeliveryLedger, reason: string, at: string): string[] {
@@ -1041,6 +1242,9 @@ function logName(runId: string, key: StepKey, attempt: number): string {
 export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
   const { projectId, state } = deps;
   let inFlight: Promise<void> | null = null;
+  const rollbackPreparationMs = 15 * 60_000;
+  const timedOutClosures = new Map<string, { closed?: boolean }>();
+  const preparingRollbacks = new Map<string, Promise<boolean>>();
 
   function mutate<T>(change: (ledger: DeliveryLedger) => T): Promise<T> {
     return state.mutate(projectId, change);
@@ -1051,7 +1255,9 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
   }
 
   async function readRecipe(commit: string): Promise<RecipeRead | Refused> {
-    const { recipe, error } = await deps.recipeAt(commit);
+    const { recipe, error, retryable } = await deps.recipeAt(commit);
+    if (retryable)
+      throw new Error(error ?? "The pinned release recipe is temporarily unavailable.");
     if (recipe === null) return { refused: error ?? "The accepted commit has no release recipe." };
     const extras = RecipeExtrasSchema.safeParse(recipe);
     if (!extras.success) {
@@ -1059,35 +1265,33 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         refused: "The release recipe's checkout, records, tag or install settings are invalid.",
       };
     }
+    const refusal = checkoutRefusal(extras.data);
+    return refusal ? { refused: refusal } : { recipe, extras: extras.data };
+  }
+
+  function checkoutRefusal(extras: RecipeExtras): string | null {
     const host = deps.deliveryCheckouts.host;
-    const { checkout, records } = extras.data;
+    const { checkout, records } = extras;
     if (typeof checkout === "string") {
-      return {
-        refused:
-          "Re-approve the delivery checkout in the settings file; a bare path is no longer trusted.",
-      };
+      return "Re-approve the delivery checkout in the settings file; a bare path is no longer trusted.";
     }
     const placed =
       checkout === undefined ||
       (host !== undefined &&
         path.basename(host.path) === checkout.name &&
         sameLinks(host.links, checkout.links ?? []));
-    if (!placed) {
-      return {
-        refused: `This installation has no delivery checkout named ${checkout?.name} with those links.`,
-      };
+    if (!placed && checkout) {
+      return `This installation has no delivery checkout named ${checkout.name} with those links.`;
     }
-    const artifactLink = extras.data.artifact?.link;
+    const artifactLink = extras.artifact?.link;
     const linked = (checkout?.links ?? []).some((link) => link.name === artifactLink);
     if (artifactLink !== undefined && !linked) {
-      return {
-        refused: `The artifact link ${artifactLink} is not one of the delivery checkout's links.`,
-      };
+      return `The artifact link ${artifactLink} is not one of the delivery checkout's links.`;
     }
     if ((records?.length ?? 0) > 0 && checkout === undefined) {
-      return { refused: "Release records need a Factory delivery checkout (release.checkout)." };
+      return "Release records need a Factory delivery checkout (release.checkout).";
     }
-    return { recipe, extras: extras.data };
+    return null;
   }
 
   function enqueue(
@@ -1119,6 +1323,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
       contents: [],
       gates: [],
       notes: null,
+      ...(deps.deliveryRunner && { runnerRequired: true }),
       releaseEventId: null,
       approval: null,
       queuedAt: nowIso(),
@@ -1168,14 +1373,21 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
       if (input.approval === null) return { refused: NO_APPROVAL };
       const refusal = approvalRefusal(input.approval, event);
       if (refusal) return { refused: refusal };
-      if ((production(ledger)?.id ?? null) !== input.expectedProduction) {
+      const current = production(ledger);
+      if ((current?.id ?? null) !== input.expectedProduction) {
         return { refused: "Production changed since you looked; review the releases again." };
       }
+      const liveBetaAt = current ? productionBetaAt(ledger, current) : null;
+      if (current && liveBetaAt === null)
+        return { refused: "Factory could not identify the beta currently in production." };
+      if (liveBetaAt !== null && Date.parse(event.at) <= Date.parse(liveBetaAt))
+        return { refused: "Choose a beta released after the beta currently in production." };
       if (event.artifact === null) {
         return { refused: "This beta has no frozen build to promote." };
       }
       const run = baseRun("promote", event.commit);
       run.releaseEventId = event.id;
+      run.expectedProduction = input.expectedProduction;
       run.approval = input.approval;
       run.contents = event.contents;
       run.gates = gatePlan(read.recipe, "promote");
@@ -1184,7 +1396,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         ...run.values,
         version: event.version,
         artifact: event.artifact,
-        previousVersion: production(ledger)?.version ?? null,
+        previousVersion: current?.version ?? null,
         number: input.number,
         note: input.note,
         approval: input.approval.words,
@@ -1195,19 +1407,23 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
 
   async function queueRollback(input: RollbackInput): Promise<Queued | Refused> {
     const live = production(await state.read(projectId));
-    if (live === null) return { refused: "There is no production release to roll back from." };
+    if (live === null || live.id !== input.expectedProduction) {
+      return { refused: "Production changed since you looked; review the releases again." };
+    }
     const read = await readRecipe(live.commit);
     if ("refused" in read) return read;
+    const rollback = read.recipe.steps.rollback;
+    if (rollback.kind === "none" || !rollback.run) {
+      return { refused: "The current production recipe does not support rollback." };
+    }
     return mutate((ledger) => {
       const current = production(ledger);
       if (current === null || current.id !== input.expectedProduction || current.id !== live.id) {
         return { refused: "Production changed since you looked; review the releases again." };
       }
-      const stable = ledger.releases.filter((e) => e.kind === "promote" || e.kind === "rollback");
-      const target = stable.find((e) => e.id === input.targetEventId);
-      if (!target || target.id === current.id || target.version === current.version) {
-        return { refused: "Choose an earlier production release to roll back to." };
-      }
+      const selection = rollbackSelection(ledger, current, input, rollback);
+      if ("refused" in selection) return { refused: selection.refused };
+      const { event: target, argument } = selection;
       if (input.approval === null) return { refused: NO_APPROVAL };
       const refusal = approvalRefusal(input.approval, target);
       if (refusal) return { refused: refusal };
@@ -1217,6 +1433,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
       const run = baseRun("rollback", current.commit);
       run.requiresDigest = read.extras.artifact !== undefined;
       run.releaseEventId = target.id;
+      run.expectedProduction = input.expectedProduction;
       run.approval = input.approval;
       run.values = {
         ...run.values,
@@ -1224,7 +1441,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         artifact: target.artifact,
         previousVersion: current.version,
         targetVersion: target.version,
-        target: input.target,
+        target: argument,
         approval: input.approval.words,
       };
       return enqueue(ledger, run, cancelled);
@@ -1238,6 +1455,8 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
   async function supplyNotes(runId: string, notes: string): Promise<{ recorded: true } | Refused> {
     return mutate((ledger) => {
       const run = ledger.delivery.runs?.[runId];
+      if (run?.runnerRequired)
+        return { refused: "This release's notes belong to its assigned Delivery runner." };
       if (!run || isFinished(run) || run.receipts.deploy) {
         return { refused: "Notes can only change before the release is deployed." };
       }
@@ -1270,13 +1489,13 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
   ): Promise<{ resolved: true } | Refused> {
     return mutate((ledger) => {
       const run = ledger.delivery.runs?.[runId];
-      if (!run || run.state !== "failed" || run.failure?.kind === "cancelled") {
-        return { refused: "Only a failed delivery can be retried." };
-      }
+      if (!run) return { refused: "Only a failed delivery can be retried." };
+      const refusal = resolutionRefusal(run);
+      if (refusal) return { refused: refusal };
       const at = nowIso();
-      const deploy = run.receipts.deploy?.status;
-      const deployProvable = deploy === "unknown" || deploy === "succeeded";
-      if (input.action === "verify-only" && !deployProvable) {
+      const timeoutRefusal = retryTimedOutRollback(run, input.action, ledger);
+      if (timeoutRefusal) return { refused: timeoutRefusal };
+      if (input.action === "verify-only" && !canVerifyDeploy(run)) {
         return { refused: "Verification can only settle a deploy that ran or may have run." };
       }
       run.resolutions.push({ action: input.action, ownerAction: input.ownerAction, at });
@@ -1285,20 +1504,39 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         return { resolved: true as const };
       }
       if (input.action === "verify-only") run.acceptUnknownDeploy = true;
-      const retried = new Set(["verify", "records", "tags"]);
-      for (const [key, receipt] of Object.entries(run.receipts)) {
-        const replace =
-          retried.has(key) || (input.action === "rerun" && receipt.status !== "succeeded");
-        if (!replace) continue;
-        run.history.push(receipt);
-        delete run.receipts[key];
-      }
+      resetReceipts(run, input.action);
       run.state = "pending";
       run.failure = null;
       run.finishedAt = null;
       run.notBefore = null;
       return { resolved: true as const };
     });
+  }
+
+  function resetReceipts(run: DeliveryRun, action: ResolveAction) {
+    const retried = new Set(["verify", "records", "tags"]);
+    for (const [key, receipt] of Object.entries(run.receipts)) {
+      if (key === "records" && receipt.status === "succeeded") continue;
+      const replace = retried.has(key) || (action === "rerun" && receipt.status !== "succeeded");
+      if (!replace) continue;
+      run.history.push(receipt);
+      delete run.receipts[key];
+      if (key === "verify") delete run.artifactEvidence;
+    }
+  }
+
+  function retryTimedOutRollback(run: DeliveryRun, action: ResolveAction, ledger: DeliveryLedger) {
+    const timeout = run.rollbackPreparationTimeout;
+    if (!timeout) return null;
+    if (action !== "rerun") return null;
+    const refusal = recordedApprovalRefusal(run, ledger);
+    if (refusal) return refusal;
+    delete run.runner;
+    delete run.rollbackPreparationDeadline;
+    delete run.rollbackPreparationTimeout;
+    run.notes = null;
+    run.values.note = null;
+    return null;
   }
 
   /** On daemon start: any launch recorded without an outcome becomes unknown. Never reruns. */
@@ -1398,27 +1636,19 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     return run.receipts[`prepare:${where}`]?.detail ?? run.commit;
   }
 
-  async function trusted(head: string, run: DeliveryRun): Promise<boolean> {
-    if (head === run.commit) return true;
-    return hostGateRefusal(await deps.hostGate(head), head) === null;
-  }
-
   async function prepare(run: DeliveryRun, where: StepWhere, read: RecipeRead): Promise<true> {
     const configured = where === "container" || typeof read.extras.checkout === "object";
     const port = configured ? deps.deliveryCheckouts[where] : undefined;
     if (!port) return settled(run, `prepare:${where}`, null);
-    // Betas run at the accepted commit. Promote and rollback ship frozen bytes from the current
-    // default branch, which must contain the accepted commit and carry its own gate record.
-    const target = run.kind === "beta" ? run.commit : await deps.branch.head();
-    if (where === "host" && !(await trusted(target, run))) {
-      return refuse(run.id, `The default branch head ${target} has no passed merge gate record.`);
-    }
+    // The pinned recipe may run scripts from its own checkout. The selected artifact is separate.
     const prepared = await port.prepare({
-      commit: target,
+      commit: run.commit,
       records: read.extras.records ?? [],
       importTags: read.extras.tags?.import ?? [],
     });
     if ("notStarted" in prepared) return refuse(run.id, prepared.notStarted);
+    if (prepared.head !== run.commit)
+      return refuse(run.id, "The delivery checkout did not return the authorized recipe commit.");
     return settled(run, `prepare:${where}`, prepared.head);
   }
 
@@ -1484,6 +1714,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     const started = await mutate((ledger) => {
       const current = ledger.delivery.runs?.[run.id];
       if (!current || current.state !== "running" || current.receipts.deploy) return false;
+      if (!sealedRunnerIsCurrent(ledger, run, laneEpoch)) return false;
       current.receipts.deploy = startedReceipt({
         key: "deploy",
         attempt: attemptOf(current, "deploy"),
@@ -1548,11 +1779,348 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     return { laneEpoch: lock.laneEpoch };
   }
 
+  async function waitForRunner(
+    run: DeliveryRun,
+    stage: NonNullable<DeliveryRun["runnerWait"]>,
+    reason: string,
+  ): Promise<false> {
+    if (run.runnerWait === stage && run.waitingOn === reason) return false;
+    await mutate((ledger) => {
+      const current = ledger.delivery.runs?.[run.id];
+      if (current?.state !== "running" || ledger.delivery.lock?.job.id !== run.id) return;
+      current.runnerWait = stage;
+      current.waitingOn = reason;
+    });
+    return false;
+  }
+
+  async function reserveRunner(
+    run: DeliveryRun,
+    port: DeliveryRunnerPort,
+    epoch: number,
+  ): Promise<boolean> {
+    const choice = await port.choose();
+    if (
+      "parked" in choice ||
+      !choice.account ||
+      (choice.providerType !== "claude" && choice.providerType !== "codex")
+    )
+      return waitForRunner(run, "account", "Waiting for an eligible, restricted Delivery account.");
+    const { account, accountDefinition, providerType, profileId, expectedQuotaModel } = choice;
+    const agentId = randomUUID();
+    const workspaceId = `wks_delivery_${agentId.replaceAll("-", "")}`;
+    const binding: DeliveryRunnerBinding = {
+      agentId,
+      workspaceId,
+      account,
+      accountDefinition,
+      providerType,
+      profileId,
+      expectedQuotaModel,
+      runId: run.id,
+      commit: run.commit,
+      kind: run.kind,
+      laneEpoch: epoch,
+      approvalId: run.approval?.actionId ?? null,
+      releaseEventId: run.releaseEventId,
+      expectedProduction: run.expectedProduction ?? null,
+    };
+    if ((await deps.fence()) !== epoch) return false;
+    return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+      const current = ledger.delivery.runs?.[run.id];
+      if (
+        current?.state !== "running" ||
+        current.runner ||
+        recordedApprovalRefusal(current, ledger)
+      )
+        return false;
+      const reserved = {
+        ...binding,
+        openAttemptedAt: null,
+        providerCreateFence: true as const,
+        readyAt: null,
+        closedAt: null,
+      };
+      if (
+        !boundDeliveryRunner(
+          { ...current, runner: reserved },
+          ledger.delivery.lock,
+          deps.installation,
+          epoch,
+        )
+      )
+        return false;
+      current.runner = reserved;
+      current.runnerWait = "notes";
+      current.waitingOn = "Waiting for the Delivery runner's notes.";
+      ledger.runners[agentId] = {
+        agentId,
+        workspaceId,
+        account,
+        accountDefinition,
+        providerType,
+        role: "delivery",
+        issue: null,
+        serverId: null,
+        installation: deps.installation,
+        openedAt: nowIso(),
+        attempt: 1,
+        closedAt: null,
+        closeReason: null,
+      };
+      return true;
+    });
+  }
+
+  function reservedRunner(
+    ledger: DeliveryLedger & LaunchLedger,
+    runId: string,
+    epoch: number,
+    phase: "running" | "verifying" | "failed",
+  ) {
+    const current = ledger.delivery.runs?.[runId];
+    if (current?.state !== phase) return null;
+    const runner = boundDeliveryRunner(current, ledger.delivery.lock, deps.installation, epoch);
+    if (!runner) return null;
+    const record = ledger.runners[runner.agentId];
+    if (
+      record?.role !== "delivery" ||
+      record.agentId !== runner.agentId ||
+      record.account !== runner.account ||
+      record.accountDefinition !== runner.accountDefinition ||
+      record.providerType !== runner.providerType ||
+      record.serverId !== null ||
+      record.installation !== deps.installation ||
+      record.closedAt !== runner.closedAt ||
+      record.workspaceId !== runner.workspaceId
+    )
+      return null;
+    return current;
+  }
+
+  function assignedRunner(
+    ledger: DeliveryLedger & LaunchLedger,
+    runId: string,
+    epoch: number,
+    phase: "running" | "verifying" = "running",
+  ) {
+    const current = reservedRunner(ledger, runId, epoch, phase);
+    if (!current) return null;
+    const deadline = rollbackDeadline(current, ledger.delivery.lock);
+    if (
+      phase === "running" &&
+      !current.runner?.closedAt &&
+      deadline !== null &&
+      deps.now().getTime() >= deadline
+    )
+      return null;
+    return current && !recordedApprovalRefusal(current, ledger) ? current : null;
+  }
+
+  async function prepareRunner(run: DeliveryRun): Promise<boolean> {
+    const port = deps.deliveryRunner;
+    if (!port)
+      return waitForRunner(run, "account", "The assigned Delivery runner service is unavailable.");
+    const fenced = await launchRefusal(run);
+    if ("refused" in fenced) {
+      const epoch = await deps.fence();
+      if (run.runner && !run.runner.closedAt && epoch !== null)
+        return closeRunner(run, port, run.runner, epoch, fenced.refused);
+      return refuse(run.id, fenced.refused);
+    }
+    const epoch = fenced.laneEpoch;
+    if (!run.runner) return reserveRunner(run, port, epoch);
+    const runner = run.runner;
+    // Upgrade an untouched historical reservation before admitting its first provider call.
+    if (!runner.providerCreateFence && !runner.openAttemptedAt && !runner.closedAt) {
+      return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+        const current = assignedRunner(ledger, run.id, epoch)?.runner;
+        if (!current || !isDeepStrictEqual(current, runner)) return false;
+        current.providerCreateFence = true;
+        return true;
+      });
+    }
+    // A paused and safely retired preparation may be opened again on a new session.
+    if (runner.closedAt && !runner.readyAt) {
+      return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+        const current = assignedRunner(ledger, run.id, epoch);
+        if (!current?.runner || !sameRunner(current.runner, runner)) return false;
+        delete current.runner;
+        return true;
+      });
+    }
+    const authorize = async () =>
+      (await deps.fence()) === epoch &&
+      sameRunner(assignedRunner(await state.read(projectId), run.id, epoch)?.runner, runner);
+    if (!(await authorize())) return false;
+    if (runner.readyAt) return closeRunner(run, port, runner, epoch);
+    const result = await port.prepare({
+      binding: runner,
+      job: run,
+      authorize,
+      async authorizeOpen() {
+        if (!(await authorize())) return false;
+        return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+          const current = assignedRunner(ledger, run.id, epoch)?.runner;
+          if (
+            !current ||
+            !sameRunner(current, runner) ||
+            !current.providerCreateFence ||
+            current.providerCreateStartedAt
+          )
+            return false;
+          current.openAttemptedAt ??= nowIso();
+          return true;
+        });
+      },
+      async authorizeProviderCreate() {
+        if (!(await authorize())) return false;
+        return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+          const current = assignedRunner(ledger, run.id, epoch)?.runner;
+          if (
+            !current?.providerCreateFence ||
+            !current.openAttemptedAt ||
+            current.providerCreateStartedAt ||
+            !sameRunner(current, runner)
+          )
+            return false;
+          current.providerCreateStartedAt = nowIso();
+          return true;
+        });
+      },
+      async authorizeUnstarted() {
+        if (!(await authorize())) return false;
+        const current = assignedRunner(await state.read(projectId), run.id, epoch)?.runner;
+        return Boolean(
+          current?.providerCreateFence &&
+          current.providerCreateStartedAt &&
+          !current.firstTurnStartedAt &&
+          sameRunner(current, runner),
+        );
+      },
+      async authorizeFirstTurn() {
+        if (!(await authorize())) return false;
+        return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+          const current = assignedRunner(ledger, run.id, epoch)?.runner;
+          if (
+            !current?.providerCreateFence ||
+            !current.providerCreateStartedAt ||
+            current.firstTurnStartedAt ||
+            !sameRunner(current, runner)
+          )
+            return false;
+          current.firstTurnStartedAt = nowIso();
+          return true;
+        });
+      },
+    });
+    if (!(await authorize())) return false;
+    if (result.kind === "waiting") return waitForRunner(run, "notes", result.reason);
+    if (result.kind === "refused") return closeRunner(run, port, runner, epoch, result.reason);
+    const notes = DeliveryNotesSchema.safeParse(result.notes);
+    if (result.agentId !== runner.agentId || !notes.success)
+      return waitForRunner(
+        run,
+        "notes",
+        "Waiting for notes from the exactly assigned Delivery session.",
+      );
+    return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+      const current = assignedRunner(ledger, run.id, epoch);
+      if (
+        !current?.runner?.openAttemptedAt ||
+        !sameRunner(current.runner, runner) ||
+        (current.runner.providerCreateFence &&
+          (!current.runner.providerCreateStartedAt || !current.runner.firstTurnStartedAt))
+      )
+        return false;
+      current.runner.readyAt = nowIso();
+      current.notes = notes.data.notes;
+      current.values.note = notes.data.summary;
+      current.runnerWait = "close";
+      current.waitingOn = "Waiting for the Delivery session to close before executing the recipe.";
+      return true;
+    });
+  }
+
+  async function closeRunner(
+    run: DeliveryRun,
+    port: DeliveryRunnerPort,
+    runner: NonNullable<DeliveryRun["runner"]>,
+    epoch: number,
+    refusal?: string,
+  ): Promise<boolean> {
+    const authorized = async () => {
+      if ((await deps.fence()) !== epoch) return false;
+      const ledger = await state.read(projectId);
+      const current = refusal
+        ? reservedRunner(ledger, run.id, epoch, "running")
+        : assignedRunner(ledger, run.id, epoch);
+      return isDeepStrictEqual(current?.runner, runner);
+    };
+    if (!(await authorized())) return false;
+    if (!(await port.close(runner, authorized))) {
+      return waitForRunner(
+        run,
+        "close",
+        "Waiting for the Delivery session to close before executing the recipe.",
+      );
+    }
+    if ((await deps.fence()) !== epoch) return false;
+    return mutate((ledger: DeliveryLedger & LaunchLedger) => {
+      const current = refusal
+        ? reservedRunner(ledger, run.id, epoch, "running")
+        : assignedRunner(ledger, run.id, epoch);
+      if (!current?.runner || !isDeepStrictEqual(current.runner, runner)) return false;
+      const at = nowIso();
+      current.runner.closedAt = at;
+      ledger.runners[runner.agentId].closedAt = at;
+      ledger.runners[runner.agentId].closeReason = "Delivery preparation ended.";
+      delete current.runnerWait;
+      current.waitingOn = null;
+      if (refusal) failRun(ledger, current, { kind: "refused", reason: refusal, at });
+      return true;
+    });
+  }
+
+  async function requireRunnerReadiness(run: DeliveryRun): Promise<boolean> {
+    if (!run.runnerRequired) return true;
+    const ledger: DeliveryLedger & LaunchLedger = await state.read(projectId);
+    const epoch = await deps.fence();
+    if (epoch === null) return false;
+    return sealedRunnerIsCurrent(ledger, run, epoch);
+  }
+
+  function sealedRunnerIsCurrent(
+    ledger: DeliveryLedger & LaunchLedger,
+    run: DeliveryRun,
+    epoch: number,
+  ) {
+    const saved = ledger.delivery.runs?.[run.id];
+    if (!saved) return false;
+    if (!run.runnerRequired) return !saved.runnerRequired;
+    if (run.state !== "running" && run.state !== "verifying") return false;
+    const current = assignedRunner(ledger, run.id, epoch, run.state);
+    return Boolean(
+      current?.runnerRequired &&
+      current.runner?.openAttemptedAt &&
+      current.runner.closedAt &&
+      current.runner.readyAt &&
+      (!current.runner.providerCreateFence ||
+        (current.runner.providerCreateStartedAt && current.runner.firstTurnStartedAt)) &&
+      current.notes &&
+      current.values.note &&
+      isDeepStrictEqual(current.runner, run.runner) &&
+      current.notes === run.notes &&
+      current.values.note === run.values.note,
+    );
+  }
+
   async function launch(
     run: DeliveryRun,
     key: StepKey,
     detail: string | null = null,
   ): Promise<boolean> {
+    if (!(await requireRunnerReadiness(run))) return false;
     const read = await readRecipe(run.commit);
     if ("refused" in read) return refuse(run.id, read.refused);
     const recipeStep = resolveStep(read, run, key);
@@ -1566,8 +2134,15 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     if (recipeStep.kind === "check") return runCheck(run, key, recipeStep.name, laneEpoch);
     const { where } = recipeStep;
     const head = headFor(run, where);
+    if (head !== run.commit)
+      return refuse(run.id, "The saved checkout differs from the authorized recipe commit.");
     if (where === "host") {
-      const refusal = hostGateRefusal(await deps.hostGate(head), head);
+      const gate = await deps.hostGate(head, run.kind !== "beta");
+      if (key === "verify" && gate?.retryable) {
+        const reason = gate.reason ?? "Factory will retry reading the Host delivery history.";
+        return run.waitingOn === reason ? false : setWaiting(run.id, reason);
+      }
+      const refusal = hostGateRefusal(gate, head);
       if (refusal) return refuse(run.id, refusal);
     }
     const adapter = deps.adapters[where];
@@ -1610,6 +2185,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         launched = await mutate((current) => {
           const target = current.delivery.runs?.[run.id];
           if (!target || target.state !== expectedState || target.receipts[key]) return false;
+          if (!sealedRunnerIsCurrent(current, run, laneEpoch)) return false;
           const receipt = startedReceipt({ key, attempt, where, laneEpoch, startedAt });
           receipt.detail = detail;
           target.receipts[key] = receipt;
@@ -1639,8 +2215,6 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
   async function complete(input: StepCompletion): Promise<void> {
     const { runId, key, attempt, startedAt, output } = input;
     const digest = output ? createHash("sha256").update(output.stdout).digest("hex") : null;
-    const verified = key === "verify" && output?.exitCode === 0;
-    const evidence = verified ? await verifiedEvidence(runId, output.stdout) : null;
     await mutate((ledger) => {
       const run = ledger.delivery.runs?.[runId];
       const receipt = run?.receipts[key];
@@ -1669,31 +2243,15 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         failRun(ledger, run, { kind: "step-failed", reason, at });
         return;
       }
-      settleOutput({ ledger, run, receipt, stdout: output.stdout, at, evidence });
+      settleOutput({ ledger, run, receipt, stdout: output.stdout, at });
     });
   }
 
-  /** The verify step passed: read the artifact it names, before the outcome is recorded. */
-  async function verifiedEvidence(
-    runId: string,
-    stdout: string,
-  ): Promise<ArtifactEvidence | StepNotStarted | null> {
-    const run = (await state.read(projectId)).delivery.runs?.[runId];
-    if (!run || run.requiresDigest !== true) return null;
-    const parsed = ReportSchema.safeParse(lastJsonLine(stdout));
-    const artifact = run.kind === "beta" ? (parsed.data?.artifact ?? null) : run.values.artifact;
-    if (artifact === null)
-      return { notStarted: "Verification named no frozen artifact to record." };
-    return readArtifact(run, artifact);
-  }
-
   async function readArtifact(
-    run: DeliveryRun,
+    read: RecipeRead,
     artifact: string,
   ): Promise<ArtifactEvidence | StepNotStarted> {
-    const read = await readRecipe(run.commit);
     const port = deps.deliveryCheckouts.host;
-    if ("refused" in read) return { notStarted: read.refused };
     const declared = read.extras.artifact;
     if (!port || !declared)
       return { notStarted: "Artifact checks need the Host delivery checkout." };
@@ -1706,9 +2264,9 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
   }
 
   /** Before a promote or rollback deploys: the artifact must still be what its beta verified. */
-  async function checkArtifact(run: DeliveryRun): Promise<true> {
+  async function checkArtifact(run: DeliveryRun, read: RecipeRead): Promise<true> {
     const artifact = run.values.artifact ?? "";
-    const now = await readArtifact(run, artifact);
+    const now = await readArtifact(read, artifact);
     if ("notStarted" in now) return refuse(run.id, now.notStarted);
     const recorded = recordedEvidence(await state.read(projectId), artifact);
     if (recorded === null) {
@@ -1728,9 +2286,8 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     receipt: StepReceipt;
     stdout: string;
     at: string;
-    evidence: ArtifactEvidence | StepNotStarted | null;
   }): void {
-    const { ledger, run, receipt, stdout, at, evidence } = input;
+    const { ledger, run, receipt, stdout, at } = input;
     function fail(reason: string): void {
       receipt.status = "failed";
       failRun(ledger, run, { kind: "step-failed", reason, at });
@@ -1762,16 +2319,39 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     if (report === null) return fail("Verification printed no release report.");
     const refusal = reportRefusal(run, report, ledger);
     if (refusal !== null) return fail(refusal);
-    if (run.requiresDigest !== true) return;
-    const unproven = verifiedArtifactRefusal(ledger, run, evidence);
-    if (unproven !== null) return fail(unproven);
-    if (evidence !== null && !("notStarted" in evidence)) run.artifactEvidence = evidence;
+  }
+
+  async function finishArtifact(run: DeliveryRun, read: RecipeRead): Promise<true> {
+    const artifact = run.kind === "beta" ? run.report?.artifact : run.values.artifact;
+    if (!artifact) return stepFailed(run.id, "Verification named no frozen artifact to record.");
+    // The verify receipt already settled. Retry this read without replaying the project command.
+    const evidence = await readArtifact(read, artifact);
+    await mutate((ledger) => {
+      const current = ledger.delivery.runs?.[run.id];
+      if (
+        current?.state !== "verifying" ||
+        current.receipts.verify?.status !== "succeeded" ||
+        !isDeepStrictEqual(current.receipts.verify, run.receipts.verify) ||
+        !isDeepStrictEqual(current.report, run.report)
+      )
+        return;
+      const refusal = verifiedArtifactRefusal(ledger, current, evidence);
+      if (refusal !== null) {
+        failRun(ledger, current, { kind: "step-failed", reason: refusal, at: nowIso() });
+        return;
+      }
+      if (!("notStarted" in evidence)) current.artifactEvidence = evidence;
+    });
+    return true;
   }
 
   /** After verification: commit the appended record rows, then record the delivery. */
   async function finish(run: DeliveryRun): Promise<boolean> {
+    if (WHERES.some((where) => headFor(run, where) !== run.commit))
+      return refuse(run.id, "The saved checkout differs from the authorized recipe commit.");
     const read = await readRecipe(run.commit);
     if ("refused" in read) return refuse(run.id, read.refused);
+    if (run.requiresDigest && !run.artifactEvidence) return finishArtifact(run, read);
     const records = read.extras.records ?? [];
     const port = deps.deliveryCheckouts.host;
     const receipt = run.receipts.records;
@@ -1781,11 +2361,19 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     if (publishing.length > 0 && port && run.receipts.tags?.status !== "succeeded") {
       return publishTags(run, read, port, publishing);
     }
-    await mutate((ledger) => {
+    const epoch = await deps.fence();
+    if (epoch === null) return false;
+    return mutate((ledger) => {
       const current = ledger.delivery.runs?.[run.id];
-      if (current?.state === "verifying" && current.report) deliver(ledger, current, nowIso());
+      if (
+        current?.state !== "verifying" ||
+        !current.report ||
+        !sealedRunnerIsCurrent(ledger, run, epoch)
+      )
+        return false;
+      deliver(ledger, current, nowIso());
+      return true;
     });
-    return true;
   }
 
   /** What the deploy is bracketed by, read just before it; "withheld" when the composition says no. */
@@ -1824,17 +2412,29 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     port: DeliveryCheckoutPort,
     patterns: readonly string[],
   ): Promise<boolean> {
+    const previous = run.history.findLast((receipt) => receipt.key === "tags");
+    if (previous?.status === "unknown" && !previous.attemptedTags?.length) {
+      return refuse(
+        run.id,
+        "The earlier tag push has no saved object IDs. Inspect the remote tags.",
+      );
+    }
+    const saved = previous?.status === "unknown" ? previous.attemptedTags : undefined;
     const before = run.tagsBefore ?? {};
-    const after = await port.tags(patterns);
+    const after = saved
+      ? Object.fromEntries(saved.map(({ name, object }) => [name, object]))
+      : await port.tags(patterns);
     const milestone = read.extras.milestoneTag;
-    const moved = Object.keys(before).filter((name) => after[name] !== before[name]);
-    const created = Object.keys(after)
-      .filter((name) => !(name in before))
-      .filter((name) => milestone === undefined || !name.startsWith(milestone))
-      .sort();
+    const moved = saved ? [] : Object.keys(before).filter((name) => after[name] !== before[name]);
+    const created = saved
+      ? saved.map(({ name }) => name)
+      : Object.keys(after)
+          .filter((name) => !(name in before))
+          .filter((name) => milestone === undefined || !name.startsWith(milestone))
+          .sort();
     const fenced = await launchRefusal(run);
     if ("refused" in fenced) return refuse(run.id, fenced.refused);
-    const attempt = attemptOf(run, "tags");
+    const attempt = previous ? previous.attempt + 1 : 1;
     const startedAt = nowIso();
     let result: TagsPushResult = { pushed: [] };
     if (moved.length > 0) {
@@ -1844,12 +2444,28 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     } else if (created.length > 0) {
       result = await port.pushTags({
         names: created,
+        ...(saved
+          ? { recovery: { tags: saved, retryAbsent: run.resolutions.at(-1)?.action === "rerun" } }
+          : {}),
         async authorizePush(tags) {
+          if (
+            tags.length !== created.length ||
+            !created.every(
+              (name, index) => tags[index]?.name === name && tags[index]?.object === after[name],
+            )
+          )
+            return false;
           const effect = { runId: run.id, kind: "tags-push" as const, expectedHead: null };
           if (!(await deps.authorizeSideEffect(effect))) return false;
           return mutate((ledger) => {
             const current = ledger.delivery.runs?.[run.id];
-            if (!current || current.state !== "verifying" || current.receipts.tags) return false;
+            if (
+              !current ||
+              current.state !== "verifying" ||
+              current.receipts.tags ||
+              !sealedRunnerIsCurrent(ledger, run, fenced.laneEpoch)
+            )
+              return false;
             const receipt = startedReceipt({
               key: "tags",
               attempt,
@@ -1858,6 +2474,7 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
               startedAt,
             });
             receipt.detail = tags.map((tag) => tag.name).join(" ");
+            receipt.attemptedTags = tags.map((tag) => ({ ...tag }));
             current.receipts.tags = receipt;
             return true;
           });
@@ -1867,12 +2484,24 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     if ("withheld" in result) {
       return setWaiting(run.id, "Factory's composition did not allow the tag push now.");
     }
+    if (
+      "recovered" in result &&
+      !(await deps.authorizeSideEffect({ runId: run.id, kind: "tags-push", expectedHead: null }))
+    ) {
+      return setWaiting(run.id, "Factory could not confirm the recovered tag push.");
+    }
     await mutate((ledger) => {
       const current = ledger.delivery.runs?.[run.id];
-      if (!current || current.state !== "verifying") return;
+      if (
+        !current ||
+        current.state !== "verifying" ||
+        !sealedRunnerIsCurrent(ledger, run, fenced.laneEpoch)
+      )
+        return;
       const at = nowIso();
       const receipt =
         current.receipts.tags ??
+        (saved && previous ? { ...previous } : undefined) ??
         startedReceipt({
           key: "tags",
           attempt,
@@ -1880,14 +2509,19 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
           laneEpoch: fenced.laneEpoch,
           startedAt,
         });
-      receipt.status = "succeeded";
       receipt.finishedAt = at;
       current.receipts.tags = receipt;
+      if ("unknown" in result) {
+        receipt.status = "unknown";
+        failRun(ledger, current, { kind: "unknown", reason: result.unknown, at });
+        return;
+      }
+      receipt.status = "succeeded";
       if ("refused" in result) {
         current.tagsPublished = [];
         current.tagsNotPublished = result.refused;
       } else {
-        current.tagsPublished = result.pushed;
+        current.tagsPublished = "recovered" in result ? result.recovered : result.pushed;
         current.tagsNotPublished = null;
       }
     });
@@ -1905,12 +2539,39 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     const version = run.report?.version ?? run.values.version ?? "unversioned";
     const startedAt = nowIso();
     const attempt = attemptOf(run, "records");
+    const previousAttempts = run.history.filter(
+      (receipt) =>
+        receipt.key === "records" && (receipt.status === "unknown" || receipt.status === "failed"),
+    );
+    const previous = previousAttempts.at(-1);
+    const retryAbsent = run.resolutions.at(-1)?.action === "rerun";
+    if (previousAttempts.some(({ detail }) => !detail)) {
+      return setWaiting(run.id, "Factory cannot prove the identity of a previous records push.");
+    }
     const result = await port.commitRecords({
       base: headFor(run, "host"),
       expectedHead,
       records,
       message: `Record Factory release ${version} (${run.id})`,
+      ...(previous?.detail
+        ? {
+            previousPush: previous.detail,
+            earlierPushes: previousAttempts
+              .slice(0, -1)
+              .flatMap(({ detail }) => (detail ? [detail] : [])),
+            retryAbsent,
+          }
+        : {}),
       async authorizePush(push) {
+        if (
+          push.parent !== expectedHead ||
+          push.expectedHead !== expectedHead ||
+          (previous?.detail &&
+            push.commit !== previous.detail &&
+            !(retryAbsent && push.replaces === previous.detail))
+        ) {
+          return false;
+        }
         if (
           !(await deps.authorizeSideEffect({ runId: run.id, kind: "records-push", expectedHead }))
         ) {
@@ -1918,7 +2579,13 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         }
         return mutate((ledger) => {
           const current = ledger.delivery.runs?.[run.id];
-          if (!current || current.state !== "verifying" || current.receipts.records) return false;
+          if (
+            !current ||
+            current.state !== "verifying" ||
+            current.receipts.records ||
+            !sealedRunnerIsCurrent(ledger, run, fenced.laneEpoch)
+          )
+            return false;
           const receipt = startedReceipt({
             key: "records",
             attempt,
@@ -1935,9 +2602,21 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     if (result !== null && "withheld" in result) {
       return setWaiting(run.id, "Factory's composition did not allow the records push now.");
     }
+    if (
+      result !== null &&
+      "recovered" in result &&
+      !(await deps.authorizeSideEffect({ runId: run.id, kind: "records-push", expectedHead }))
+    ) {
+      return setWaiting(run.id, "Factory could not confirm the recovered records push.");
+    }
     await mutate((ledger) => {
       const current = ledger.delivery.runs?.[run.id];
-      if (!current || current.state !== "verifying") return;
+      if (
+        !current ||
+        current.state !== "verifying" ||
+        !sealedRunnerIsCurrent(ledger, run, fenced.laneEpoch)
+      )
+        return;
       const at = nowIso();
       if (result === null) {
         const receipt = startedReceipt({
@@ -1954,9 +2633,30 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         return;
       }
       const receipt = current.receipts.records;
+      if ("recovered" in result) {
+        const original = previousAttempts.findLast(
+          ({ detail }) => detail === result.recovered.commit,
+        );
+        if (receipt || !original) return;
+        current.receipts.records = { ...original, status: "succeeded", finishedAt: at };
+        current.records = result.recovered;
+        return;
+      }
+      if ("unknown" in result) {
+        if (receipt?.status === "started") {
+          receipt.status = "unknown";
+          receipt.finishedAt = at;
+        }
+        failRun(ledger, current, { kind: "unknown", reason: result.unknown, at });
+        return;
+      }
       if ("refused" in result) {
         if (receipt?.status === "started") receipt.status = "failed";
-        failRun(ledger, current, { kind: "step-failed", reason: result.refused, at });
+        failRun(ledger, current, {
+          kind: previous ? "unknown" : "step-failed",
+          reason: result.refused,
+          at,
+        });
         return;
       }
       if (!receipt || receipt.status !== "started" || receipt.detail !== result.commit) return;
@@ -2034,6 +2734,10 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
       if (lock && lock.job.id !== run.id) return false;
       const ttlMs = deps.stepTimeoutMs * 2;
       ledger.delivery.lock = lockFor(current, deps.installation, epoch, deps.now(), ttlMs);
+      if (current.kind === "rollback" && current.runnerRequired)
+        current.rollbackPreparationDeadline = new Date(
+          deps.now().getTime() + rollbackPreparationMs,
+        ).toISOString();
       current.state = "running";
       current.waitingOn = null;
       return true;
@@ -2086,29 +2790,143 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     if (key.startsWith("install:")) return install(run, key, read);
     if (key === "milestone") return tagMilestone(run, read);
     if (key === "branch") return checkBranch(run, read);
-    if (key === "fingerprint") return checkArtifact(run);
+    if (key === "fingerprint") return checkArtifact(run, read);
     return launch(run, key);
+  }
+
+  function rollbackDeadline(run: DeliveryRun, lock: DeliveryLock | null): number | null {
+    if (run.kind !== "rollback" || !run.runnerRequired) return null;
+    if (run.rollbackPreparationDeadline) return Date.parse(run.rollbackPreparationDeadline);
+    return lock?.job.id === run.id ? Date.parse(lock.takenAt) + rollbackPreparationMs : null;
+  }
+
+  async function boundedRunnerPreparation(run: DeliveryRun, lock: DeliveryLock | null) {
+    const deadline = rollbackDeadline(run, lock);
+    if (deadline === null) return prepareRunner(run);
+    const remaining = deadline - deps.now().getTime();
+    if (remaining > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const elapsed = new Promise<null>((onElapsed) => {
+        timer = setTimeout(() => onElapsed(null), remaining);
+        timer.unref();
+      });
+      const preparation = prepareRunner(run).finally(() => preparingRollbacks.delete(run.id));
+      preparingRollbacks.set(run.id, preparation);
+      try {
+        const progress = await Promise.race([preparation, elapsed]);
+        if (progress !== null && deps.now().getTime() < deadline) return progress;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return mutate((ledger) => {
+      const current = ledger.delivery.runs?.[run.id];
+      const custody = ledger.delivery.lock;
+      if (current?.state !== "running" || custody?.job.id !== run.id || current.receipts.deploy)
+        return false;
+      let runnerClosure: "none" | "observed" | "unknown" = "none";
+      if (current.runner) runnerClosure = current.runner.closedAt ? "observed" : "unknown";
+      // A runner that finished within its fence can still pass readiness on the next reconcile.
+      if (current.runner?.readyAt && current.runner.closedAt) return true;
+      current.rollbackPreparationTimeout = { effects: "none", runnerClosure };
+      failRun(ledger, current, {
+        kind: "refused",
+        reason: rollbackTimeoutReason(runnerClosure),
+        at: nowIso(),
+      });
+      // Keep the refusal visible and the reservation fenced until the owner resolves it.
+      ledger.delivery.lock = custody;
+      return true;
+    });
+  }
+
+  function rollbackTimeoutReason(closure: "none" | "observed" | "unknown") {
+    return closure === "unknown"
+      ? "Rollback preparation timed out. No release command started. Factory is verifying closure of the assigned Delivery runner before you can retry."
+      : "Rollback preparation timed out. No release command started. Retry to prepare this exact rollback again.";
+  }
+
+  async function reconcileTimedOutRunner(run: DeliveryRun, lock: DeliveryLock): Promise<false> {
+    const port = deps.deliveryRunner;
+    const runner = run.runner;
+    if (
+      !port ||
+      !runner ||
+      preparingRollbacks.has(run.id) ||
+      run.rollbackPreparationTimeout?.runnerClosure !== "unknown"
+    )
+      return false;
+    const epoch = lock.laneEpoch;
+    const authorized = async () => {
+      if ((await deps.fence()) !== epoch) return false;
+      const ledger = await state.read(projectId);
+      const current = reservedRunner(ledger, run.id, epoch, "failed");
+      return (
+        current?.rollbackPreparationTimeout?.runnerClosure === "unknown" &&
+        isDeepStrictEqual(current.runner, runner)
+      );
+    };
+    if (!(await authorized())) return false;
+    const pending = timedOutClosures.get(runner.agentId);
+    if (!pending) {
+      const attempt: { closed?: boolean } = {};
+      timedOutClosures.set(runner.agentId, attempt);
+      // Keep status and owner retries responsive even when provider closure is blocked.
+      void (async () => {
+        attempt.closed = await port.close(runner, authorized).catch(() => false);
+      })();
+      return false;
+    }
+    if (pending.closed === undefined) return false;
+    timedOutClosures.delete(runner.agentId);
+    if (!pending.closed || !(await authorized())) return false;
+    await mutate((ledger: DeliveryLedger & LaunchLedger) => {
+      const current = reservedRunner(ledger, run.id, epoch, "failed");
+      const timeout = current?.rollbackPreparationTimeout;
+      if (
+        !current?.runner ||
+        timeout?.runnerClosure !== "unknown" ||
+        !isDeepStrictEqual(current.runner, runner)
+      )
+        return;
+      const at = nowIso();
+      current.runner.closedAt = at;
+      ledger.runners[runner.agentId].closedAt = at;
+      ledger.runners[runner.agentId].closeReason = "Rollback preparation timed out.";
+      timeout.runnerClosure = "observed";
+      if (current.failure) current.failure.reason = rollbackTimeoutReason("observed");
+    });
+    return false;
+  }
+
+  async function verifyRun(run: DeliveryRun): Promise<boolean> {
+    if (!(await requireRunnerReadiness(run))) {
+      const reason = "The saved Delivery runner seal could not be verified.";
+      return run.waitingOn === reason ? false : setWaiting(run.id, reason);
+    }
+    const verify = run.receipts.verify;
+    if (!verify) return launch(run, "verify");
+    return verify.status === "succeeded" ? finish(run) : false;
   }
 
   async function step(): Promise<boolean> {
     const ledger: DeliveryLedger = await state.read(projectId);
-    const lockId = ledger.delivery.lock?.job.id;
+    const lock = ledger.delivery.lock;
+    const lockId = lock?.job.id;
     const locked = lockId ? ledger.delivery.runs?.[lockId] : undefined;
-    if (locked?.state === "failed") return false;
+    if (locked?.state === "failed" && lock) return reconcileTimedOutRunner(locked, lock);
     const run = locked && !isFinished(locked) ? locked : unfinished(ledger)[0];
     if (!run) return false;
     switch (run.state) {
       case "pending":
         return startRun(run);
       case "running":
+        if (!(await requireRunnerReadiness(run))) return boundedRunnerPreparation(run, lock);
         return runPlan(run);
       case "awaiting-approval":
         return pollLifecycle(run);
-      case "verifying": {
-        const verify = run.receipts.verify;
-        if (!verify) return launch(run, "verify");
-        return verify.status === "succeeded" ? finish(run) : false;
-      }
+      case "verifying":
+        return verifyRun(run);
       case "delivered":
       case "failed":
         return false;
@@ -2132,8 +2950,21 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
     return Object.values(ledger.delivery.runs ?? {}).sort((a, b) => a.seq - b.seq);
   }
 
-  /** The authoritative delivery state for status and view, read from the ledger only. */
-  async function snapshot(): Promise<DeliverySnapshot> {
+  async function readRunnerRecovery(
+    run: DeliveryRun | null,
+    lock: DeliveryLock | null,
+  ): Promise<DeliverySnapshot["runnerRecovery"]> {
+    if (!run?.runnerRequired || !lock) return undefined;
+    const runner = boundDeliveryRunner(run, lock, deps.installation, lock.laneEpoch);
+    if (!runner || runner.readyAt || runner.closedAt) return undefined;
+    const stage = await deps.deliveryRunner?.inspectRecovery?.(runner, run);
+    return stage ? { jobId: run.id, commit: run.commit, stage } : undefined;
+  }
+
+  /** Delivery status. The owner read also checks local evidence for an admitted runner action. */
+  async function snapshot(options?: {
+    includeRunnerRecovery?: boolean;
+  }): Promise<DeliverySnapshot> {
     const ledger: DeliveryLedger = await state.read(projectId);
     const queue = unfinished(ledger);
     const lockId = ledger.delivery.lock?.job.id;
@@ -2143,10 +2974,17 @@ export function createDeliveryExecutor(deps: DeliveryExecutorDeps) {
         (run) =>
           run.kind === "beta" && run.state === "pending" && Object.keys(run.receipts).length === 0,
       ) ?? null;
+    const active = locked && !isFinished(locked) ? locked : null;
+    const needsOwner = locked?.state === "failed" ? locked : null;
+    const runnerRecovery = options?.includeRunnerRecovery
+      ? await readRunnerRecovery(active, ledger.delivery.lock)
+      : undefined;
     return {
       pendingBeta,
-      active: locked && !isFinished(locked) ? locked : null,
-      needsOwner: locked?.state === "failed" ? locked : null,
+      active,
+      ...(runnerRecovery && { runnerRecovery }),
+      needsOwner,
+      resolve: resolveAvailability(needsOwner, ledger),
       queued: queue,
     };
   }

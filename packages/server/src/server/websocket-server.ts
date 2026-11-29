@@ -2395,6 +2395,7 @@ export class VoiceAssistantWebSocketServer {
         // Advertise RPC support independently of catalog freshness.
         workspaceTitleSuggestions: true,
         ...(leanAvailable ? { factoryLean: true } : {}),
+        ...(this.pluginRuntime?.supportsLeanFactorySetup?.() ? { factoryLeanSetup: true } : {}),
         connectedHosts: true,
         hostMultiplexing: true,
         // COMPAT(servicePrincipals): added 2026-11-03, remove gate after 2027-05-03.

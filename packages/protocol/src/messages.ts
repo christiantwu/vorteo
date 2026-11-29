@@ -4437,6 +4437,8 @@ export const ServerInfoStatusPayloadSchema = z
         // COMPAT(factoryLean): staged on 26.11.2700. Remove the old-daemon absence handling
         // after 2027-05-28 once the supported daemon floor includes Lean read negotiation.
         factoryLean: z.boolean().optional(),
+        // COMPAT(factoryLeanSetup): staged on 26.11.2800. Keep optional for pre-setup daemons.
+        factoryLeanSetup: z.boolean().optional(),
         // COMPAT(hubAgentRpc): added in v0.8.0; remove gate after 2027-03-05.
         hubAgentRpc: z.boolean().optional(),
         // COMPAT(internalAgents): added in v0.9.0; remove gate after 2027-03-17.

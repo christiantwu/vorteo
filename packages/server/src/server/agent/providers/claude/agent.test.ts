@@ -3059,6 +3059,89 @@ describe("ClaudeAgentSession context window usage", () => {
     await session.close();
   });
 
+  test("private Acceptance omits Claude raw and projected logs without silencing the same account", async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "claude-acceptance-log-"));
+    vi.stubEnv("PASEO_HOME", home);
+    const cwd = path.join(
+      home,
+      "factory",
+      "lean",
+      "runner-workspaces",
+      "a".repeat(64),
+      `acceptance-private-1-${"b".repeat(40)}`,
+    );
+    await fs.mkdir(cwd, { recursive: true });
+    const logs: string[] = [];
+    const sink = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+    const text = "Claude projected Acceptance proof";
+    const messages = [
+      { type: "system", subtype: "init", session_id: "trace-session", permissionMode: "default" },
+      {
+        type: "assistant",
+        session_id: "trace-session",
+        uuid: "assistant-id",
+        message: { id: "msg", role: "assistant", content: [{ type: "text", text }] },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        duration_ms: 1,
+        duration_api_ms: 1,
+        num_turns: 1,
+        total_cost_usd: 0,
+        result: "done",
+        usage: {},
+        permission_denials: [],
+        uuid: "trace-result",
+        session_id: "trace-session",
+      },
+    ];
+    const query = createQueryFactoryForTurns([messages]);
+    let privateNativeId: string | undefined;
+    let nativeCustodyAtLaunch: Promise<boolean> | undefined;
+    const client = new ClaudeAgentClient({
+      logger: sink,
+      resolveBinary: async () => "/test/claude/bin",
+      queryFactory(input) {
+        if (input.options?.cwd === cwd) {
+          privateNativeId = input.options.sessionId;
+          expect(privateNativeId).toMatch(/^[a-f0-9-]{36}$/u);
+          nativeCustodyAtLaunch = isPrivateAcceptanceNativeSession("claude", privateNativeId ?? "");
+        }
+        return query(input);
+      },
+    });
+    const privateSession = await client.createSession(
+      { provider: "claude", cwd },
+      { agentId: "private-adapter" },
+      { persistSession: false },
+    );
+    const ordinary = await client.createSession(
+      { provider: "claude", cwd: home },
+      { agentId: "ordinary-adapter" },
+      { persistSession: false },
+    );
+    try {
+      const events = await collectStreamEvents(privateSession);
+      expect(JSON.stringify(events)).toContain(text);
+      expect(logs.join("")).not.toContain(text);
+      expect(await nativeCustodyAtLaunch).toBe(true);
+      const reopened = new ClaudeAgentClient({ logger: sink });
+      await expect(
+        reopened.assertPublicHistory({ providerHandleId: privateNativeId ?? "" }),
+      ).rejects.toThrow("cannot be imported");
+      await collectStreamEvents(ordinary);
+      expect(logs.join("")).toContain(text);
+      expect(logs.join("")).toContain("provider.claude.event_emit");
+    } finally {
+      await privateSession.close();
+      await ordinary.close();
+      vi.unstubAllEnvs();
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("passes persistSession through to the Claude SDK query options", async () => {
     const createResultTurn = (sessionId: string) => [
       {
@@ -5132,3 +5215,4 @@ test("compaction parsing keeps later valid records after a corrupt row", () => {
     ["retained", "  Preserved summary\n"],
   ]);
 });
+import { isPrivateAcceptanceNativeSession } from "../../private-acceptance-workspace.js";

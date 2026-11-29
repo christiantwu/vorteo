@@ -59,9 +59,81 @@ interface DeliveryInputLedger extends LeanLedger {
   runtimeMerges?: Record<string, SettledMerge>;
   mergeIntents?: Record<string, MergeIntent>;
 }
+type RunnerWaitCategory = NonNullable<DeliveryRun["runnerWait"]>;
+interface RunnerWait {
+  runId: string;
+  category: RunnerWaitCategory;
+  since: string;
+  escalated: boolean;
+}
+
 type DeliveryWaitLedger = Omit<LeanLedger, "delivery"> & {
-  delivery: LeanLedger["delivery"] & { waitingOn?: string; waitingForCommit?: string };
+  delivery: LeanLedger["delivery"] & {
+    waitingOn?: string;
+    waitingForCommit?: string;
+    waitDeadline?: string;
+    waitEscalated?: true;
+    runnerWaitTimer?: RunnerWait;
+    baselineReadWait?: { deadline: string; escalated: boolean };
+  };
 };
+
+// Allow transient evidence delays before asking the owner to intervene.
+const deliveryWaitMs = 15 * 60_000;
+
+function waitingRunner(ledger: LeanLedger) {
+  const id = ledger.delivery.lock?.job.id;
+  const run = id && ledger.delivery.runs?.[id];
+  if (run && run.id === id && run.runnerRequired && run.state === "running" && run.runnerWait)
+    return run;
+  return null;
+}
+
+function nextRunnerTimer(ledger: DeliveryWaitLedger, time: number): RunnerWait | undefined {
+  const run = waitingRunner(ledger);
+  if (!run?.runnerWait) return undefined;
+  const saved = ledger.delivery.runnerWaitTimer;
+  if (saved?.runId !== run.id || saved.category !== run.runnerWait) {
+    return {
+      runId: run.id,
+      category: run.runnerWait,
+      since: new Date(time).toISOString(),
+      escalated: false,
+    };
+  }
+  if (saved.escalated || time < Date.parse(saved.since) + deliveryWaitMs) return saved;
+  return { ...saved, escalated: true };
+}
+
+const runnerWaitReason = {
+  account: "an eligible delivery account",
+  notes: "release notes from the delivery runner",
+  close: "the delivery runner session to close",
+} satisfies Record<RunnerWaitCategory, string>;
+
+export function deliveryWaitAlert(ledger: LeanLedger): string | null {
+  const { delivery } = ledger as DeliveryWaitLedger;
+  const messages: string[] = [];
+  if (delivery.waitEscalated && delivery.waitingOn) {
+    const target = delivery.waitingForCommit
+      ? ` for ${delivery.waitingForCommit.slice(0, 12)}`
+      : "";
+    messages.push(`Delivery is waiting${target}. ${delivery.waitingOn}`);
+  }
+  if (delivery.baselineReadWait?.escalated) {
+    messages.push(
+      "Delivery cannot verify the configured starting commit or its order against the last delivered commit.",
+    );
+  }
+  const timer = delivery.runnerWaitTimer;
+  if (timer?.escalated) {
+    const run = waitingRunner(ledger);
+    if (run?.id === timer.runId && run.runnerWait === timer.category) {
+      messages.push(`Delivery is waiting for ${runnerWaitReason[timer.category]}.`);
+    }
+  }
+  return messages.join(" ") || null;
+}
 
 type Ports = Pick<
   DeliveryExecutorDeps,
@@ -75,7 +147,11 @@ export type DeliveryRuntimePorts = Ports &
   Pick<DeliveryExecutorDeps, "checks"> & {
     ready?(): Promise<boolean>;
     /** Inject the historical Host gate bound to this project, never a model result or stand-in. */
-    hostGate(commit: string, configuredBaseline: string | null): Promise<HostDeliveryGate | null>;
+    hostGate(
+      commit: string,
+      configuredBaseline: string | null,
+      historicalRecipe?: boolean,
+    ): Promise<HostDeliveryGate | null>;
   };
 
 interface ProjectDeliveryServices {
@@ -88,6 +164,8 @@ interface ProjectDeliveryServices {
 /** Trusted installation wiring; return null for projects without provisioned execution. */
 export type DeliveryRuntimeProvider = (
   project: ProjectDeliveryServices & {
+    authorizeGitPush(): Promise<string>;
+    readPrimary(): Promise<string | null>;
     readOwnerDelivery(): Promise<{
       checkout: { name: string; links: readonly { name: string; target: string }[] };
     } | null>;
@@ -102,10 +180,13 @@ interface DeliveryRuntimeOptions extends ProjectDeliveryServices {
   readBaseline(): Promise<string | null>;
   now(): Date;
   ports: DeliveryRuntimePorts;
+  deliveryRunner?: DeliveryExecutorDeps["deliveryRunner"];
   onError(error: unknown): void;
 }
 
 class DeliveryAuthorityLost extends Error {}
+class BaselineReadFailed extends Error {}
+class DeliverySourceUnavailable extends Error {}
 
 /** Only the authenticated project pause path calls this. Shares the executor's writer. */
 export async function pauseProjectDelivery(
@@ -126,8 +207,15 @@ function projectGitHub(github: FactoryGitHub, repository: string) {
     throw new Error("Delivery requires a configured GitHub repository.");
   const sameRepo = (name: string) => name.toLowerCase() === repository.toLowerCase();
   async function get<T>(route: string, schema: z.ZodType<T>): Promise<T> {
-    const response = await github.rest("GET", `repos/${repository}${route}`);
-    if (response.status !== 200) throw new Error("GitHub could not verify the delivery source.");
+    const response = await github
+      .rest("GET", `repos/${repository}${route}`)
+      .catch((cause: unknown) => {
+        throw new DeliverySourceUnavailable("GitHub could not read the delivery source.", {
+          cause,
+        });
+      });
+    if (response.status !== 200)
+      throw new DeliverySourceUnavailable("GitHub could not verify the delivery source.");
     return schema.parse(response.body);
   }
 
@@ -167,8 +255,12 @@ function projectGitHub(github: FactoryGitHub, repository: string) {
         recipe: recipeFile.parse(JSON.parse(bytes.toString("utf8"))).release ?? null,
         error: null,
       };
-    } catch {
-      return { recipe: null, error: "The accepted commit's release recipe could not be verified." };
+    } catch (error) {
+      return {
+        recipe: null,
+        error: "The accepted commit's release recipe could not be verified.",
+        ...(error instanceof DeliverySourceUnavailable && { retryable: true }),
+      };
     }
   }
 
@@ -390,6 +482,7 @@ export function createDeliveryRuntimeRegistry() {
     const lifecycle = ports.lifecycle;
     const executor = createDeliveryExecutor({
       ...ports,
+      deliveryRunner: options.deliveryRunner,
       projectId,
       installation,
       state: fencedState,
@@ -425,8 +518,8 @@ export function createDeliveryRuntimeRegistry() {
         status: (id) => lifecycle.status(id),
       },
       recipeAt: git.recipeAt,
-      async hostGate(commit) {
-        return ports.hostGate(commit, await options.readBaseline());
+      async hostGate(commit, historicalRecipe) {
+        return ports.hostGate(commit, await options.readBaseline(), historicalRecipe);
       },
       fence,
       now,
@@ -439,10 +532,15 @@ export function createDeliveryRuntimeRegistry() {
     async function baseline(): Promise<string | null> {
       const saved: DeliveryWaitLedger = await state.read(projectId);
       const delivered = deliveredBaseline(saved);
-      const configured = sha.nullable().parse(await options.readBaseline());
-      let checkpoint = delivered ?? configured;
-      if (delivered && configured && (await git.compare(delivered, configured)) === "ahead")
-        checkpoint = configured;
+      let checkpoint: string | null;
+      try {
+        const configured = sha.nullable().parse(await options.readBaseline());
+        checkpoint = delivered ?? configured;
+        if (delivered && configured && (await git.compare(delivered, configured)) === "ahead")
+          checkpoint = configured;
+      } catch (cause) {
+        throw new BaselineReadFailed("Delivery could not verify its starting commit.", { cause });
+      }
       if (!checkpoint) await recordWait(missingBaseline);
       else if (saved.delivery.waitingOn === missingBaseline) await recordWait();
       return checkpoint;
@@ -450,19 +548,44 @@ export function createDeliveryRuntimeRegistry() {
 
     async function recordWait(waiting?: string, commit?: string): Promise<void> {
       const ledger: DeliveryWaitLedger = await state.read(projectId);
-      if (ledger.delivery.waitingOn === waiting && ledger.delivery.waitingForCommit === commit)
+      const saved = ledger.delivery;
+      if (!waiting && !saved.waitingOn) return;
+      const sameWait = Boolean(saved.waitingOn) && saved.waitingForCommit === commit;
+      const time = now().getTime();
+      const deadline =
+        sameWait && saved.waitDeadline
+          ? saved.waitDeadline
+          : new Date(time + deliveryWaitMs).toISOString();
+      const escalated = sameWait && (saved.waitEscalated || time >= Date.parse(deadline));
+      if (
+        waiting === saved.waitingOn &&
+        sameWait &&
+        saved.waitDeadline === deadline &&
+        Boolean(saved.waitEscalated) === Boolean(escalated)
+      )
         return;
       await fencedState.mutate(projectId, (data: DeliveryWaitLedger) => {
-        if (waiting) data.delivery.waitingOn = waiting;
-        else delete data.delivery.waitingOn;
+        if (waiting) {
+          data.delivery.waitingOn = waiting;
+          data.delivery.waitDeadline = deadline;
+        } else {
+          delete data.delivery.waitingOn;
+          delete data.delivery.waitDeadline;
+        }
+        if (waiting && escalated) data.delivery.waitEscalated = true;
+        else delete data.delivery.waitEscalated;
         if (commit) data.delivery.waitingForCommit = commit;
         else delete data.delivery.waitingForCommit;
       });
-      if (waiting) options.onError(new Error(waiting));
+      if (waiting && waiting !== saved.waitingOn) options.onError(new Error(waiting));
     }
 
     async function verifyHistory(commit: string): Promise<boolean> {
-      const gate = await ports.hostGate(commit, await options.readBaseline());
+      // Both sources must be available before this commit can pass its historical gate.
+      const gate = await options
+        .readBaseline()
+        .then((configured) => ports.hostGate(commit, sha.nullable().parse(configured)))
+        .catch(() => null);
       const verified =
         gate?.commit === commit &&
         [gate.trust, gate.verdict, gate.ownerOnly].every(
@@ -471,8 +594,8 @@ export function createDeliveryRuntimeRegistry() {
       await recordWait(
         verified
           ? undefined
-          : (gate?.reason ??
-              `Factory could not verify delivery history for ${commit.slice(0, 12)}.`),
+          : gate?.reason?.trim() ||
+              `Factory could not verify delivery history for ${commit.slice(0, 12)}.`,
         verified ? undefined : commit,
       );
       return verified;
@@ -501,6 +624,32 @@ export function createDeliveryRuntimeRegistry() {
       }
     }
 
+    async function recordBaselineRead(failed: boolean): Promise<void> {
+      const ledger: DeliveryWaitLedger = await state.read(projectId);
+      const saved = ledger.delivery.baselineReadWait;
+      const time = now().getTime();
+      if (!failed && !saved) return;
+      if (failed && saved && (saved.escalated || time < Date.parse(saved.deadline))) return;
+      await fencedState.mutate(projectId, (data: DeliveryWaitLedger) => {
+        if (!failed) delete data.delivery.baselineReadWait;
+        else {
+          const deadline = saved?.deadline ?? new Date(time + deliveryWaitMs).toISOString();
+          data.delivery.baselineReadWait = { deadline, escalated: time >= Date.parse(deadline) };
+        }
+      });
+    }
+
+    async function observeRunnerWait(): Promise<void> {
+      const saved: DeliveryWaitLedger = await state.read(projectId);
+      const time = now().getTime();
+      if (nextRunnerTimer(saved, time) === saved.delivery.runnerWaitTimer) return;
+      await fencedState.mutate(projectId, (current: DeliveryWaitLedger) => {
+        const timer = nextRunnerTimer(current, time);
+        if (timer) current.delivery.runnerWaitTimer = timer;
+        else delete current.delivery.runnerWaitTimer;
+      });
+    }
+
     async function pass(): Promise<void> {
       const epoch = await fence();
       if (epoch === null || stopped) return;
@@ -509,6 +658,7 @@ export function createDeliveryRuntimeRegistry() {
         await executor.resume();
         resumed = true;
       }
+      await observeRunnerWait();
       if (!(await baseline())) return;
       const pending = (await executor.snapshot()).pendingBeta;
       if (pending && !(await verifyHistory(pending.commit))) return;
@@ -519,15 +669,41 @@ export function createDeliveryRuntimeRegistry() {
         resumed = false;
         throw error;
       }
+      await observeRunnerWait();
       await queueNext();
     }
 
+    async function reconcile(): Promise<void> {
+      try {
+        await pass();
+      } catch (error) {
+        if (error instanceof BaselineReadFailed) await recordBaselineRead(true);
+        throw error;
+      }
+      if (passEpoch !== null) await recordBaselineRead(false);
+    }
+
     return {
+      owner: {
+        executor,
+        async ready() {
+          return (await fence()) !== null;
+        },
+      },
+      async describeRecipe() {
+        const { recipe, error } = await git.recipeAt(await git.defaultHead());
+        return {
+          valid: recipe !== null,
+          error: error ?? (recipe === null ? "The default branch has no release recipe." : null),
+        };
+      },
       /** Deliberately nonblocking: a long step cannot stall the issue loop or watchdog. */
-      tick(): void {
-        if (stopped || passes.has(projectId)) return;
+      tick(): Promise<void> {
+        if (stopped) return Promise.resolve();
+        const running = passes.get(projectId);
+        if (running) return running;
         const pending = Promise.resolve()
-          .then(pass)
+          .then(reconcile)
           .catch((error: unknown) => {
             if (!(error instanceof DeliveryAuthorityLost)) options.onError(error);
           })
@@ -536,6 +712,7 @@ export function createDeliveryRuntimeRegistry() {
             passes.delete(projectId);
           });
         passes.set(projectId, pending);
+        return pending;
       },
       stop(): void {
         stopped = true;

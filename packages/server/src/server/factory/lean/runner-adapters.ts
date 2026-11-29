@@ -1,7 +1,7 @@
 import { localRunnerBinding } from "./runner-provenance.js";
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 
 import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 import { projectFactoryClaimBranch } from "@getpaseo/server/factory-project";
@@ -14,6 +14,7 @@ import { restoreStoredUsage } from "../../agent/agent-projections.js";
 import { formatSystemNotificationPrompt, startAgentRun } from "../../agent/agent-prompt.js";
 import type { AgentStorage } from "../../agent/agent-storage.js";
 import type { BoundCreateAgentCommand } from "../../agent/create-agent/create.js";
+import { isPrivateAcceptanceWorkspace } from "../../agent/private-acceptance-workspace.js";
 import { ProviderQuotaExhaustedError } from "../../agent/quota-error.js";
 import type { WorkspaceRegistry } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
@@ -21,9 +22,11 @@ import { createAccountTable, type LeanAccountDependencies } from "./accounts.js"
 import {
   createRunnerPort,
   runnerStatusFromAgent,
+  type BoundRunnerOpenInput,
   type LaunchLedger,
   type RunnerDependencies,
 } from "./runners.js";
+import type { ForeignReviewOpenEvidence } from "./review-evidence.js";
 import { LEAN_PROTOCOL_MAJOR, type RunnerOpenInput } from "./types.js";
 import type { BuilderIngress } from "./builder-ingress.js";
 import {
@@ -59,7 +62,11 @@ export interface LocalRunnerDependencies extends LeanAccountDependencies {
   workspaces: Pick<WorkspaceRegistry, "get">;
   createAgent: BoundCreateAgentCommand;
   logger: Logger;
-  resolveWorkspace(input: RunnerOpenInput): Promise<WorkspaceBinding>;
+  resolveWorkspace(input: BoundRunnerOpenInput): Promise<WorkspaceBinding>;
+  /** Recheck primary authority, current owner policy and the live signed submission. */
+  verifyForeignReview?(issue: number, binding: ForeignReviewOpenEvidence): Promise<boolean>;
+  authorizePrimaryIssueOperation?(issue: number): Promise<boolean>;
+  machineBuilderGeneration?(issue: number): Promise<string | null>;
   hostReviewEvidence?(issue: number, headSha: string): Promise<string | null>;
   allowHostCodexDiffOnly?: boolean;
   requiredProviderTypes?: Partial<Record<RunnerOpenInput["role"], string>>;
@@ -88,7 +95,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
   const loader = { agentManager, agentStorage, logger };
 
   async function authorizeIssue(
-    input: Pick<RunnerOpenInput, "projectId" | "issue" | "role">,
+    input: Pick<BoundRunnerOpenInput, "projectId" | "issue" | "role" | "foreignReview">,
   ): Promise<string | null> {
     if (input.projectId !== deps.projectId)
       throw new IssueAuthorityError("The runner belongs to another project.");
@@ -101,12 +108,36 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     if (!Number.isSafeInteger(input.issue) || input.issue < 1) {
       throw new IssueAuthorityError("The runner needs a valid issue number.");
     }
+    if (input.role === "foreman-op" && deps.authorizePrimaryIssueOperation) {
+      if (await deps.authorizePrimaryIssueOperation(input.issue)) return null;
+      throw new IssueAuthorityError(
+        "The primary no longer holds authority for this issue operation.",
+      );
+    }
     const branch = projectFactoryClaimBranch(input.issue);
+    const foreign = input.foreignReview;
+    if (foreign) {
+      if (
+        input.role !== "reviewer" ||
+        foreign.submission.installation === deps.installation ||
+        !(await deps.verifyForeignReview?.(input.issue, foreign))
+      ) {
+        throw new IssueAuthorityError(
+          "The verified foreign review target is no longer authorized.",
+        );
+      }
+      return branch;
+    }
+    await requireLocalIssueLease(input.issue, branch);
+    return branch;
+  }
+
+  async function requireLocalIssueLease(issue: number, branch: string): Promise<void> {
     const ledger = await deps.state.read(deps.projectId);
-    const lease = ledger.leases[String(input.issue)];
+    const lease = ledger.leases[String(issue)];
     if (
       !lease ||
-      lease.issue !== input.issue ||
+      lease.issue !== issue ||
       lease.branch !== branch ||
       lease.installation !== deps.installation ||
       lease.protocol !== LEAN_PROTOCOL_MAJOR ||
@@ -115,7 +146,6 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     ) {
       throw new IssueAuthorityError("Factory no longer holds a live lease for this issue.");
     }
-    return branch;
   }
 
   async function activeWorkspace(workspaceId: string) {
@@ -221,6 +251,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       role: RunnerOpenInput["role"];
       providerType: string | null;
       account: string | null;
+      privateAcceptance?: true;
     },
     head?: string,
     ledger?: LaunchLedger,
@@ -230,6 +261,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     await verifyRunnerWorkspace(runner.agentId, stored.workspaceId, ledger);
     if (
       stored?.provider !== runner.account ||
+      stored.factoryPrivateAcceptance !== runner.privateAcceptance ||
       !confinedHostSession(runner.role, runner.providerType, stored?.config ?? undefined, head)
     ) {
       return false;
@@ -283,6 +315,14 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       .join("\n\n");
   }
 
+  async function prepareMachineAssignment(input: BoundRunnerOpenInput) {
+    const readGeneration = deps.machineBuilderGeneration;
+    if (input.role !== "lead" || input.issue === null || !readGeneration) return null;
+    const generation = await readGeneration(input.issue);
+    if (!generation) throw new IssueAuthorityError("The Builder needs a live local machine claim.");
+    return { readGeneration, generation };
+  }
+
   async function prepareLaunch(launch: LaunchRequest) {
     const { input, choice } = launch;
     if (launch.serverId !== null || !choice.account) {
@@ -298,8 +338,14 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
         },
       } as const;
     const branch = await authorizeIssue(input);
+    const assignment = await prepareMachineAssignment(input);
     const binding = await deps.resolveWorkspace(input);
+    if (assignment && !shaPattern.test(binding.authorizedBuilderHead ?? "")) {
+      throw new IssueAuthorityError("The Builder needs its verified starting commit.");
+    }
     const workspace = await activeWorkspace(binding.workspaceId);
+    if (input.privateAcceptance && !isPrivateAcceptanceWorkspace(workspace.cwd))
+      throw new Error("Factory could not verify the private Acceptance workspace.");
     if (
       input.worktree &&
       (await realpath(input.worktree.path)) !== (await realpath(workspace.cwd))
@@ -332,14 +378,15 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     const identity = launch.identity;
     if (!identity) throw new Error("Reserve the Factory runner before launch.");
     await identity.seal(workspace.workspaceId, review ?? undefined);
-    return { provider, policy, branch, binding, review, evidence, identity, workspace };
+    return { provider, policy, branch, binding, review, evidence, identity, workspace, assignment };
   }
 
   const createAgent: RunnerDependencies["createAgent"] = async (launch) => {
     const prepared = await prepareLaunch(launch);
     if (prepared.parked) return prepared;
     const { input, choice } = launch;
-    const { provider, policy, branch, binding, review, evidence, identity, workspace } = prepared;
+    const { provider, policy, branch, binding, review, evidence, identity, workspace, assignment } =
+      prepared;
     const initialPrompt = factoryPrompt(launch, {
       branch,
       evidence,
@@ -399,6 +446,28 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
           }
           await authorizeIssue(input);
           if (input.role === "lead" && input.issue !== null) {
+            if (assignment && branch && binding.authorizedBuilderHead) {
+              const { readGeneration, generation } = assignment;
+              if ((await readGeneration(input.issue)) !== generation)
+                throw new IssueAuthorityError("The machine claim changed during Builder launch.");
+              const savedAssignment = {
+                issue: input.issue,
+                generation,
+                workspaceId: workspace.workspaceId,
+                headSha: binding.authorizedBuilderHead,
+                account: provider,
+                branch,
+              };
+              await deps.state.mutate(deps.projectId, (ledger) => {
+                const launches = (ledger.hostBuilderAssignments ??= {});
+                if (
+                  Object.hasOwn(launches, agentId) &&
+                  !isDeepStrictEqual(launches[agentId], savedAssignment)
+                )
+                  throw new IssueAuthorityError("This Builder already has a saved assignment.");
+                launches[agentId] = savedAssignment;
+              });
+            }
             await registerBuilder(agentId, input.issue, workspace.workspaceId, workspace.cwd);
           }
         },
@@ -450,13 +519,20 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       if (!intent.workspaceId || stored.workspaceId !== intent.workspaceId) return "unverified";
       if (getParentAgentIdFromLabels(stored.labels)) return "unverified";
       if (!(await verifyPersistedRunner(intent.runner, intent.review?.headSha))) return "close";
-      await activeWorkspace(intent.workspaceId);
+      const workspace = await activeWorkspace(intent.workspaceId);
+      const foreignReview = intent.choice.foreignReviewDecision?.binding;
       try {
-        await authorizeIssue({
+        const input = {
           projectId: deps.projectId,
           issue: intent.issue,
           role: intent.runner.role,
-        });
+          foreignReview,
+        };
+        const branch = await authorizeIssue(input);
+        if (foreignReview) {
+          if (intent.review?.headSha !== foreignReview.submission.head) return "close";
+          await verifyCheckout(input, workspace.cwd, workspace.kind, branch, intent.review.headSha);
+        }
       } catch (error) {
         if (error instanceof IssueAuthorityError) return "close";
         throw error;
@@ -558,7 +634,9 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     async lastReply(runner) {
       requireLocal(runner.serverId);
       if (!(await verifyPersistedRunner(runner))) return null;
-      const reply = await agentManager.getLastAssistantMessage(runner.agentId);
+      const reply = runner.privateAcceptance
+        ? await agentManager.readFactoryAcceptanceReply(runner.agentId)
+        : await agentManager.getLastAssistantMessage(runner.agentId);
       // Codex inserts this display separator before a final message following a tool call.
       const separator = "\n\n---\n\n";
       return runner.providerType === "codex" && reply?.startsWith(separator)
@@ -656,7 +734,7 @@ async function readLeadHead(cwd: string, branch: string): Promise<string> {
 }
 
 async function verifyCheckout(
-  input: RunnerOpenInput,
+  input: Pick<BoundRunnerOpenInput, "role" | "foreignReview">,
   cwd: string,
   kind: string,
   branch: string | null,
@@ -670,6 +748,9 @@ async function verifyCheckout(
   }
   if (!reviewHead || !shaPattern.test(reviewHead)) {
     throw new Error("The reviewer needs an authenticated pull request head.");
+  }
+  if (input.foreignReview && reviewHead !== input.foreignReview.submission.head) {
+    throw new IssueAuthorityError("The reviewer workspace no longer matches the verified head.");
   }
   const [head, currentBranch, dirty] = await Promise.all([
     git(cwd, ["rev-parse", "HEAD^{commit}"]),

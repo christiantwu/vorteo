@@ -1,4 +1,21 @@
 import {
+  FACTORY_CONFIG_PATH,
+  factoryLeanConfigPropose,
+  factoryLeanReleasesPromote,
+} from "@getpaseo/server/factory-lean";
+import { createLeanBootstrap, type LeanBootstrapDependencies } from "../factory/lean/bootstrap.js";
+import { createLeanHandlers, type LeanProjectRuntime } from "../factory/lean/handlers.js";
+import { createLeanGitHubClient } from "../factory/lean/github-client.js";
+import {
+  createLeanOwnerIngress,
+  createLeanOwnerSessionRegistry,
+  leanOwnerSocketPath,
+  listenLeanOwnerIngress,
+} from "../factory/lean/owner-ingress.js";
+import { ProjectFactoryService } from "../factory/project/service.js";
+import { ProjectFactoryStateStore, projectFactoryStatePath } from "../factory/project/state.js";
+import { createPersistedProjectRecord } from "../workspace-registry.js";
+import {
   PreviewBrokerDeploymentJobSchema,
   PreviewBrokerDeploymentPreparationSchema,
 } from "@getpaseo/protocol/preview-broker-deployment";
@@ -5228,3 +5245,366 @@ test("full maintenance delegation implies cancellation-only management of exact 
   expect(renewed.authority.revision).not.toBe(snapshot.authority.revision);
   expect(f.calls).toEqual([]);
 });
+
+test("Lean setup owner route pins approval and preserves release and write-budget gates", async () => {
+  const home = mkdtempSync(path.join(tmpdir(), "vl-"));
+  cleanups.push(async () => rmSync(home, { recursive: true, force: true }));
+  let boundInstallationId = "";
+  const fixtureOptions = (config: InstallationConfig) => {
+    boundInstallationId = config.public.installationId;
+    config.host.startupValidation = { node: process.execPath, entrypoint: "/fixture.js", home };
+  };
+  const { request, root } = await fixture(
+    undefined,
+    undefined,
+    undefined,
+    false,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    fixtureOptions,
+  );
+  const store = new ProjectFactoryStateStore(projectFactoryStatePath(home));
+  mkdirSync(path.join(home, "factory"));
+  await store.mutate(() => {});
+  const projectId = "prj_owner_route";
+  const repository = "fixture/app";
+  const serverId = "host-id";
+  const git = setupRouteGitHub(repository, projectId);
+  vi.stubGlobal("fetch", git.fetch);
+  cleanups.push(async () => vi.unstubAllGlobals());
+  const project = createPersistedProjectRecord({
+    projectId,
+    rootPath: home,
+    kind: "git",
+    displayName: "Fixture",
+    createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+  });
+  const projects = { get: async () => project };
+  const logger = pino({ level: "silent" });
+  const bootstrap = createLeanBootstrap({
+    paseoHome: home,
+    serverId,
+    logger,
+    createGitHub: (readCount) => createLeanGitHubClient(readCount, async () => "fixture-viewer"),
+    setupRepository: async () => repository,
+    workspace: { projects },
+  } as LeanBootstrapDependencies);
+  const start = vi.fn(async () => {});
+  const factory = new ProjectFactoryService({
+    paseoHome: home,
+    serverId,
+    logger,
+    projects,
+    lean: { ...bootstrap.mode, start },
+  } as ConstructorParameters<typeof ProjectFactoryService>[0]);
+  const queuePromote = vi.fn(async () => ({
+    runId: "release-fixture",
+    behind: null,
+    waitingOn: null,
+    cancelled: [],
+  }));
+  let enabled = false;
+  const handlers = createLeanHandlers(
+    () => (enabled ? ({} as LeanProjectRuntime) : null),
+    undefined,
+    {
+      ownerIngressReady: async () => true,
+      proposeSetupConfig: bootstrap.proposeSetupConfig,
+      delivery: () => ({
+        ready: async () => true,
+        executor: {
+          queuePromote,
+          snapshot: async () => ({ pendingBeta: null, active: null, needsOwner: null, queued: [] }),
+          hold: async () => ({ refused: "outside fixture" }),
+          queueRollback: async () => ({ refused: "outside fixture" }),
+          resolve: async () => ({ refused: "outside fixture" }),
+        },
+      }),
+    },
+  );
+  const socket = await listenLeanOwnerIngress(
+    leanOwnerSocketPath(home),
+    createLeanOwnerIngress({
+      installationId: boundInstallationId,
+      serverId,
+      localOrigins: new Set(),
+      sessions: createLeanOwnerSessionRegistry(path.join(root, "owner-sessions.json")),
+      handlers,
+    }),
+  );
+  cleanups.push(async () => promisify(socket.close.bind(socket))());
+
+  const route = "/api/installation/owner/factory/lean";
+  const proposal = {
+    method: factoryLeanConfigPropose.name,
+    input: {
+      projectId,
+      repository,
+      defaultBranch: "main",
+      baseCommit: git.base,
+      content: git.policy,
+    },
+  };
+  expect((await request(route, "host-agent-test-token", proposal)).status).toBe(401);
+  expect((await request(route, "owner-test-password", proposal)).status).toBe(401);
+  const unlock = await request("/api/installation/owner/unlock", "owner-test-password", {});
+  const cookie = unlock.headers.get("set-cookie")?.split(";")[0];
+  if (!cookie) throw new Error("Missing owner cookie");
+  const send = (action: unknown) => request(route, undefined, action, undefined, cookie);
+  expect(
+    (await request(route, undefined, proposal, "https://foreign.example.test", cookie)).status,
+  ).toBe(403);
+
+  git.branch = "renamed";
+  expect(await (await send(proposal)).json()).toMatchObject({
+    output: { refused: expect.any(String) },
+  });
+  expect(git.writes).toEqual([]);
+  git.branch = "main";
+  const registryPath = projectFactoryStatePath(home);
+  const savedRegistry = readFileSync(registryPath, "utf8");
+  git.onFinalAdmission = () => rmSync(registryPath);
+  const disappeared = await send(proposal);
+  expect(disappeared.status).toBe(503);
+  expect(git.writes).toEqual([]);
+  git.onFinalAdmission = null;
+  writeFileSync(registryPath, savedRegistry);
+  git.moveDuringAdmission = true;
+  const staleTip = await send(proposal);
+  expect(staleTip.status).toBe(200);
+  expect(await staleTip.json()).toMatchObject({
+    output: { refused: expect.stringContaining("proposal branch moved") },
+  });
+  expect(git.writes).toEqual(["/git/trees", "/git/commits", "/git/refs"]);
+  expect(git.finalRefReads).toBe(1);
+  git.moveDuringAdmission = false;
+  const opened = await send(proposal);
+  expect(opened.status).toBe(200);
+  expect(await opened.json()).toEqual({
+    output: { pullRequest: 18, url: "https://github.com/fixture/app/pull/18" },
+  });
+  expect(git.writes).toEqual(["/git/trees", "/git/commits", "/git/refs", "/pulls"]);
+  expect((await store.read()).projects[projectId]).toBeUndefined();
+
+  const assignment = {
+    source: "file" as const,
+    triage: "host-id/triage",
+    releases: null,
+    detail: null,
+    readAt: project.createdAt,
+  };
+  const workers = {
+    workerProfileId: "existing-builder",
+    reviewerProfileId: "existing-reviewer",
+    plannerProfileId: null,
+    planning: true,
+  };
+  await store.mutate((current) => {
+    current.projects[projectId] = {
+      mode: "lean",
+      repository,
+      enabled: false,
+      paused: false,
+      roles: {},
+      workers,
+      assignment,
+    };
+  });
+  git.merged = true;
+  const activation = { projectId, repository, mode: "lean" };
+  await expect(factory.invoke("factory.project.enable", activation)).rejects.toThrow(
+    "Reload Vorteo",
+  );
+  await expect(
+    factory.invoke("factory.project.enable", {
+      ...activation,
+      approvedPolicy: { branch: "main", commit: git.merge },
+    }),
+  ).resolves.toMatchObject({ state: "on", workers, assignment });
+  enabled = true;
+  git.branch = "renamed";
+  await expect(
+    factory.invoke("factory.project.enable", {
+      ...activation,
+      approvedPolicy: { branch: "main", commit: git.merge },
+    }),
+  ).rejects.toThrow("approved Factory policy changed");
+  await expect(factory.invoke("factory.project.get", { projectId })).resolves.toMatchObject({
+    state: "on",
+    workers,
+    assignment,
+  });
+  expect(start).toHaveBeenCalledExactlyOnceWith(projectId);
+
+  const promotion = {
+    method: factoryLeanReleasesPromote.name,
+    input: {
+      projectId,
+      eventId: "beta-fixture",
+      expectedProduction: null,
+      version: "1.0.0",
+      words: "Promote 1.0.0",
+    },
+  };
+  expect((await request(route, "host-agent-test-token", promotion)).status).toBe(401);
+  expect(await (await send(promotion)).json()).toMatchObject({
+    output: { queued: true, jobId: "release-fixture" },
+  });
+  expect(queuePromote).toHaveBeenCalledOnce();
+
+  await store.mutate((current) => {
+    current.projects["prj_missing"] = {
+      mode: "lean",
+      repository: "fixture/missing",
+      enabled: false,
+      paused: true,
+      roles: {},
+      workers,
+    };
+  });
+  const blocked = await send({
+    ...proposal,
+    input: {
+      ...proposal.input,
+      defaultBranch: git.branch,
+      baseCommit: git.merge,
+      content: JSON.stringify({ ...JSON.parse(git.policy), reviewer: { provider: "fixture" } }),
+    },
+  });
+  expect(blocked.status).toBe(503);
+  expect(git.writes).toHaveLength(4);
+  expect(git.reads).toContain("/repos/fixture/missing/git/trees/" + git.emptyTree);
+});
+
+function setupRouteGitHub(repository: string, projectId: string) {
+  const base = "a".repeat(40);
+  const emptyTree = "b".repeat(40);
+  const nextTree = "c".repeat(40);
+  const merge = "d".repeat(40);
+  const directory = "e".repeat(40);
+  const proposedCommit = "f".repeat(40);
+  const policy = JSON.stringify({
+    schema: "vorteo-factory",
+    version: 1,
+    mode: "lean",
+    order: [`host-id/${projectId}`],
+    runners: { placement: "host" },
+  });
+  const blob = createHash("sha1")
+    .update(`blob ${Buffer.byteLength(policy)}\0`)
+    .update(policy)
+    .digest("hex");
+  const prefix = `/repos/${repository}`;
+  let proposalRef: string | null = null;
+  const remote = {
+    base,
+    merge,
+    emptyTree,
+    policy,
+    branch: "main",
+    merged: false,
+    writes: [] as string[],
+    reads: [] as string[],
+    fetch: fakeFetch,
+    moveDuringAdmission: false,
+    onFinalAdmission: null as (() => void) | null,
+    finalRefReads: 0,
+  };
+  const objects = new Map<string, unknown>([
+    [`/git/commits/${base}`, { sha: base, tree: { sha: emptyTree } }],
+    [
+      `/git/commits/${proposedCommit}`,
+      { sha: proposedCommit, tree: { sha: nextTree }, parents: [{ sha: base }] },
+    ],
+    [`/git/commits/${merge}`, { sha: merge, tree: { sha: nextTree } }],
+    [`/git/trees/${emptyTree}`, { sha: emptyTree, truncated: false, tree: [] }],
+    [
+      `/git/trees/${nextTree}`,
+      {
+        sha: nextTree,
+        truncated: false,
+        tree: [{ path: ".github", type: "tree", mode: "040000", sha: directory }],
+      },
+    ],
+    [
+      `/git/trees/${directory}`,
+      {
+        sha: directory,
+        truncated: false,
+        tree: [{ path: "vorteo-factory.json", type: "blob", mode: "100644", sha: blob }],
+      },
+    ],
+    [
+      `/git/blobs/${blob}`,
+      { sha: blob, encoding: "base64", content: Buffer.from(policy).toString("base64") },
+    ],
+  ]);
+  function read(url: URL, uncached: boolean) {
+    const pathname = url.pathname;
+    remote.reads.push(pathname);
+    if (pathname === "/user") return Response.json({ id: 72 });
+    const missing = "/repos/fixture/missing";
+    if (pathname === missing)
+      return Response.json({ full_name: "fixture/missing", default_branch: "main" });
+    if (pathname === missing + "/git/ref/heads/main")
+      return Response.json({ ref: "refs/heads/main", object: { type: "commit", sha: base } });
+    if (pathname.startsWith(missing + "/"))
+      return Response.json(objects.get(pathname.slice(missing.length)));
+    if (!pathname.startsWith(prefix)) throw new Error(`Unexpected fake GitHub GET ${pathname}`);
+    const route = pathname.slice(prefix.length);
+    if (!route) return Response.json({ full_name: repository, default_branch: remote.branch });
+    if (route === `/git/ref/heads/${remote.branch}`)
+      return Response.json({
+        ref: `refs/heads/${remote.branch}`,
+        object: { type: "commit", sha: remote.merged ? merge : base },
+      });
+    if (route.startsWith("/git/ref/heads/vorteo/")) {
+      const ref = route.slice("/git/ref/".length);
+      if (`refs/${ref}` !== proposalRef) return Response.json({}, { status: 404 });
+      if (uncached) remote.finalRefReads += 1;
+      const sha = uncached && remote.moveDuringAdmission ? merge : proposedCommit;
+      return Response.json({ ref: proposalRef, object: { type: "commit", sha } });
+    }
+    if (route === "/pulls") return Response.json([]);
+    if (objects.has(route)) return Response.json(objects.get(route));
+    throw new Error(`Unexpected fake GitHub GET ${route}`);
+  }
+  async function fakeFetch(url: URL, init: RequestInit) {
+    if (url.origin !== "https://api.github.com")
+      throw new Error("Unexpected fixture network destination");
+    const headers = new Headers(init.headers);
+    const uncached = headers.get("Cache-Control") === "no-cache";
+    if (uncached) {
+      if (url.pathname === prefix) remote.onFinalAdmission?.();
+      expect(headers.has("If-None-Match")).toBe(false);
+      expect(headers.get("Authorization")).toBe("Bearer fixture-viewer");
+    }
+    if (init.method === "GET") return read(url, uncached);
+    const route = url.pathname.slice(prefix.length);
+    if (init.method !== "POST" || !url.pathname.startsWith(prefix + "/"))
+      throw new Error("Unexpected fixture mutation");
+    remote.writes.push(route);
+    const body = JSON.parse(String(init.body));
+    if (route === "/git/trees") {
+      expect(body.tree).toEqual([
+        { path: FACTORY_CONFIG_PATH, mode: "100644", type: "blob", content: policy },
+      ]);
+      return Response.json({ sha: nextTree }, { status: 201 });
+    }
+    if (route === "/git/commits") return Response.json({ sha: proposedCommit }, { status: 201 });
+    if (route === "/git/refs") {
+      proposalRef = body.ref;
+      return Response.json({}, { status: 201 });
+    }
+    if (route === "/pulls")
+      return Response.json(
+        { number: 18, state: "open", head: { sha: proposedCommit } },
+        { status: 201 },
+      );
+    throw new Error(`Unexpected fixture mutation ${route}`);
+  }
+  return remote;
+}

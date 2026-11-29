@@ -4,6 +4,7 @@
 //
 //   node scripts/heavy-job.mjs run [--label <text>] [--priority low|normal|high] -- <command> [args...]
 //   node scripts/heavy-job.mjs status
+//   node scripts/heavy-job.mjs recover --confirm <record> --docker <path> --socket <path>
 //
 // Foreground commands only: the slot follows the original job process group.
 // Daemonizing or moving descendants into another session/group is unsupported.
@@ -29,9 +30,12 @@
 // cores and throttles its I/O, and under `nice -n 10` everywhere. Test worker
 // counts are capped unless the caller already set them.
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { isMainModule } from "./is-main-module.mjs";
 
 const POLL_MS = Number(process.env.VORTEO_HEAVY_POLL_MS) || 5_000;
@@ -272,6 +276,7 @@ export function acquireSlot(
   dir,
   { pid = process.pid, identity = processIdentity, live = identityAlive, ticket } = {},
 ) {
+  if (nativeRunExists(dir)) return null;
   const slot = path.join(dir, ".slot");
   const candidate = fs.mkdtempSync(path.join(dir, `.claim-${pid}-`));
   const owner = `${pid}-${path.basename(candidate)}`;
@@ -362,6 +367,16 @@ export function readQueue(dir, { gateMarker = defaultGateMarker(), alive = proce
     gate && alive(gate.pid)
       ? [{ file: gateMarker, pid: gate.pid, label: "Builds install gate", gate: true }]
       : [];
+  const native = observeNativeRun(dir);
+  if (native) {
+    first.push({
+      file: nativeRunPath(dir),
+      pid: native.run?.owner?.pid,
+      label: "Factory gate recovery",
+      gate: true,
+      native,
+    });
+  }
   // A waiter gaining a class renames its ticket. A name that was listed and is
   // gone before it is read may be that waiter mid-move, so list again instead
   // of ranking the caller as if the waiter had left. The pass limit only bounds
@@ -381,6 +396,346 @@ export function readQueue(dir, { gateMarker = defaultGateMarker(), alive = proce
       else fs.rmSync(file, { force: true });
     }
     if (!moved || pass === 3) return entries;
+  }
+}
+
+const nativeReservations = new Set();
+const nativeRunPath = (dir) => path.join(dir, ".factory-heavy-run");
+const guardPollMs = 100;
+const damagedRunGraceMs = 10_000;
+const runLimit = 16 * 1024;
+const containerId = /^[a-f0-9]{64}$/u;
+
+function nativeRunExists(dir) {
+  return !!fs.lstatSync(nativeRunPath(dir), { throwIfNoEntry: false });
+}
+
+function syncDirectory(dir) {
+  const fd = fs.openSync(dir, "r");
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function observingKey(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function parseRunRecord(data) {
+  try {
+    const value = JSON.parse(data.toString("utf8"));
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {
+    // Invalid bytes still identify this exact file for explicit recovery.
+  }
+}
+
+// Read the exact file generation without following links or blocking on a special file.
+function observeNativeRun(dir) {
+  const file = nativeRunPath(dir);
+  const stat = () => fs.lstatSync(file, { bigint: true });
+  try {
+    const named = stat();
+    const seenAt = Number(named.mtimeMs);
+    if (!named.isFile()) return { seenAt };
+    const fd = fs.openSync(
+      file,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    );
+    try {
+      const before = fs.fstatSync(fd, { bigint: true });
+      const key = observingKey(named);
+      if (observingKey(before) !== key) return { seenAt };
+      const bytes = Buffer.alloc(runLimit + 1);
+      const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+      if (observingKey(fs.fstatSync(fd, { bigint: true })) !== key || observingKey(stat()) !== key)
+        return { seenAt };
+      const data = bytes.subarray(0, length);
+      const fingerprint = createHash("sha256").update(key).update(data).digest("hex");
+      const run =
+        BigInt(length) === before.size && length <= runLimit ? parseRunRecord(data) : undefined;
+      return { run, fingerprint, seenAt };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    return { seenAt: null };
+  }
+}
+
+function hasOwnerIdentity(owner) {
+  return (
+    Number.isSafeInteger(owner?.pid) &&
+    owner.pid > 0 &&
+    typeof owner.boot === "string" &&
+    Boolean(owner.boot) &&
+    typeof owner.start === "string" &&
+    Boolean(owner.start)
+  );
+}
+
+function validNativeRun(run) {
+  return (
+    hasOwnerIdentity(run?.owner) &&
+    typeof run?.token === "string" &&
+    Boolean(run.token) &&
+    typeof run.engine === "string" &&
+    Boolean(run.engine) &&
+    containerId.test(run.container)
+  );
+}
+
+function mayRecoverNativeRun(dir, observed, allowDamaged, now = Date.now()) {
+  const { run, seenAt } = observed;
+  if (hasOwnerIdentity(run?.owner) && run.abandoned !== true && identityAlive(run.owner))
+    return false;
+  if (validNativeRun(run)) return true;
+  if (!allowDamaged || seenAt === null || now - seenAt < damagedRunGraceMs) return false;
+  // The native daemon publishes and abandons the marker while holding the wrapper
+  // slot. An old or damaged marker cannot tell us whether that writer is alive.
+  // Group entries are the surviving guard, which must stay until recovery succeeds.
+  const slot = path.join(dir, ".slot");
+  let names;
+  try {
+    names = fs.readdirSync(slot);
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+  return names.every((name) => {
+    const owner = readJson(path.join(slot, name))?.identity;
+    return hasOwnerIdentity(owner) && (owner.group === true || !identityAlive(owner));
+  });
+}
+
+async function keepNativeRun(dir, token) {
+  for (;;) {
+    const observed = observeNativeRun(dir);
+    if (!observed) return;
+    const current = observed.run;
+    if (validNativeRun(current) && current.token !== token) return;
+    await new Promise((resolve) => setTimeout(resolve, guardPollMs));
+  }
+}
+
+export async function recoverNativeHeavyJob(inspect, dir = defaultQueueDir()) {
+  const observed = observeNativeRun(dir);
+  if (!observed?.fingerprint || !mayRecoverNativeRun(dir, observed, false)) return;
+  await clearObservedNativeRun(dir, observed.fingerprint, ({ run }) => inspect(run));
+}
+
+async function clearObservedNativeRun(dir, fingerprint, inspect, allowDamaged = false) {
+  const file = nativeRunPath(dir);
+  // The guard intentionally retains the ordinary slot while an orphan is reconciled.
+  const recovery = path.join(dir, ".factory-heavy-recovery");
+  fs.mkdirSync(recovery, { mode: 0o700, recursive: true });
+  const release = acquireSlot(recovery);
+  if (!release) return false;
+  try {
+    const observed = observeNativeRun(dir);
+    if (observed?.fingerprint !== fingerprint || !mayRecoverNativeRun(dir, observed, allowDamaged))
+      return false;
+    if (!(await inspect(observed))) return false;
+    const current = observeNativeRun(dir);
+    if (current?.fingerprint !== fingerprint || !mayRecoverNativeRun(dir, current, allowDamaged))
+      return false;
+    fs.unlinkSync(file);
+    syncDirectory(dir);
+    // Give existing queue clients a chance to see the retained process exit.
+    const guard = observed.run?.guard;
+    for (
+      let attempt = 0;
+      attempt < 20 && hasOwnerIdentity(guard) && identityAlive(guard);
+      attempt++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, guardPollMs));
+    }
+    return true;
+  } finally {
+    release();
+  }
+}
+
+function nativeRunDetails(observed, now = Date.now()) {
+  const { run, seenAt } = observed;
+  const since = Number.isSafeInteger(run?.boundAt) ? run.boundAt : seenAt;
+  const age = since === null ? "unknown" : `${Math.max(0, Math.floor((now - since) / 1000))}s`;
+  const pid = (identity) => (Number.isSafeInteger(identity?.pid) ? identity.pid : "unknown");
+  const container = containerId.test(run?.container) ? run.container : "unknown";
+  const engine = typeof run?.engine === "string" ? JSON.stringify(run.engine) : "unknown";
+  return `owner pid ${pid(run?.owner)}, guard pid ${pid(run?.guard)}, container ${container}, age ${age}, engine ${engine}`;
+}
+
+function nativeRunStatus(observed) {
+  console.log(`   ${nativeRunDetails(observed)}`);
+  console.log(
+    "   If the original engine was retired or replaced, or the marker cannot be read safely, see 'Recover a native Factory gate slot' in docs/development.md.",
+  );
+  if (!observed.fingerprint) {
+    console.log("   Record could not be read safely. Rerun status before attempting recovery.");
+    return;
+  }
+  const damaged = !validNativeRun(observed.run);
+  console.log(
+    `   Recover: node scripts/heavy-job.mjs recover --confirm ${observed.fingerprint} --docker "/path/to/docker" --socket "/path/to/docker.sock"${damaged ? ' --engine "verified-engine-id"' : ""}`,
+  );
+  if (damaged)
+    console.log("   Damaged record. Wait at least 10s and use the original Docker engine.");
+}
+
+function verifyContainerAbsent(observed, { docker, socket, engine }) {
+  const run = observed.run;
+  const intact = validNativeRun(run);
+  const expectedEngine = intact ? run.engine : engine;
+  if (!expectedEngine || (run?.engine && run.engine !== expectedEngine)) return false;
+  function query(args) {
+    return execFileSync(docker, ["--host", `unix://${socket}`, ...args], {
+      env: { PATH: "/usr/bin:/bin", LANG: "C" },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 30_000,
+      maxBuffer: runLimit,
+    }).trim();
+  }
+  const currentEngine = () => query(["info", "--format", "{{.ID}}"]);
+  const listed = (filter) =>
+    query(["ps", "--all", "--no-trunc", "--filter", filter, "--format", "{{.ID}}"]);
+  // Docker inspect exits nonzero for both an absent container and engine failures.
+  // An empty successful list on the original engine distinguishes those cases.
+  try {
+    if (currentEngine() !== expectedEngine) return false;
+    if (containerId.test(run?.container) && listed(`id=${run.container}`)) return false;
+    if (!intact && listed("name=vorteo-factory-gate-")) return false;
+    return currentEngine() === expectedEngine;
+  } catch {
+    return false;
+  }
+}
+
+async function recoverCommand(args) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      confirm: { type: "string" },
+      docker: { type: "string" },
+      socket: { type: "string" },
+      engine: { type: "string" },
+    },
+  });
+  if (
+    !containerId.test(values.confirm) ||
+    !path.isAbsolute(values.docker ?? "") ||
+    !path.isAbsolute(values.socket ?? "")
+  ) {
+    throw new Error(
+      "Use the confirmation from status and absolute Docker binary and socket paths.",
+    );
+  }
+  const cleared = await clearObservedNativeRun(
+    defaultQueueDir(),
+    values.confirm,
+    (observed) => {
+      console.log(`Factory gate recovery: ${nativeRunDetails(observed)}`);
+      return verifyContainerAbsent(observed, values);
+    },
+    true,
+  );
+  if (!cleared) {
+    console.error(
+      "Factory gate marker retained. Check status, owner activity and the original Docker engine.",
+    );
+    return 1;
+  }
+  console.log("Factory gate marker cleared. The guard can exit and the queue can resume.");
+  return 0;
+}
+
+/** Reserve the normal heavy slot for daemon-owned work without joining the waiting queue. */
+export async function tryReserveHeavyJob({
+  dir = defaultQueueDir(),
+  gateMarker = defaultGateMarker(),
+  memory = sampleMemory,
+} = {}) {
+  dir = path.resolve(dir);
+  const read = () => readQueue(dir, { gateMarker });
+  if (nativeReservations.has(dir) || read().length) return null;
+  nativeReservations.add(dir);
+  let ticket;
+  let release;
+  let granted = false;
+  const cleanup = () => {
+    try {
+      release?.();
+    } finally {
+      nativeReservations.delete(dir);
+      if (ticket) fs.rmSync(ticket, { force: true });
+    }
+  };
+  try {
+    if (memoryDeferral(await memory()) || read().length) return null;
+    const identity = processIdentity(process.pid);
+    if (!identity) return null;
+    ticket = enqueue(dir, { label: "Factory heavy gate", identity });
+    if (read()[0]?.file !== ticket) return null;
+    release = acquireSlot(dir, { ticket });
+    if (!release || read().some((entry) => entry.gate || (entry.startedAt && !entry.identity)))
+      return null;
+    writeTicket(ticket, { ...readJson(ticket), startedAt: Date.now() });
+    granted = true;
+    const finish = () => {
+      if (!granted) return;
+      granted = false;
+      try {
+        if (binding) writeBinding({ ...binding, abandoned: true });
+      } finally {
+        cleanup();
+      }
+    };
+    const file = nativeRunPath(dir);
+    let binding;
+    let guardDone;
+    function writeBinding(record) {
+      const temp = file + ".tmp";
+      fs.writeFileSync(temp, JSON.stringify(record), { mode: 0o600, flush: true });
+      fs.renameSync(temp, file);
+      syncDirectory(dir);
+    }
+    finish.bind = (run) => {
+      if (!granted || binding || nativeRunExists(dir)) return false;
+      binding = { ...run, owner: identity, token: randomUUID(), boundAt: Date.now() };
+      writeBinding(binding);
+      // Old queue clients already honor foreground process-group ownership. The guard
+      // retains that ownership after daemon death until the exact run is reconciled.
+      const guard = spawn(
+        process.execPath,
+        [fileURLToPath(import.meta.url), "native-run-guard", dir, binding.token],
+        { detached: true, stdio: "ignore" },
+      );
+      guardDone = new Promise((resolve) => {
+        guard.once("exit", resolve);
+        guard.once("error", resolve);
+      });
+      guard.unref();
+      const id = guard.pid && processIdentity(guard.pid);
+      if (!id) return false;
+      binding.guard = { ...id, group: true };
+      release.addChild(binding.guard);
+      writeBinding(binding);
+      return true;
+    };
+    finish.clear = async (container) => {
+      if (!granted || binding?.container !== container) return;
+      fs.unlinkSync(file);
+      binding = undefined;
+      syncDirectory(dir);
+      await guardDone;
+    };
+    return finish;
+  } finally {
+    if (!granted) cleanup();
   }
 }
 
@@ -522,7 +877,7 @@ async function waitForSlot(dir, waiter, log) {
   }
 }
 
-async function run(args) {
+async function runQueuedCommand(args) {
   const separator = args.indexOf("--");
   const command = separator === -1 ? [] : args.slice(separator + 1);
   const labelIndex = args.indexOf("--label");
@@ -631,16 +986,29 @@ function status() {
     let state = "queued";
     if (index === 0) state = entry.startedAt || entry.gate ? "running" : "starting";
     console.log(`${index + 1}. ${state}: ${describe(entry)}${describePriority(entry)}`);
+    if (entry.native) nativeRunStatus(entry.native);
   });
   return 0;
 }
 
 if (isMainModule(import.meta.url)) {
   const [subcommand, ...rest] = process.argv.slice(2);
-  if (subcommand === "run") process.exit(await run(rest));
+  if (subcommand === "run") process.exit(await runQueuedCommand(rest));
   if (subcommand === "status") process.exit(status());
+  if (subcommand === "recover") {
+    try {
+      process.exit(await recoverCommand(rest));
+    } catch (error) {
+      console.error(`heavy-job.mjs: ${error.message}`);
+      process.exit(2);
+    }
+  }
+  if (subcommand === "native-run-guard") {
+    await keepNativeRun(...rest);
+    process.exit(0);
+  }
   console.error(
-    "usage: heavy-job.mjs run|status (foreground commands only; slot ends with the original process group)",
+    "usage: heavy-job.mjs run|status|recover (foreground commands only; slot ends with the original process group)",
   );
   process.exit(2);
 }

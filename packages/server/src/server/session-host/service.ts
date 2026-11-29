@@ -401,6 +401,7 @@ export async function startSessionHostService(
       token: () => rotateSessionHostToken(paths),
       mcpToken,
       factoryManagedCodex: true,
+      factoryPrivateAcceptance: injectedClient ? undefined : true,
       openSession: createProviderSessionFactory({
         logger: sessionLogger,
         createClient,

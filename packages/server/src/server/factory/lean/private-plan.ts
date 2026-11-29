@@ -29,7 +29,18 @@ export interface PlanLedger extends LeanLedger {
   builderPublications?: Record<string, BuilderPublishReceipt>;
 }
 
-export function holdsPlanClaim(data: PlanLedger, saved: PrivatePlan): boolean {
+export interface PlanClaimIdentity {
+  attemptId: string;
+  head: string;
+}
+
+export function holdsPlanClaim(
+  data: PlanLedger,
+  saved: PrivatePlan,
+  machineClaim?: PlanClaimIdentity | null,
+): boolean {
+  if (machineClaim !== undefined)
+    return machineClaim?.attemptId === saved.attemptId && machineClaim.head === saved.head;
   const claim = data.runtimeClaims?.[saved.issue];
   return (
     claim?.status === "held" &&
@@ -77,6 +88,7 @@ export function boundPrivatePlan(
   data: PlanLedger,
   scope: PlanScope,
   head: string,
+  machineClaim?: PlanClaimIdentity | null,
 ): PrivatePlan | null {
   const saved = data.privatePlans?.[scope.issue];
   if (
@@ -87,7 +99,7 @@ export function boundPrivatePlan(
     saved.repository !== scope.repository ||
     saved.installation !== scope.installation ||
     saved.branch !== scope.branch ||
-    !holdsPlanClaim(data, saved)
+    !holdsPlanClaim(data, saved, machineClaim)
   )
     return null;
   const builder = data.runners[saved.agentId];

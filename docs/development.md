@@ -988,7 +988,25 @@ node scripts/heavy-job.mjs status
 - **Bounded tests.** The queue sets `VITEST_MAX_WORKERS=2` and `E2E_WORKERS=1` unless the caller already set them.
 - **Nested callers.** A job's commands see `VORTEO_HEAVY_JOB=1`. A dependency install that finds it runs at once instead of waiting for the slot its own job holds.
 
-The queue lives in `~/.local/share/vorteo-host/state/heavy-jobs` and serializes work on one computer. `VORTEO_HEAVY_QUEUE_DIR` overrides it; a Dev container has its own queue.
+On the Host, the queue defaults to `~/.local/share/vorteo-host/state/heavy-jobs`. In the managed Dev container, it defaults to `/home/paseo/.local/share/vorteo-host/state/heavy-jobs` in the Dev home. They are separate queues. `VORTEO_HEAVY_QUEUE_DIR` overrides the default within an environment.
+
+The tracked installation source-update builders run under coordinator admission and invoke npm directly. The [Host builder](../scripts/prepare-installation-update.mjs) and [Dev builder](../scripts/installation-container-runtime.mjs) do not acquire a heavy-job slot on their own. Builds can queue its separate validation commands.
+
+#### Recover a native Factory gate slot
+
+On the Host, run `node scripts/heavy-job.mjs status` from the checkout with recovery support. A Factory gate row reports the owner PID, guard PID, container ID, record age and Docker engine. Status prints the recovery command and a confirmation for that exact observation. Use the same queue directory override, if any, and substitute the absolute Docker binary and Unix socket paths from the Host's Factory gate executor configuration. Use the original engine, even if another Docker engine is available. The command only checks Docker and clears a verified marker. It does not stop or remove containers.
+
+The daemon and the operator path use Docker's successful filtered container listing as evidence of absence. Docker inspect can return an error both for an unknown container and for an unavailable engine. A successful empty list on the original engine permits recovery. An unavailable or different engine, a surviving container, active daemon ownership, or a changed record keeps the marker. Rerun status after a change to obtain a new confirmation.
+
+A damaged regular marker becomes eligible after ten seconds. First verify which engine was configured for the gate, then pass its engine ID as `--engine` along with the original socket. Recovery requires that engine to answer, no live wrapper in the slot, and an empty list of Factory gate containers. The guard stays in place until the exact marker is cleared. If a bind fails after writing the marker, the marker can exist even though the gate never started.
+
+If the original engine was retired or replaced, the automated command cannot clear even an intact marker. A nonregular marker, such as a symlink or directory, also requires manual recovery. An engine outage by itself is insufficient evidence. Wait for that engine to answer or verify that it was decommissioned.
+
+1. Coordinate with Builds so no one starts a gate or runs another recovery during these checks. Identify the exact `.factory-heavy-run` entry in the affected queue directory, including any queue directory override. Inspect the entry itself without following symlinks.
+2. Inventory all local Docker engines that can host a Factory gate. Verify that every engine answers successfully and has no Factory gate container, including stopped containers. Check for both the recorded container ID, when available, and names beginning with `vorteo-factory-gate-`. Verify that no live wrapper holds the affected slot, using process identity as well as PID. If any engine, wrapper, or marker identity remains unresolved, leave the marker in place.
+3. Once those checks pass, recheck that the marker is the same entry. Remove only that exact entry. For a symlink, remove the link itself. For a directory, remove it only if empty. If the entry changed, leave it in place and start the checks again. Verify that the guard exits on its own and status no longer reports the marker before resuming work.
+
+**Before rolling back to queue code that predates the native gate marker, verify that no `.factory-heavy-run` exists in the affected queue directory.** If one remains, finish the native gate or recover the exact marker while the current code is still available. Let its guard exit normally before rollback. Older queue code cannot use the marker as a fence.
 
 ## Testing with Playwright MCP
 

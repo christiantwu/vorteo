@@ -1,8 +1,13 @@
 import { realpath } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { Logger } from "pino";
+import { readFactoryCloseIntent, sessionHostPaths } from "../../session-host/host-files.js";
+import { deliveryCloseScope } from "./delivery/runner.js";
+import type { FactoryManagedCodexBinding } from "../../session-host/protocol.js";
+import { boundDeliveryRunner, type DeliveryLedger } from "./delivery/executor.js";
 import type { AgentManager } from "../../agent/agent-manager.js";
 import type { AgentStorage, StoredAgentRecord } from "../../agent/agent-storage.js";
+import { isPrivateAcceptanceWorkspace } from "../../agent/private-acceptance-workspace.js";
 import { ProjectFactoryStateStore, projectFactoryStatePath } from "../project/state.js";
 import type { LaunchLedger } from "./runners.js";
 import { createLeanStateStore } from "./state.js";
@@ -21,6 +26,7 @@ export function localRunnerBinding(state: LeanLedger, agentId: string, workspace
       return null;
     return {
       role: saved.role,
+      privateAcceptance: saved.privateAcceptance,
       account: saved.account,
       head: saved.reviewAccountSelection?.headSha,
     };
@@ -35,9 +41,42 @@ export function localRunnerBinding(state: LeanLedger, agentId: string, workspace
     return null;
   return {
     role: pending.runner.role,
+    privateAcceptance: pending.runner.privateAcceptance,
     account: pending.runner.account,
     head: pending.review?.headSha,
   };
+}
+
+async function pendingDeliveryHostClose(
+  home: string,
+  ledger: DeliveryLedger & LaunchLedger,
+  agentId: string,
+  workspaceId: string,
+) {
+  const saved = ledger.runners[agentId];
+  if (saved?.role !== "delivery" || saved.serverId !== null || saved.closedAt !== null)
+    return false;
+  for (const run of Object.values(ledger.delivery.runs ?? {})) {
+    const runner = run.runner;
+    if (
+      !runner ||
+      !run.runnerRequired ||
+      runner.runId !== run.id ||
+      runner.commit !== run.commit ||
+      runner.kind !== run.kind ||
+      runner.closedAt ||
+      runner.agentId !== agentId ||
+      runner.workspaceId !== workspaceId ||
+      runner.account !== saved.account ||
+      runner.accountDefinition !== saved.accountDefinition ||
+      runner.providerType !== saved.providerType
+    )
+      continue;
+    const scope = deliveryCloseScope(runner);
+    if (scope && (await readFactoryCloseIntent(sessionHostPaths(home).directory, scope)))
+      return true;
+  }
+  return false;
 }
 
 // Workspaces and agent records come from initialized daemon registries. A private checkout
@@ -60,20 +99,35 @@ export async function initializeRunnerProvenance(
     const project = (await projects.read()).projects[projectId];
     if (!project?.enabled || project.paused || project.drain || project.mode !== "lean")
       return null;
-    return localRunnerBinding(await ledgerStore.read(projectId), id, workspace);
+    const ledger = await ledgerStore.read(projectId);
+    const local = localRunnerBinding(ledger, id, workspace);
+    if (local?.role !== "delivery") return local;
+    return {
+      ...local,
+      deliveryClosing: await pendingDeliveryHostClose(home, ledger, id, workspace),
+    };
   });
   const records = new Map((await storage.list()).map((record) => [record.id, record]));
-  const pools = new Set([join(resolve(home), "factory", "lean", "runner-workspaces")]);
+  const roots = new Set([join(resolve(home), "factory", "lean")]);
   const privateWorkspaces = new Set<string>();
   function privateCheckout(cwd: string) {
     const checkout = resolve(cwd);
-    for (const pool of pools) {
-      const suffix = relative(pool, checkout);
-      const parts = (process.platform === "win32" ? suffix.toLowerCase() : suffix).split(sep);
+    for (const root of roots) {
+      const suffix = relative(root, checkout);
+      const [pool, directory, name, ...rest] = (
+        process.platform === "win32" ? suffix.toLowerCase() : suffix
+      ).split(sep);
       if (
-        parts.length === 2 &&
-        /^[a-f0-9]{64}$/u.test(parts[0]!) &&
-        /^(builder|reviewer|foreman-op)-/u.test(parts[1]!)
+        pool === "delivery-runners" &&
+        name === undefined &&
+        /^wks_delivery_[a-f0-9]{32}$/u.test(directory ?? "")
+      )
+        return true;
+      if (
+        pool === "runner-workspaces" &&
+        rest.length === 0 &&
+        /^[a-f0-9]{64}$/u.test(directory ?? "") &&
+        /^(builder|reviewer|foreman-op|acceptance-private)-/u.test(name ?? "")
       )
         return true;
     }
@@ -87,12 +141,18 @@ export async function initializeRunnerProvenance(
     );
   }
   try {
-    pools.add(join(await realpath(home), "factory", "lean", "runner-workspaces"));
+    roots.add(join(await realpath(home), "factory", "lean"));
   } finally {
     // Preserve restrictions even if canonicalizing the home or loading workspaces fails.
     for (const record of records.values()) {
       if (record.factoryRunnerProjectId || needsRecovery(record)) {
-        manager.trackFactoryHostRunner(record.id, record.factoryRunnerProjectId ?? null);
+        const privateAcceptance =
+          record.factoryPrivateAcceptance || isPrivateAcceptanceWorkspace(record.cwd);
+        manager.trackFactoryHostRunner(
+          record.id,
+          record.factoryRunnerProjectId ?? null,
+          privateAcceptance ? true : undefined,
+        );
       }
     }
   }
@@ -107,13 +167,22 @@ export async function initializeRunnerProvenance(
   }
   for (const record of records.values()) {
     if (record.factoryRunnerProjectId) {
-      manager.trackFactoryHostRunner(record.id, record.factoryRunnerProjectId);
+      manager.trackFactoryHostRunner(
+        record.id,
+        record.factoryRunnerProjectId,
+        record.factoryPrivateAcceptance,
+      );
+      projectsToRecover.add(record.factoryRunnerProjectId);
       continue;
     }
     // A daemon-registered private workspace can identify an orphaned runner even when
     // the stored cwd has drifted. Only the ledger can restore its project authority.
     if (!needsRecovery(record)) continue;
-    manager.trackFactoryHostRunner(record.id, null);
+    manager.trackFactoryHostRunner(
+      record.id,
+      null,
+      isPrivateAcceptanceWorkspace(record.cwd) ? true : undefined,
+    );
     const project = record.workspaceId && projectByWorkspace.get(record.workspaceId);
     if (project) projectsToRecover.add(project);
   }
@@ -141,15 +210,169 @@ export async function initializeRunnerProvenance(
           : !localRunnerBinding(ledger, id, pending?.workspaceId ?? "")
       )
         continue;
-      manager.trackFactoryHostRunner(id, project);
+      const privateAcceptance = saved?.privateAcceptance ?? pending?.runner.privateAcceptance;
+      manager.trackFactoryHostRunner(id, project, privateAcceptance);
       const record = records.get(id);
-      if (record && !record.factoryRunnerProjectId) {
+      if (
+        record &&
+        (!record.factoryRunnerProjectId || (privateAcceptance && !record.factoryPrivateAcceptance))
+      ) {
         try {
-          await storage.recordFactoryRunnerProject(id, project);
+          await storage.recordFactoryRunnerProject(id, project, undefined, privateAcceptance);
         } catch (error) {
           logger.warn({ err: error, agentId: id }, "Could not persist Factory runner enrollment");
         }
       }
     }
   }
+}
+
+function deliveryStorageMatches(
+  stored: StoredAgentRecord,
+  agentId: string,
+  workspaceId: string,
+  binding: FactoryManagedCodexBinding,
+) {
+  return (
+    stored.id === agentId &&
+    !stored.archivedAt &&
+    stored.workspaceId === workspaceId &&
+    stored.provider === binding.providerId &&
+    stored.config?.modeId === "auto" &&
+    stored.config.factoryCodexBoundary === "no-tool-effects" &&
+    binding.boundary === "no-tool-effects"
+  );
+}
+
+function deliveryLaunchMatches(
+  saved: LaunchLedger["runners"][string] | undefined,
+  agentId: string,
+  workspaceId: string,
+  installation: string,
+  binding: FactoryManagedCodexBinding,
+) {
+  return (
+    saved?.role === "delivery" &&
+    saved.agentId === agentId &&
+    saved.workspaceId === workspaceId &&
+    saved.account === binding.providerId &&
+    saved.accountDefinition === binding.accountKey &&
+    saved.providerType === "codex" &&
+    saved.installation === installation &&
+    saved.serverId === null &&
+    saved.closedAt === null
+  );
+}
+
+function deliveryRunRetention(
+  ledger: DeliveryLedger & LaunchLedger,
+  agentId: string,
+  workspaceId: string,
+  installation: string,
+  binding: FactoryManagedCodexBinding,
+  paused: boolean,
+) {
+  const lock = ledger.delivery.lock;
+  if (!lock) return null;
+  const run = ledger.delivery.runs?.[lock.job.id];
+  const runner = run && boundDeliveryRunner(run, lock, installation, lock.laneEpoch);
+  if (
+    !runner ||
+    !run.runnerRequired ||
+    run.state !== "running" ||
+    runner.agentId !== agentId ||
+    runner.workspaceId !== workspaceId ||
+    runner.providerType !== "codex" ||
+    runner.account !== binding.providerId ||
+    runner.accountDefinition !== binding.accountKey ||
+    runner.readyAt ||
+    runner.closedAt
+  )
+    return null;
+  // Old entries and admitted turns remain in custody for explicit reconciliation.
+  return !paused &&
+    runner.providerCreateFence &&
+    runner.openAttemptedAt &&
+    runner.providerCreateStartedAt &&
+    !runner.firstTurnStartedAt
+    ? ("attach" as const)
+    : ("retain" as const);
+}
+
+/** Boot can preserve the uniquely keyed managed session, not open or send a prompt to it. */
+export function createHostedDeliveryRetention(
+  home: string,
+  serverId: string,
+  workspaces: {
+    get(
+      id: string,
+    ): Promise<{ projectId?: string | null; cwd: string; archivedAt?: string | null } | null>;
+  },
+  storage: Pick<AgentStorage, "get">,
+  environment: { environment: "host" | "container" } | null,
+) {
+  if (environment?.environment !== "host") return undefined;
+  const projects = new ProjectFactoryStateStore(projectFactoryStatePath(home));
+  const ledgerStore = createLeanStateStore(home);
+  return async (agentId: string, binding: FactoryManagedCodexBinding) => {
+    const stored = await storage.get(agentId);
+    const workspaceId = `wks_delivery_${agentId.replaceAll("-", "")}`;
+    const projectId = stored?.factoryRunnerProjectId;
+    if (
+      !/^[a-f0-9]{32}$/u.test(agentId.replaceAll("-", "")) ||
+      !stored ||
+      !projectId ||
+      !deliveryStorageMatches(stored, agentId, workspaceId, binding)
+    )
+      return null;
+    const [workspace, projectState, canonicalHome] = await Promise.all([
+      workspaces.get(workspaceId),
+      projects.read(),
+      realpath(home),
+    ]);
+    const cwd = join(canonicalHome, "factory", "lean", "delivery-runners", workspaceId);
+    const project = projectState.projects[projectId];
+    if (
+      workspace?.projectId !== projectId ||
+      workspace.archivedAt ||
+      workspace.cwd !== cwd ||
+      stored.cwd !== cwd ||
+      !project?.enabled ||
+      project.mode !== "lean" ||
+      project.home?.environment !== "host" ||
+      project.home.projectId !== projectId
+    )
+      return null;
+    const ledger: DeliveryLedger & LaunchLedger = await ledgerStore.read(projectId);
+    const installation = `${serverId}/${projectId}`;
+    if (
+      !deliveryLaunchMatches(ledger.runners[agentId], agentId, workspaceId, installation, binding)
+    )
+      return null;
+    return retentionForDeliveryState(
+      home,
+      ledger,
+      stored,
+      workspaceId,
+      installation,
+      binding,
+      Boolean(project.paused || project.drain),
+    );
+  };
+}
+
+async function retentionForDeliveryState(
+  home: string,
+  ledger: DeliveryLedger & LaunchLedger,
+  stored: StoredAgentRecord,
+  workspaceId: string,
+  installation: string,
+  binding: FactoryManagedCodexBinding,
+  paused: boolean,
+) {
+  if (await pendingDeliveryHostClose(home, ledger, stored.id, workspaceId))
+    return "retain" as const;
+  return stored.persistence
+    ? null
+    : deliveryRunRetention(ledger, stored.id, workspaceId, installation, binding, paused);
 }

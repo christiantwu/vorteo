@@ -438,6 +438,7 @@ export function createNativeDeliveryProvider(
         remoteUrl,
         defaultBranch,
         git,
+        authorizeGitPush: project.authorizeGitPush,
         identity: { name: "Vorteo Factory", email: `${id}+${login}@users.noreply.github.com` },
       });
       const host = createHostStepAdapter({
@@ -456,6 +457,7 @@ export function createNativeDeliveryProvider(
         repository,
         github,
         state: project.state,
+        readPrimary: project.readPrimary,
         reviewObjects: historicalReviewObjects(git, options.paseoHome, projectId, repository),
       });
       const refused = "The Host delivery checkout or its verified settings changed.";

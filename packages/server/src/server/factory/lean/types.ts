@@ -124,6 +124,10 @@ export interface Lease {
 
 /** A runner as the daemon recorded it when it opened it. Labels are display only. */
 export interface RunnerRef {
+  /** Daemon-enrolled protection for a newly launched reviewed-green session. */
+  privateAcceptance?: true;
+  /** Owning Factory installation; the execution connection can be a different daemon. */
+  installation?: Installation;
   agentId: string;
   role: RunnerRole;
   /** Null for this daemon; otherwise the connected host it runs on (Dev). */
@@ -318,6 +322,18 @@ export interface LeanLedger {
   >;
   /** Leases this installation holds, by issue number. */
   leases: Record<string, Lease>;
+  /** Native Host assignment sealed at Builder creation, before its first edit. */
+  hostBuilderAssignments?: Record<
+    string,
+    {
+      issue: number;
+      generation: string;
+      workspaceId: string;
+      headSha: string;
+      account: string;
+      branch: string;
+    }
+  >;
   parkedAccounts: Record<string, { providerType: string; until: string; reason: string }>;
   /** Keyed by a stable deadline key, such as `issue:12:review` or `delivery-lock`. */
   deadlines: Record<
@@ -326,6 +342,11 @@ export interface LeanLedger {
   >;
   /** Acceptance and send-back history per issue, newest last. */
   acceptances: Record<string, Acceptance[]>;
+  /** Private notices keyed by the reviewed event, never part of an acceptance receipt. */
+  privateAcceptanceFollowUps?: Record<
+    string,
+    { id: string; issue: number; sha: string; text: string }
+  >;
   /** Event ids already answered by a decision, kept for 7 days to make RPCs idempotent. */
   answeredEvents: Record<string, string>;
   pendingEvents: { routed: RoutedEvent; queuedAt: string; deliveredAt: string | null }[];
@@ -386,6 +407,11 @@ export interface PausedRunnerRecovery {
 }
 
 export interface LeanModePort {
+  validateSetupActivation?(input: {
+    projectId: string;
+    repository: string;
+    approvedPolicy?: { branch: string; commit: string };
+  }): Promise<void>;
   validateRepositoryMode?(repository: string): Promise<void>;
   /** Starts the reconcile loop for a lean project. Idempotent. */
   start(projectId: string): Promise<void>;
@@ -414,6 +440,7 @@ export interface AdmissionFacts {
     files: string[];
     heavy: boolean;
     postedAt: string;
+    contentDigest?: string;
   } | null;
   /** Daemon-recorded go for the current plan, if any. */
   go: { at: string; files: string[] } | null;
@@ -424,6 +451,8 @@ export interface AdmissionFacts {
 }
 
 export interface PullFacts {
+  /** The primary verified the foreign pull request at this exact head. */
+  foreignReviewHead?: string;
   /** The daemon verified that a Reviewer can inspect this exact head while checks run. */
   reviewEligible?: boolean;
   number: number;
@@ -455,6 +484,7 @@ export interface DispatchContext {
   now: Date;
   /** Lanes this installation holds a live lease for right now. */
   lanesHeld: ReadonlySet<Lane>;
+  canClaim?: boolean;
   capacity: CapacitySnapshot;
   config: FactoryConfigV1 | null;
 }
@@ -521,6 +551,8 @@ export type RunnerStatus =
   | { kind: "detached" };
 
 export interface RunnerOpenInput {
+  privateAcceptance?: true;
+  foreignReview?: import("./review-evidence.js").ForeignReviewOpenEvidence;
   projectId: string;
   issue: number | null;
   role: RunnerRole;

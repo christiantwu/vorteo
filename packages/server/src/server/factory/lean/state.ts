@@ -3,6 +3,35 @@ import path from "node:path";
 import { writeJsonFileAtomic } from "../../atomic-file.js";
 import { RevisionConflictError, type LeanLedger, type LeanStateStore } from "./types.js";
 
+export function productionBetaAt(
+  ledger: Pick<LeanLedger, "delivery" | "releases">,
+  production: LeanLedger["releases"][number],
+): string | null {
+  const seen = new Set<string>();
+  let event = production;
+  while (event.kind === "promote" || event.kind === "rollback") {
+    if (seen.has(event.id)) return null;
+    seen.add(event.id);
+    const sourceId = ledger.delivery.runs?.[event.id]?.releaseEventId;
+    if (!sourceId) {
+      // Older records without a retained run can identify a unique frozen beta by its artifact.
+      if (!event.artifact) return null;
+      const matches = ledger.releases.filter(
+        (beta) =>
+          beta.kind === "beta" &&
+          beta.artifact === event.artifact &&
+          beta.version === event.version &&
+          Date.parse(beta.at) <= Date.parse(event.at),
+      );
+      return matches.length === 1 ? matches[0]!.at : null;
+    }
+    const source = ledger.releases.find(({ id }) => id === sourceId);
+    if (!source) return null;
+    event = source;
+  }
+  return event.kind === "beta" ? event.at : null;
+}
+
 export function emptyLedger(): LeanLedger {
   return {
     version: 1,

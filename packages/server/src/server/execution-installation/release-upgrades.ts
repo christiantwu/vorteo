@@ -237,6 +237,8 @@ export interface UpgradePorts {
   replaceDevImage(image: string): Promise<void>;
   /** Throws unless the coordinator reaches the recreated Dev daemon. */
   verifyDev(): Promise<void>;
+  refreshDevTopology?(assertCurrent: () => void): Promise<void>;
+  logDevTopologyWarning?(detail: string): void;
 }
 
 type StepResult =
@@ -433,11 +435,17 @@ abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
       record = this.save(record, { status: "running", detail: "Upgrade running." });
     const index = record.steps.findIndex((step) => !this.finished(step));
     if (index === -1) {
-      this.save(record, {
+      const finished = this.save(record, {
         status: "succeeded",
         detail: `Upgraded to ${upgradeTarget(record)}.`,
         private: { ...record.private, ...FORGET_DEV_BUILD },
       });
+      if (finished.steps.some((step) => step.name === "dev" && step.status === "succeeded")) {
+        setImmediate(() => {
+          // The update is already terminal, even if warning persistence or logging fails.
+          void this.observeDevTopology(finished).catch(() => undefined);
+        });
+      }
       return false;
     }
     const step = record.steps[index];
@@ -486,6 +494,36 @@ abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
 
   private finished(step: UpgradeStep): boolean {
     return step.status !== "pending" && step.status !== "running";
+  }
+
+  private async observeDevTopology(finished: UpgradeRecord): Promise<void> {
+    const observe = this.ports.refreshDevTopology;
+    if (!observe) return;
+    const current = () => this.records.at(-1)?.revision === finished.revision;
+    try {
+      await observe(() => {
+        if (!current()) throw new Error("A newer upgrade superseded the topology observation.");
+      });
+    } catch (error) {
+      const reason = message(error).split(/\r?\n/u, 1)[0].trim() || "Unknown error.";
+      const warning = `Verified Dev mount topology is unavailable: ${reason}`;
+      try {
+        if (!current()) return;
+        const steps = finished.steps.map((step) =>
+          step.name === "dev" ? { ...step, detail: `${step.detail} ${warning}` } : step,
+        );
+        this.save(finished, { detail: `${finished.detail} ${warning}`, steps });
+      } catch (persistError) {
+        this.records = this.records.map((record) =>
+          record.id === finished.id ? finished : record,
+        );
+        this.ports.logDevTopologyWarning?.(
+          `Could not persist the Dev topology warning: ${message(persistError).split(/\r?\n/u, 1)[0]}`,
+        );
+      } finally {
+        this.ports.logDevTopologyWarning?.(warning);
+      }
+    }
   }
 
   private stepsWith(record: UpgradeRecord, index: number, changes: Partial<UpgradeStep>) {

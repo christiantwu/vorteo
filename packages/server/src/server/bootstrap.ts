@@ -1,3 +1,4 @@
+import { parseGitHubRemoteUrl } from "@getpaseo/protocol/git-remote";
 import { createDashboardCollector, summarizeDashboard } from "./dashboard-history.js";
 import { collectDashboardSources } from "./dashboard-sources.js";
 import { createDashboardIntervalUsage } from "./dashboard-usage.js";
@@ -38,6 +39,7 @@ import { open, rm, stat } from "fs/promises";
 import { randomUUID } from "node:crypto";
 import { getHostName } from "./host-name.js";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Logger } from "pino";
 import { z } from "zod";
 import { createBranchChangeRouteHandler } from "./script-route-branch-handler.js";
@@ -196,9 +198,14 @@ import { switchAgentProfileCommand } from "./agent/profile-switch/command.js";
 import { ProjectFactoryService } from "./factory/project/service.js";
 import { createFactoryHomeClient } from "./execution-installation/factory-home.js";
 import { daemonFactoryAccounts } from "./factory/project/account-choice.js";
-import { initializeRunnerProvenance } from "./factory/lean/runner-provenance.js";
+import {
+  createHostedDeliveryRetention,
+  initializeRunnerProvenance,
+} from "./factory/lean/runner-provenance.js";
 import { createFactoryOrphanRetention } from "./factory/lean/pause.js";
 import { createLeanBootstrap } from "./factory/lean/bootstrap.js";
+import { startManagedLeanOwnerBridge } from "./factory/lean/owner-ingress.js";
+import { readProjectPreviews } from "./factory/lean/project-previews.js";
 import { createNativeDeliveryProvider } from "./factory/lean/delivery-native.js";
 import {
   createManagedHostBuilderPublication,
@@ -207,6 +214,10 @@ import {
 import { createLeanHandlers } from "./factory/lean/handlers.js";
 import { pickWorkerAccount } from "./agent/account-pool/worker-account.js";
 import { resolveProviderType } from "@getpaseo/protocol/provider-preferences";
+import {
+  loadNativeGateBootstrap,
+  loadNativePrivatePlanPeer,
+} from "./factory/lean/machines/native-gate-bootstrap.js";
 import { profileProvider, resolveDefaultLaunch } from "./system-project/launch-selection.js";
 import type { SessionHostConnector } from "./session-host/connector.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
@@ -794,6 +805,23 @@ async function migrateMovedCheckouts(config: PaseoDaemonConfig, logger: Logger):
   });
 }
 
+async function loadFactoryMachineBootstrap(
+  input: Omit<Parameters<typeof loadNativeGateBootstrap>[0], "environment" | "runningRuntime"> & {
+    factoryHome: ReturnType<typeof createFactoryHomeClient>;
+  },
+) {
+  const native = {
+    ...input,
+    environment: input.factoryHome?.environment,
+    runningRuntime: fileURLToPath(new URL("../../../../../", import.meta.url)),
+  };
+  const [gate, privatePlanPeer] = await Promise.all([
+    loadNativeGateBootstrap(native),
+    loadNativePrivatePlanPeer(native),
+  ]);
+  return { ...gate, privatePlanPeer };
+}
+
 export async function createPaseoDaemon(
   config: PaseoDaemonConfig,
   rootLogger: Logger,
@@ -855,14 +883,34 @@ export async function createPaseoDaemon(
   });
   let projectFactoryService: ProjectFactoryService | null = null;
   let leanFactory: ReturnType<typeof createLeanBootstrap> | null = null;
+  let leanOwnerBridge: Awaited<ReturnType<typeof startManagedLeanOwnerBridge>> | null = null;
+  let startingLeanOwnerBridge: Promise<void> | undefined;
   const leanHandlers = createLeanHandlers(
     (projectId) => leanFactory?.runtime(projectId) ?? null,
     undefined,
-    { readShadow: async (projectId) => (await leanFactory?.readShadow(projectId)) ?? null },
+    {
+      readShadow: async (projectId) => (await leanFactory?.readShadow(projectId)) ?? null,
+      ownerIngressReady: async () => (await leanOwnerBridge?.ready()) === true,
+      delivery: (projectId) => leanFactory?.delivery(projectId) ?? null,
+      readReleaseRecipe: async (projectId) => leanFactory?.readReleaseRecipe(projectId),
+      async readViewDetails(projectId) {
+        if (!workspaceRegistry) return null;
+        return { previews: await readProjectPreviews(projectId, workspaceRegistry) };
+      },
+      async readSetupConfig(projectId) {
+        if (!leanFactory) throw new Error("Factory setup is unavailable.");
+        return leanFactory.readSetupConfig(projectId);
+      },
+      async proposeSetupConfig(input, verifyOwner) {
+        if (!leanFactory) throw new Error("Factory setup is unavailable.");
+        return leanFactory.proposeSetupConfig(input, verifyOwner);
+      },
+    },
   );
   const pluginRuntime: PluginService = new PluginService(logger, daemonConfigStore, daemonVersion, {
     factoryProject: () => projectFactoryService,
     factoryLean: leanHandlers,
+    factoryLeanSetupAvailable: () => leanFactory !== null,
     usageAgents: {
       hasAgent: (id) => agentManager.getAgent(id) !== null,
       usageSession: (id) => agentManager.usageSession(id),
@@ -2066,6 +2114,14 @@ export async function createPaseoDaemon(
     routing: sessionHostRouting,
     agents: agentStorage,
     logger,
+    isPrivateAcceptance: (agentId) => agentManager.isPrivateFactoryAcceptance(agentId),
+    retainHostedDelivery: createHostedDeliveryRetention(
+      config.paseoHome,
+      serverId,
+      workspaceRegistry,
+      agentStorage,
+      factoryHome,
+    ),
     retainFactoryOrphan: createFactoryOrphanRetention(
       config.paseoHome,
       workspaceRegistry,
@@ -2172,6 +2228,12 @@ export async function createPaseoDaemon(
       });
     return (factoryShutdown ??= (async () => {
       step?.("Lean Factory");
+      await settle("Lean Factory owner bridge close", async () => {
+        await startingLeanOwnerBridge;
+        const bridge = leanOwnerBridge;
+        leanOwnerBridge = null;
+        await bridge?.close();
+      });
       await settle("Lean Factory shutdown", () => leanFactory?.shutdown());
       step?.("Factory Builder publishers");
       await Promise.all([
@@ -2182,7 +2244,51 @@ export async function createPaseoDaemon(
       ]);
     })());
   }
+  const machineHost = await loadFactoryMachineBootstrap({
+    factoryHome,
+    paseoHome: config.paseoHome,
+    clientConfigFile: process.env.VORTEO_INSTALLATION_CLIENT_CONFIG,
+    serverId,
+    logger,
+  });
+  async function openLeanOwnerBridge() {
+    if (factoryShutdown) return;
+    const clientConfigFile = process.env.VORTEO_INSTALLATION_CLIENT_CONFIG;
+    if (factoryHome?.environment !== "host" || !clientConfigFile) return;
+    try {
+      leanOwnerBridge = await startManagedLeanOwnerBridge({
+        clientConfigFile,
+        paseoHome: config.paseoHome,
+        serverId,
+        handlers: leanHandlers,
+        async verifyAuthority(scope) {
+          const authority = await daemonConfigStore.readInstallationSettingsAuthority();
+          return (
+            authority?.environment === "host" &&
+            authority.installationId === scope.installationId &&
+            authority.serverId === scope.serverId
+          );
+        },
+      });
+      if (factoryShutdown) {
+        const bridge = leanOwnerBridge;
+        leanOwnerBridge = null;
+        await bridge.close();
+      }
+    } catch (err) {
+      logger.warn({ err }, "Lean Factory verified owner actions are unavailable");
+    }
+  }
   leanFactory = openLeanFactory({
+    async hasFactoryWorkspaces() {
+      return (await archiveWorkspaceRegistry.list()).some(
+        (workspace) => workspace.factoryMembership,
+      );
+    },
+    async setupRepository(root) {
+      const { remoteUrl } = await workspaceGitService.getCheckout(root);
+      return remoteUrl ? (parseGitHubRemoteUrl(remoteUrl)?.repo ?? null) : null;
+    },
     pauseSessions: sessionHostRouting,
     delivery: createNativeDeliveryProvider({
       paseoHome: config.paseoHome,
@@ -2211,6 +2317,7 @@ export async function createPaseoDaemon(
     readAuthority: () => daemonConfigStore.readInstallationSettingsAuthority(),
     factoryAccounts,
     providerSnapshot: () => providerSnapshotManager.listProviders({ wait: false }),
+    ...machineHost,
     readUsage: (options) => providerUsageService.listUsage(options),
     runner: {
       agentManager,
@@ -2241,7 +2348,8 @@ export async function createPaseoDaemon(
       push: {
         async send(payload) {
           if (config.pushNotificationSender) return config.pushNotificationSender.send(payload);
-          await wsServer?.sendPushNotification(payload);
+          if (!wsServer) throw new Error("The installation push sender is not available.");
+          await wsServer.sendPushNotification(payload);
         },
       },
     },
@@ -2810,6 +2918,8 @@ export async function createPaseoDaemon(
             providerSnapshotManager.settlePluginProviders();
             restartRecovery.resumePending();
             await finishSubscriptions.start();
+            startingLeanOwnerBridge = openLeanOwnerBridge();
+            await startingLeanOwnerBridge;
             leanFactory?.activate();
             checklistMonitoring = true;
             checklistWakes.start();

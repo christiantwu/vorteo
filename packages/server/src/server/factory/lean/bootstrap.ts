@@ -1,5 +1,9 @@
-import { createHash } from "node:crypto";
-import { FactoryConfigV1Schema } from "@getpaseo/server/factory-lean";
+import type { FactoryGitHub } from "../project/claims.js";
+import {
+  FACTORY_CONFIG_PATH,
+  FactoryConfigV1Schema,
+  factoryLeanConfigPropose,
+} from "@getpaseo/server/factory-lean";
 import { projectFactoryClaimBranch } from "@getpaseo/server/factory-project";
 import { z } from "zod";
 import type { Logger } from "pino";
@@ -11,11 +15,18 @@ import type {
 } from "../project/account-choice.js";
 import { ACCOUNT_READING_MAX_AGE_MS } from "../project/account-choice.js";
 import { createFactoryAccountPolicy, type FactoryAccountSnapshot } from "./account-policy.js";
+import { createAccountTable } from "./accounts.js";
+import {
+  createDeliveryRunner,
+  retirePausedDeliveryRunners,
+  type DeliveryRunnerPort,
+} from "./delivery/runner.js";
 import {
   ProjectFactoryStateStore,
   projectFactoryStatePath,
   type ClaimState,
   type ProjectState,
+  type ProjectFactoryStateFile,
 } from "../project/state.js";
 import { PROJECT_FACTORY_ROLE_LABEL } from "../project/roles.js";
 import type { MutableDaemonConfig } from "@getpaseo/protocol/messages";
@@ -28,6 +39,16 @@ import {
   type DeliveryRuntimeProvider,
 } from "./delivery-runtime.js";
 import { createRehearsalComments, sendIssueComment } from "./issue-comments.js";
+import {
+  proposeRepositoryConfig,
+  readSetupRegistry,
+  readRepositoryConfig,
+  repositoryConfigHead,
+} from "./repository-config.js";
+import {
+  createDurableGitHubWriteBudget,
+  readGitHubWriteMachineCount,
+} from "./github-write-budget.js";
 import { createLeanGitHubClient } from "./github-client.js";
 import { createLeanMode } from "./mode.js";
 import {
@@ -41,23 +62,42 @@ import { createLeanStateStore } from "./state.js";
 import { createShadowObservationStore } from "./shadow-observations.js";
 import { localRunnerBinding } from "./runner-provenance.js";
 import { recoverPausedLean, settleLeanStop } from "./pause.js";
-import { isRunnerRepository } from "./runner-workspaces.js";
+import { createGitClaimStore } from "./machines/claim-git.js";
+import { createClosedClaimCleanup } from "./machines/claim-cleanup.js";
+import { resolveMachineRoles, holdsMachineLane } from "./machines/roles.js";
+import { readPinnedFactoryConfig } from "./machines/pinned-factory-config.js";
+import {
+  configuredLocalHeavyBatches,
+  createLocalHostBatches,
+} from "./machines/host-batch-runtime.js";
+import { createPausedMachineCleanup } from "./machines/paused-cleanup.js";
+import { retryPausedHostClaims } from "./machines/paused-retry.js";
+import { createDockerGateBoundary, createGateCommandRunner } from "./gate-command-runner.js";
+import { createMachineBatchRuntime } from "./machines/batch-runtime.js";
+import type { loadNativeHeavySlot } from "./machines/native-heavy-slot.js";
+import { verifyHostBuilderWorktreeCustody } from "./machines/host-worktree-custody.js";
+import { machineSigningKeyPath, verifyMachinePayload } from "./machines/host-key.js";
+import { privatePlanMessage, privatePlanMessageIssue } from "./machines/private-plan-handoff.js";
+import type { PrivatePlanPeer } from "./machines/private-plan-peer.js";
+import { openMachineRepository } from "./runner-workspaces.js";
 import type { Lane, LeanLedger, LeanModePort, RunnerRole } from "./types.js";
 
 const INITIALIZE_TIMEOUT_MS = 8_000;
 const FIRST_RETRY_MS = 2_000;
 const MAX_RETRY_MS = 60_000;
+const commitSha = z.string().regex(/^[a-f0-9]{40}$/u);
 const lanes: Lane[] = ["intake", "merge", "delivery", "releaseBuild", "mechanic"];
 const gitSha = z.string().regex(/^[a-f0-9]{40}$/u);
-const gitTree = z.object({
-  sha: gitSha,
-  truncated: z.literal(false),
-  tree: z.array(z.object({ path: z.string(), mode: z.string(), type: z.string(), sha: gitSha })),
-});
 const configSchema = FactoryConfigV1Schema.extend({
   version: z.literal(1),
   builder: z.looseObject({ provider: z.string().min(1).optional() }).optional(),
   scratch: z.boolean().optional(),
+  runners: z
+    .looseObject({
+      placement: z.enum(["host", "dev"]).optional(),
+      signedHeavyGates: z.boolean().optional(),
+    })
+    .optional(),
   providers: z
     .object({
       builder: z.string().min(1).optional(),
@@ -72,15 +112,20 @@ const configSchema = FactoryConfigV1Schema.extend({
   shadow: z.enum(["dry-run", "review-rehearsal"]).optional(),
 });
 
-type Config = z.infer<typeof configSchema>;
+type RepositoryPolicy = z.infer<typeof configSchema>;
+type Config = RepositoryPolicy & { configCommit: string };
 type Options = Omit<LeanRuntimeOptions, "issue">;
 type BootstrapOptions = Options & {
   githubForIssue(issue: number): Options["github"];
   refreshAuthority(): Promise<Config | null>;
-  deliveryEpoch(): Promise<number | null>;
+  deliveryEpoch(lane: "delivery" | "releaseBuild"): Promise<number | null>;
   deliveryBaseline(): Promise<string | null>;
   resolveBuilderPublisher(): Promise<Options["builderPublication"]>;
   canOpenConversation(repository: string): Promise<boolean>;
+  isOwnerPaused(): Promise<boolean>;
+  cleanClosedClaims?(): Promise<void>;
+  coordinationRefusal(): Promise<string | null>;
+  pausedMachineCleanupForIssue?(issue: number): NonNullable<Options["pausedMachineCleanup"]>;
 };
 type Runtime = ReturnType<typeof createLeanRuntime>;
 type ExecutionMode = "live" | "dry-run" | "review-rehearsal" | "fenced";
@@ -96,7 +141,25 @@ type RunnerServices = Omit<
   | "allowSameAccountReview"
 >;
 
+type ReservedRefTransport = Options["github"] & {
+  authorizeGitPush?(): Promise<string>;
+  ownerPolicyForRepository?: ReturnType<typeof createLeanGitHubClient>["ownerPolicyForRepository"];
+  /** Transport reserves the HTTP write before calling this final authority check. */
+  postReservedRef?(
+    route: string,
+    body: { ref: string; sha: string },
+    finalFence: () => Promise<void>,
+  ): ReturnType<Options["github"]["rest"]>;
+};
+
 export interface LeanBootstrapDependencies {
+  privatePlanPeer?: PrivatePlanPeer;
+  github?: ReservedRefTransport;
+  createGitHub?: (
+    readMachineCount: (reader: FactoryGitHub) => Promise<number>,
+  ) => ReservedRefTransport;
+  setupRepository?(root: string): Promise<string | null>;
+  hasFactoryWorkspaces?(): Promise<boolean>;
   pauseSessions?: import("../../session-host/hosted-agent-client.js").HostedSessionRouting;
   builderPublication?(projectId: string, repository: string): Options["builderPublication"];
   managedBuilderPublication?(
@@ -105,6 +168,18 @@ export interface LeanBootstrapDependencies {
     provider: string,
     placement: string | undefined,
   ): Promise<Options["builderPublication"]>;
+  machineSigner?: (projectId: string, payload: Uint8Array) => Promise<string>;
+  /** Explicit isolated-fixture custody. Installed runtimes cannot use this path. */
+  allowStandalonePausedWorkspaceInspection?(
+    projectId: string,
+    repository: string,
+  ): Promise<boolean>;
+  verifiedMachineHost?: boolean;
+  /** Supplied only from complete verified Host topology. An empty list means Host-only. */
+  verifiedGuestRoots?: readonly string[];
+  gateDocker?: Parameters<typeof createLeanGateBootstrap>[0]["docker"];
+  nativeHeavySlot?: Awaited<ReturnType<typeof loadNativeHeavySlot>>;
+  authorizeNativeGate?(protectedPaths?: readonly string[]): Promise<boolean>;
   paseoHome: string;
   serverId: string;
   logger: Logger;
@@ -135,7 +210,12 @@ interface StartupAttempt {
 class InactiveProjectError extends Error {}
 class RunnerPlacementError extends Error {}
 
-function placementRefusal(config: Config | null): string | null {
+function requireRunnerPlacement(config: Config | null) {
+  const refusal = placementRefusal(config);
+  if (refusal && config?.shadow !== "dry-run") throw new RunnerPlacementError(refusal);
+}
+
+function placementRefusal(config: RepositoryPolicy | null): string | null {
   if (config?.runners?.placement === "host") return null;
   if (config?.runners?.placement === "dev")
     return "Factory is waiting for Dev runner placement, which this version does not support.";
@@ -143,15 +223,50 @@ function placementRefusal(config: Config | null): string | null {
 }
 
 export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
-  const github = createLeanGitHubClient();
+  const github: ReservedRefTransport =
+    deps.github ??
+    deps.createGitHub?.(readMachineCount) ??
+    createLeanGitHubClient(
+      readMachineCount,
+      undefined,
+      createDurableGitHubWriteBudget(deps.paseoHome),
+    );
   const state = createLeanStateStore(deps.paseoHome);
   const projects = new ProjectFactoryStateStore(projectFactoryStatePath(deps.paseoHome));
   const createDelivery = createDeliveryRuntimeRegistry();
-  const deliveries = new Map<string, ReturnType<typeof createDelivery>>();
+  const deliveryPreparations = new Map<string, DeliveryRunnerPort>();
+  const deliveries = new Map<
+    string,
+    { tick(): void; stop(): void; current(): ReturnType<typeof createDelivery> | undefined }
+  >();
   const groups = new Map<string, ReturnType<typeof createLeanOperationGroup>>();
   const startups = new Map<string, StartupAttempt>();
   const pinnedConfigs = new Map<string, { commit: string; config: Config | null }>();
   const conversationAuthorities = new Map<string, BootstrapOptions["canOpenConversation"]>();
+  const privatePlanHandlers = new Map<number, Runtime["receivePrivatePlan"]>();
+  const peer =
+    deps.verifiedMachineHost && deps.localEnvironment === "host" ? deps.privatePlanPeer : undefined;
+  let privatePlanReady = false;
+  const peerListener = peer
+    ?.listen(async (authenticatedPeer, payload) => {
+      if (!privatePlanReady) return null;
+      const parsed = privatePlanMessage.safeParse(payload);
+      if (!parsed.success) return null;
+      const message = parsed.data;
+      const issue = privatePlanMessageIssue(message, peer.installation, authenticatedPeer);
+      if (issue === null) return null;
+      return privatePlanHandlers.get(issue)?.(authenticatedPeer, message);
+    })
+    .then(
+      (close) => {
+        privatePlanReady = true;
+        return close;
+      },
+      () => {
+        deps.logger.warn("Factory could not start its private plan peer listener.");
+        return undefined;
+      },
+    );
   const now = () => new Date();
   const shadow = createShadowObservationStore({ home: deps.paseoHome, now, logger: deps.logger });
   const usage = cachedUsage(deps, now);
@@ -180,67 +295,312 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     return record;
   }
 
-  async function readConfig(repository: string): Promise<Config | null> {
-    if (!isRunnerRepository(repository))
-      throw new Error("The Factory project repository is invalid.");
-    async function get<T>(route: string, schema: z.ZodType<T>): Promise<T> {
-      const result = await github.rest("GET", `repos/${repository}${route}`);
-      if (result.status !== 200) throw new Error("Factory could not read the owner configuration.");
-      return schema.parse(result.body);
-    }
-    async function defaultCommit() {
-      const info = await get(
-        "",
-        z.object({ full_name: z.string(), default_branch: z.string().min(1) }),
-      );
-      if (info.full_name.toLowerCase() !== repository.toLowerCase()) {
-        throw new Error("Factory could not verify the configuration repository.");
+  async function readMachineCount(reader: FactoryGitHub): Promise<number> {
+    const registry = await projects.readExisting();
+    if (!registry)
+      throw new Error("The Factory registration state is unavailable for GitHub writes.");
+    const known = registry.projects;
+    return countRegistry(reader, known);
+  }
+
+  function countRegistry(reader: FactoryGitHub, known: ProjectFactoryStateFile["projects"]) {
+    return readGitHubWriteMachineCount(deps.serverId, known, async ({ projectId, repository }) => {
+      const config = await readConfig(repository, reader);
+      if (!config) return null;
+      if (coordinationMode(config) === "local") {
+        const primary = configuredPrimary(config);
+        return primary ? [primary] : [];
       }
-      const branch = info.default_branch.split("/").map(encodeURIComponent).join("/");
-      const ref = await get(
-        `/git/ref/heads/${branch}`,
-        z.object({
-          ref: z.literal(`refs/heads/${info.default_branch}`),
-          object: z.object({ type: z.literal("commit"), sha: gitSha }),
-        }),
+      const { roles, error } = resolveMachineRoles(config, `${deps.serverId}/${projectId}`);
+      if (!roles) throw new Error(error);
+      return [roles.primary, ...roles.enrolledInstallations];
+    });
+  }
+
+  async function authorizeGitPush(): Promise<string> {
+    if (!github.authorizeGitPush)
+      throw new Error("The shared Factory GitHub write budget is unavailable.");
+    return github.authorizeGitPush();
+  }
+
+  function deliveryRunnerPort(
+    projectId: string,
+    repository: string,
+    choose: DeliveryRunnerPort["choose"],
+    verifyAccount: Parameters<typeof createDeliveryRunner>[0]["verifyAccount"],
+  ) {
+    return createDeliveryRunner({
+      projectId,
+      repository,
+      paseoHome: deps.paseoHome,
+      hostedSessions: deps.pauseSessions,
+      agentStorage: deps.runner.agentStorage,
+      agentManager: deps.runner.agentManager,
+      workspaces: deps.workspace.workspaces,
+      createAgent: deps.runner.createAgent,
+      choose,
+      verifyAccount,
+      now,
+    });
+  }
+
+  async function closePausedDeliveryPreparation(projectId: string) {
+    const first = (await projects.read()).projects[projectId];
+    if (!first?.paused || !first.enabled || first.mode !== "lean") return;
+    const { repository, leanPauseId } = first;
+    const port =
+      deliveryPreparations.get(projectId) ??
+      deliveryRunnerPort(
+        projectId,
+        repository,
+        async () => {
+          throw new Error("A paused Delivery session cannot start.");
+        },
+        async () => false,
       );
-      return ref.object.sha;
-    }
-    const commit = await defaultCommit();
-    const cached = pinnedConfigs.get(repository);
-    if (cached?.commit === commit) return cached.config;
-    const pointer = await get(
-      `/git/commits/${commit}`,
-      z.object({ sha: z.literal(commit), tree: z.object({ sha: gitSha }) }),
+    await retirePausedDeliveryRunners({
+      projectId,
+      installation: `${deps.serverId}/${projectId}`,
+      state,
+      port,
+      now,
+      async stillPaused() {
+        const record = (await projects.read()).projects[projectId];
+        return Boolean(
+          record?.paused &&
+          record.enabled &&
+          record.mode === "lean" &&
+          record.repository === repository &&
+          record.leanPauseId === leanPauseId,
+        );
+      },
+    });
+    deliveryPreparations.delete(projectId);
+  }
+
+  async function readPausedWorkHead(repository: string, issue: number) {
+    const ref = `refs/heads/factory/issue-${issue}`;
+    const result = await github.rest(
+      "GET",
+      `repos/${repository}/git/ref/heads/factory/issue-${issue}`,
     );
-    async function treeEntry(sha: string, path: string, type: string, mode: string) {
-      const tree = await get(`/git/trees/${sha}`, gitTree);
-      const matches = tree.tree.filter((entry) => entry.path === path);
-      const entry = matches[0];
-      if (
-        tree.sha !== sha ||
-        matches.length > 1 ||
-        (entry && (entry.type !== type || entry.mode !== mode))
-      ) {
-        throw new Error("Factory could not verify the owner configuration tree.");
-      }
-      return entry?.sha;
+    if (result.status !== 200) return null;
+    return z
+      .object({
+        ref: z.literal(ref),
+        object: z.object({ type: z.literal("commit"), sha: commitSha }),
+      })
+      .parse(result.body).object.sha;
+  }
+
+  async function readPausedHostBinding(projectId: string, repository: string) {
+    const record = (await projects.read()).projects[projectId];
+    const project = await deps.workspace.projects.get(projectId);
+    if (
+      closing ||
+      !project ||
+      project.kind !== "git" ||
+      project.archivedAt !== null ||
+      !record?.enabled ||
+      record.mode !== "lean" ||
+      !record.paused ||
+      !record.cleanupPending ||
+      !record.leanPauseId ||
+      record.repository !== repository ||
+      record.home?.environment !== "host" ||
+      record.home.projectId !== projectId
+    ) {
+      throw new Error("Factory cannot verify the paused native Host project's identity.");
     }
-    const directory = await treeEntry(pointer.tree.sha, ".github", "tree", "040000");
-    const blob = directory && (await treeEntry(directory, "vorteo-factory.json", "blob", "100644"));
-    if (!blob) {
-      pinnedConfigs.set(repository, { commit, config: null });
+    return record.leanPauseId;
+  }
+
+  async function retryDetachedMachinePause(projectId: string, repository: string) {
+    const guestRoots = deps.verifiedGuestRoots;
+    if (
+      deps.verifiedMachineHost !== true ||
+      deps.localEnvironment !== "host" ||
+      process.env.PASEO_NETWORK_MODE ||
+      !guestRoots ||
+      deps.settings().sharedProviderPreferences?.installation?.environment === "container" ||
+      !github.authorizeGitPush
+    )
+      return;
+    const pauseId = await readPausedHostBinding(projectId, repository);
+    const config = await readConfig(repository);
+    if (
+      config?.mode !== "lean" ||
+      config.shadow === "dry-run" ||
+      coordinationMode(config) !== "host"
+    )
+      return;
+    const installation = `${deps.serverId}/${projectId}`;
+    const { roles } = resolveMachineRoles(config, installation);
+    if (!roles?.listsMachine(installation))
+      throw new Error("The paused Factory Host is no longer enrolled.");
+    async function assertPaused() {
+      const latest = await readConfig(repository);
+      if (
+        latest?.configCommit !== config?.configCommit ||
+        (await readPausedHostBinding(projectId, repository)) !== pauseId
+      )
+        throw new Error("The paused Factory project or machine authority changed.");
+    }
+    await assertPaused();
+    await retryPausedHostClaims({
+      projectId,
+      pauseId,
+      installation,
+      state,
+      now,
+      assertPaused,
+      host: {
+        paseoHome: deps.paseoHome,
+        guestRoots,
+        topology: guestRoots.length ? "paired" : "host-only",
+      },
+      git: {
+        cwd: await openMachineRepository(deps.paseoHome, projectId, repository),
+        repository,
+        chargeMutation: authorizeGitPush,
+      },
+      agentManager: deps.runner.agentManager,
+      agentStorage: deps.runner.agentStorage,
+      workspaces: deps.workspace.workspaces,
+      readWorkHead: (issue) => readPausedWorkHead(repository, issue),
+    });
+  }
+
+  async function setupHead(projectId: string, reader: FactoryGitHub = github) {
+    const project = await deps.workspace.projects.get(projectId);
+    if (project?.kind !== "git" || project.archivedAt !== null)
+      throw new Error("Factory setup requires an active Git project.");
+    const repository = await deps.setupRepository?.(project.rootPath);
+    if (!repository) throw new Error("Factory setup requires a GitHub remote.");
+    const head = await repositoryConfigHead(reader, repository);
+    const registry = await readSetupRegistry(deps.paseoHome, projects, deps.hasFactoryWorkspaces);
+    const record = registry?.projects[projectId];
+    if (record && record.repository.toLowerCase() !== repository.toLowerCase())
+      throw new Error("The project's Factory is registered to a different repository.");
+    return { head, registry };
+  }
+
+  async function readSetupConfig(projectId: string) {
+    const { head, registry } = await setupHead(projectId);
+    const { file } = await readRepositoryConfig(github, head);
+    let activationBlock: string | null = null;
+    let value: Record<string, unknown> = { mode: "crew" };
+    const sectionErrors: { path: string; error: string }[] = [];
+    if (file !== null) {
+      try {
+        const parsed = configSchema.parse(JSON.parse(file));
+        if (parsed.mode === "lean") activationBlock = setupActivationBlock(parsed);
+        value = { mode: "crew", ...parsed };
+      } catch (error) {
+        sectionErrors.push({
+          path: FACTORY_CONFIG_PATH,
+          error: error instanceof Error ? error.message : "Invalid Factory policy.",
+        });
+      }
+    }
+    return {
+      repository: head.repository,
+      defaultBranch: head.branch,
+      activationBlock,
+      proposalMode: registry ? ("app" as const) : ("github" as const),
+      file,
+      commit: head.commit,
+      effective: {
+        value,
+        fromFile: file !== null && !sectionErrors.length ? Object.keys(JSON.parse(file)) : [],
+        defaults: file === null ? ["mode"] : [],
+        notUnderstood: [],
+        sectionErrors,
+        source: { path: file === null ? null : FACTORY_CONFIG_PATH, commit: head.commit },
+      },
+      installations: [
+        { id: `${deps.serverId}/${projectId}`, friendlyName: null, seenAs: ["this"] },
+      ],
+    };
+  }
+
+  async function proposeSetupConfig(
+    input: ReturnType<typeof factoryLeanConfigPropose.input.parse>,
+    verifyOwner: () => Promise<void>,
+  ) {
+    if (Buffer.byteLength(input.content) > 48 * 1024)
+      return { refused: "The proposed Factory policy exceeds 48 KiB." };
+    try {
+      const parsed = configSchema.parse(JSON.parse(input.content));
+      configuredPrimary(parsed);
+    } catch {
+      return { refused: "The proposed policy is invalid for this Factory version." };
+    }
+    const { head, registry } = await setupHead(input.projectId);
+    if (
+      input.repository?.toLowerCase() !== head.repository.toLowerCase() ||
+      input.defaultBranch !== head.branch
+    )
+      return { refused: "The checkout repository changed. Reload Factory policy." };
+    if (!registry) return { refused: "Open the policy change on GitHub for this first Factory." };
+    const existingCrew = Object.values(registry.projects).some(
+      (project) =>
+        project.mode !== "lean" &&
+        project.repository.toLowerCase() === head.repository.toLowerCase(),
+    );
+    if (existingCrew)
+      return {
+        refused: "This repository has an existing Crew Factory. Use owner migration controls.",
+      };
+    if (!github.ownerPolicyForRepository)
+      throw new Error("The shared Factory GitHub owner policy budget is unavailable.");
+    const ownerPolicy = github.ownerPolicyForRepository(head.repository, async (reader) => {
+      const current = await setupHead(input.projectId, reader);
+      if (
+        !current.registry ||
+        current.head.repository !== head.repository ||
+        current.head.branch !== head.branch ||
+        current.head.commit !== head.commit
+      )
+        throw new Error("Factory policy proposal admission changed. Reload the project.");
+      const entries = Object.values(current.registry.projects);
+      const crewNowRegistered = entries.some(
+        (project) =>
+          project.mode !== "lean" &&
+          project.repository.toLowerCase() === head.repository.toLowerCase(),
+      );
+      if (crewNowRegistered)
+        throw new Error(
+          "This repository has an existing Crew Factory. Use owner migration controls.",
+        );
+      const hasLean = entries.some((project) => project.mode === "lean");
+      const record = current.registry.projects[input.projectId];
+      const knownEmpty = !hasLean && !record?.enabled;
+      const machineCount = knownEmpty ? 1 : await countRegistry(reader, current.registry.projects);
+      await verifyOwner();
+      if (!(await projects.readExisting()))
+        throw new Error("Factory registration state disappeared.");
+      return knownEmpty ? { kind: "known-empty" } : { kind: "registered", machineCount };
+    });
+    return proposeRepositoryConfig(ownerPolicy, head, input);
+  }
+
+  async function readConfig(
+    repository: string,
+    reader: FactoryGitHub = github,
+  ): Promise<Config | null> {
+    const head = await repositoryConfigHead(reader, repository);
+    const cached = pinnedConfigs.get(repository);
+    if (cached?.commit === head.commit) return cached.config;
+    const snapshot = await readRepositoryConfig(reader, head);
+    if (snapshot.file === null) {
+      pinnedConfigs.set(repository, { commit: head.commit, config: null });
       return null;
     }
-    const data = await get(
-      `/git/blobs/${blob}`,
-      z.object({ sha: z.literal(blob), encoding: z.literal("base64"), content: z.string() }),
-    );
-    const bytes = Buffer.from(data.content, "base64");
-    if (createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== blob) {
-      throw new Error("Factory could not verify the owner configuration bytes.");
-    }
-    const config = configSchema.parse(JSON.parse(bytes.toString("utf8")));
+    const config: Config = {
+      ...configSchema.parse(JSON.parse(snapshot.file)),
+      configCommit: head.commit,
+    };
     configuredPrimary(config);
     if (config.builder?.provider) {
       if (config.providers?.builder && config.providers.builder !== config.builder.provider) {
@@ -254,11 +614,49 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       }
       config.providers = { ...config.providers, reviewer: config.reviewer.provider };
     }
-    if ((await defaultCommit()) !== commit) {
+    if ((await repositoryConfigHead(reader, repository)).commit !== head.commit) {
       throw new Error("The owner configuration changed while Factory was reading it.");
     }
-    pinnedConfigs.set(repository, { commit, config });
+    pinnedConfigs.set(repository, { commit: head.commit, config });
     return config;
+  }
+
+  function setupActivationBlock(config: RepositoryPolicy): string | null {
+    if (!configuredPrimary(config))
+      return "Set the verified primary installation and project in Factory policy before enabling Lean.";
+    return placementRefusal(config);
+  }
+
+  async function validateSetupActivation(
+    input: Parameters<NonNullable<LeanModePort["validateSetupActivation"]>>[0],
+  ) {
+    const { projectId, repository, approvedPolicy } = input;
+    if (!approvedPolicy)
+      throw new Error(
+        "Reload Vorteo to review merged Factory policy before turning on Lean Factory.",
+      );
+    const { head } = await setupHead(projectId);
+    if (
+      head.repository.toLowerCase() !== repository.toLowerCase() ||
+      head.branch !== approvedPolicy.branch ||
+      head.commit !== approvedPolicy.commit
+    )
+      throw new Error(
+        "The checkout or approved Factory policy changed. Reopen Lean setup and review merged policy.",
+      );
+    const { file } = await readRepositoryConfig(github, head);
+    if (file === null) throw new Error("The merged Factory policy is missing.");
+    const config = configSchema.parse(JSON.parse(file));
+    if (config.mode !== "lean") throw new Error("The merged Factory policy must select Lean.");
+    const blocked = setupActivationBlock(config);
+    if (blocked) throw new Error(blocked);
+    const { head: latest } = await setupHead(projectId);
+    if (
+      latest.repository !== head.repository ||
+      latest.branch !== head.branch ||
+      latest.commit !== head.commit
+    )
+      throw new Error("The checkout or approved Factory policy changed. Reopen Lean setup.");
   }
 
   async function validateRepositoryMode(repository: string): Promise<void> {
@@ -270,6 +668,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
   }
 
   async function projectOptions(projectId: string, wake: () => void): Promise<BootstrapOptions> {
+    await peerListener;
     const record = await projectRecord(projectId);
     const { repository } = record;
     const config = await readConfig(repository);
@@ -277,20 +676,81 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       throw new InactiveProjectError("The repository has not authorized Lean Factory.");
     const here = `${deps.serverId}/${projectId}`;
     const initialPrimary = configuredPrimary(config);
-    const refusal = placementRefusal(config);
-    if (refusal && config?.shadow !== "dry-run") throw new RunnerPlacementError(refusal);
-    const scratchProvider =
-      config?.shadow !== "dry-run" && (initialPrimary === null || initialPrimary === here)
-        ? await verifiedScratchProvider(deps, config)
+    const coordination = coordinationMode(config);
+    const usesHostDispatch = coordination === "host";
+    const usesMachineClaims = coordination === "signed-dev";
+    const usesCoordination = coordination !== "local";
+    const signer = deps.machineSigner;
+    const hasSharedBudget = Boolean(github.authorizeGitPush && github.postReservedRef);
+    function pinnedReviewerType(latest: Config | null): string | null {
+      const provider = latest?.providers?.reviewer;
+      return provider ? deps.factoryAccounts.providerType({ provider }) : null;
+    }
+    function nativeHost(current: ProjectRecord) {
+      return (
+        deps.verifiedMachineHost === true &&
+        deps.localEnvironment === "host" &&
+        !process.env.PASEO_NETWORK_MODE &&
+        current.home?.environment !== "container" &&
+        deps.settings().sharedProviderPreferences?.installation?.environment !== "container"
+      );
+    }
+    async function coordinationRefusal(): Promise<string | null> {
+      if (currentConfig?.shadow === "dry-run") return null;
+      const placement = currentConfig?.runners?.placement;
+      if (placement === "dev") {
+        return "Dev runner placement is paused. Set runners.placement to host for unsigned Host dispatch. Signed Dev dispatch requires an isolated signing service and remains unavailable.";
+      }
+      if (placement !== "host") {
+        return "Choose runner placement. To allow repository code on the Host, set runners.placement to host.";
+      }
+      if (coordinationMode(currentConfig) !== coordination) {
+        return "Restart Factory after changing its runner placement or machine roster.";
+      }
+      const current = (await projects.read()).projects[projectId];
+      if (!current || !nativeHost(current)) {
+        return "Host placement is configured. Run this Factory project on a verified native Host.";
+      }
+      if (usesHostDispatch) {
+        if (!hasSharedBudget) {
+          return "Coordinated Factory needs the shared GitHub mutation budget. Connect the installation-wide account budget before running this project.";
+        }
+        if (!roles(currentConfig)?.listsMachine(here)) {
+          return "Add this installation to the owner configuration's Host machine roster.";
+        }
+        if (!pinnedReviewerType(currentConfig)) {
+          return "Set providers.reviewer in the owner configuration to a supported provider type or a trusted Host account.";
+        }
+        if (roles(currentConfig)?.primary !== here && !privatePlanPrimary()) {
+          return "This Host can claim issues. Builder dispatch requires an authenticated private plan channel to the primary Host.";
+        }
+      }
+      return null;
+    }
+    requireRunnerPlacement(config);
+    async function scratchForPrimary() {
+      if (config?.shadow === "dry-run") return null;
+      return initialPrimary === null || initialPrimary === here
+        ? verifiedScratchProvider(deps, config)
         : null;
+    }
+    const scratchProvider = await scratchForPrimary();
     const reviewerType = configuredReviewerType(deps.factoryAccounts, config);
     const accountPolicy = localAccountPolicy(deps, projectId, scratchProvider, usage, reviewerType);
     let currentConfig: Config | null = config;
+    function roles(latest: Config | null) {
+      if (!usesCoordination) return null;
+      const result = resolveMachineRoles(latest, here);
+      if (!result.roles) throw new Error(result.error);
+      return result.roles;
+    }
+    roles(currentConfig);
     let refreshing: Promise<Config | null> | null = null;
     function refreshAuthority(): Promise<Config | null> {
       if (refreshing) return refreshing;
       refreshing = readConfig(repository)
         .then((latest) => {
+          if (coordinationMode(latest) === coordination) roles(latest);
           currentConfig = latest;
           return latest;
         })
@@ -310,26 +770,38 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     async function currentPublisher(
       current: ProjectRecord,
     ): Promise<Options["builderPublication"]> {
-      if (scratchProvider) return deps.builderPublication?.(projectId, repository);
-      if (
-        deps.localEnvironment !== "host" ||
-        current.home?.environment !== "host" ||
-        currentConfig?.runners?.placement !== "host" ||
-        !deps.managedBuilderPublication
-      )
-        return undefined;
-      const builder = roleAccounts("lead", current, currentConfig, deps.factoryAccounts, null);
-      const publisher = await deps.managedBuilderPublication(
-        projectId,
-        repository,
-        builder.providerType,
-        "host",
-      );
+      let publisher: Options["builderPublication"];
+      if (scratchProvider) {
+        publisher = deps.builderPublication?.(projectId, repository);
+      } else if (
+        deps.localEnvironment === "host" &&
+        current.home?.environment === "host" &&
+        currentConfig?.runners?.placement === "host" &&
+        deps.managedBuilderPublication
+      ) {
+        const builder = roleAccounts("lead", current, currentConfig, deps.factoryAccounts, null);
+        publisher = await deps.managedBuilderPublication(
+          projectId,
+          repository,
+          builder.providerType,
+          "host",
+        );
+      }
       if (!publisher) return undefined;
       const existing = publisherPorts.get(publisher);
       if (existing) return existing;
       const bound: NonNullable<Options["builderPublication"]> = {
         ...publisher,
+        async authorizeGitPush() {
+          await refreshAuthority();
+          if (
+            !allowsIssueEffects(await executionMode()) ||
+            (await resolveBuilderPublisher()) !== bound
+          ) {
+            throw new Error("Factory Builder publication has no authority for this Git push.");
+          }
+          return authorizeGitPush();
+        },
         github: {
           async rest(method, route, body) {
             const prefix = `repos/${repository}/`;
@@ -360,6 +832,16 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       });
       return current?.repository === repository ? currentPublisher(current) : undefined;
     }
+    function matchesInitialAuthority(latest: Config, primary: string | null): boolean {
+      return (
+        primary === initialPrimary &&
+        coordinationMode(latest) === coordination &&
+        (usesHostDispatch || !primary || primary === here)
+      );
+    }
+    function permitsCoordinatedHost(current: ProjectRecord, latest: Config): boolean {
+      return Boolean(hasSharedBudget && nativeHost(current) && roles(latest)?.listsMachine(here));
+    }
     async function executionMode(): Promise<ExecutionMode> {
       const current = await projectRecord(projectId).catch((error: unknown) => {
         if (error instanceof InactiveProjectError) return null;
@@ -368,13 +850,17 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       if (!current || current.repository !== repository || currentConfig?.mode !== "lean")
         return "fenced";
       const primary = configuredPrimary(currentConfig);
-      if (primary !== initialPrimary || (primary && primary !== here)) return "fenced";
+      if (!matchesInitialAuthority(currentConfig, primary)) return "fenced";
       if (currentConfig?.shadow === "dry-run") return "dry-run";
       if (placementRefusal(currentConfig)) return "fenced";
+      if (usesHostDispatch && !permitsCoordinatedHost(current, currentConfig)) {
+        return "fenced";
+      }
       if (Boolean(currentConfig.scratch) !== Boolean(scratchProvider)) return "fenced";
       if (!primary && !scratchProvider) return "fenced";
-      if (!scratchProvider && !(await currentPublisher(current))) return "fenced";
-      return currentConfig?.shadow ?? "live";
+      const needsPublisher = !scratchProvider && (!usesHostDispatch || primary === here);
+      if (needsPublisher && !(await currentPublisher(current))) return "fenced";
+      return currentConfig.shadow ?? "live";
     }
     async function requireIssueEffects(): Promise<void> {
       if (!allowsIssueEffects(await executionMode())) {
@@ -385,7 +871,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       if (requestedRepository !== repository || !startups.get(projectId)?.active) return false;
       try {
         await refreshAuthority();
-        return allowsIssueEffects(await executionMode());
+        return holds("intake");
       } catch {
         return false;
       }
@@ -398,6 +884,15 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
           "Factory cannot launch this runner under the current project configuration.",
         );
       }
+      if (usesHostDispatch && role === "reviewer" && !pinnedReviewerType(latest)) {
+        throw new Error("The owner configuration needs a supported providers.reviewer.");
+      }
+      if (usesCoordination) {
+        const activeRoles = roles(latest);
+        const authorized = role === "lead" ? activeRoles?.canClaim : activeRoles?.primary === here;
+        if (!authorized)
+          throw new Error("This installation cannot launch the requested Factory role.");
+      }
       const saved = await projectRecord(projectId);
       const allowed = await verifiedScratchProvider(deps, latest);
       if (allowed !== scratchProvider)
@@ -407,9 +902,112 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     async function holds(lane: Lane): Promise<boolean> {
       await refreshAuthority();
       const mode = await executionMode();
+      if (
+        !allowsIssueEffects(mode) ||
+        (usesCoordination && !holdsMachineLane(roles(currentConfig), lane))
+      ) {
+        return false;
+      }
+      return lane === "intake" || (mode === "live" && lane === "merge");
+    }
+
+    async function isPrimary() {
+      const latest = await refreshAuthority();
+      return allowsIssueEffects(await executionMode()) && roles(latest)?.primary === here;
+    }
+
+    async function canClaim(): Promise<boolean> {
+      const latest = await refreshAuthority();
       return (
-        (lane === "intake" && allowsIssueEffects(mode)) || (lane === "merge" && mode === "live")
+        usesHostDispatch &&
+        roles(latest)?.canClaim === true &&
+        allowsIssueEffects(await executionMode())
       );
+    }
+
+    function projectPrivatePlanPeer() {
+      if (usesHostDispatch && privatePlanReady && peer?.installation === here) return peer;
+      return undefined;
+    }
+
+    function privatePlanPrimary(): string | null {
+      const current = roles(currentConfig);
+      if (
+        !privatePlanReady ||
+        peer?.installation !== here ||
+        !current ||
+        current.primary === here ||
+        !peer.hasPeer(current.primary)
+      )
+        return null;
+      return current.primary;
+    }
+
+    async function verifyMachineWorkBase(baseSha: string): Promise<boolean> {
+      if (!(await canClaim())) return false;
+      return currentConfig?.configCommit === baseSha;
+    }
+
+    async function openCoordinationGit() {
+      if (!hasSharedBudget) return null;
+      const authorized = usesHostDispatch ? nativeHost(record) : usesMachineClaims && signer;
+      if (!authorized) return null;
+      return {
+        repository,
+        cwd: await openMachineRepository(deps.paseoHome, projectId, repository),
+        async chargeMutation() {
+          await refreshAuthority();
+          await requireIssueEffects();
+          const token = await authorizeGitPush();
+          await refreshAuthority();
+          await requireIssueEffects();
+          return token;
+        },
+      };
+    }
+    const machineGit = await openCoordinationGit();
+    function createClosedCleanup() {
+      if (!machineGit || initialPrimary !== here) return undefined;
+      const cleanupRefs = createGitClaimStore({
+        ...machineGit,
+        async chargeMutation() {
+          const token = await machineGit.chargeMutation();
+          if (roles(currentConfig)?.primary !== here || (await executionMode()) !== "live")
+            throw new Error("Only the active primary can clean closed Factory claims.");
+          return token;
+        },
+      });
+      return createClosedClaimCleanup({
+        now,
+        async holdsPrimary() {
+          const latest = await refreshAuthority();
+          return roles(latest)?.primary === here && (await executionMode()) === "live";
+        },
+        listIssues: cleanupRefs.listIssues,
+        async isClosedIssue(issue) {
+          const result = await github.rest("GET", `repos/${repository}/issues/${issue}`);
+          if (result.status !== 200) return false;
+          const parsed = z
+            .object({
+              number: z.literal(issue),
+              state: z.literal("closed"),
+              pull_request: z.undefined().optional(),
+            })
+            .safeParse(result.body);
+          return parsed.success;
+        },
+        async remove(issue, revision) {
+          const current = await cleanupRefs.read(issue);
+          if (current?.revision !== revision) return false;
+          const envelope = z
+            .object({ kind: z.string().optional() })
+            .safeParse(JSON.parse(current.body));
+          if (!envelope.success || (envelope.data.kind === "unsigned-host") !== usesHostDispatch) {
+            return false;
+          }
+          return cleanupRefs.compareAndSwap(issue, revision, null);
+        },
+      });
     }
     const projectState: Options["state"] = {
       read: (id) => state.read(id),
@@ -435,23 +1033,36 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     }
     const scratchReviewEvidence = scratchEvidence();
     const createAuthorizedAgent: RunnerServices["createAgent"] = async (input) => {
-      await refreshAuthority();
-      await requireIssueEffects();
+      if (!(await holds("intake"))) throw new Error("Factory intake is fenced.");
       return deps.runner.createAgent(input);
     };
     const localRunner: Options["runner"] = {
       ...deps.runner,
       accountPolicy,
       async createAgent(input) {
-        if (
-          input.kind !== "session" ||
-          !input.agentId ||
-          !input.workspaceId ||
-          !localRunnerBinding(await state.read(projectId), input.agentId, input.workspaceId)
-        )
+        if (input.kind !== "session" || !input.agentId || !input.workspaceId)
+          throw new Error("Factory runner recovery requires a verified project reservation.");
+        const binding = localRunnerBinding(
+          await state.read(projectId),
+          input.agentId,
+          input.workspaceId,
+        );
+        if (!binding)
           throw new Error("Factory runner recovery requires a verified project reservation.");
         deps.runner.agentManager.reserveFactoryWorkspace(input.workspaceId);
-        deps.runner.agentManager.trackFactoryHostRunner(input.agentId, projectId);
+        deps.runner.agentManager.trackFactoryHostRunner(
+          input.agentId,
+          projectId,
+          binding.privateAcceptance,
+        );
+        if (privatePlanPrimary() && (await canClaim())) {
+          const currentBinding = localRunnerBinding(
+            await state.read(projectId),
+            input.agentId,
+            input.workspaceId,
+          );
+          if (currentBinding?.role === "lead") return deps.runner.createAgent(input);
+        }
         return createAuthorizedAgent(input);
       },
       allowHostCodexDiffOnly: scratchProvider !== null,
@@ -521,10 +1132,310 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       await refreshAuthority();
       return executionMode();
     }
+    async function primaryWriteMode(): Promise<ExecutionMode> {
+      const mode = await writeMode();
+      if (usesCoordination && roles(currentConfig)?.primary !== here) return "fenced";
+      return mode;
+    }
+    async function isOwnerPaused(): Promise<boolean> {
+      if (closing || !usesCoordination) return false;
+      const current = (await projects.read()).projects[projectId];
+      const project = await deps.workspace.projects.get(projectId);
+      return Boolean(
+        project?.kind === "git" &&
+        project.archivedAt === null &&
+        current?.enabled &&
+        current.mode === "lean" &&
+        current.paused &&
+        current.repository === repository,
+      );
+    }
+    async function machineRunnerPlacement(): Promise<{
+      configCommit: string;
+      placement: "host";
+    } | null> {
+      if (!usesHostDispatch || !machineGit || closing) return null;
+      const latest = await refreshAuthority();
+      const [registry, project] = await Promise.all([
+        projects.read(),
+        deps.workspace.projects.get(projectId),
+      ]);
+      const current = registry.projects[projectId];
+      if (
+        project?.kind !== "git" ||
+        project.archivedAt !== null ||
+        !current?.enabled ||
+        current.mode !== "lean" ||
+        current.repository !== repository ||
+        !nativeHost(current) ||
+        latest?.runners?.placement !== "host" ||
+        currentConfig?.configCommit !== latest.configCommit
+      )
+        return null;
+      const authorized = roles(latest);
+      if (!authorized || authorized.primary !== initialPrimary || !authorized.listsMachine(here))
+        return null;
+      return { configCommit: latest.configCommit, placement: "host" };
+    }
+
+    async function verifyPausedHostWorkspace(issue: number): Promise<boolean> {
+      const guestRoots = deps.verifiedGuestRoots;
+      if (!guestRoots || !(await machineRunnerPlacement())) return false;
+      const ledger: LeanLedger & {
+        hostBuilderAssignments?: Record<
+          string,
+          { issue: number; workspaceId: string; account: string }
+        >;
+      } = await state.read(projectId);
+      const builders = Object.values(ledger.runners).filter(
+        (runner) =>
+          runner.issue === issue &&
+          runner.role === "lead" &&
+          runner.serverId === null &&
+          runner.installation === here &&
+          runner.closedAt === null,
+      );
+      if (builders.length !== 1) return false;
+      const runner = builders[0];
+      const launch = ledger.hostBuilderAssignments?.[runner.agentId];
+      if (!launch || launch.issue !== issue || launch.account !== runner.account) return false;
+      const [session, workspace] = await Promise.all([
+        deps.runner.agentStorage.get(runner.agentId),
+        deps.workspace.workspaces.get(launch.workspaceId),
+      ]);
+      if (!session?.provider || session.workspaceId !== launch.workspaceId || !workspace)
+        return false;
+      return verifyHostBuilderWorktreeCustody({
+        host: {
+          paseoHome: deps.paseoHome,
+          guestRoots,
+          topology: guestRoots.length === 0 ? "host-only" : "paired",
+        },
+        projectId,
+        installation: here,
+        issue,
+        runner: { ...runner, installation: here },
+        workspace,
+        session: {
+          agentId: runner.agentId,
+          provider: session.provider,
+          workspaceId: session.workspaceId,
+        },
+      });
+    }
+
+    function createPausedCleanupForIssue(issue: number) {
+      if (!machineGit || !initialPrimary) throw new Error("Factory claim cleanup is unavailable.");
+      const scope = {
+        issue,
+        git: { cwd: machineGit.cwd, repository },
+        projectId,
+        installation: here,
+        primary: initialPrimary,
+        state,
+        now,
+        isOwnerPaused,
+        async canVerifySavedWork() {
+          if (usesHostDispatch) return verifyPausedHostWorkspace(issue);
+          if (
+            process.env.VORTEO_INSTALLATION_CLIENT_CONFIG ||
+            process.env.PASEO_NETWORK_MODE ||
+            deps.settings().sharedProviderPreferences?.installation ||
+            (await projects.read()).projects[projectId]?.home?.environment === "container"
+          )
+            return false;
+          return (
+            (await deps.allowStandalonePausedWorkspaceInspection?.(projectId, repository)) === true
+          );
+        },
+        async refreshPinnedRoles() {
+          const latest = await refreshAuthority();
+          return latest && latest.shadow !== "dry-run" ? roles(latest) : null;
+        },
+        chargeMutation: authorizeGitPush,
+        async readWorkHead(number: number) {
+          if (number !== issue) return null;
+          return readPausedWorkHead(repository, issue);
+        },
+      };
+      if (usesHostDispatch) return createPausedMachineCleanup({ ...scope, mode: "unsigned-host" });
+      if (!signer) throw new Error("Signed Factory cleanup needs isolated signing authority.");
+      return createPausedMachineCleanup({
+        ...scope,
+        sign: (payload) => signer(projectId, payload),
+      });
+    }
+
+    async function holdsPrimaryEvidence() {
+      if (usesHostDispatch) {
+        return (await machineRunnerPlacement()) !== null && (await isPrimary());
+      }
+      if (usesMachineClaims) return isPrimary();
+      await refreshAuthority();
+      return holds("intake");
+    }
+    const primaryEvidence =
+      usesCoordination && initialPrimary
+        ? createLeanGateBootstrap({
+            github,
+            projectId,
+            repository,
+            paseoHome: deps.paseoHome,
+            here,
+            primary: initialPrimary,
+            docker: deps.gateDocker,
+            holdsPrimary: holdsPrimaryEvidence,
+          })
+        : evidence;
+
+    function batchRuntime(
+      ...[readInputs, readSecondaryInputs]: Parameters<NonNullable<Options["machineBatches"]>>
+    ) {
+      if (!usesHostDispatch || !initialPrimary) {
+        // The old offload transport needs independent key isolation. Fail closed on configured batches.
+        return {
+          async readyForAcceptance() {
+            const latest = await refreshAuthority();
+            return latest !== null && configuredLocalHeavyBatches(latest)?.length === 0;
+          },
+          async reconcileSecondary() {
+            return false;
+          },
+        };
+      }
+      const execution = primaryEvidence?.primaryGates.execution;
+      const slot = deps.nativeHeavySlot;
+      const docker =
+        deps.gateDocker && slot
+          ? { ...deps.gateDocker, trackContainer: slot.trackContainer }
+          : undefined;
+      const execute =
+        execution && docker
+          ? createGateCommandRunner({
+              ...execution,
+              primary: initialPrimary,
+              now,
+              boundaries: { container: createDockerGateBoundary({ ...docker, machine: here }) },
+            })
+          : async () => null;
+      const local = createLocalHostBatches({
+        projectId,
+        repository,
+        primary: initialPrimary,
+        state: projectState,
+        now,
+        readInputs,
+        execute,
+        tryReserveLocal: slot?.tryReserveLocal,
+        holdsPrimary: holdsPrimaryEvidence,
+        readConfig: (commit) => readPinnedFactoryConfig(github, repository, commit),
+      });
+      async function signedAllowed(configCommit?: string) {
+        const latest = await refreshAuthority();
+        return (
+          latest?.runners?.signedHeavyGates === true &&
+          latest.runners.placement === "host" &&
+          (!configCommit || latest.configCommit === configCommit) &&
+          (await executionMode()) === "live"
+        );
+      }
+      const admitNative = deps.authorizeNativeGate;
+      const signed =
+        machineGit && docker && slot && admitNative
+          ? createMachineBatchRuntime({
+              here,
+              primary: initialPrimary,
+              projectId,
+              repository,
+              github,
+              git: machineGit,
+              now,
+              state: projectState,
+              environment: "host",
+              keyPath: machineSigningKeyPath(deps.paseoHome, projectId),
+              authorizeKey: async () =>
+                (await signedAllowed()) &&
+                admitNative([machineSigningKeyPath(deps.paseoHome, projectId)]),
+              paseoHome: deps.paseoHome,
+              docker,
+              capacity: { tryReserveLocal: slot.tryReserveLocal },
+              requireReservation: true,
+              isActive: signedAllowed,
+              readInputs: here === initialPrimary ? readInputs : readSecondaryInputs,
+              async authorizeBatch(batch) {
+                const placement = await machineRunnerPlacement();
+                return (
+                  placement?.configCommit === batch.target.configCommit &&
+                  signedAllowed(batch.target.configCommit)
+                );
+              },
+            })
+          : undefined;
+      return {
+        async readyForAcceptance(issue: number, head: string) {
+          const latest = await refreshAuthority();
+          if (!latest) return false;
+          if (latest.runners?.signedHeavyGates === true)
+            return (await signed?.readyForAcceptance(issue, head)) ?? false;
+          return local.readyForAcceptance(issue, head);
+        },
+        async reconcileSecondary(issue: number) {
+          return (await signed?.reconcileSecondary(issue)) ?? false;
+        },
+      };
+    }
+    function coordinationOptions(): Pick<
+      BootstrapOptions,
+      | "pausedMachineCleanupForIssue"
+      | "cleanClosedClaims"
+      | "hostDispatch"
+      | "machineClaims"
+      | "machineBatches"
+      | "machineRunnerPlacement"
+      | "hostSourceForHead"
+    > {
+      return {
+        pausedMachineCleanupForIssue:
+          machineGit && initialPrimary ? createPausedCleanupForIssue : undefined,
+        cleanClosedClaims: createClosedCleanup(),
+        hostSourceForHead: usesHostDispatch ? primaryEvidence?.sourceForHead : undefined,
+        machineRunnerPlacement,
+        hostDispatch:
+          usesHostDispatch && machineGit
+            ? {
+                refs: createGitClaimStore({
+                  ...machineGit,
+                  async chargeMutation() {
+                    if (!(await canClaim())) throw new Error("Factory claim authority changed.");
+                    const token = await machineGit.chargeMutation();
+                    if (!(await canClaim())) throw new Error("Factory claim authority changed.");
+                    return token;
+                  },
+                }),
+                isPrimary,
+                verifyWorkBase: (_issue, baseSha) => verifyMachineWorkBase(baseSha),
+              }
+            : undefined,
+        machineClaims:
+          usesMachineClaims && machineGit && signer
+            ? {
+                refs: createGitClaimStore(machineGit),
+                sign: (payload) => signer(projectId, payload),
+                async verify(installation, payload, signature) {
+                  const keys = roles(currentConfig)?.publicKeysFor(installation) ?? [];
+                  return keys.some((key) => verifyMachinePayload(key, payload, signature));
+                },
+                isPrimary,
+              }
+            : undefined,
+        machineBatches: usesCoordination ? batchRuntime : undefined,
+      };
+    }
+
     return {
       projectId,
       repository,
-      github: projectGitHub(github, repository, writeMode),
+      github: projectGitHub(github, repository, primaryWriteMode, undefined),
       githubForIssue(issue) {
         const context = {
           repository,
@@ -536,8 +1447,9 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
           state: projectState,
           sameAccountAllowed: () => currentConfig?.review?.allowSameAccount === true,
         };
-        return projectGitHub(github, repository, writeMode, {
+        return projectGitHub(github, repository, primaryWriteMode, {
           issue,
+          verifyMachineWorkBase: usesHostDispatch ? verifyMachineWorkBase : undefined,
           comments: context,
           async readClaim() {
             const ledger: LeanLedger & { runtimeClaims?: Record<string, ClaimState> } =
@@ -551,22 +1463,46 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       paseoHome: deps.paseoHome,
       here,
       executionMode,
+      canClaim: usesCoordination ? canClaim : undefined,
+      privatePlanPeer: projectPrivatePlanPeer(),
       observeShadow: shadow.writer(
         projectId,
         repository,
         async (mode) => (await writeMode()) === mode,
       ),
+      isOwnerPaused,
       refreshAuthority,
-      async deliveryEpoch() {
+      async deliveryEpoch(lane) {
         await refreshAuthority();
         if ((await executionMode()) !== "live") return null;
+        if (usesCoordination && !holdsMachineLane(roles(currentConfig), lane)) return null;
         return currentConfig?.release && configuredPrimary(currentConfig) === here ? 1 : null;
       },
       async deliveryBaseline() {
         return (await refreshAuthority())?.release?.baselineCommit ?? null;
       },
       canOpenConversation,
-      leaseTtlMs: (config?.lease?.ttlMinutes ?? 120) * 60_000,
+
+      ...coordinationOptions(),
+      ...(primaryEvidence
+        ? {
+            primaryGates: primaryEvidence.primaryGates,
+            reviewObjects: primaryEvidence.reviewObjects,
+          }
+        : {}),
+      coordinationRefusal,
+      async machineReviewPolicy() {
+        const latest = await refreshAuthority();
+        if (!usesCoordination || !latest || roles(latest)?.primary !== here) return null;
+        const providerType = pinnedReviewerType(latest);
+        if (!providerType) return null;
+        return {
+          configCommit: latest.configCommit,
+          providerType,
+          allowForeignSameProvider: latest.review?.allowSameAccount ?? true,
+        };
+      },
+      leaseTtlMs: (usesCoordination ? 120 : (config?.lease?.ttlMinutes ?? 120)) * 60_000,
       requiredChecks: config?.checks,
       async releaseRecipeFiles() {
         const latest = await refreshAuthority();
@@ -574,9 +1510,6 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         return latest.releaseRecipeFiles ?? [];
       },
       runner: localRunner,
-      ...(evidence
-        ? { primaryGates: evidence.primaryGates, reviewObjects: evidence.reviewObjects }
-        : {}),
       securityReview,
       workspace: deps.workspace,
       operations: {
@@ -604,12 +1537,6 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         },
       },
       operationActions: {
-        async applyDecision() {
-          throw new Error("This Factory decision needs a configured issue action.");
-        },
-        async applyAnswer() {
-          throw new Error("This Factory answer needs a configured issue action.");
-        },
         async describeWait(key) {
           const match = /^issue:(\d+):/.exec(key);
           return match ? { issue: Number(match[1]), stage: "loop" } : null;
@@ -638,6 +1565,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         return (await holds(lane)) ? 1 : null;
       },
       async fenceLane(lane, epoch) {
+        if (usesCoordination) await refreshAuthority();
         return epoch === 1 && (await holds(lane));
       },
       async context() {
@@ -673,6 +1601,10 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     const deliveryServices = { projectId, repository: options.repository, state, github };
     const deliveryProject: Parameters<DeliveryRuntimeProvider>[0] = {
       ...deliveryServices,
+      authorizeGitPush,
+      async readPrimary() {
+        return (await options.deliveryEpoch("delivery")) === null ? null : options.here;
+      },
       async readOwnerDelivery() {
         const checkout = (await options.refreshAuthority())?.release?.checkout;
         return checkout && typeof checkout !== "string"
@@ -685,16 +1617,44 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     let deliveryStopped = false;
     async function attachDelivery() {
       if (!deps.delivery || delivery || deliveryStopped || provisioning) return;
+      if ((await options.deliveryEpoch("delivery")) === null) return;
       provisioning = true;
       try {
         const ports = await deps.delivery(deliveryProject);
         if (!ports || deliveryStopped) return;
+        const accounts = createAccountTable({
+          projectId,
+          state,
+          accounts: options.runner.accounts,
+          roleAccounts: options.runner.roleAccounts,
+          accountDefinitions: options.runner.accountDefinitions,
+          accountPolicy: options.runner.accountPolicy,
+          now,
+        });
+        const deliveryRunner = deliveryRunnerPort(
+          projectId,
+          options.repository,
+          () => accounts.choose({ role: "delivery", serverId: null, avoid: [] }),
+          async ({ account, accountDefinition, profileId, providerType }) => {
+            const [role, definitions] = await Promise.all([
+              options.runner.roleAccounts("delivery"),
+              options.runner.accountDefinitions(),
+            ]);
+            return (
+              role.providerType === providerType &&
+              role.profileId === profileId &&
+              (definitions.get(account) ?? null) === accountDefinition
+            );
+          },
+        );
+        deliveryPreparations.set(projectId, deliveryRunner);
         delivery = createDelivery({
           ...deliveryServices,
           installation: options.here,
           now,
           ports,
-          laneEpoch: () => options.deliveryEpoch(),
+          deliveryRunner,
+          laneEpoch: options.deliveryEpoch,
           readBaseline: () => options.deliveryBaseline(),
           onError(err) {
             deps.logger.warn({ err, projectId }, "Lean Factory delivery reconcile failed");
@@ -708,6 +1668,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       }
     }
     const deliveryControl = {
+      current: () => delivery,
       tick() {
         delivery?.tick();
       },
@@ -717,15 +1678,31 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       },
     };
     deliveries.set(projectId, deliveryControl);
-    groups.set(projectId, group);
+    groups.set(projectId, {
+      ...group,
+      rpc: {
+        ...group.rpc,
+        async status() {
+          const [status, refusal] = await Promise.all([
+            group.rpc.status(),
+            options.coordinationRefusal(),
+          ]);
+          return refusal
+            ? { ...status, alerts: [...new Set([...status.alerts, refusal])] }
+            : status;
+        },
+      },
+    });
     const children = new Map<number, { runtime: Runtime; unsubscribe: () => void }>();
+    const ownsPeer = peer?.installation === options.here;
     async function stopChildren(reason?: Parameters<LeanModePort["stop"]>[1]) {
-      for (const child of children.values()) {
-        child.unsubscribe();
+      for (const [issue, child] of children) {
         if (!reason) child.runtime.detach();
         else await child.runtime.stop(reason);
+        child.unsubscribe();
+        children.delete(issue);
+        if (ownsPeer) privatePlanHandlers.delete(issue);
       }
-      children.clear();
     }
 
     let lastPlacementRefusal: string | null = null;
@@ -748,6 +1725,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     }
 
     async function reconcile() {
+      if (options.pausedMachineCleanupForIssue && (await options.isOwnerPaused())) return;
       const config = await options.refreshAuthority();
       const refusal = placementRefusal(config);
       if (refusal && refusal !== lastPlacementRefusal && config?.shadow !== "dry-run") {
@@ -756,6 +1734,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       lastPlacementRefusal = refusal;
       const mode = await options.executionMode();
       if (!allowsIssueEffects(mode)) {
+        if (options.pausedMachineCleanupForIssue && (await options.isOwnerPaused())) return;
         await stopChildren();
         if (mode === "dry-run") await discoverLeanIssues(options, mode);
         return;
@@ -766,7 +1745,16 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         await stopChildren();
         attachedPublisher = publisher;
       }
-      const discovered = await discoverLeanIssues(options);
+      const { discovered, queueReady } = await discoverLeanIssues(options);
+      await group.syncCapacityWaits(queueReady);
+      await options
+        .cleanClosedClaims?.()
+        .catch((error) =>
+          deps.logger.warn(
+            { err: error, projectId },
+            "Factory could not finish cleaning closed issue claims",
+          ),
+        );
       const slots = Math.max(1, (await state.read(projectId)).local.runners);
       for (const issue of discovered) {
         if (children.has(issue)) continue;
@@ -777,6 +1765,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             issue,
             github: options.githubForIssue(issue),
             builderPublication: publisher,
+            pausedMachineCleanup: options.pausedMachineCleanupForIssue?.(issue),
             async executionMode() {
               const current = await options.executionMode();
               if (
@@ -791,7 +1780,9 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         );
         try {
           await runtime.recover();
+          await group.markRecovered(issue);
           children.set(issue, { runtime, unsubscribe: runtime.subscribe(wake) });
+          if (ownsPeer) privatePlanHandlers.set(issue, runtime.receivePrivatePlan);
         } catch (error) {
           runtime.detach();
           throw error;
@@ -809,6 +1800,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
               child.unsubscribe();
               child.runtime.detach();
               children.delete(issue);
+              if (ownsPeer) privatePlanHandlers.delete(issue);
             }
           } catch (error) {
             deps.logger.warn(
@@ -844,9 +1836,15 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         if (deliveries.get(projectId) === deliveryControl) deliveries.delete(projectId);
         groups.delete(projectId);
         conversationAuthorities.delete(projectId);
+        if (reason === "pause" && options.pausedMachineCleanupForIssue) {
+          await stopChildren("pause");
+          groups.delete(projectId);
+          return;
+        }
         const active =
           !closing && reason !== "switch" && allowsIssueEffects(await options.executionMode());
         await stopChildren(active ? reason : undefined);
+        groups.delete(projectId);
       },
     };
   }
@@ -971,6 +1969,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
 
   const mode: LeanModePort = {
     validateRepositoryMode,
+    validateSetupActivation,
     async start(projectId) {
       await ready;
       if (closing) return;
@@ -997,6 +1996,9 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
           await entry?.pending;
         },
         () => engine.stop(projectId, reason),
+        async () => {
+          if (reason === "pause") await closePausedDeliveryPreparation(projectId);
+        },
         async (failed) => {
           if (reason !== "pause") return;
           if (failed && recovery)
@@ -1013,10 +2015,23 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             workspaces: deps.workspace.workspaces,
             state,
             github,
+            async claimMode(repository) {
+              const config = await readConfig(repository);
+              if (config?.mode !== "lean") return "unverified";
+              return coordinationMode(config) === "local" ? "legacy" : "machine";
+            },
+            async retryMachineClaims(repository) {
+              if (!entry && !failed) await retryDetachedMachinePause(projectId, repository);
+            },
             async canReleaseLeases(repository) {
               if (failed) return false;
               const config = await readConfig(repository);
-              if (config?.mode !== "lean" || config.shadow === "dry-run") return false;
+              if (
+                config?.mode !== "lean" ||
+                config.shadow === "dry-run" ||
+                coordinationMode(config) !== "local"
+              )
+                return false;
               const primary = configuredPrimary(config);
               return (
                 primary === `${deps.serverId}/${projectId}` ||
@@ -1033,7 +2048,19 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
   };
   return {
     mode,
+    readSetupConfig,
+    proposeSetupConfig,
     runtime: (id: string) => groups.get(id)?.rpc ?? null,
+    delivery: (id: string) => deliveries.get(id)?.current()?.owner ?? null,
+    async readReleaseRecipe(id: string) {
+      const delivery = deliveries.get(id)?.current();
+      if (!delivery) return undefined;
+      try {
+        return await delivery.describeRecipe();
+      } catch {
+        return { valid: false, error: "The default branch release recipe could not be read." };
+      }
+    },
     async readShadow(projectId: string) {
       const record = (await projects.read()).projects[projectId];
       if (!record?.enabled || record.mode !== "lean") return null;
@@ -1051,6 +2078,9 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     },
     async shutdown() {
       closing = true;
+      const closePeer = await peerListener;
+      privatePlanReady = false;
+      await closePeer?.();
       activate();
       await Promise.allSettled([...startups.keys()].map((id) => mode.stop(id, "switch")));
     },
@@ -1102,7 +2132,12 @@ async function verifiedScratchProvider(
   return builder;
 }
 
-function configuredPrimary(config: Config | null): string | null {
+function coordinationMode(config: Config | null): "host" | "signed-dev" | "local" {
+  if (config?.machines === undefined) return "local";
+  return config.runners?.placement === "host" ? "host" : "signed-dev";
+}
+
+function configuredPrimary(config: Pick<Config, "order" | "lanes"> | null): string | null {
   if (!config) return null;
   let primary = singleHolder(config.order);
   for (const lane of lanes) {
@@ -1136,6 +2171,7 @@ function allowsIssueEffects(mode: ExecutionMode | undefined): boolean {
 }
 
 interface IssueClaim {
+  verifyMachineWorkBase?(baseSha: string): Promise<boolean>;
   comments?: Omit<Parameters<typeof createRehearsalComments>[0], "issue" | "repository">;
   issue: number;
   readClaim(): Promise<ClaimState | undefined>;
@@ -1157,29 +2193,80 @@ async function rehearsalClaimRef(body: unknown, claim?: IssueClaim) {
 }
 
 export function projectGitHub(
-  backend: Options["github"],
+  backend: ReservedRefTransport,
   repository: string,
   mode: () => Promise<ExecutionMode>,
   claim?: IssueClaim,
+  chargeMutation?: () => Promise<void>,
 ): Options["github"] {
+  const chargeBareTransport = backend.postReservedRef ? undefined : chargeMutation;
   const context = claim?.comments && { ...claim.comments, repository, issue: claim.issue };
   const rehearsal = context && createRehearsalComments(context);
+  const commentBackend = chargeBareTransport
+    ? {
+        ...backend,
+        async rest(method: Parameters<typeof backend.rest>[0], route: string, body?: unknown) {
+          if (!isGitHubRead(method, route, body)) {
+            const current = await mode();
+            if (!allowsIssueEffects(current)) throw new Error("Factory issue comments are fenced.");
+            await chargeBareTransport();
+            if ((await mode()) !== current) throw new Error("Factory issue comments are fenced.");
+          }
+          return backend.rest(method, route, body);
+        },
+      }
+    : backend;
   return {
+    async createMachineWorkRef(request) {
+      const verifyBase = claim?.verifyMachineWorkBase;
+      if (!claim || !verifyBase || claim.issue !== request.issue)
+        throw new Error("Factory cannot create this issue branch.");
+      const ref = `refs/heads/${projectFactoryClaimBranch(request.issue)}`;
+      const sha = gitSha.parse(request.baseSha);
+      const assertReservation = async () => {
+        if (!(await verifyBase(sha)) || !(await request.claimIsCurrent()))
+          throw new Error("Factory claim or branch base changed.");
+      };
+      await assertReservation();
+      const root = `repos/${repository}/git`;
+      const route = `${root}/refs`;
+      const body = { ref, sha };
+      async function postBareTransport() {
+        await chargeBareTransport?.();
+        await assertReservation();
+        return backend.rest("POST", route, body);
+      }
+      const result = backend.postReservedRef
+        ? await backend.postReservedRef(route, body, assertReservation)
+        : await postBareTransport();
+      if (result.status === 201) return;
+      if (result.status === 422) {
+        const existing = await backend.rest("GET", `${root}/ref/${ref.slice("refs/".length)}`);
+        const expected = z.object({
+          ref: z.literal(ref),
+          object: z.object({ sha: z.literal(sha) }),
+        });
+        if (existing.status === 200 && expected.safeParse(existing.body).success) return;
+      }
+      throw new Error("Factory could not create the reserved issue branch.");
+    },
     async writeIssueComment(intent) {
       if (!context || !rehearsal || intent.issue !== context.issue)
         throw new Error("Factory comments require the assigned issue.");
       const current = await mode();
       if (current === "review-rehearsal")
-        return rehearsal(backend, intent, async () => (await mode()) === "review-rehearsal");
-      if (current === "live") return sendIssueComment(backend, context, intent);
+        return rehearsal(commentBackend, intent, async () => (await mode()) === "review-rehearsal");
+      if (current === "live") return sendIssueComment(commentBackend, context, intent);
       throw new Error("Factory issue comments are disabled by project configuration.");
     },
     async rest(method, route, body) {
-      const query = graphQLText(method, route, body);
-      if (method === "GET" || (query && /^\s*query\b/.test(query) && !/\bmutation\b/.test(query))) {
+      if (isGitHubRead(method, route, body)) {
         return backend.rest(method, route, body);
       }
       const current = await mode();
+      const creatingRef = method === "POST" && route === `repos/${repository}/git/refs`;
+      if (creatingRef && claim?.verifyMachineWorkBase)
+        throw new Error("Factory machine refs require an issue branch reservation.");
       if (
         current === "review-rehearsal" &&
         method === "POST" &&
@@ -1192,6 +2279,7 @@ export function projectGitHub(
         );
       }
       if (current === "live") {
+        await chargeBareTransport?.();
         return backend.rest(method, route, body);
       }
       throw new Error("Factory GitHub write is disabled by project configuration.");
@@ -1202,6 +2290,12 @@ export function projectGitHub(
 function graphQLText(method: string, route: string, body: unknown): string | null {
   if (method !== "POST" || route !== "graphql" || !body || typeof body !== "object") return null;
   return "query" in body && typeof body.query === "string" ? body.query : null;
+}
+
+function isGitHubRead(method: string, route: string, body: unknown): boolean {
+  if (method === "GET") return true;
+  const query = graphQLText(method, route, body);
+  return Boolean(query && /^\s*query\b/.test(query) && !/\bmutation\b/.test(query));
 }
 
 const rehearsalRef = z.strictObject({ ref: z.string(), sha: gitSha });
@@ -1230,7 +2324,8 @@ function roleAccounts(
   if (fromProvider && fromProfile && fromProvider !== fromProfile) {
     throw new Error("The configured Factory account and profile use different providers.");
   }
-  const providerType = fromProvider ?? fromProfile ?? (role === "foreman-op" ? "claude" : null);
+  const toolLess = role === "foreman-op" || role === "delivery";
+  const providerType = fromProvider ?? fromProfile ?? (toolLess ? "claude" : null);
   if (!providerType) throw new Error("Configure a provider or profile for this Factory role.");
   return { providerType, profileId: profileId ?? null, allowedDefinitions: null };
 }

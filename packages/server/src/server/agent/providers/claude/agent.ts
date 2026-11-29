@@ -8,6 +8,12 @@ import {
   type AutoAnswerVerdict,
 } from "./auto-answer.js";
 import { getProviderProbeCwd } from "../../../../utils/provider-probe-cwd.js";
+import {
+  isPrivateAcceptanceNativeSession,
+  isPrivateAcceptanceWorkspace,
+  privateAcceptanceLogger,
+  protectAcceptanceNativeSession,
+} from "../../private-acceptance-workspace.js";
 import { verifySkillSnapshot } from "../../../orchestration-skills/internal/policy.js";
 import { ClaudeSetupTokenLoginSession } from "./setup-token-login.js";
 import { ClaudeLoginSession } from "./login.js";
@@ -1915,6 +1921,12 @@ export class ClaudeAgentClient implements AgentClient {
       provider: "claude",
       cwd: merged.cwd,
     };
+    if (!isPrivateAcceptanceWorkspace(mergedConfig.cwd)) {
+      for (const id of new Set([handle.sessionId, handle.nativeHandle])) {
+        if (id && (await isPrivateAcceptanceNativeSession("claude", id)))
+          throw new Error("Private Factory Acceptance sessions cannot be imported.");
+      }
+    }
     const claudeConfig = this.assertConfig(mergedConfig);
     const session = new ClaudeAgentSession(claudeConfig, {
       defaults: this.defaults,
@@ -2085,6 +2097,8 @@ export class ClaudeAgentClient implements AgentClient {
     signal: AbortSignal,
   ): Promise<ClaudeImportDescriptorResult> {
     signal.throwIfAborted();
+    if (await isPrivateAcceptanceNativeSession("claude", path.basename(candidate.path, ".jsonl")))
+      return { type: "parsed", descriptor: null };
     const cached = this.importDescriptorCache.get(candidate.cacheKey);
     if (cached) return { type: "parsed", descriptor: structuredClone(cached) };
 
@@ -2101,6 +2115,11 @@ export class ClaudeAgentClient implements AgentClient {
       return { type: "unreadable", error };
     }
     if (descriptor) {
+      if (
+        isPrivateAcceptanceWorkspace(descriptor.cwd) ||
+        (await isPrivateAcceptanceNativeSession("claude", descriptor.providerHandleId))
+      )
+        return { type: "parsed", descriptor: null };
       const current = await fsPromises.stat(candidate.path).catch((error: unknown) => {
         if (!isExpectedClaudeImportFileError(error)) throw error;
         return null;
@@ -2114,14 +2133,13 @@ export class ClaudeAgentClient implements AgentClient {
   }
 
   async importSession(input: ImportProviderSessionInput, context: ImportProviderSessionContext) {
-    // Carry a `/rename` onto the imported agent so the name chosen in the CLI
-    // survives the import. Only an explicit rename counts: agents are named
-    // after their first prompt line since #1563, so adopting the generated
-    // `ai-title` here would put that LLM summary back.
+    const configDir = claudeConfigDir(this.buildProviderEnv(context.launchContext?.env));
+    await this.assertPublicHistory(input, context.launchContext?.env);
+    // Carry a /rename onto the imported agent without leaking the import preview.
     const renamedTitle = await readClaudeRenamedSessionTitle({
       cwd: input.cwd,
       sessionId: input.providerHandleId,
-      configDir: claudeConfigDir(this.buildProviderEnv(context.launchContext?.env)),
+      configDir,
     });
     return importSessionFromPersistence({
       provider: "claude",
@@ -2130,6 +2148,30 @@ export class ClaudeAgentClient implements AgentClient {
       resumeSession: this.resumeSession.bind(this),
       ...(renamedTitle ? { config: { title: renamedTitle } } : {}),
     });
+  }
+
+  async assertPublicHistory(
+    input: { cwd?: string; providerHandleId: string },
+    launchEnv?: Record<string, string>,
+  ): Promise<void> {
+    if (await isPrivateAcceptanceNativeSession("claude", input.providerHandleId))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
+    const configDir = claudeConfigDir(this.buildProviderEnv(launchEnv));
+    const transcript = await claudeTranscriptPath({
+      cwd: input.cwd,
+      sessionId: input.providerHandleId,
+      configDir,
+    });
+    if (!(await transcriptExists(transcript))) return;
+    const signal = AbortSignal.timeout(15_000);
+    const descriptor = await parseClaudeSessionDescriptor(transcript, new Date(0), signal, {
+      expectedSessionId: input.providerHandleId,
+    }).catch((error: unknown) => {
+      if (!signal.aborted && !isExpectedClaudeImportFileError(error)) throw error;
+      return null;
+    });
+    if (descriptor && isPrivateAcceptanceWorkspace(descriptor.cwd))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
   }
 
   /**
@@ -2906,6 +2948,7 @@ class ClaudeAgentSession implements AgentSession {
   private readonly rewindTurnAnchors: ClaudeRewindTurnAnchor[] = [];
   private readonly rewindSdk: ClaudeRewindSdk;
   private pendingFreshSessionId: string | null = null;
+  private readonly protectedNativeIds = new Set<string>();
   private recentStderr = "";
   private closed = false;
 
@@ -2918,7 +2961,7 @@ class ClaudeAgentSession implements AgentSession {
     this.runtimeSettings = options.runtimeSettings;
     this.harnessEnvironment = this.buildSdkEnv();
     this.persistSession = options.persistSession;
-    this.logger = options.logger.child({ agentId: this.agentId });
+    this.logger = privateAcceptanceLogger(options.logger, config.cwd, { agentId: this.agentId });
     this.queryFactory = options.queryFactory;
     this.autoAnswerSetting = options.autoAnswerSetting;
     this.resolveBinary = options.resolveBinary;
@@ -4220,6 +4263,7 @@ class ClaudeAgentSession implements AgentSession {
     this.persistence = null;
 
     const input = createAsyncMessageInput<SDKUserMessage>();
+    await this.protectPrivateNativeQuery();
     const options = await this.buildOptions(launchMode);
     const authEnv = setupToken
       ? claudeSetupTokenEnvironment(setupToken, claudeConfigDir(this.harnessEnvironment))
@@ -4231,7 +4275,9 @@ class ClaudeAgentSession implements AgentSession {
       options.settings = { ...options.settings, apiKeyHelper: "" };
     }
     const configDir = claudeConfigDir(this.harnessEnvironment);
-    const debugFile = await claudeDebugLogFile({ configDir });
+    const debugFile = isPrivateAcceptanceWorkspace(this.config.cwd)
+      ? undefined
+      : await claudeDebugLogFile({ configDir });
     if (debugFile) options.debugFile = debugFile;
     this.logger.debug({ options: summarizeClaudeOptionsForLog(options) }, "claude query");
     // One CLI start at a time per account: a start may refresh the account's sign-in, and two
@@ -4425,6 +4471,32 @@ class ClaudeAgentSession implements AgentSession {
         { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1" },
       ],
     });
+  }
+
+  private async protectPrivateNativeQuery(): Promise<void> {
+    if (!isPrivateAcceptanceWorkspace(this.config.cwd)) return;
+    if (!this.claudeSessionId && !this.pendingFreshSessionId)
+      this.pendingFreshSessionId = randomUUID();
+    const id = this.pendingFreshSessionId ?? this.claudeSessionId;
+    if (!id) throw new Error("Claude private session requires verified native custody.");
+    await this.protectPrivateNativeId(id);
+  }
+
+  private async protectPrivateNativeMessage(message: SDKMessage): Promise<void> {
+    if (!isPrivateAcceptanceWorkspace(this.config.cwd)) return;
+    const record = toObjectRecord(message);
+    const id = extractSessionIdRaw({
+      session_id: record?.session_id,
+      sessionId: record?.sessionId,
+      session: toObjectRecord(record?.session),
+    }).trim();
+    if (id) await this.protectPrivateNativeId(id);
+  }
+
+  private async protectPrivateNativeId(id: string): Promise<void> {
+    if (this.protectedNativeIds.has(id)) return;
+    await protectAcceptanceNativeSession("claude", id);
+    this.protectedNativeIds.add(id);
   }
 
   private async buildOptions(permissionMode: PermissionMode): Promise<ClaudeOptions> {
@@ -5179,6 +5251,7 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private async routeSdkMessageFromPump(message: SDKMessage): Promise<void> {
+    await this.protectPrivateNativeMessage(message);
     if (this.consumeSessionStateChange(message)) {
       return;
     }
@@ -7911,6 +7984,7 @@ async function parseClaudeSessionDescriptor(
   filePath: string,
   mtime: Date,
   signal: AbortSignal,
+  options?: { expectedSessionId: string },
 ): Promise<ImportableProviderSession | null> {
   const acc: ClaudeSessionDescriptorAccumulator = {
     sessionId: null,
@@ -7924,6 +7998,16 @@ async function parseClaudeSessionDescriptor(
 
   // Keep only the current record, including image records larger than a read chunk.
   const record: Buffer[] = [];
+  const maxIdentityRecordBytes = 4 * 1024 * 1024;
+  let retainedBytes = 0;
+  function retain(piece: Buffer): void {
+    retainedBytes += piece.byteLength;
+    if (options && retainedBytes > maxIdentityRecordBytes) {
+      record.length = 0;
+      return;
+    }
+    record.push(piece);
+  }
   const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024, signal });
   function applyRecord(): void {
     const line = Buffer.concat(record).toString("utf8");
@@ -7934,19 +8018,34 @@ async function parseClaudeSessionDescriptor(
     } catch {
       return;
     }
+    if (options) {
+      if (
+        isObjectRecord(entry) &&
+        entry.sessionId === options.expectedSessionId &&
+        entry.isSidechain !== true &&
+        typeof entry.cwd === "string" &&
+        path.isAbsolute(entry.cwd)
+      ) {
+        acc.sessionId = options.expectedSessionId;
+        acc.cwd = entry.cwd;
+      }
+      return;
+    }
     applyClaudeSessionEntryToAccumulator(entry, acc);
   }
   try {
-    for await (const chunk of stream) {
+    scan: for await (const chunk of stream) {
       signal.throwIfAborted();
       let start = 0;
       while (start < chunk.length) {
         const newline = chunk.indexOf(10, start);
         const end = newline === -1 ? chunk.length : newline;
-        record.push(chunk.subarray(start, end));
+        retain(chunk.subarray(start, end));
         if (newline === -1) break;
         applyRecord();
         record.length = 0;
+        retainedBytes = 0;
+        if (options && acc.cwd) break scan;
         start = newline + 1;
       }
     }

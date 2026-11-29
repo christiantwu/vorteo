@@ -92,6 +92,11 @@ function resolveWithCustomWebOverlay(context, moduleName, platform) {
 }
 
 config.resolver.resolveRequest = (context, moduleName, platform) => {
+  // Metro excludes daemon output. Resolve this shared contract from its canonical source.
+  if (moduleName === "@getpaseo/server/factory-lean") {
+    const contracts = path.resolve(projectRoot, "../../plugins/factory/shared/lean.ts");
+    return defaultResolveRequest(context, contracts, platform);
+  }
   if (
     isWatchdogBuild &&
     platform === "android" &&

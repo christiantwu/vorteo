@@ -5682,17 +5682,60 @@ test("Factory runner recovery keeps both daemon home paths and parks a reserved 
   const ledger = createLeanStateStore(alias);
   const reads = vi.spyOn(ledger, "read");
   const reserved = vi.spyOn(host, "reserveFactoryWorkspace");
+  const tracked = vi.spyOn(host, "trackFactoryHostRunner");
   const rows = [logical, canonical].map((cwd) => ({ workspaceId: randomUUID(), cwd, projectId }));
-  const mixedCase = {
+  const acceptanceName = `acceptance-private-2-${"a".repeat(40)}`;
+  const acceptance = {
     workspaceId: randomUUID(),
-    cwd: join(home, "factory", "lean", "runner-workspaces", "B".repeat(64), "FOREMAN-OP-2"),
     projectId,
+    cwd: join(home, "factory", "lean", "runner-workspaces", "b".repeat(64), acceptanceName),
   };
+  const delivery = {
+    workspaceId: `wks_delivery_${randomUUID().replaceAll("-", "")}`,
+    projectId,
+    cwd: "",
+  };
+  delivery.cwd = join(home, "factory", "lean", "delivery-runners", delivery.workspaceId);
+  mkdirSync(delivery.cwd, { recursive: true });
+  const ordinary = { workspaceId: randomUUID(), cwd: home, projectId };
+  const mixedAcceptance = (root: string) =>
+    join(
+      root,
+      "FACTORY",
+      "LEAN",
+      "RUNNER-WORKSPACES",
+      "B".repeat(64),
+      acceptanceName.toUpperCase(),
+    );
+  const mixedCase = [home, alias]
+    .flatMap((root) => [
+      join(root, "FACTORY", "LEAN", "RUNNER-WORKSPACES", "B".repeat(64), "FOREMAN-OP-2"),
+      join(root, "FACTORY", "LEAN", "DELIVERY-RUNNERS", delivery.workspaceId.toUpperCase()),
+      mixedAcceptance(root),
+    ])
+    .map((cwd) => ({ workspaceId: randomUUID(), cwd, projectId }));
+  const wrongShape = [
+    join(delivery.cwd, "nested"),
+    join(home, "factory", "lean", "delivery-runners", "wks_delivery_invalid"),
+    join(logical, "nested"),
+    join(acceptance.cwd, "nested"),
+    join(home, "factory", "lean", "runner-workspaces", "b".repeat(63), "foreman-op-2"),
+  ].map((cwd) => ({
+    workspaceId: randomUUID(),
+    cwd,
+    projectId,
+  }));
+  const workspaceRows = [...rows, delivery, acceptance, ordinary, ...mixedCase, ...wrongShape];
   const now = new Date().toISOString();
+  const acceptanceRecord = {
+    id: randomUUID(),
+    cwd: process.platform === "win32" ? mixedAcceptance(alias) : acceptance.cwd,
+  };
   const records: Array<Pick<StoredAgentRecord, "id" | "cwd" | "workspaceId">> = [
     { id: randomUUID(), cwd: logical },
     { id: randomUUID(), cwd: canonical },
     { id: randomUUID(), cwd: home, workspaceId: rows[0]!.workspaceId },
+    acceptanceRecord,
   ];
   for (const record of records) {
     await storage.upsert({
@@ -5710,14 +5753,31 @@ test("Factory runner recovery keeps both daemon home paths and parks a reserved 
     storage,
     host,
     {
-      list: async () => [...rows, mixedCase],
-      get: async (id) => rows.find((row) => row.workspaceId === id) ?? null,
+      list: async () => workspaceRows,
+      get: async (id) => workspaceRows.find((row) => row.workspaceId === id) ?? null,
     },
     logger,
     ledger,
   );
-  const expected = process.platform === "win32" ? [...rows, mixedCase] : rows;
+  const expected = [...rows, delivery, acceptance];
+  if (process.platform === "win32") expected.push(...mixedCase);
   expect(reserved.mock.calls).toEqual(expected.map((row) => [row.workspaceId]));
+  expect(tracked).toHaveBeenCalledWith(acceptanceRecord.id, null, true);
+  const loadLegacy = vi.fn(async () => []);
+  await expect(host.fetchSavedTimeline(acceptanceRecord.id, {}, loadLegacy)).rejects.toThrow(
+    "private Factory Acceptance transcript",
+  );
+  expect(loadLegacy).not.toHaveBeenCalled();
+  await expect(
+    host.createAgent({ provider: "claude", cwd: delivery.cwd }, randomUUID(), {
+      workspaceId: delivery.workspaceId,
+    }),
+  ).rejects.toThrow("verified project reservation");
+  const normal = await host.createAgent({ provider: "claude", cwd: ordinary.cwd }, randomUUID(), {
+    workspaceId: ordinary.workspaceId,
+  });
+  await host.closeAgent(normal.id);
+  await host.flush();
   expect(reads).toHaveBeenCalledExactlyOnceWith(projectId);
   for (const record of records) {
     expect((await storage.get(record.id))?.factoryRunnerProjectId).toBeUndefined();
@@ -5746,6 +5806,123 @@ test("Factory runner recovery keeps both daemon home paths and parks a reserved 
   await expect(
     damaged.createAgent({ provider: "claude", cwd: home, toolAccess: "none" }, records[1]!.id, {}),
   ).rejects.toThrow("verified project reservation");
+});
+
+test("sealed Factory Acceptance keeps streamed findings off shared live and saved paths", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "factory-private-acceptance-"));
+  onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, "agents");
+  const id = randomUUID();
+  const workspaceId = randomUUID();
+  const finding = "private proof deliberately split across provider events";
+  const diagnostic = "private stale-resume diagnostic sentinel";
+  let initialStartFails = true;
+  const reply = JSON.stringify({ method: "accept", input: {}, privateFollowUp: finding });
+  const launch = vi.fn();
+  class AcceptanceClient extends TestAgentClient {
+    override async createSession(
+      config: AgentSessionConfig,
+      context?: AgentLaunchContext,
+    ): Promise<AgentSession> {
+      launch(context?.requirePrivateAcceptance);
+      const session = new TestAgentSession(config);
+      const provider = "claude";
+      return Object.assign(session, {
+        describePersistence: () => ({ provider, sessionId: session.id }),
+        getCurrentMode: async () => "default",
+        async startTurn() {
+          if (initialStartFails) {
+            initialStartFails = false;
+            throw new Error(diagnostic);
+          }
+          const turnId = "acceptance-turn";
+          for (const text of [reply.slice(0, 31), reply.slice(31)]) {
+            session.pushEvent({
+              type: "timeline",
+              provider,
+              turnId,
+              item: { type: "assistant_message", text },
+            });
+          }
+          session.pushEvent({ type: "turn_completed", provider, turnId });
+          return { turnId };
+        },
+      });
+    }
+  }
+  function makeHost(registry: AgentStorage, verified = true) {
+    const client = new AcceptanceClient("claude");
+    if (verified) Object.assign(client, { supportsHostedPrivateAcceptance: true });
+    const manager = new AgentManager({
+      clients: { claude: client },
+      providerDefinitions: { claude: { enabled: true, derivedFromProviderId: null } },
+      registry,
+      logger,
+    });
+    manager.trackFactoryHostRunner(id, "project", true);
+    manager.setFactoryHostRunnerLookup(async (agent, workspace) =>
+      agent === id && workspace === workspaceId
+        ? { role: "foreman-op", account: "claude", privateAcceptance: true }
+        : null,
+    );
+    return manager;
+  }
+  const storage = new AgentStorage(dir, logger);
+  const config = { provider: "claude", cwd, toolAccess: "none", modeId: "default" } as const;
+  const unverified = makeHost(storage, false);
+  await expect(unverified.createAgent(config, id, { workspaceId })).rejects.toThrow(
+    "Private Factory Acceptance requires a compatible Session Host.",
+  );
+  expect(launch).not.toHaveBeenCalled();
+  const host = makeHost(storage);
+  try {
+    await host.createAgent(config, id, { workspaceId });
+    expect(launch).toHaveBeenCalledExactlyOnceWith(true);
+    const receive = vi.fn();
+    const stop = host.subscribe(receive, { agentId: id, replayState: false });
+    try {
+      await expect(host.runAgent(id, "Review this commit.")).rejects.toThrow(
+        "Private Acceptance could not start.",
+      );
+      expect(JSON.stringify(receive.mock.calls)).not.toContain(diagnostic);
+      expect(host.getAgent(id)?.lastError).not.toContain(diagnostic);
+      const run = await host.runAgent(id, "Review this commit.", { clientMessageId: randomUUID() });
+      expect(run.timeline).toEqual([]);
+      expect((await storage.get(id))?.factoryPrivateAcceptance).toBe(true);
+      expect(receive.mock.calls.flat().map((event) => event.type)).toContain("agent_stream");
+      expect(JSON.stringify(receive.mock.calls)).not.toContain("private proof");
+      expect(JSON.stringify(receive.mock.calls)).not.toContain("provider events");
+      expect(host.getTimeline(id)).toEqual([]);
+      await expect(host.getTimelineRows(id)).resolves.toEqual([]);
+      await expect(host.waitForAgentEvent(id)).resolves.toMatchObject({ lastMessage: null });
+      await expect(host.readJournal(id)).resolves.toEqual([]);
+      await expect(host.readFactoryAcceptanceReply(id)).resolves.toBe(reply);
+      expect(() => host.fetchTimeline(id)).toThrow(/private Factory Acceptance/);
+    } finally {
+      stop();
+    }
+    await host.closeAgent(id);
+    await host.flush();
+    const restarted = makeHost(new AgentStorage(dir, logger));
+    await expect(
+      restarted.fetchSavedTimeline(id, {}, async () => {
+        throw new Error("Native history must not be reopened");
+      }),
+    ).rejects.toThrow(/private Factory Acceptance/);
+    await expect(restarted.getLastAssistantMessage(id)).resolves.toBeNull();
+    await expect(restarted.readFactoryAcceptanceReply(id)).resolves.toBe(reply);
+    await expect(
+      restarted.importProviderSession({
+        provider: "claude",
+        providerHandleId: (await storage.get(id))!.persistence!.sessionId,
+        cwd,
+        workspaceId,
+      }),
+    ).rejects.toThrow(/cannot be imported/);
+  } finally {
+    await host.closeAgent(id).catch(() => undefined);
+    await host.flush();
+  }
 });
 
 test("Factory Reviewer authority pins its session across creation, mode changes, and reload", async () => {
@@ -5820,6 +5997,148 @@ test("Factory Reviewer authority pins its session across creation, mode changes,
     await host.flush();
   }
 });
+
+test.each(["live", "restart before the first turn"] as const)(
+  "Factory Delivery keeps its tool boundary and accepts only its assigned turn (%s)",
+  async (stage) => {
+    const cwd = mkdtempSync(join(tmpdir(), "factory-delivery-session-"));
+    const storage = new AgentStorage(join(cwd, "agents"), logger);
+    const launches: string[] = [];
+    let deliveryClosing = false;
+    const prompts: string[] = [];
+    function deliverySession(config: AgentSessionConfig): AgentSession {
+      const session = new TestAgentSession(config);
+      const nativeId = session.id;
+      if (stage !== "live") {
+        Object.defineProperty(session, "id", { get: () => (prompts.length ? nativeId : null) });
+      }
+      const start = session.startTurn.bind(session);
+      return Object.assign(session, {
+        getCurrentMode: async () => "default",
+        describePersistence: () =>
+          stage === "live" || prompts.length ? { provider: "claude", sessionId: session.id } : null,
+        async startTurn(prompt: AgentPromptInput) {
+          prompts.push(String(prompt));
+          return start(prompt);
+        },
+      });
+    }
+    class DeliveryClient extends TestAgentClient {
+      override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+        launches.push("create");
+        return deliverySession(config);
+      }
+      override async resumeSession(
+        _handle: AgentPersistenceHandle,
+        config?: Partial<AgentSessionConfig>,
+      ): Promise<AgentSession> {
+        launches.push("resume");
+        return deliverySession({ provider: "claude", cwd, ...config });
+      }
+    }
+    const id = randomUUID();
+    const workspaceId = randomUUID();
+    function makeHost() {
+      const manager = new AgentManager({
+        clients: { claude: new DeliveryClient("claude") },
+        providerDefinitions: { claude: { enabled: true, derivedFromProviderId: null } },
+        registry: storage,
+        logger,
+      });
+      manager.reserveFactoryWorkspace(workspaceId);
+      manager.trackFactoryHostRunner(id, "project");
+      manager.setFactoryHostRunnerLookup(async (agent, workspace, project) =>
+        agent === id && workspace === workspaceId && project === "project"
+          ? { role: "delivery", account: "claude", deliveryClosing }
+          : null,
+      );
+      return manager;
+    }
+    let host = makeHost();
+    try {
+      const create = () =>
+        host.createAgent({ provider: "claude", cwd, toolAccess: "none", modeId: "default" }, id, {
+          workspaceId,
+        });
+      await expect(create()).rejects.toThrow("Delivery creation requires its current run fence");
+      await expect(host.withFactoryDeliveryCreate(id, async () => false, create)).rejects.toThrow(
+        "provider call lost its run fence",
+      );
+      expect(launches).toEqual([]);
+      expect(await storage.get(id)).toBeNull();
+      const authorizeCreate = vi.fn(async () => true);
+      await host.withFactoryDeliveryCreate(id, authorizeCreate, create);
+      expect(authorizeCreate).toHaveBeenCalledOnce();
+      await expect(host.getToolAccess(id)).resolves.toBe("none");
+      await expect(host.hasFactoryOperationalRole(id)).resolves.toBe(false);
+      expect(host.getPaseoToolPolicy(id)).toEqual({ enabled: false });
+      if (stage === "live") {
+        await expect(
+          host.runAgent(id, "unbound", { origin: "agent", clientMessageId: randomUUID() }),
+        ).rejects.toThrow("Only Factory can start the assigned Delivery turn");
+        await expect(host.setAgentMode(id, "bypassPermissions")).rejects.toThrow(
+          "verified tool boundary",
+        );
+        await expect(
+          host.runAgent(id, "write the notes", { origin: "agent", clientMessageId: id }),
+        ).rejects.toThrow("Only Factory can start the assigned Delivery turn");
+        await host.flush();
+        await host.reloadAgentSession(id);
+      } else {
+        expect((await storage.get(id))?.persistence).toBeFalsy();
+        await host.closeAgent(id);
+        await host.flush();
+        host = makeHost();
+        await expect(
+          host.startFactoryDeliveryPrompt(
+            id,
+            "write the notes",
+            async () => false,
+            async () => true,
+          ),
+        ).resolves.toBe(false);
+        expect(launches).toEqual(["create"]);
+      }
+      expect((await storage.get(id))?.factoryRunnerProjectId).toBe("project");
+      const authorizeTurn = vi.fn(async () => true);
+      await expect(
+        host.startFactoryDeliveryPrompt(id, "write the notes", async () => true, authorizeTurn),
+      ).resolves.toBe(true);
+      expect(authorizeTurn).toHaveBeenCalledOnce();
+      expect(prompts).toEqual(["write the notes"]);
+      expect(launches).toEqual(stage === "live" ? ["create", "resume"] : ["create", "create"]);
+      await expect(host.getToolAccess(id)).resolves.toBe("none");
+      if (stage === "live") {
+        await vi.waitFor(() => expect(host.hasInFlightRun(id)).toBe(false));
+        deliveryClosing = true;
+        const handle = (await storage.get(id))?.persistence;
+        if (!handle) throw new Error("The fixture needs a saved native session.");
+        await expect(host.reloadAgentSession(id)).rejects.toThrow("verified close retirement");
+        await host.closeAgent(id);
+        await expect(
+          host.resumeAgentFromPersistence(handle, { cwd, toolAccess: "none" }, id, { workspaceId }),
+        ).rejects.toThrow("verified close retirement");
+        const history = await host.fetchSavedTimeline(id, { limit: 20 }, undefined, {
+          useRetainedTimeline: true,
+        });
+        expect(history.rows).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ item: expect.objectContaining({ text: "write the notes" }) }),
+          ]),
+        );
+        expect(launches).toEqual(["create", "resume"]);
+        const ordinary = await host.createAgent({ provider: "claude", cwd }, randomUUID(), {});
+        expect(ordinary.id).not.toBe(id);
+        await host.closeAgent(ordinary.id);
+        expect(launches).toEqual(["create", "resume", "create"]);
+      }
+    } finally {
+      if (host.getAgent(id)) await host.closeAgent(id);
+      await host.flush();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  },
+);
 
 test("createAgent closes and rejects a provider session that cannot honor MCP servers", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-test-"));

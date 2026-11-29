@@ -102,6 +102,7 @@ export interface DeliveryHostGateRecord extends HostGateRecord {
 export type ReadDeliveryHostGate = (
   commit: string,
   configuredBaseline?: string | null,
+  historicalRecipe?: boolean,
 ) => Promise<DeliveryHostGateRecord | null>;
 
 interface DeliveryLedger extends IssueLedger {
@@ -125,6 +126,8 @@ export interface DeliveryHostGateOptions {
   state: LeanStateStore;
   /** The shared authenticated, budgeted GitHub client for this installation. */
   github: FactoryGitHub;
+  /** Resolve the currently authorized native primary from the live owner policy. */
+  readPrimary?(): Promise<string | null>;
   /** Override only with an authenticated policy reader pinned to the named commit. */
   readPolicy?(commit: string): Promise<DeliveryHostPolicy | null>;
   /** Explicitly trusted installed commit for a project with no successful delivery receipt. */
@@ -315,9 +318,11 @@ function securityPassed(
 async function validatedIntent(
   intent: MergeIntent,
   evidence: Extract<MergeEvidence, { kind: "merged" }>,
+  primary: string | null,
 ) {
+  if (intent.hostGate && (!primary || intent.hostGate.primary !== primary)) return false;
   const result = await createMergeGate({
-    here: "",
+    here: primary ?? "",
     read: async () => evidence,
     currentMergeEpoch: async () => 1,
     fenceMerge: async () => true,
@@ -343,11 +348,20 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
   if (!/^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/iu.test(repository))
     throw new Error("Delivery requires a valid GitHub repository.");
   const sameRepository = (name: string) => name.toLowerCase() === repository.toLowerCase();
+  class HistoryUnavailable extends Error {}
+
+  function evidenceRefused(error: unknown): false {
+    if (error instanceof HistoryUnavailable) throw error;
+    return false;
+  }
 
   async function get<T>(path: string, schema: z.ZodType<T>): Promise<T> {
     const route = `repos/${repository}` + (path ? `/${path}` : "");
-    const response = await github.rest("GET", route);
-    if (response.status !== 200) throw new Error("GitHub could not verify the delivery history.");
+    const response = await github.rest("GET", route).catch((cause: unknown) => {
+      throw new HistoryUnavailable("GitHub could not read the delivery history.", { cause });
+    });
+    if (response.status !== 200)
+      throw new HistoryUnavailable("GitHub could not verify the delivery history.");
     return schema.parse(response.body);
   }
 
@@ -626,16 +640,24 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     initial: { name: string; head: string },
     delivered: string | null,
     configured: string | null | undefined,
+    recipeCommit: string | null,
   ) {
     const history: Commit[] = [];
     let next = initial.head;
     for (let count = 0; count <= historyLimit; count++) {
       if (
         next === configured &&
-        (await attestsBaseline(ledger, history, next, initial.name).catch(() => false))
+        (await attestsBaseline(ledger, history, next, initial.name).catch(evidenceRefused))
       )
         return { history, checkpoint: next, attested: true };
-      if (next === delivered) return { history, checkpoint: next, attested: false };
+      if (
+        next === delivered &&
+        (recipeCommit === null ||
+          next === recipeCommit ||
+          history.some(({ sha }) => sha === recipeCommit))
+      ) {
+        return { history, checkpoint: next, attested: false };
+      }
       if (count === historyLimit) break;
       const current = await readCommit(next);
       const parent = current.parents[0]?.sha;
@@ -671,18 +693,23 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
       ].every((start) => start <= local.acceptedAt && local.acceptedAt < mergedBefore)
     )
       return false;
-    const approved = await validatedIntent(intent, {
-      kind: "merged",
-      mergeSha: landed.sha,
-      pull: {
-        number: intent.number,
-        headSha: intent.headSha,
-        checks: "pending",
-        sameRepo: true,
-        targetsDefaultBranch: true,
-        branch: pull.head.ref,
+    const primary = intent.hostGate ? ((await options.readPrimary?.()) ?? null) : null;
+    const approved = await validatedIntent(
+      intent,
+      {
+        kind: "merged",
+        mergeSha: landed.sha,
+        pull: {
+          number: intent.number,
+          headSha: intent.headSha,
+          checks: "pending",
+          sameRepo: true,
+          targetsDefaultBranch: true,
+          branch: pull.head.ref,
+        },
       },
-    });
+      primary,
+    );
     if (!approved || !(await verifyRebase(intent, firstParent, landed.tree.sha))) return false;
     const paths = await changedPaths(pull, firstParent);
     if (
@@ -698,17 +725,30 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     return securityPassed(ledger, intent, policy, local, paths, mergedBefore);
   }
 
-  return async (commit, configuredBaseline = options.baselineCommit) => {
+  return async (commit, configuredBaseline = options.baselineCommit, historicalRecipe = false) => {
     if (!oid.safeParse(commit).success) return null;
-    const park = (reason: string): DeliveryHostGateRecord => {
+    const park = (reason: string, retryable?: true): DeliveryHostGateRecord => {
       const failed = { passed: false, sha: commit };
-      return { commit, trust: failed, verdict: failed, ownerOnly: failed, reason };
+      return {
+        commit,
+        trust: failed,
+        verdict: failed,
+        ownerOnly: failed,
+        reason,
+        ...(retryable && { retryable }),
+      };
     };
     try {
       const ledger: DeliveryLedger = await state.read(projectId);
       const delivered = successfulBaseline(ledger, options.initialDeliveredCommit);
       const initial = await defaultBranch();
-      const range = await deliveryRange(ledger, initial, delivered, configuredBaseline);
+      const range = await deliveryRange(
+        ledger,
+        initial,
+        delivered,
+        configuredBaseline,
+        historicalRecipe ? commit : null,
+      );
       if (!range)
         return park("Factory could not verify a delivery checkpoint on the default branch.");
       const target = range.history.findIndex(({ sha }) => sha === commit);
@@ -727,7 +767,7 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
       }
       const blocked: string[] = [];
       for (const landed of batch) {
-        if (!(await acceptedCommit(ledger, landed, initial.name).catch(() => false)))
+        if (!(await acceptedCommit(ledger, landed, initial.name).catch(evidenceRefused)))
           blocked.push(landed.sha.slice(0, 12));
       }
       if (blocked.length) {
@@ -736,7 +776,7 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
         return park(`Host delivery is waiting for verified commits. Review ${listed}${extra}.`);
       }
       if (!isDeepStrictEqual(initial, await defaultBranch()))
-        return park("The default branch changed while Factory checked the delivery history.");
+        return park("The default branch changed while Factory checked the delivery history.", true);
       const passed = { passed: true, sha: commit };
       return {
         commit,
@@ -745,9 +785,12 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
         ownerOnly: passed,
         checkpoint: range.checkpoint,
       };
-    } catch {
+    } catch (error) {
       // Failed GitHub reads, malformed ledger evidence, and policy failures all deny execution.
-      return park("Factory could not read the trusted first-parent delivery history.");
+      return park(
+        "Factory could not read the trusted first-parent delivery history.",
+        error instanceof HistoryUnavailable ? true : undefined,
+      );
     }
   };
 }

@@ -1,5 +1,6 @@
 import type { AgentPromptInput } from "../agent-sdk-types.js";
 import { afterAll, describe, expect, test, vi } from "vitest";
+import pino from "pino";
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 
@@ -551,6 +552,147 @@ test.skipIf(process.platform !== "darwin")(
     }
   },
 );
+
+test("uses native metadata before listing or importing a private Acceptance thread", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "codex-acceptance-import-"));
+  vi.stubEnv("PASEO_HOME", home);
+  try {
+    const cwd = "/workspace/ordinary";
+    const secret = "private-codex-import-fixture";
+    const privateCwd = `/var/example/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-7-${"b".repeat(40)}`;
+    const source = createFakeCodexAppServer({
+      "thread/start": () => ({ thread: { id: "bound-without-cwd" } }),
+      "turn/start": async () => {
+        expect(await isPrivateAcceptanceNativeSession("codex", "bound-without-cwd")).toBe(true);
+        return { turn: { id: "private-turn" } };
+      },
+    });
+    const session = await createProviderWithFakeAppServer(source).createSession(
+      createConfig({ cwd: privateCwd, model: "gpt-5.4" }),
+    );
+    try {
+      await session.startTurn("Private finding");
+      expect(source.requests().some(({ method }) => method === "turn/start")).toBe(true);
+    } finally {
+      await session.close();
+    }
+    const appServer = createFakeCodexAppServer({
+      "thread/list": () => ({
+        data: [
+          { id: "private-thread", cwd: privateCwd, preview: secret },
+          { id: "public-thread", cwd, preview: "Ordinary same-account thread" },
+          { id: "bound-without-cwd", preview: secret },
+          { id: "ordinary-without-cwd", preview: "Ordinary legacy thread" },
+        ],
+      }),
+      "thread/read": (params) => {
+        const id = (params as { threadId: string }).threadId;
+        return { thread: id === "private-thread" ? { id, cwd: privateCwd } : { id } };
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+    const config = createConfig({ cwd });
+    const sessions = await provider.listImportableSessions();
+    expect(sessions.map(({ providerHandleId }) => providerHandleId)).toEqual([
+      "public-thread",
+      "ordinary-without-cwd",
+    ]);
+    expect(JSON.stringify(sessions)).not.toContain(secret);
+    const separateServer = createFakeCodexAppServer({
+      "thread/read": () => ({ thread: { id: "private-thread", cwd: privateCwd } }),
+    });
+    const importer = createProviderWithFakeAppServer(separateServer);
+    const resume = vi.spyOn(importer, "resumeSession");
+    await expect(
+      importer.importSession(
+        { cwd, providerHandleId: "private-thread" },
+        { config, storedConfig: config },
+      ),
+    ).rejects.toThrow(/cannot be imported/);
+    expect(resume).not.toHaveBeenCalled();
+    const missing = createFakeCodexAppServer({
+      "thread/read": () => ({ thread: { id: "ordinary-without-cwd" } }),
+    });
+    const missingImporter = createProviderWithFakeAppServer(missing);
+    await expect(
+      missingImporter.importSession(
+        { cwd, providerHandleId: "bound-without-cwd" },
+        { config, storedConfig: config },
+      ),
+    ).rejects.toThrow(/cannot be imported/);
+    expect(missing.requests()).toHaveLength(0);
+    await expect(
+      missingImporter.assertPublicHistory({ providerHandleId: "ordinary-without-cwd" }),
+    ).resolves.toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Codex resumes the session ID and rejects either protected handle identity", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "codex-resume-custody-"));
+  vi.stubEnv("PASEO_HOME", home);
+  const appServer = createFakeCodexAppServer();
+  const provider = createProviderWithFakeAppServer(appServer);
+  try {
+    await protectAcceptanceNativeSession("codex", "private-id");
+    const overrides = { cwd: "/workspace/ordinary" };
+    for (const handle of [
+      { sessionId: "thread-1", nativeHandle: "private-id" },
+      { sessionId: "private-id", nativeHandle: "thread-1" },
+    ]) {
+      await expect(provider.resumeSession(handle, overrides)).rejects.toThrow(
+        "Private Factory Acceptance",
+      );
+    }
+    expect(appServer.requests()).toEqual([]);
+    const ordinary = await provider.resumeSession(
+      { sessionId: "thread-1", nativeHandle: "archive-alias" },
+      overrides,
+    );
+    try {
+      expect(appServer.requests()).toContainEqual(
+        expect.objectContaining({
+          method: "thread/resume",
+          params: expect.objectContaining({ threadId: "thread-1" }),
+        }),
+      );
+    } finally {
+      await ordinary.close();
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("private Acceptance omits Codex projected logs without silencing ordinary session events", () => {
+  const entries: string[] = [];
+  const logger = pino({ level: "trace" }, { write: (line) => entries.push(line) });
+  const privateCwd = `/var/example/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-7-${"b".repeat(40)}`;
+  const create = (cwd: string) =>
+    new CodexAppServerAgentSession(
+      createConfig({ cwd }),
+      null,
+      logger,
+      async () => createFakeCodexAppServer().child,
+    );
+  const send = (session: CodexAppServerAgentSession, text: string) =>
+    castInternals<{ notifySubscribers(event: AgentStreamEvent): void }>(session).notifySubscribers({
+      type: "timeline",
+      provider: "codex",
+      item: { type: "assistant_message", text },
+    });
+  const restricted = create(privateCwd);
+  const stream = vi.fn();
+  restricted.subscribe(stream);
+  send(restricted, "private Codex projected sentinel");
+  expect(JSON.stringify(stream.mock.calls)).toContain("private Codex projected sentinel");
+  send(create("/workspace/ordinary"), "ordinary Codex projected control");
+  expect(entries.join("")).not.toContain("private Codex projected sentinel");
+  expect(entries.join("")).toContain("ordinary Codex projected control");
+});
 
 function createGovernedAppServer(
   accountId = "reserved-account",
@@ -3582,6 +3724,14 @@ describe("Codex app-server provider", () => {
   });
 
   test("unarchives Codex when an active Paseo agent resumes an archived thread", async () => {
+    const metadata = createFakeCodexAppServer({
+      "thread/read": () => Promise.reject(new Error("archived thread metadata is unavailable")),
+    });
+    await expect(
+      createProviderWithFakeAppServer(metadata).assertPublicHistory({
+        providerHandleId: "archived-thread-id",
+      }),
+    ).resolves.toBeUndefined();
     const threadRequests: string[] = [];
     let resumeAttempts = 0;
     const appServer = createFakeCodexAppServer({
@@ -9441,6 +9591,68 @@ describe("Codex app-server provider", () => {
 });
 
 describe("Codex importable sessions", () => {
+  test("reports listing permission failures without exposing a mixed provider payload", async () => {
+    const sentinel = "private-acceptance-listing-sentinel";
+    async function failure(includePrivatePayload: boolean) {
+      const logs: string[] = [];
+      const logger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+      let pages = 0;
+      const appServer = createFakeCodexAppServer({
+        "thread/list": () => {
+          if (includePrivatePayload) {
+            pages++;
+            if (pages === 1)
+              return {
+                data: [
+                  { id: "ordinary", preview: "Ordinary session" },
+                  {
+                    id: "private",
+                    cwd: `/fixture/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-1-${"b".repeat(40)}`,
+                    preview: sentinel,
+                  },
+                ],
+                nextCursor: "page-two",
+              };
+            appServer.child.stdout.write(`invalid stdout ${sentinel}\n`);
+            appServer.child.stderr.write(`native stderr ${sentinel}\n`);
+            appServer.child.stdout.write(
+              JSON.stringify({
+                method: "thread/updated",
+                params: { preview: sentinel },
+              }) + "\n",
+            );
+          }
+          const detail = includePrivatePayload ? ` ${sentinel}` : "";
+          return {
+            __jsonRpcError: {
+              message: `Permission denied reading saved sessions${detail}`,
+              code: includePrivatePayload ? sentinel : -32000,
+              ...(includePrivatePayload && { data: { preview: sentinel } }),
+            },
+          };
+        },
+      });
+      const provider = new CodexAppServerAgentClient(logger);
+      castInternals<{ spawnAppServer: () => Promise<ChildProcessWithoutNullStreams> }>(
+        provider,
+      ).spawnAppServer = async () => appServer.child;
+      const error = await provider.listImportableSessions().catch((rejected: unknown) => rejected);
+      return { error, logs: logs.join("") };
+    }
+    expect((await failure(false)).error).toMatchObject({
+      message: expect.stringContaining("permissions"),
+      code: -32000,
+    });
+    const result = await failure(true);
+    expect(result.error).toMatchObject({
+      message: expect.stringContaining("permissions"),
+      code: undefined,
+      data: undefined,
+    });
+    expect(String(result.error)).not.toContain(sentinel);
+    expect(result.logs).not.toContain(sentinel);
+  });
+
   const CODEX_THREAD_PAGE_CAP = 100;
 
   // Codex answers thread/list with at most 100 rows per response whatever limit
@@ -10387,3 +10599,7 @@ describe("Codex refresh refusal during session start", () => {
     },
   );
 });
+import {
+  isPrivateAcceptanceNativeSession,
+  protectAcceptanceNativeSession,
+} from "../private-acceptance-workspace.js";
