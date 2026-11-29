@@ -138,6 +138,13 @@ export const en = {
     repository: "GitHub repository",
     invalid: "Enter a GitHub repository as owner/name.",
     retained: "Factory heartbeats will be removed. Workspaces, agents and history stay.",
+    enableLeanMenu: "Turn on Lean Factory…",
+    enableLean: "Turn on Lean Factory",
+    leanWhere:
+      "Lean Factory runs only on the Host. Its Builders run on the Host Mac as the user its daemon runs as, not on the device showing this page, and work on {{repository}}.",
+    leanProject: "Project: {{project}}",
+    leanOn: "Lean Factory: on",
+    leanPaused: "Lean Factory: paused",
     design: {
       floor: "Floor",
       mission: "Mission",

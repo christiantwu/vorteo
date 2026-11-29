@@ -26,8 +26,17 @@ interface Request {
   onResult: (state: ProjectFactoryState) => void;
   /** Turn on Factory with this thread adopted as the Foreman (#360). Enable only. */
   adoptForeman?: string;
+  /**
+   * Enable only. Lean must be sent explicitly: the daemon accepts it only from the owner's app
+   * (owner-writes.ts), and absent keeps the project's mode, or crew for a new one.
+   */
+  mode?: "lean";
+  /** The project's display name, shown in the Lean confirmation; the path's last part if absent. */
+  projectName?: string;
 }
 const dialog = create<{ request: Request | null }>(() => ({ request: null }));
+// Each open takes a number; a slow remote lookup for an earlier open never replaces a later one.
+let latestOpen = 0;
 export async function openFactoryDialog(
   request: Omit<Request, "repository"> & {
     serverId: string;
@@ -35,6 +44,7 @@ export async function openFactoryDialog(
     repository: string | null;
   },
 ) {
+  const open = ++latestOpen;
   let repository = request.repository ?? "";
   if (request.action === "enable" && !repository) {
     try {
@@ -46,12 +56,17 @@ export async function openFactoryDialog(
       /* Manual entry remains available. */
     }
   }
-  dialog.setState({ request: { ...request, repository } });
+  if (open !== latestOpen) return;
+  const projectName = request.projectName ?? request.projectPath.split(/[\\/]/).findLast(Boolean);
+  dialog.setState({ request: { ...request, repository, ...(projectName ? { projectName } : {}) } });
 }
 export function ProjectFactoryDialog() {
   const request = dialog((s) => s.request);
   return request ? (
-    <FactoryDialog key={`${request.projectId}:${request.action}`} request={request} />
+    <FactoryDialog
+      key={`${request.projectId}:${request.action}:${request.mode ?? ""}`}
+      request={request}
+    />
   ) : null;
 }
 function FactoryDialog({ request }: { request: Request }) {
@@ -71,6 +86,7 @@ function FactoryDialog({ request }: { request: Request }) {
       const state = await request.invoke(`factory.project.${request.action}`, {
         projectId: request.projectId,
         ...(request.action === "enable" ? { repository } : {}),
+        ...(request.action === "enable" && request.mode === "lean" ? { mode: "lean" } : {}),
         ...(request.action === "enable" && request.adoptForeman
           ? { adopt: { "factory-intake": request.adoptForeman } }
           : {}),
@@ -84,14 +100,10 @@ function FactoryDialog({ request }: { request: Request }) {
   }, [pending, request, repository, t]);
   const onSubmit = useCallback(() => void submit(), [submit]);
   const adopting = request.action === "enable" && !!request.adoptForeman;
-  const header = useMemo(
-    () => ({
-      title: adopting
-        ? t("projectFactory.makeForemanTitle")
-        : t(`projectFactory.${request.action}`),
-    }),
-    [t, request.action, adopting],
-  );
+  const lean = request.action === "enable" && request.mode === "lean";
+  const labels = dialogLabels(request.action, adopting, lean);
+  const confirmLabel = t(labels.confirm);
+  const header = useMemo(() => ({ title: t(labels.title) }), [t, labels.title]);
   const footer = useMemo(
     () => (
       <ActionFooter>
@@ -102,13 +114,11 @@ function FactoryDialog({ request }: { request: Request }) {
           onPress={onSubmit}
           disabled={pending || (request.action === "enable" && !validFactoryRepository(repository))}
         >
-          {adopting
-            ? t("projectFactory.makeForemanConfirm")
-            : t(`projectFactory.${request.action}`)}
+          {confirmLabel}
         </Button>
       </ActionFooter>
     ),
-    [close, pending, t, onSubmit, request.action, repository, adopting],
+    [close, pending, t, onSubmit, request.action, repository, confirmLabel],
   );
   return (
     <AdaptiveModalSheet visible onClose={close} header={header} footer={footer}>
@@ -130,6 +140,18 @@ function FactoryDialog({ request }: { request: Request }) {
           {repository && !validFactoryRepository(repository) ? (
             <Text style={textStyles.text}>{t("projectFactory.invalid")}</Text>
           ) : null}
+          {lean && request.projectName ? (
+            <Text style={textStyles.text} testID="factory-lean-project">
+              {t("projectFactory.leanProject", { project: request.projectName })}
+            </Text>
+          ) : null}
+          {lean ? (
+            <Text style={textStyles.text} testID="factory-lean-where">
+              {t("projectFactory.leanWhere", {
+                repository: validFactoryRepository(repository) ? repository : "owner/name",
+              })}
+            </Text>
+          ) : null}
         </>
       ) : (
         <Text style={textStyles.text}>{t("projectFactory.retained")}</Text>
@@ -141,6 +163,21 @@ function FactoryDialog({ request }: { request: Request }) {
       ) : null}
     </AdaptiveModalSheet>
   );
+}
+
+/** Title and confirm keys: adopting a Foreman, turning on Lean, or the plain action. */
+function dialogLabels(
+  action: Request["action"],
+  adopting: boolean,
+  lean: boolean,
+): { title: string; confirm: string } {
+  if (adopting)
+    return {
+      title: "projectFactory.makeForemanTitle",
+      confirm: "projectFactory.makeForemanConfirm",
+    };
+  if (lean) return { title: "projectFactory.enableLean", confirm: "projectFactory.enableLean" };
+  return { title: `projectFactory.${action}`, confirm: `projectFactory.${action}` };
 }
 
 const textStyles = StyleSheet.create((theme) => ({

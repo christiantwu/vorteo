@@ -3896,7 +3896,7 @@ A project enabled in Lean mode discovers trusted ready issues using its reposito
 
 The daemon stores Builder plans and review feedback privately. It uses saved launch records to bind managed runners to their project and workspace across restart. An older runner whose workspace identity cannot be verified stays parked for recovery.
 
-Owners can read recent dry-run discoveries and rehearsal decisions through the Lean view after a pause or restart. Pausing stops verified local issue runners and reconciles the installation’s own lease receipts. Rehearsal comments are limited to the assigned issue. Re-enabling a saved Lean project requires an explicit mode selection and matching repository settings.
+Owners can read recent dry-run discoveries and rehearsal decisions through the Lean view after a pause or restart. Pausing stops verified local issue runners and reconciles the installation’s own lease receipts. Rehearsal comments are limited to the assigned issue. Re-enabling a saved Lean project requires an explicit mode selection and matching repository settings. The owner turns Lean on from the project menu's Turn on Lean Factory item, shown only when the daemon advertises `factoryLean` and the project's Factory is off. Its confirmation names the project and the repository and says that Builders run on the Host Mac as the daemon's user, not on the device showing the page. It sends `mode: "lean"` explicitly through the owner-only enable path. The menu then reads back Lean Factory on or paused beside Pause, Resume and Turn off, and hides the crew-only Instructions and Worker models.
 
 During an installation drain, a Lean project that cannot stop or resume stays paused for retry. Other projects continue their own drain or resume.
 

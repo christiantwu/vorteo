@@ -13,11 +13,13 @@ const fixture = vi.hoisted(() => {
     checkout: vi.fn(),
     error: vi.fn(),
     confirm: vi.fn(),
+    lean: false,
     t: (key: string) => key,
   };
 });
 vi.mock("@/plugins/registry", () => ({ useInstalledPlugins: () => [fixture.plugin] }));
 vi.mock("@/components/ui/menu", () => ({ useMenuContext: () => ({ open: true }) }));
+vi.mock("@/runtime/host-features", () => ({ useHostFeature: () => fixture.lean }));
 vi.mock("./factory-instructions", () => ({ openFactoryInstructions: vi.fn() }));
 vi.mock("@/runtime/host-runtime", () => ({
   getHostRuntimeStore: () => ({ getClient: () => ({ getCheckoutStatus: fixture.checkout }) }),
@@ -93,6 +95,7 @@ beforeEach(() => {
   fixture.invoke.mockReset();
   fixture.checkout.mockReset();
   fixture.confirm.mockReset();
+  fixture.lean = false;
 });
 afterEach(cleanup);
 function renderActions(showDialog = false) {
@@ -225,5 +228,78 @@ it("keeps the enable dialog and repository open when the RPC fails", async () =>
   expect(onResult).not.toHaveBeenCalled();
   expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
     "owner/repo",
+  );
+});
+
+it("offers Lean only when the daemon advertises it, and only while Factory is off", async () => {
+  fixture.invoke.mockResolvedValue(off);
+  renderActions();
+  await screen.findByText("projectFactory.enableMenu");
+  expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
+  cleanup();
+  fixture.lean = true;
+  renderActions();
+  await screen.findByText("projectFactory.enableLeanMenu");
+  cleanup();
+  fixture.invoke.mockResolvedValue({ ...off, state: "on" });
+  renderActions();
+  await screen.findByText("projectFactory.pauseMenu");
+  expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
+});
+
+it("sends mode lean explicitly for the named repository and says where Builders run", async () => {
+  fixture.lean = true;
+  fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/repo.git" });
+  fixture.invoke
+    .mockResolvedValueOnce(off)
+    .mockResolvedValueOnce({ ...off, state: "on", mode: "lean", repository: "owner/repo" });
+  renderActions(true);
+  fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
+  await screen.findByTestId("factory-lean-where");
+  expect(screen.getByTestId("factory-lean-project")).toBeTruthy();
+  fireEvent.click(screen.getByText("projectFactory.enableLean"));
+  await screen.findByText("projectFactory.leanOn");
+  expect(fixture.invoke).toHaveBeenLastCalledWith("factory.project.enable", {
+    projectId: "project",
+    repository: "owner/repo",
+    mode: "lean",
+  });
+});
+
+it("reads back a paused lean project and keeps Resume beside it", async () => {
+  fixture.invoke.mockResolvedValue({ ...off, state: "paused", mode: "lean", repository: "o/r" });
+  renderActions();
+  expect(
+    ((await screen.findByText("projectFactory.leanPaused")) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  expect(screen.getByText("projectFactory.resumeMenu")).toBeTruthy();
+  expect(screen.queryByText("projectFactory.instructions")).toBeNull();
+});
+
+it("keeps the later project's dialog when an earlier remote lookup finishes last", async () => {
+  let finishFirst: (status: { remoteUrl: string }) => void = () => {};
+  fixture.checkout
+    .mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)))
+    .mockResolvedValueOnce({ remoteUrl: "git@github.com:owner/second.git" });
+  const open = (projectId: string) =>
+    openFactoryDialog({
+      serverId: "host",
+      projectId,
+      projectPath: `/${projectId}`,
+      repository: null,
+      action: "enable",
+      mode: "lean",
+      invoke: fixture.invoke,
+      onResult: vi.fn(),
+    });
+  await act(async () => {
+    const first = open("first");
+    await open("second");
+    finishFirst({ remoteUrl: "git@github.com:owner/first.git" });
+    await first;
+  });
+  render(<ProjectFactoryDialog />);
+  expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
+    "owner/second",
   );
 });
