@@ -675,7 +675,7 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     ledger: DeliveryLedger,
     landed: Commit,
     baseBranch: string,
-    grantRevisions?: ReadonlySet<string>,
+    recipeApproval?: "exact" | "settings-only",
   ) {
     // A malformed recorded Factory merge must fail its approval gate rather than use an exception.
     if (Object.values(ledger.runtimeMerges ?? {}).some((entry) => entry.mergeSha === landed.sha))
@@ -685,8 +685,10 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     const paths = await firstParentPaths(parentSha, landed.sha);
     if (!paths) return false;
     const parent = await readCommit(parentSha);
-    if (grantRevisions?.has(landed.sha) && (await recipeOnlyRebaseline(landed, parent, paths)))
-      return true;
+    const approvedRecipeEdit =
+      recipeApproval === "exact" ||
+      (recipeApproval === "settings-only" && paths.length === 1 && paths[0] === configPath);
+    if (approvedRecipeEdit && (await recipeOnlyRebaseline(landed, parent, paths))) return true;
     if (paths.every((file) => settingsSchemas.has(file)))
       return ownerSettings(ledger, landed, parent, baseBranch, paths);
     return deliveryRecord(ledger, landed, parent, paths);
@@ -869,9 +871,13 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
   ) {
     const { batch, checkpoint, current } = await grantedHistory(ledger, grant, commit, historical);
     const approvedRevisions = new Set([...grant.priorRevisions, grant.revision]);
+    let reachedApproval = false;
     for (const landed of batch) {
+      const exact = approvedRevisions.has(landed.sha);
+      const historicalApproval = reachedApproval ? "settings-only" : undefined;
+      const recipeApproval = exact ? "exact" : historicalApproval;
       if (
-        !(await acceptedCommit(ledger, landed, current.branch, approvedRevisions).catch(
+        !(await acceptedCommit(ledger, landed, current.branch, recipeApproval).catch(
           evidenceRefused,
         ))
       ) {
@@ -879,6 +885,8 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
           `Host delivery is waiting for verified commits. Review ${landed.sha.slice(0, 12)}.`,
         );
       }
+      // The batch is newest first. Only ancestors of a verified approval can use its history exception.
+      reachedApproval ||= exact;
     }
     const latest = await readDeliveryRecipeBranch(source);
     if (

@@ -669,6 +669,7 @@ describe("Lean Factory Host delivery checkpoints", () => {
     noLocalCheckpoint?: boolean;
     laterDelivery?: boolean;
     intermediateSettings?: boolean;
+    intermediatePaths?: string[];
     unboundReceipt?: "missing" | "different-checkout";
     recipeAt?(commit: string): {
       deploy?: string;
@@ -802,7 +803,8 @@ describe("Lean Factory Host delivery checkpoints", () => {
     diff(
       checkpoint,
       intermediate,
-      options.intermediateSettings ? [settings] : ["src/unattributed.ts"],
+      options.intermediatePaths ??
+        (options.intermediateSettings ? [settings] : ["src/unattributed.ts"]),
     );
     bind("", {
       id: 123,
@@ -1335,51 +1337,105 @@ describe("Lean Factory Host delivery checkpoints", () => {
     ]);
     head = newest;
     await runtime.tick();
-    expect((await runtime.owner.executor.list())[0]).toMatchObject({
-      state: "pending",
-      receipts: {},
-    });
+    const heldId = (await runtime.owner.executor.list())[0]?.id;
+    grant = { ...(await grantAt(github, "replacement")), priorRevisions: [grant.revision] };
+    await runtime.tick();
+    expect(await runtime.owner.executor.list()).toMatchObject([
+      {
+        id: heldId,
+        state: "pending",
+        receipts: {},
+      },
+    ]);
     expect(errors.map(String)).toEqual([
       expect.stringContaining("No trusted starting commit"),
       expect.stringContaining("default branch recipe changed"),
+      expect.stringContaining("selected delivery revision does not match"),
     ]);
     expect(effectCount()).toBe(0);
     runtime.stop();
   });
 
-  it("queues a later settled merge after rebaseline while retaining the original receipt checkpoint", async () => {
+  it.each([target, newest])(
+    "queues a verified merge with recipe approval at %s",
+    async (approvedHead) => {
+      let head = checkpoint;
+      let grant: StoredDeliveryRecipeGrant | null = null;
+      const readRecipeGrant = async () => grant;
+      const testHistory = historyFixture({
+        paths: [settings],
+        noLocalCheckpoint: true,
+        delivered: checkpoint,
+        branchHead: () => head,
+        recipeAt: (commit) => ({ deploy: commit === checkpoint ? "true" : "false" }),
+        factoryMerge: {
+          intent: await recordedIntent(),
+          readPrimary: async () => here,
+          afterTarget: { paths: ["src/accepted.ts"] },
+        },
+        readRecipeGrant,
+        readCheckoutDigest: async () => checkoutDigest,
+      });
+      grant = await grantAt(testHistory.github);
+      head = approvedHead;
+      grant = {
+        ...(await grantAt(testHistory.github, "replacement")),
+        priorRevisions: [grant.revision],
+      };
+      head = newest;
+      expect(await testHistory.hostGate(target, null, true)).toMatchObject({
+        trust: { passed: approvedHead === target },
+      });
+      testHistory.ledger.runtimeMerges![7]!.settled = false;
+      expect(await testHistory.hostGate(newest)).toMatchObject({
+        trust: { passed: false },
+        reason: expect.stringContaining(newest.slice(0, 12)),
+      });
+      testHistory.ledger.runtimeMerges![7]!.settled = true;
+      expect(await testHistory.hostGate(newest)).toMatchObject({
+        trust: { passed: true },
+        checkpoint,
+      });
+      const { runtime, errors, effectCount } = grantRuntime(testHistory, readRecipeGrant, () => 1);
+      await runtime.tick();
+      expect(
+        (await runtime.owner.executor.list()).filter((run) => run.state === "pending"),
+      ).toMatchObject([{ kind: "beta", commit: newest, contents: [{ issue: 7, pr: 19 }] }]);
+      expect(errors).toEqual([]);
+      expect(effectCount()).toBe(0);
+      runtime.stop();
+    },
+  );
+
+  it("does not authorize a code edit through an intermediate recipe file declaration", async () => {
     let head = checkpoint;
     let grant: StoredDeliveryRecipeGrant | null = null;
-    const readRecipeGrant = async () => grant;
-    const testHistory = historyFixture({
+    const { github, hostGate } = historyFixture({
       paths: [settings],
       noLocalCheckpoint: true,
       delivered: checkpoint,
+      fromIntermediate: true,
+      intermediatePaths: [settings, "ship.sh"],
       branchHead: () => head,
-      recipeAt: (commit) => ({ deploy: commit === checkpoint ? "true" : "false" }),
+      recipeAt: (commit) => ({
+        deploy: commit === checkpoint ? "true" : "false",
+        ...(commit === intermediate && { files: ["ship.sh"], inputMode: "100755" }),
+      }),
       factoryMerge: {
         intent: await recordedIntent(),
         readPrimary: async () => here,
         afterTarget: { paths: ["src/accepted.ts"] },
       },
-      readRecipeGrant,
+      readRecipeGrant: async () => grant,
       readCheckoutDigest: async () => checkoutDigest,
     });
-    grant = await grantAt(testHistory.github);
-    head = target;
-    grant = {
-      ...(await grantAt(testHistory.github, "replacement")),
-      priorRevisions: [grant.revision],
-    };
+    grant = await grantAt(github);
     head = newest;
-    const { runtime, errors, effectCount } = grantRuntime(testHistory, readRecipeGrant, () => 1);
-    await runtime.tick();
-    expect(
-      (await runtime.owner.executor.list()).filter((run) => run.state === "pending"),
-    ).toMatchObject([{ kind: "beta", commit: newest, contents: [{ issue: 7, pr: 19 }] }]);
-    expect(errors).toEqual([]);
-    expect(effectCount()).toBe(0);
-    runtime.stop();
+    grant = { ...(await grantAt(github, "replacement")), priorRevisions: [grant.revision] };
+    expect(await hostGate(newest)).toMatchObject({
+      trust: { passed: false },
+      reason: expect.stringContaining(intermediate.slice(0, 12)),
+    });
   });
 
   it("requires rebaseline of an edited recipe and never restores a superseded recipe from a receipt", async () => {
