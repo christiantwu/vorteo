@@ -201,7 +201,7 @@ function resolveEffectiveModel(
 ): AgentModelDefinition | null {
   const trimmed = modelId.trim();
   if (trimmed) {
-    return models.find((model) => model.id === trimmed) ?? null;
+    return findModelByReference([...models], trimmed);
   }
   return models.find((model) => model.isDefault) ?? models[0] ?? null;
 }
@@ -292,8 +292,10 @@ function deriveThinkingFields(input: {
   inheritThinking: boolean | undefined;
 }): Pick<AgentProfileFormState, "thinkingOptions" | "thinkingDisplay"> {
   const { state, thinking } = input;
+  // Offer "Model default" whenever a stale saved value needs a way to clear on a fixed-budget model.
+  const hasStaleThinking = thinking.length === 0 && Boolean(state.thinkingOptionId);
   const inherited =
-    input.inheritThinking && thinking.length > 0
+    (input.inheritThinking && thinking.length > 0) || hasStaleThinking
       ? modelDefaultThinkingOption(resolveEffectiveModel(input.models, state.modelId))
       : null;
   const thinkingOptions = [...(inherited ? [inherited] : []), ...buildThinkingOptions(thinking)];
@@ -666,7 +668,7 @@ export function openAgentProfileForm(snapshot: AgentProfileFormSnapshot): AgentP
       modelDisplay: refineDisplay(
         next.modelDisplay,
         next.modelId,
-        models.find((model) => model.id === next.modelId)?.label ?? null,
+        findModelByReference([...models], next.modelId)?.label ?? null,
       ),
       modeDisplay: refineDisplay(
         next.modeDisplay,
