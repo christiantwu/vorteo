@@ -95,7 +95,7 @@ describe("supervisor usage-stop recovery", () => {
       provider: "codex",
       cwd: "/team",
       labels: { [PARENT_AGENT_ID_LABEL]: supervisor.id },
-      config: { profileLaunch: { profile: worker }, usageLimitHold: hold() },
+      config: { model: "saved-model", profileLaunch: { profile: worker }, usageLimitHold: hold() },
       workerGovernance: proof,
     });
   }
@@ -113,7 +113,11 @@ describe("supervisor usage-stop recovery", () => {
       expect.objectContaining({ workerRecovery: true }),
     );
     expect(dependencies.pickTeamWorkerAccount).toHaveBeenCalledWith(
-      expect.objectContaining({ worker, avoidProvider: child.provider }),
+      expect.objectContaining({
+        worker,
+        launchModel: "saved-model",
+        avoidProvider: child.provider,
+      }),
     );
   });
 

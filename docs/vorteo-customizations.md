@@ -3891,6 +3891,8 @@ Vorteo locks the worktrees it creates and cleans up only the requested worktree'
 
 ### Lean Factory
 
+Factory and worker-team account selection checks the launch preset's model against Claude's weekly model-family limits. Shared windows, unfamiliar scopes and account holds retain their existing treatment. When a standing preset's model is what qualifies the account, Automatic requires that preset on launch.
+
 A project enabled in Lean mode discovers trusted ready issues using its repository settings. Dry-run permits discovery. In review rehearsal, the daemon can claim an issue, publish approved changes through the Builder publisher, and record review and acceptance against the pull request head. Merge and release execution require live authority. Existing projects keep their standing Factory roles until the owner selects Lean mode.
 
 The daemon stores Builder plans and review feedback privately. It uses saved launch records to bind managed runners to their project and workspace across restart. An older runner whose workspace identity cannot be verified stays parked for recovery.

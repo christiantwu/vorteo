@@ -4,6 +4,8 @@ import { resolveProviderType } from "@getpaseo/protocol/provider-preferences";
 import type { ProjectFactoryAccountPick } from "@getpaseo/server/factory-project";
 
 import type { ProviderSnapshotEntry } from "../../agent/agent-sdk-types.js";
+import { profileLaunchModel } from "../../agent/create-agent/profile.js";
+import { usageForLaunchModel } from "../../agent/account-pool/model-windows.js";
 import type { ProviderSnapshotManager } from "../../agent/provider-snapshot-manager.js";
 import { profileProvider, resolveDefaultLaunch } from "../../system-project/launch-selection.js";
 
@@ -32,6 +34,7 @@ export interface FactoryAccounts {
   providerType(providerOrProfile: { provider?: string; profileId?: string }): string | null;
   /** The account an account-bound profile launches on. */
   profileAccount(profileId: string): string | null;
+  profileModel?(provider: string, profileId: string): string | undefined;
   /** Usage readings, refreshed now, with the time the list was read. */
   readUsage(): Promise<UsageList>;
   /** The default launch's provider, used when the stage has no configured profile. */
@@ -306,7 +309,21 @@ export async function chooseAccount(input: {
   const avoid = new Set(
     candidates.filter((provider) => provider === input.avoid || placed.get(provider) === avoided),
   );
-  const ranked = rankAccounts({ candidates, usage, nowMs: input.nowMs, avoid });
+  const profileId = input.profileId;
+  const localUsage =
+    !input.destination && profileId && input.accounts.profileModel
+      ? {
+          ...usage,
+          providers: usage.providers.map((reading) =>
+            usageForLaunchModel(
+              reading,
+              type,
+              input.accounts.profileModel?.(reading.providerId, profileId),
+            ),
+          ),
+        }
+      : usage;
+  const ranked = rankAccounts({ candidates, usage: localUsage, nowMs: input.nowMs, avoid });
   return {
     provider: ranked.chosen ? (placed.get(ranked.chosen.provider) ?? null) : null,
     remainingPct: ranked.chosen?.remainingPct ?? null,
@@ -361,6 +378,9 @@ export function daemonFactoryAccounts(input: {
         .map((entry) => entry.provider)
         .sort((left, right) => Number(right === preferred) - Number(left === preferred));
     },
+    profileModel(provider, profileId) {
+      return profileLaunchModel(provider, profileId, input.getSettings());
+    },
     profileAccount(profileId) {
       return profileProvider(profileId, input.getSettings());
     },
@@ -372,7 +392,7 @@ export function daemonFactoryAccounts(input: {
       return input.readUsage({ forceRefresh: true });
     },
     async defaultProvider() {
-      return (await resolveDefaultLaunch(input))?.provider ?? null;
+      return (await resolveDefaultLaunch(input, { bareProviderOnly: true }))?.provider ?? null;
     },
     async destinationAccounts(serverId) {
       const authority = await input.readInstallationSettings().catch((error: unknown) => {

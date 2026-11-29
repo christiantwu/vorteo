@@ -70,6 +70,7 @@ import { ProviderOverrideSchema } from "@getpaseo/protocol/provider-config";
 
 export interface TeamWorkerAccountRequest {
   worker: AgentProfile;
+  launchModel?: string;
   supervisorProvider: string;
   requestedProvider?: string;
   avoidProvider?: string;
@@ -1011,6 +1012,7 @@ async function resolveTeamWorkerInput(
   const choice = await dependencies.pickTeamWorkerAccount({
     settings,
     worker,
+    launchModel: worker.model,
     supervisorProvider: caller.provider,
     requestedProvider: requested?.provider,
   });

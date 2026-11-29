@@ -16,12 +16,15 @@ import {
 } from "../../system-project/launch-selection.js";
 import type { ProviderSnapshotEntry } from "../agent-sdk-types.js";
 import { evaluateFloor, resolveFloor } from "./floor.js";
+import { usageForLaunchModel } from "./model-windows.js";
 
 export interface WorkerAccountInput {
   settings: MutableDaemonConfig;
   ready: readonly Pick<ProviderSnapshotEntry, "provider" | "enabled" | "status">[];
   usage: UsageList;
   providerType: string;
+  /** A frozen launch model or the profile model resolved for each destination account. */
+  launchModel?: string | ((provider: string) => string | undefined);
   defaultProvider: string | null;
   priority: string;
   nowMs: number;
@@ -101,6 +104,17 @@ export type WorkerAccountPick = { candidates: WorkerAccountCandidate[] } & (
 
 /** Uses destination-local usage, readiness and settings for admission and recovery. */
 export async function pickWorkerAccount(input: WorkerAccountInput): Promise<WorkerAccountPick> {
+  const { launchModel } = input;
+  if (launchModel) {
+    const providers = input.usage.providers.map((reading) =>
+      usageForLaunchModel(
+        reading,
+        safeProviderType(reading.providerId, input.settings),
+        typeof launchModel === "string" ? launchModel : launchModel(reading.providerId),
+      ),
+    );
+    input = { ...input, usage: { ...input.usage, providers } };
+  }
   const parsed = AccountQuotaPolicyV1Schema.safeParse(input.settings.accountQuotaPolicy);
   const policy = parsed.success ? parsed.data : null;
   const invalidPolicy = Boolean(input.settings.accountQuotaPolicy && !policy);

@@ -52,6 +52,7 @@ export async function reopenWorkerAfterUsageLimit(
   const settings = dependencies.getSharedProviderConfig?.();
   const pick = await pickAccount({
     worker: teamProfile,
+    launchModel: record.config?.model ?? undefined,
     supervisorProvider: supervisor.provider,
     avoidProvider: record.provider,
     settings,
@@ -90,6 +91,7 @@ export async function reopenWorkerAfterUsageLimit(
         const sameAuthority = isDeepStrictEqual(current && authoritySnapshot(current), {
           supervisorProvider: supervisor.provider,
           teamProfile,
+          model: record.config?.model,
           sourceProfile,
           hold,
         });
@@ -172,6 +174,7 @@ function authoritySnapshot({ supervisor, teamProfile, record }: SupervisedWorker
   return {
     supervisorProvider: supervisor.provider,
     teamProfile,
+    model: record.config?.model,
     sourceProfile: record.config?.profileLaunch?.profile,
     hold: record.config?.usageLimitHold,
   };

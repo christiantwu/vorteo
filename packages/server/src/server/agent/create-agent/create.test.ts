@@ -1013,7 +1013,7 @@ test("team dispatch uses the chosen account and preserves the frozen worker sett
       accountChoice: { provider: "backup", reason: result.accountChoiceReason },
     });
     expect(pickTeamWorkerAccount).toHaveBeenCalledWith(
-      expect.objectContaining({ worker, supervisorProvider: "codex" }),
+      expect.objectContaining({ worker, launchModel: worker.model, supervisorProvider: "codex" }),
     );
     await expect(
       createAgentCommand(dependencies, { ...launch, callerAgentId: result.snapshot.id }),

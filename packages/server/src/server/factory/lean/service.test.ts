@@ -75,7 +75,11 @@ it.each([
     const policy = localAccountPolicy(
       {
         serverId: "host",
-        settings: () => MutableDaemonConfigSchema.parse({ mcp: { injectIntoAgents: false } }),
+        settings: () =>
+          MutableDaemonConfigSchema.parse({
+            mcp: { injectIntoAgents: false },
+            agentProfiles: [{ id: "runner", name: "Runner", provider, model: "claude-sonnet-5" }],
+          }),
         readAuthority: async () => null,
         providerSnapshot: async () => [{ provider, enabled: true, status: "ready" }],
         runner: { agentManager: { usageLimitsByProvider: async () => new Map() } },
@@ -91,7 +95,12 @@ it.each([
             displayName: provider,
             planLabel: null,
             status: "available",
-            windows: [{ id: "weekly", label: "Weekly", remainingPct: remaining }],
+            windows: [
+              { id: "weekly", label: "Weekly", remainingPct: remaining },
+              ...(provider === "claude"
+                ? [{ id: "weekly_model_fable", label: "Fable", remainingPct: 0 }]
+                : []),
+            ],
           },
         ],
       }),
@@ -101,7 +110,7 @@ it.each([
       serverId: null,
       role,
       providerType: provider,
-      profileId: null,
+      profileId: "runner",
       candidates: [
         { local: provider, placed: provider, definition: null, reason: null, until: NaN },
       ],
