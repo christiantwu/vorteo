@@ -14,6 +14,7 @@ const fixture = vi.hoisted(() => {
     error: vi.fn(),
     confirm: vi.fn(),
     lean: false,
+    desktopManaged: false,
     installation: null as { environments: { kind: string; serverId: string }[] } | null,
     clients: [] as string[],
     t: vi.fn((key: string, _values?: Record<string, unknown>) => key),
@@ -24,6 +25,15 @@ vi.mock("@/plugins/registry", () => ({
 }));
 vi.mock("@/components/ui/menu", () => ({ useMenuContext: () => ({ open: true }) }));
 vi.mock("@/runtime/host-features", () => ({ useHostFeature: () => fixture.lean }));
+vi.mock("@/stores/session-store", () => ({
+  useSessionStore: (select: (state: unknown) => unknown) =>
+    select({
+      sessions: {
+        host: { serverInfo: { desktopManaged: fixture.desktopManaged } },
+        dev: { serverInfo: {} },
+      },
+    }),
+}));
 vi.mock("@/execution-installation/policy", () => ({
   readExecutionInstallation: () => fixture.installation,
 }));
@@ -108,8 +118,10 @@ beforeEach(() => {
   fixture.invoke.mockReset();
   fixture.checkout.mockReset();
   fixture.confirm.mockReset();
+  fixture.t.mockClear();
   fixture.lean = false;
   fixture.clients = [];
+  fixture.desktopManaged = false;
   fixture.installation = {
     environments: [
       { kind: "host", serverId: "host" },
@@ -469,4 +481,20 @@ it("without the installation descriptor says Lean is unverified and offers no Le
   await screen.findByText("projectFactory.enableMenu");
   expect(screen.getByText("projectFactory.leanUnverified")).toBeTruthy();
   expect(screen.queryByText("projectFactory.enableLeanMenu")).toBeNull();
+});
+
+it("offers Lean on a verified standalone daemon and describes that computer", async () => {
+  fixture.lean = true;
+  fixture.installation = null;
+  fixture.desktopManaged = true;
+  fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/solo.git" });
+  fixture.invoke.mockResolvedValue(off);
+  renderActions(true);
+  expect(screen.queryByText("projectFactory.leanUnverified")).toBeNull();
+  fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
+  await screen.findByTestId("factory-lean-where");
+  expect(fixture.t).toHaveBeenCalledWith("projectFactory.leanWhereStandalone", {
+    server: "Studio Mac",
+    repository: "owner/solo",
+  });
 });

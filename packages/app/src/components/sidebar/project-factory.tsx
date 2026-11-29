@@ -35,8 +35,11 @@ interface Request {
   mode?: "lean";
   /** The project's display name, shown in the Lean confirmation; the path's last part if absent. */
   projectName?: string;
-  /** Lean only: the label of the server that receives the enable, this installation's Host. */
-  leanServer?: string;
+  /**
+   * Lean only: the server that receives the enable and its verified placement. Only the
+   * installation's Host is named as the Mac; a standalone daemon runs Builders on its computer.
+   */
+  leanServer?: { label: string; placement: "host" | "standalone" };
   /** Which open this is. The dialog keys on it and closes the store only while it still owns it. */
   openId: number;
 }
@@ -159,10 +162,15 @@ function FactoryDialog({ request }: { request: Request }) {
           ) : null}
           {lean ? (
             <Text style={textStyles.text} testID="factory-lean-where">
-              {t("projectFactory.leanWhereHost", {
-                server: request.leanServer ?? "",
-                repository: validFactoryRepository(repository) ? repository : "owner/name",
-              })}
+              {t(
+                request.leanServer?.placement === "standalone"
+                  ? "projectFactory.leanWhereStandalone"
+                  : "projectFactory.leanWhereHost",
+                {
+                  server: request.leanServer?.label ?? "",
+                  repository: validFactoryRepository(repository) ? repository : "owner/name",
+                },
+              )}
             </Text>
           ) : null}
         </>

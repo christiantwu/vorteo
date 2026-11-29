@@ -26,17 +26,19 @@ export function factoryOffActions(
 
 /**
  * Where Lean may be turned on from `serverId`. Enabling claims the repository's Factory home for
- * the enabling environment, so only this installation's verified Host may do it: a Dev claim would
- * keep the Host from turning Lean on later. Without the installation descriptor nothing proves the
- * daemon is standalone (it could be a Dev daemon reached another way), so that case is
- * `unverified` and offers no enable; no daemon field reports standalone today.
+ * the enabling environment, so in an installation only its verified Host may do it: a Dev claim
+ * would keep the Host from turning Lean on later. Outside the installation descriptor, a daemon
+ * the desktop app manages is a verified standalone daemon with no home to claim. Anything else is
+ * `unverified`: nothing proves it is standalone, so it offers no enable.
  */
+export type LeanEnablePlacement = "host" | "standalone" | "unverified" | "not-host";
 export function leanEnablePlacement(
   installation: { environments: readonly { kind: string; serverId: string }[] } | null,
   serverId: string | undefined,
-): "host" | "unverified" | "not-host" {
+  desktopManaged: boolean,
+): LeanEnablePlacement {
   if (!serverId) return "not-host";
-  if (!installation) return "unverified";
+  if (!installation) return desktopManaged ? "standalone" : "unverified";
   return installation.environments.some(
     (environment) => environment.kind === "host" && environment.serverId === serverId,
   )

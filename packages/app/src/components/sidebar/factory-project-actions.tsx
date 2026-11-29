@@ -6,6 +6,7 @@ import { useInstalledPlugins } from "@/plugins/registry";
 import { useMenuContext } from "@/components/ui/menu";
 import { useHostFeature } from "@/runtime/host-features";
 import { useHosts } from "@/runtime/host-runtime";
+import { useSessionStore } from "@/stores/session-store";
 import { normalizeHostLabel } from "@/types/host-connection";
 import { factoryListQueryKey } from "@/screens/factory/factory-reads";
 import { checkProjectResume, projectResume } from "@/screens/factory/resume-confirm";
@@ -63,10 +64,15 @@ function ProjectFactoryActions({
   // repository from this same server and project path. Reads, pause, resume and turn off stay
   // available everywhere.
   const leanAdvertised = useHostFeature(settingsTarget?.serverId, "factoryLean");
+  const desktopManaged = useSessionStore(
+    (state) =>
+      !!settingsTarget &&
+      state.sessions[settingsTarget.serverId]?.serverInfo?.desktopManaged === true,
+  );
   const leanPlacement = leanAdvertised
-    ? leanEnablePlacement(readExecutionInstallation(), settingsTarget?.serverId)
+    ? leanEnablePlacement(readExecutionInstallation(), settingsTarget?.serverId, desktopManaged)
     : "not-host";
-  const leanEligible = leanPlacement === "host";
+  const leanEligible = leanPlacement === "host" || leanPlacement === "standalone";
   const hosts = useHosts();
   const serverLabel = settingsTarget
     ? normalizeHostLabel(
@@ -118,7 +124,13 @@ function ProjectFactoryActions({
       if (action === "enable" || action === "enableLean" || action === "disable") {
         void openFactoryDialog({
           action: action === "disable" ? "disable" : "enable",
-          ...(action === "enableLean" ? { mode: "lean" as const, leanServer: serverLabel } : {}),
+          ...(action === "enableLean" &&
+          (leanPlacement === "host" || leanPlacement === "standalone")
+            ? {
+                mode: "lean" as const,
+                leanServer: { label: serverLabel, placement: leanPlacement },
+              }
+            : {}),
           ...settingsTarget,
           projectPath,
           ...(projectName ? { projectName } : {}),
@@ -170,6 +182,7 @@ function ProjectFactoryActions({
       projectPath,
       projectName,
       serverLabel,
+      leanPlacement,
       factoryState,
       factoryQueryClient,
       toast,
