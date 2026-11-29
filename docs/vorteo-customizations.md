@@ -3892,6 +3892,8 @@ Vorteo locks the worktrees it creates and cleans up only the requested worktree'
 
 ### Lean Factory
 
+On a managed installation, turn Lean Factory on from the Host. The Dev daemon refuses activation before claiming the repository.
+
 A project enabled in Lean mode discovers trusted ready issues using its repository settings. Dry-run permits discovery. In review rehearsal, the daemon can claim an issue, publish approved changes through the Builder publisher, and record review and acceptance against the pull request head. Merge and release execution require live authority. Existing projects keep their standing Factory roles until the owner selects Lean mode.
 
 The daemon stores Builder plans and review feedback privately. It uses saved launch records to bind managed runners to their project and workspace across restart. An older runner whose workspace identity cannot be verified stays parked for recovery.
