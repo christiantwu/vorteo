@@ -473,7 +473,13 @@ test("without goal support the hosted session exposes no goals and refuses /goal
   expect(session.tryHandleOutOfBand!("/compact")).not.toBeNull();
 });
 
-test("paused orphan recovery survives a lost close reply, ledger write, and lease release failure", async () => {
+const closeBoundaries = ["lost reply", "graceful shutdown", "original Host death"] as const;
+test.each(closeBoundaries)(
+  "paused orphan recovery after %s at the close boundary",
+  recoverAtCloseBoundary,
+);
+
+async function recoverAtCloseBoundary(boundary: (typeof closeBoundaries)[number]) {
   const fixture = await codexFixture({ managed: true, resolve: async () => managedAccount });
   const agentId = "saved-factory-agent";
   const projectId = "paused-project";
@@ -534,7 +540,9 @@ test("paused orphan recovery survives a lost close reply, ledger write, and leas
           archivesAtClaim: [],
         },
       };
-      ledger.rehearsalLeaseComments = { [JSON.stringify([repository, installation, 1])]: comment };
+      ledger.rehearsalLeaseComments = {
+        [JSON.stringify([repository, installation, 1])]: comment,
+      };
     },
   );
   let remoteBody = [
@@ -663,7 +671,12 @@ test("paused orphan recovery survives a lost close reply, ledger write, and leas
   expect((await boot()).closed).toEqual([]);
   expect(await applied.read(agentId)).toMatchObject({ hostId: client.host.id });
   const binding = { ...managedAccount, boundary: "checkout-write" as const };
-  const close = { hostId: client.host.id, sessionId: agentId, pauseId: recovery.pauseId, binding };
+  const close = {
+    hostId: client.host.id,
+    sessionId: agentId,
+    pauseId: recovery.pauseId,
+    binding,
+  };
   const requestClose = client.closeFactoryOrphan!;
   await expect(requestClose({ ...close, hostId: "different-host" })).rejects.toThrow(
     "different session Host",
@@ -688,20 +701,51 @@ test("paused orphan recovery survives a lost close reply, ledger write, and leas
     .mockRejectedValueOnce(new Error("close evidence write failed"));
   try {
     await expect(resolve()).rejects.toThrow("close evidence write failed");
+    expect(await hostFiles.readFactoryCloseIntent(fixture.paths.directory, close)).toBe(
+      client.host.id,
+    );
+    expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBeNull();
+    expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
+    expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+    if (boundary === "lost reply") {
+      vi.spyOn(client, "closeFactoryOrphan").mockImplementationOnce(async (request) => {
+        await requestClose(request);
+        throw new Error("close reply lost");
+      });
+      await expect(resolve()).rejects.toThrow("close reply lost");
+      expect(await client.list()).toEqual([]);
+      expect((await boot()).lost).toEqual([agentId]);
+      expect(await applied.read(agentId)).toBeNull();
+    }
+    if (boundary === "original Host death") {
+      // Discard the original Host's in-memory completion without publishing a receipt.
+      writeEvidence.mockRejectedValueOnce(new Error("original Host unavailable"));
+    }
+    await fixture.host.close();
   } finally {
     writeEvidence.mockRestore();
   }
-  expect((await client.list()).map((session) => session.sessionId)).toEqual([agentId]);
-  expect((await state.read(projectId)).runners[agentId]).toEqual(row);
-  vi.spyOn(client, "closeFactoryOrphan").mockImplementationOnce(async (request) => {
-    await requestClose(request);
-    throw new Error("close reply lost");
-  });
-  await expect(resolve()).rejects.toThrow("close reply lost");
-  expect(await client.list()).toEqual([]);
-  expect((await boot()).lost).toEqual([agentId]);
-  expect(await applied.read(agentId)).toBeNull();
-  await fixture.host.close();
+  expect(providerClose).toHaveBeenCalledTimes(2);
+  if (boundary === "original Host death") {
+    const successor = await startSessionHost({
+      socketPath: fixture.paths.socketPath,
+      token: () => rotateSessionHostToken(fixture.paths),
+      mcpToken: "successor-mcp-token",
+      factoryManagedCodex: true,
+      openSession: async () => {
+        throw new Error("Unexpected provider open");
+      },
+    });
+    cleanups.push(() => successor.close());
+    expect((await boot()).lost).toEqual([agentId]);
+    expect(await applied.read(agentId)).toBeNull();
+    await expect(resolve()).rejects.toThrow("original authenticated session Host");
+    expect((await state.read(projectId)).runners[agentId]).toEqual(row);
+    expect((await state.read(projectId)).leases[1].released).toBe(false);
+    expect(update).not.toHaveBeenCalled();
+    return;
+  }
+  expect(await hostFiles.readFactoryCloseHost(fixture.paths.directory, close)).toBe(client.host.id);
   vi.spyOn(state, "mutate").mockRejectedValueOnce(new Error("ledger write failed"));
   await expect(resolve()).rejects.toThrow("ledger write failed");
   expect((await state.read(projectId)).runners[agentId]).toEqual(row);
@@ -724,4 +768,4 @@ test("paused orphan recovery survives a lost close reply, ledger write, and leas
   expect(providerClose).toHaveBeenCalledTimes(2);
   expect(fixture.factoryInputs).toHaveLength(1);
   expect(fixture.local).toHaveLength(0);
-});
+}

@@ -8,7 +8,11 @@ import { FactoryManagedCodexBindingSchema } from "../../session-host/protocol.js
 import type { AgentManager } from "../../agent/agent-manager.js";
 import type { AgentStorage } from "../../agent/agent-storage.js";
 import { createAppliedSeqStore } from "../../session-host/applied-store.js";
-import { readFactoryCloseHost, sessionHostPaths } from "../../session-host/host-files.js";
+import {
+  readFactoryCloseHost,
+  readFactoryCloseIntent,
+  sessionHostPaths,
+} from "../../session-host/host-files.js";
 import { HostedAgentSession } from "../../session-host/hosted-agent-session.js";
 import type { WorkspaceRegistry } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
@@ -174,17 +178,23 @@ async function resolveHostedOrphan(
   if (runner.closedAt !== null) return;
   const binding = await hostedBinding(sessions, runner);
   const scope = { pauseId, sessionId: agentId, binding };
+  let expectedHost = hostId;
   let closedBy = await readFactoryCloseHost(paths.directory, scope);
   if (!closedBy) {
-    if (!hostId) throw new Error("No close evidence from the original session Host.");
+    const intentHost = await readFactoryCloseIntent(paths.directory, scope);
+    if (intentHost && hostId && intentHost !== hostId)
+      throw new Error("The saved close intent does not match the original session Host.");
+    const originalHost = intentHost ?? hostId;
+    if (!originalHost) throw new Error("No close evidence from the original session Host.");
+    expectedHost = originalHost;
     const client = await sessions.connector.connect({ force: true });
-    if (!client || client.closed || client.host.id !== hostId || !client.closeFactoryOrphan)
+    if (!client || client.closed || client.host.id !== originalHost || !client.closeFactoryOrphan)
       throw new Error("The original authenticated session Host cannot record the close.");
     await verify();
-    await client.closeFactoryOrphan({ ...scope, hostId });
+    await client.closeFactoryOrphan({ ...scope, hostId: originalHost });
     closedBy = await readFactoryCloseHost(paths.directory, scope);
   }
-  if (!closedBy || (hostId && closedBy !== hostId))
+  if (!closedBy || (expectedHost && closedBy !== expectedHost))
     throw new Error("The close evidence does not match the original session Host.");
   await verify();
   await state.mutate(projectId, (ledger) => {

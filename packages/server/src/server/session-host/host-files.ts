@@ -519,7 +519,14 @@ function factoryCloseReceipt(directory: string, close: FactoryCloseScope): strin
 
 /** The authenticated session Host writes the original generation to its owner-private directory. */
 export async function readFactoryCloseHost(directory: string, close: FactoryCloseScope) {
-  const file = factoryCloseReceipt(directory, close);
+  return readFactoryCloseEvidence(directory, factoryCloseReceipt(directory, close));
+}
+
+export async function readFactoryCloseIntent(directory: string, close: FactoryCloseScope) {
+  return readFactoryCloseEvidence(directory, factoryCloseReceipt(directory, close) + ".intent");
+}
+
+async function readFactoryCloseEvidence(directory: string, file: string) {
   let text: string;
   try {
     const parent = await lstat(directory);
@@ -543,12 +550,26 @@ export async function readFactoryCloseHost(directory: string, close: FactoryClos
 }
 
 export async function writeFactoryCloseReceipt(directory: string, close: FactoryOrphanClose) {
-  const file = factoryCloseReceipt(directory, close);
+  await writeFactoryCloseEvidence(directory, factoryCloseReceipt(directory, close), close.hostId);
+}
+
+export async function writeFactoryCloseIntent(directory: string, close: FactoryOrphanClose) {
+  const file = factoryCloseReceipt(directory, close) + ".intent";
+  const previous = await readFactoryCloseEvidence(directory, file);
+  if (previous && previous !== close.hostId)
+    throw new SessionHostFileError(
+      file,
+      "The Factory close intent names a different session Host.",
+    );
+  await writeFactoryCloseEvidence(directory, file, close.hostId);
+}
+
+async function writeFactoryCloseEvidence(directory: string, file: string, hostId: string) {
   const temporary = path.join(directory, `.factory-close-${randomUUID()}`);
   const handle = await open(temporary, "wx", FILE_MODE);
   try {
     try {
-      await handle.writeFile(JSON.stringify(close.hostId));
+      await handle.writeFile(JSON.stringify(hostId));
       await handle.sync();
     } finally {
       await handle.close();
