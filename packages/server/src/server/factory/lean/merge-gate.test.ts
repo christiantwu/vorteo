@@ -1438,6 +1438,89 @@ describe("Lean Factory Host delivery checkpoints", () => {
     });
   });
 
+  it.each([
+    { name: "an exact script approval", exact: true, passed: true },
+    { name: "a later head approving the same script", passed: true },
+    { name: "a later head pinning different bytes", differentBlob: true, passed: false },
+    { name: "a later head pinning a different mode", differentMode: true, passed: false },
+    { name: "a script with an ordinary file edit", extraPath: true, passed: false },
+    {
+      name: "a script first declared in the edit",
+      changepaths: [settings, "ship.sh"],
+      lateDeclaration: true,
+      passed: false,
+    },
+    { name: "a script edit before a different grant", olderInterval: true, passed: false },
+  ])(
+    "checks $name against the reviewed recipe",
+    async ({
+      exact,
+      passed,
+      differentBlob,
+      differentMode,
+      extraPath,
+      lateDeclaration,
+      olderInterval,
+      changepaths,
+    }) => {
+      let head = checkpoint;
+      let grant: StoredDeliveryRecipeGrant | null = null;
+      const readRecipeGrant = async () => grant;
+      const edit = olderInterval ? intermediate : target;
+      const testHistory = historyFixture({
+        paths: changepaths ?? (extraPath ? ["ship.sh", "src/unreviewed.ts"] : ["ship.sh"]),
+        noLocalCheckpoint: true,
+        delivered: checkpoint,
+        fromIntermediate: olderInterval,
+        intermediatePaths: olderInterval ? ["ship.sh"] : undefined,
+        branchHead: () => head,
+        recipeAt: (commit) => ({
+          files: lateDeclaration && commit === checkpoint ? [] : ["ship.sh"],
+          inputMode: differentMode && commit === newest ? "100644" : "100755",
+          inputSha:
+            commit === checkpoint ||
+            (differentBlob && commit === newest) ||
+            (olderInterval && commit === target)
+              ? "a".repeat(40)
+              : "f".repeat(40),
+        }),
+        factoryMerge: {
+          intent: await recordedIntent(),
+          readPrimary: async () => here,
+          afterTarget: { paths: ["src/accepted.ts"] },
+        },
+        readRecipeGrant,
+        readCheckoutDigest: async () => checkoutDigest,
+      });
+      grant = await grantAt(testHistory.github);
+      head = exact ? target : newest;
+      grant = {
+        ...(await grantAt(testHistory.github, "replacement")),
+        priorRevisions: olderInterval ? [grant.revision, target] : [grant.revision],
+      };
+      head = newest;
+      expect(await testHistory.hostGate(edit, null, true)).toMatchObject({
+        trust: { passed: exact === true },
+      });
+      testHistory.ledger.runtimeMerges![7]!.settled = false;
+      expect(await testHistory.hostGate(newest)).toMatchObject({
+        trust: { passed: false },
+        reason: expect.stringContaining(newest.slice(0, 12)),
+      });
+      testHistory.ledger.runtimeMerges![7]!.settled = true;
+      expect(await testHistory.hostGate(newest)).toMatchObject(
+        passed
+          ? { trust: { passed: true }, checkpoint }
+          : { trust: { passed: false }, reason: expect.stringContaining(edit.slice(0, 12)) },
+      );
+      const { runtime } = grantRuntime(testHistory, readRecipeGrant, () => 1);
+      await runtime.tick();
+      const queued = (await runtime.owner.executor.list()).filter((run) => run.state === "pending");
+      expect(queued.map(({ commit }) => commit)).toEqual(passed ? [newest] : []);
+      runtime.stop();
+    },
+  );
+
   it("requires rebaseline of an edited recipe and never restores a superseded recipe from a receipt", async () => {
     let head = target;
     let repoId = 123;

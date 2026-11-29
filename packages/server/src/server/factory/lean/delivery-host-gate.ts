@@ -98,6 +98,8 @@ const associatedPulls = z.array(
 const protectedFiles = new Set([...OWNER_ONLY_FILES, configPath]);
 const historyLimit = 256;
 type Commit = z.infer<typeof commitInfo>;
+type RecipeIdentity = NonNullable<Awaited<ReturnType<typeof readDeliveryRecipeIdentity>>>;
+type RecipeApproval = "exact" | { scripts?: RecipeIdentity["files"] };
 
 export interface DeliveryHostGateRecord extends HostGateRecord {
   reason?: string;
@@ -671,11 +673,47 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     );
   }
 
+  async function historicalScriptEdit(
+    landed: Commit,
+    parent: Commit,
+    paths: string[],
+    approvedFiles: RecipeIdentity["files"],
+  ) {
+    const approved = new Map(approvedFiles.map((file) => [file.path, file]));
+    if (
+      paths.some((path) => {
+        const folded = path.toLowerCase();
+        return (
+          protectedFiles.has(folded) ||
+          folded.startsWith(".github/workflows/") ||
+          approved.get(path)?.mode !== "100755"
+        );
+      })
+    )
+      return false;
+    const [before, after] = await Promise.all([
+      readDeliveryRecipeIdentity({ ...source, commit: parent.sha }),
+      readDeliveryRecipeIdentity({ ...source, commit: landed.sha }),
+    ]);
+    return Boolean(
+      before &&
+      after &&
+      paths.every(
+        (path) =>
+          before.files.some((file) => file.path === path && file.mode === "100755") &&
+          isDeepStrictEqual(
+            after.files.find((file) => file.path === path),
+            approved.get(path),
+          ),
+      ),
+    );
+  }
+
   async function acceptedCommit(
     ledger: DeliveryLedger,
     landed: Commit,
     baseBranch: string,
-    recipeApproval?: "exact" | "settings-only",
+    recipeApproval?: RecipeApproval,
   ) {
     // A malformed recorded Factory merge must fail its approval gate rather than use an exception.
     if (Object.values(ledger.runtimeMerges ?? {}).some((entry) => entry.mergeSha === landed.sha))
@@ -685,10 +723,15 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     const paths = await firstParentPaths(parentSha, landed.sha);
     if (!paths) return false;
     const parent = await readCommit(parentSha);
+    const historical = typeof recipeApproval === "object" ? recipeApproval : undefined;
     const approvedRecipeEdit =
-      recipeApproval === "exact" ||
-      (recipeApproval === "settings-only" && paths.length === 1 && paths[0] === configPath);
+      recipeApproval === "exact" || (historical && paths.length === 1 && paths[0] === configPath);
     if (approvedRecipeEdit && (await recipeOnlyRebaseline(landed, parent, paths))) return true;
+    if (
+      historical?.scripts &&
+      (await historicalScriptEdit(landed, parent, paths, historical.scripts))
+    )
+      return true;
     if (paths.every((file) => settingsSchemas.has(file)))
       return ownerSettings(ledger, landed, parent, baseBranch, paths);
     return deliveryRecord(ledger, landed, parent, paths);
@@ -787,6 +830,13 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
       throw new RecipeApprovalRequired(
         "The selected delivery revision does not match the current owner recipe approval.",
       );
+    const reviewed =
+      [current, target].find(({ revision }) => revision === grant.revision) ??
+      (await readDeliveryRecipeIdentity({ ...source, commit: grant.revision }));
+    if (!reviewed || !matchesGrant(grant, reviewed))
+      throw new RecipeApprovalRequired(
+        "The owner recipe approval does not match its reviewed revision.",
+      );
     const throughGrant = await deliveryRange(current.revision, grant.revision);
     if (!throughGrant)
       throw new RecipeApprovalRequired(
@@ -808,13 +858,10 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
       throw new RecipeApprovalRequired(
         "The owner recipe approvals are outside verified first-parent history.",
       );
-    return { current, throughGrant };
+    return { current, reviewed, throughGrant };
   }
 
-  function matchesGrant(
-    grant: DeliveryRecipeGrant,
-    recipe: NonNullable<Awaited<ReturnType<typeof readDeliveryRecipeIdentity>>>,
-  ) {
+  function matchesGrant(grant: DeliveryRecipeGrant, recipe: RecipeIdentity) {
     return (
       grant.repository === recipe.repository &&
       grant.repositoryId === recipe.repositoryId &&
@@ -837,7 +884,7 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     commit: string,
     historical: boolean,
   ) {
-    const { current, throughGrant } = await grantAuthority(grant, commit);
+    const { current, reviewed, throughGrant } = await grantAuthority(grant, commit);
     const exactReceipt = historical && deliveryCheckpoint(ledger, installed, commit) === commit;
     const afterGrant =
       commit === grant.revision || throughGrant.some((item) => item.sha === commit);
@@ -860,7 +907,7 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
       );
     const batch = target < 0 ? [] : history.slice(target);
     if (commit === checkpoint && installed !== commit) batch.push(await readCommit(commit));
-    return { batch, checkpoint, current };
+    return { batch, checkpoint, current, reviewed };
   }
 
   async function checkGranted(
@@ -869,12 +916,18 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
     commit: string,
     historical: boolean,
   ) {
-    const { batch, checkpoint, current } = await grantedHistory(ledger, grant, commit, historical);
+    const { batch, checkpoint, current, reviewed } = await grantedHistory(
+      ledger,
+      grant,
+      commit,
+      historical,
+    );
     const approvedRevisions = new Set([...grant.priorRevisions, grant.revision]);
-    let reachedApproval = false;
+    let enclosingApproval: string | undefined;
     for (const landed of batch) {
       const exact = approvedRevisions.has(landed.sha);
-      const historicalApproval = reachedApproval ? "settings-only" : undefined;
+      const scripts = enclosingApproval === grant.revision ? reviewed.files : undefined;
+      const historicalApproval = enclosingApproval ? { scripts } : undefined;
       const recipeApproval = exact ? "exact" : historicalApproval;
       if (
         !(await acceptedCommit(ledger, landed, current.branch, recipeApproval).catch(
@@ -885,8 +938,8 @@ export function createLeanDeliveryHostGate(options: DeliveryHostGateOptions): Re
           `Host delivery is waiting for verified commits. Review ${landed.sha.slice(0, 12)}.`,
         );
       }
-      // The batch is newest first. Only ancestors of a verified approval can use its history exception.
-      reachedApproval ||= exact;
+      // A prior approval starts a different interval. Its stored revision has no script evidence.
+      if (exact) enclosingApproval = landed.sha;
     }
     const latest = await readDeliveryRecipeBranch(source);
     if (
