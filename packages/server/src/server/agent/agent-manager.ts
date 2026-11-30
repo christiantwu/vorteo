@@ -1595,7 +1595,8 @@ export class AgentManager {
     options: { manual: boolean; text: string },
   ): Promise<UsageLimitHold | false | null> {
     const record = await this.requireRegistry().get(agentId);
-    const hold = this.agents.get(agentId)?.config.usageLimitHold ?? record?.config?.usageLimitHold;
+    const liveAgent = this.agents.get(agentId);
+    const hold = liveAgent ? liveAgent.config.usageLimitHold : record?.config?.usageLimitHold;
     if (!record || record.archivedAt || !hold) return null;
     if (hold.releasedAt) return hold;
     const queue = this.messageQueueControl?.queueUsageLimitContinuation;
@@ -1709,7 +1710,8 @@ export class AgentManager {
         hold && !hold.releasedAt ? { ...hold, optOut: true } : undefined,
       );
     const record = await this.requireRegistry().get(agentId);
-    const hold = this.agents.get(agentId)?.config.usageLimitHold ?? record?.config?.usageLimitHold;
+    const liveAgent = this.agents.get(agentId);
+    const hold = liveAgent ? liveAgent.config.usageLimitHold : record?.config?.usageLimitHold;
     if (!hold) return null;
     const result = await this.resumeAfterUsageLimit(agentId, {
       manual: true,
@@ -1810,8 +1812,8 @@ export class AgentManager {
     if (!provider) return null;
     return {
       provider,
-      model: live?.config.model ?? stored?.config?.model,
-      hold: live?.config.usageLimitHold ?? stored?.config?.usageLimitHold,
+      model: live ? live.config.model : stored?.config?.model,
+      hold: live ? live.config.usageLimitHold : stored?.config?.usageLimitHold,
     };
   }
 
@@ -2047,8 +2049,8 @@ export class AgentManager {
     };
     const heldAccounts = new Set<string>();
     for (const record of records) {
-      const hold =
-        this.agents.get(record.id)?.config.usageLimitHold ?? record.config?.usageLimitHold;
+      const live = this.agents.get(record.id);
+      const hold = live ? live.config.usageLimitHold : record.config?.usageLimitHold;
       if (!hold || hold.releasedAt) continue;
       if (hold.optOut && hold.resetsAt && Date.parse(hold.resetsAt) <= now) continue;
       heldAccounts.add(JSON.stringify([rootOf(record), record.provider]));

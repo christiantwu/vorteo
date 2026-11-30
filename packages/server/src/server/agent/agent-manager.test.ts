@@ -3605,10 +3605,26 @@ test("admitQueuedMessageQuota blocks automatic queue dispatch during 0% telemetr
     sessions[0].pushEvent({
       type: "turn_completed",
       provider: "antigravity",
-      turnId: "direct-turn-1",
+      turnId: "active-turn-2",
     });
     await drainDirect;
     await vi.waitFor(() => expect(woken).toContain("peer-agent"));
+
+    // Stale persisted usageLimitHold must not override a cleared live agent hold while persist catches up.
+    await manager.flush();
+    const storedRecord = await storage.get(agent.id);
+    expect(storedRecord).toBeDefined();
+    await storage.upsert({
+      ...storedRecord!,
+      config: {
+        ...storedRecord!.config,
+        usageLimitHold: { stoppedAt: new Date().toISOString(), attempts: 0 },
+      },
+    });
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(true);
+    expect(
+      await manager.resumeAfterUsageLimit(agent.id, { manual: false, text: "Continue." }),
+    ).toBeNull();
   } finally {
     await manager.flush();
     rmSync(workdir, { recursive: true, force: true });
