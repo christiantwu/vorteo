@@ -55,3 +55,23 @@ it("shows nothing once the thread has continued or was never held", () => {
   expect(usageLimitNotice(hold({ releasedAt: "2026-10-22T23:11:00.000Z" }), clock)).toBeNull();
   expect(usageLimitNotice(undefined, clock)).toBeNull();
 });
+
+it("notes held queued messages while waiting, opted out, or handed back", () => {
+  expect(usageLimitNotice(hold(), clock, { queuedCount: 1 })?.message).toBe(
+    "Usage limit reached. Resumes when the account has room again. 1 queued message is held until then.",
+  );
+  expect(
+    usageLimitNotice(hold({ resetsAt: "2026-10-22T23:10:00.000Z" }), clock, { queuedCount: 3 })
+      ?.message,
+  ).toBe(
+    "Usage limit reached. Resumes after the limit resets at 4:10 PM. 3 queued messages are held until then.",
+  );
+  expect(usageLimitNotice(hold({ optOut: true }), clock, { queuedCount: 2 })?.message).toBe(
+    "Usage limit reached. Automatic resume is off for this thread. 2 queued messages are held.",
+  );
+  expect(
+    usageLimitNotice(hold({ gaveUp: true, attempts: 2 }), clock, { queuedCount: 1 })?.message,
+  ).toBe(
+    "Usage limit reached again after 2 automatic resumes. Continue when you're ready. 1 queued message is held.",
+  );
+});

@@ -34,6 +34,8 @@ import {
 import type { FirstAgentContext } from "@getpaseo/protocol/messages";
 
 const SCHEDULE_TICK_INTERVAL_MS = 1000;
+const SCHEDULE_QUOTA_HOLD_RECHECK_MS = 30_000;
+const SCHEDULE_QUEUE_DRAIN_RECHECK_MS = 5_000;
 // Protected admission can await runtime calls without their own deadline. Past this bound a
 // tick stops waiting for that attempt (it stays in runningScheduleIds, so it is never admitted
 // twice) and admits the remaining schedules, as before the tick guard existed.
@@ -375,6 +377,11 @@ export interface ScheduleServiceOptions {
   archiveWorkspace: (workspaceId: string) => Promise<void>;
   now?: () => Date;
   runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleExecutionResult>;
+  checkAccountQuota?: (input: {
+    provider: string;
+    model?: string | null;
+  }) => Promise<{ allowed: boolean; resetsAt?: string }>;
+  isAgentQueueWaiting?: (agentId: string) => Promise<boolean>;
 }
 
 type PreparedQuotaRun = Extract<
@@ -461,8 +468,12 @@ export class ScheduleService {
   ) => Promise<ScheduleExecutionResult>;
   private readonly runningScheduleIds = new Set<string>();
   private readonly deletingScheduleIds = new Set<string>();
+  private readonly quotaHoldRecheckAt = new Map<string, number>();
+  private readonly checkAccountQuota?: ScheduleServiceOptions["checkAccountQuota"];
+  private readonly isAgentQueueWaiting?: ScheduleServiceOptions["isAgentQueueWaiting"];
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tickInFlight = false;
+  private stopped = false;
   private tickStartedAt = 0;
   private stalledTickReported = false;
   private readonly admissionDispatchBoundMs: number;
@@ -482,12 +493,24 @@ export class ScheduleService {
     this.archiveWorkspace = options.archiveWorkspace;
     this.now = options.now ?? (() => new Date());
     this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
+    this.checkAccountQuota = options.checkAccountQuota;
+    this.isAgentQueueWaiting = options.isAgentQueueWaiting;
+  }
+
+  /** Clears held quota recheck throttles and triggers a scan so overdue schedules catch up once. */
+  notifyQuotaRecovered(_provider?: string): void {
+    this.quotaHoldRecheckAt.clear();
+    if (this.stopped || !this.tickTimer || this.tickInFlight) return;
+    void this.tick().catch((error) => {
+      this.logger.warn({ err: error }, "Failed to process schedule tick after quota recovery");
+    });
   }
 
   async start(): Promise<void> {
+    this.stopped = false;
     await this.recoverInterruptedRuns();
     await this.sweepOrphanedSchedules();
-    if (this.tickTimer) {
+    if (this.tickTimer || this.stopped) {
       return;
     }
     const timer = setInterval(() => {
@@ -500,6 +523,8 @@ export class ScheduleService {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    this.quotaHoldRecheckAt.clear();
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
@@ -623,14 +648,15 @@ export class ScheduleService {
         return schedule;
       }
       const now = this.now();
-      return {
+      return clearAccountQuotaHold({
         ...schedule,
         status: "paused" as const,
         nextRunAt: null,
         pausedAt: now.toISOString(),
         updatedAt: now.toISOString(),
-      };
+      });
     });
+    this.quotaHoldRecheckAt.delete(id);
     return requireSchedule(paused, id);
   }
 
@@ -643,14 +669,15 @@ export class ScheduleService {
         return schedule;
       }
       const now = this.now();
-      return {
+      return clearAccountQuotaHold({
         ...schedule,
         status: "active" as const,
         pausedAt: null,
         nextRunAt: computeNextRunAt(schedule.cadence, now).toISOString(),
         updatedAt: now.toISOString(),
-      };
+      });
     });
+    this.quotaHoldRecheckAt.delete(id);
     return requireSchedule(resumed, id);
   }
 
@@ -689,7 +716,7 @@ export class ScheduleService {
         validateScheduleCadence(cadence);
         const nextRunAt =
           updated.status === "active" ? computeNextRunAt(cadence, now).toISOString() : null;
-        updated = { ...updated, cadence, nextRunAt };
+        updated = clearAccountQuotaHold({ ...updated, cadence, nextRunAt });
       }
 
       if (input.newAgentConfig !== undefined) {
@@ -708,10 +735,10 @@ export class ScheduleService {
             "Reconcile the protected execution before changing its account or configuration.",
           );
         }
-        updated = {
+        updated = clearAccountQuotaHold({
           ...updated,
           target: patchedTarget,
-        };
+        });
       }
 
       if (input.maxRuns !== undefined) {
@@ -724,12 +751,14 @@ export class ScheduleService {
 
       return { ...updated, updatedAt: now.toISOString() };
     });
+    this.quotaHoldRecheckAt.delete(input.id);
     return requireSchedule(next, input.id);
   }
 
   async delete(id: string): Promise<void> {
     if (this.deletingScheduleIds.has(id)) throw new Error("Schedule deletion is already pending.");
     this.deletingScheduleIds.add(id);
+    this.quotaHoldRecheckAt.delete(id);
     try {
       await this.store.delete(id, (schedule) => {
         if (this.hasUnfinishedProtectedExecution(schedule))
@@ -869,6 +898,10 @@ export class ScheduleService {
       ) {
         continue;
       }
+      const recheckAt = !retainedCustody ? this.quotaHoldRecheckAt.get(schedule.id) : undefined;
+      if (recheckAt !== undefined && now.getTime() < recheckAt) {
+        continue;
+      }
       try {
         const dispatched = await this.runScheduleUntilDispatch(schedule, now);
         if (dispatched) dispatchedRuns.push(dispatched.run);
@@ -990,6 +1023,7 @@ export class ScheduleService {
 
       if (
         updated.status === "active" &&
+        updated.quotaState?.state !== "held" &&
         updated.nextRunAt &&
         new Date(updated.nextRunAt).getTime() <= now.getTime()
       ) {
@@ -1094,59 +1128,74 @@ export class ScheduleService {
     manual: boolean,
     custody: SchedulePreparationCustody,
   ): Promise<void> {
-    let runner: ScheduleRunner = this.runner;
-    let resumeRunId: string | undefined;
-    let executionBinding: ScheduleExecutionBinding | undefined;
     if (isProtectedSchedule(schedule)) {
-      const scheduledFor =
-        schedule.governorPreparation?.scheduledFor ??
-        schedule.runs.find((run) => run.status === "running")?.scheduledFor ??
-        (manual ? now.toISOString() : (schedule.nextRunAt ?? now.toISOString()));
-      const marked = this.quotaRunner
-        ? await this.prepareScheduleAttempt(schedule, scheduledFor)
-        : schedule;
-      if (!marked) return;
-      const retainedPreparation = Boolean(
-        schedule.governorPreparation &&
-        schedule.governorPreparation.id === marked.governorPreparation?.id,
-      );
-      schedule = marked;
-      const prepared = await this.quotaRunner?.prepare(
-        schedule,
-        schedule.governorPreparation?.scheduledFor ?? scheduledFor,
-      );
-      if (prepared?.kind === "ready") custody.prepared = prepared;
-      const expired = isScheduleExpired(schedule, this.now());
-      if (!prepared || prepared.kind === "deferred" || expired) {
-        custody.freeze(quotaPreparationRefusal(prepared, expired));
-        await this.store.update(schedule.id, (current) => ({
-          ...current,
-          // Only the trusted driver can assert that this attempt acquired no custody.
-          ...(prepared?.kind === "deferred" && prepared.custody === "none" && !retainedPreparation
-            ? { governorPreparation: undefined }
-            : {}),
-          quotaState: {
-            state: "held",
-            reason: quotaPreparationRefusal(prepared, expired),
-            checkedAt: this.now().toISOString(),
-          },
-        }));
-        return;
-      }
-      executionBinding = preparedExecutionBinding(schedule, prepared.binding);
-      runner = prepared.run;
-      resumeRunId = prepared.resumeRunId;
+      const prepared = await this.prepareProtectedAttempt(schedule, now, manual, custody);
+      if (!prepared) return;
+      await this.runPreparedSchedule(prepared);
+      return;
     }
-
+    if (!manual && !(await this.admitQuotaAndQueueCatchUp(schedule, now))) {
+      return;
+    }
     await this.runPreparedSchedule({
       schedule,
       now,
       manual,
-      runner,
-      resumeRunId,
-      executionBinding,
+      runner: this.runner,
       custody,
     });
+  }
+
+  private async prepareProtectedAttempt(
+    initialSchedule: StoredSchedule,
+    now: Date,
+    manual: boolean,
+    custody: SchedulePreparationCustody,
+  ): Promise<PreparedScheduleAttempt | null> {
+    const scheduledFor =
+      initialSchedule.governorPreparation?.scheduledFor ??
+      initialSchedule.runs.find((run) => run.status === "running")?.scheduledFor ??
+      (manual ? now.toISOString() : (initialSchedule.nextRunAt ?? now.toISOString()));
+    const marked = this.quotaRunner
+      ? await this.prepareScheduleAttempt(initialSchedule, scheduledFor)
+      : initialSchedule;
+    if (!marked) return null;
+    const retainedPreparation = Boolean(
+      initialSchedule.governorPreparation &&
+      initialSchedule.governorPreparation.id === marked.governorPreparation?.id,
+    );
+    const schedule = marked;
+    const prepared = await this.quotaRunner?.prepare(
+      schedule,
+      schedule.governorPreparation?.scheduledFor ?? scheduledFor,
+    );
+    if (prepared?.kind === "ready") custody.prepared = prepared;
+    const expired = isScheduleExpired(schedule, this.now());
+    if (!prepared || prepared.kind === "deferred" || expired) {
+      custody.freeze(quotaPreparationRefusal(prepared, expired));
+      await this.store.update(schedule.id, (current) => ({
+        ...current,
+        // Only the trusted driver can assert that this attempt acquired no custody.
+        ...(prepared?.kind === "deferred" && prepared.custody === "none" && !retainedPreparation
+          ? { governorPreparation: undefined }
+          : {}),
+        quotaState: {
+          state: "held",
+          reason: quotaPreparationRefusal(prepared, expired),
+          checkedAt: this.now().toISOString(),
+        },
+      }));
+      return null;
+    }
+    return {
+      schedule,
+      now,
+      manual,
+      runner: prepared.run,
+      resumeRunId: prepared.resumeRunId,
+      executionBinding: preparedExecutionBinding(schedule, prepared.binding),
+      custody,
+    };
   }
 
   private async runPreparedSchedule({
@@ -1457,12 +1506,85 @@ export class ScheduleService {
     requireSchedule(updatedSchedule, params.scheduleId);
   }
 
-  /** A run on an account known to be limited would only stop at the limit again. */
-  private async assertAccountHasRoom(agentId: string, provider: string): Promise<void> {
+  private async checkScheduleAccountQuota(
+    provider: string,
+    model?: string | null,
+  ): Promise<{ allowed: boolean; resetsAt?: string }> {
+    if (this.checkAccountQuota) {
+      return this.checkAccountQuota({ provider, model });
+    }
     const limitedUntil = await this.agentManager.usageLimitedUntil?.(provider);
-    if (limitedUntil)
+    return limitedUntil ? { allowed: false, resetsAt: limitedUntil } : { allowed: true };
+  }
+
+  private async admitQuotaAndQueueCatchUp(schedule: StoredSchedule, now: Date): Promise<boolean> {
+    let provider: string | null = null;
+    let model: string | null = null;
+    let targetAgentId: string | null = null;
+    if (schedule.target.type === "agent") {
+      const record = await this.agentStorage.get(schedule.target.agentId);
+      // Let deleted or archived targets proceed to executeSchedule so ScheduleTargetGoneError completes them.
+      if (!record || record.archivedAt) return true;
+      provider = record.provider;
+      model = record.config?.model ?? null;
+      targetAgentId = record.id;
+    } else if (schedule.target.type === "new-agent") {
+      provider = schedule.target.config.provider;
+      model = schedule.target.config.model ?? null;
+    }
+    if (!provider) return true;
+
+    const quota = await this.checkScheduleAccountQuota(provider, model);
+    if (!quota.allowed) {
+      this.quotaHoldRecheckAt.set(
+        schedule.id,
+        this.now().getTime() + SCHEDULE_QUOTA_HOLD_RECHECK_MS,
+      );
+      if (
+        schedule.quotaState?.state !== "held" ||
+        schedule.quotaState.reason !== "account_quota_exhausted"
+      ) {
+        await this.store.update(schedule.id, (current) => ({
+          ...current,
+          quotaState: {
+            state: "held",
+            reason: "account_quota_exhausted",
+            checkedAt: now.toISOString(),
+          },
+        }));
+      }
+      return false;
+    }
+
+    if (targetAgentId) {
+      const queueWaiting = (await this.isAgentQueueWaiting?.(targetAgentId)) === true;
+      const busyCatchUp =
+        schedule.quotaState?.state === "held" && this.agentManager.hasInFlightRun(targetAgentId);
+      if (queueWaiting || busyCatchUp) {
+        this.quotaHoldRecheckAt.set(
+          schedule.id,
+          this.now().getTime() + SCHEDULE_QUEUE_DRAIN_RECHECK_MS,
+        );
+        return false;
+      }
+    }
+
+    this.quotaHoldRecheckAt.delete(schedule.id);
+    return true;
+  }
+
+  /** A run on an account known to be limited would only stop at the limit again. */
+  private async assertAccountHasRoom(
+    agentId: string,
+    provider: string,
+    model?: string | null,
+  ): Promise<void> {
+    const quota = await this.checkScheduleAccountQuota(provider, model);
+    if (!quota.allowed)
       throw new Error(
-        `Agent ${agentId} is waiting for its account's usage limit to reset at ${limitedUntil}`,
+        quota.resetsAt
+          ? `Agent ${agentId} is waiting for its account's usage limit to reset at ${quota.resetsAt}`
+          : `Agent ${agentId} is waiting for its account's usage limit to reset`,
       );
   }
 
@@ -1488,7 +1610,7 @@ export class ScheduleService {
       if (this.agentManager.hasInFlightRun(agent.id)) {
         throw new Error(`Agent ${agent.id} already has an active run`);
       }
-      await this.assertAccountHasRoom(agent.id, agent.provider);
+      await this.assertAccountHasRoom(agent.id, agent.provider, agent.config.model);
       await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
         replaceRunning: true,
         activeTurnBehavior: "steer",
@@ -1664,4 +1786,11 @@ function formatScheduleProviderModel(
   config: Extract<ScheduleTarget, { type: "new-agent" }>["config"],
 ): string {
   return formatProviderModel(config.provider, config.model);
+}
+
+function clearAccountQuotaHold(schedule: StoredSchedule): StoredSchedule {
+  if (isProtectedSchedule(schedule) || schedule.quotaState?.reason !== "account_quota_exhausted") {
+    return schedule;
+  }
+  return { ...schedule, quotaState: undefined };
 }

@@ -6,6 +6,7 @@ import type {
   ProviderCatalogRefreshMode,
   ProviderCommand,
   ProviderConfigState,
+  ProviderError,
   ProviderMode,
   ProviderNotice,
   ProviderPersistence,
@@ -168,6 +169,17 @@ export interface AcpTransformer {
       previous?: AcpToolCallSnapshot;
     },
   ): AcpToolCallSnapshot;
+  /** Inspects a finishing turn's outcome and optionally promotes an unproductive refusal into a failure. */
+  turnOutcome?(context: {
+    sessionId: string;
+    turnId: string;
+    state: "completed" | "failed" | "canceled";
+    stopReason?: string;
+    assistantText: string;
+    toolCallCount: number;
+    error?: ProviderError;
+    now: () => number;
+  }): { state: "failed"; error: ProviderError } | null | undefined;
 }
 
 function buildDefaultAcpCatalogCacheKey(options: ProviderCatalogOptions): string {

@@ -2892,6 +2892,7 @@ class ClaudeAgentSession implements AgentSession {
   private mainTurnInFlight = false;
   private foregroundHasVisibleActivity = false;
   private activeTurnHasAssistantText = false;
+  private activeTurnToolCalls = 0;
   /** Set when Claude rejects this turn for a usage limit; consumed by the turn's result. */
   private activeTurnUsageLimit: (UsageLimitReport & { stopped?: boolean }) | null = null;
   /**
@@ -3073,6 +3074,7 @@ class ClaudeAgentSession implements AgentSession {
     this.activeForegroundTurnId = turnId;
     this.foregroundHasVisibleActivity = false;
     this.activeTurnHasAssistantText = false;
+    this.activeTurnToolCalls = 0;
     this.activeTurnUsageLimit = null;
     this.withheldErrorReply = [];
     this.contextUsage.beginTurn();
@@ -4728,6 +4730,9 @@ class ClaudeAgentSession implements AgentSession {
       usageLimit: {
         ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
         ...(limit.window ? { window: limit.window } : {}),
+        ...(this.activeTurnToolCalls === 0 && (limit.stopped || unproductive)
+          ? { unproductive: true }
+          : {}),
       },
     });
     return true;
@@ -4904,6 +4909,7 @@ class ClaudeAgentSession implements AgentSession {
     this.activeForegroundQuery = this.query;
     this.activeForegroundInput = this.input;
     this.activeTurnHasAssistantText = false;
+    this.activeTurnToolCalls = 0;
     this.activeTurnUsageLimit = null;
     this.contextUsage.beginTurn();
     this.notifySubscribers({ type: "turn_started", provider: "claude" });
@@ -5227,24 +5233,23 @@ class ClaudeAgentSession implements AgentSession {
       this.logger.debug("Suppressing stale Claude interrupt terminal result");
       return;
     }
-    if (
-      events.some((event) => event.type === "timeline" && event.item.type === "assistant_message")
-    ) {
-      this.activeTurnHasAssistantText = true;
-    }
-    if (
-      this.activeForegroundTurnId &&
-      events.some(
-        (event) =>
-          event.type === "timeline" ||
-          event.type === "permission_requested" ||
-          event.type === "permission_resolved",
-      )
-    ) {
-      this.foregroundHasVisibleActivity = true;
-    }
-
+    this.trackPumpTurnActivity(events);
     this.dispatchEvents(events);
+  }
+
+  private trackPumpTurnActivity(events: AgentStreamEvent[]): void {
+    for (const event of events) {
+      if (event.type === "timeline") {
+        if (event.item.type === "assistant_message") this.activeTurnHasAssistantText = true;
+        if (event.item.type === "tool_call") this.activeTurnToolCalls += 1;
+        if (this.activeForegroundTurnId) this.foregroundHasVisibleActivity = true;
+      } else if (
+        this.activeForegroundTurnId &&
+        (event.type === "permission_requested" || event.type === "permission_resolved")
+      ) {
+        this.foregroundHasVisibleActivity = true;
+      }
+    }
   }
 
   private async buildPumpedMessageEvents(

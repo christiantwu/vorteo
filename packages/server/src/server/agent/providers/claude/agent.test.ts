@@ -4430,7 +4430,11 @@ describe("ClaudeAgentSession context window usage", () => {
         type: "turn_failed",
         code: "quota_exhausted",
         error: "You've hit your session limit · resets 11am (America/Los_Angeles)",
-        usageLimit: { resetsAt: new Date(1_792_000_000_000).toISOString(), window: "five_hour" },
+        usageLimit: {
+          resetsAt: new Date(1_792_000_000_000).toISOString(),
+          window: "five_hour",
+          unproductive: true,
+        },
       }),
     );
   });
@@ -4451,7 +4455,11 @@ describe("ClaudeAgentSession context window usage", () => {
     );
 
     expect(events).toContainEqual(
-      expect.objectContaining({ type: "turn_failed", code: "quota_exhausted", usageLimit: {} }),
+      expect.objectContaining({
+        type: "turn_failed",
+        code: "quota_exhausted",
+        usageLimit: { unproductive: true },
+      }),
     );
   });
 

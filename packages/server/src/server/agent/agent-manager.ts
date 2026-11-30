@@ -144,6 +144,11 @@ import {
   type UsageLimitReport,
 } from "./agent-sdk-types.js";
 import type { AgentUsageLimitResumeAction, UsageLimitHold } from "@getpaseo/protocol/usage-limit";
+import {
+  AccountQuotaGate,
+  USAGE_LIMIT_UNKNOWN_RESET_MS,
+  type AccountQuotaCheck,
+} from "./usage-limit/account-quota-gate.js";
 import { usageLimitContinuationText } from "./usage-limit/resume-service.js";
 import { buildArchivedAgentRecord, type ArchivedStoredAgentRecord } from "./agent-archive.js";
 import { restoreStoredUsage, toStoredAgentRecord } from "./agent-projections.js";
@@ -1173,8 +1178,6 @@ function detachedAgentLabelPatch(labels: Record<string, string>): AgentLabelPatc
   return patch;
 }
 
-/** How long an account counts as limited after a stop that reported no reset time. */
-const USAGE_LIMIT_UNKNOWN_RESET_MS = 60 * 60 * 1000;
 /**
  * How long an archived internal agent stays readable by id. Storage plays this
  * role for public agents; internal agents never reach it, and a one-shot helper
@@ -1200,6 +1203,8 @@ export class AgentManager {
     string,
     { observedAtMs: number; maxAgeMs: number }
   >();
+  private readonly manualQuotaOverrideAgents = new Set<string>();
+  private accountQuotaGate: AccountQuotaGate | null = null;
   private readonly now: () => number;
   private quotaReserveObservationReader:
     | ((
@@ -1213,8 +1218,34 @@ export class AgentManager {
     this.quotaReserveObservationReader = reader;
   }
 
+  private autoResumeEnabledLookup: ((provider: AgentProvider) => boolean) | null = null;
+
+  setAccountQuotaGate(
+    gate: AccountQuotaGate,
+    autoResumeEnabled?: (provider: AgentProvider) => boolean,
+  ): void {
+    this.accountQuotaGate = gate;
+    this.autoResumeEnabledLookup = autoResumeEnabled ?? null;
+  }
+
+  resolveProviderType(provider: AgentProvider): string {
+    return this.resolveProviderFamily(provider) ?? provider;
+  }
+
+  wakeMessageQueue(agentId: string): void {
+    this.messageQueueControl?.wake(agentId);
+  }
+
+  async hasPendingQueuedMessages(agentId: string): Promise<boolean> {
+    return (await this.messageQueueControl?.hasPendingItems?.(agentId)) ?? false;
+  }
+
   private usageLimitObserver:
-    | ((provider: AgentProvider, stop: Extract<AgentStreamEvent, { type: "turn_failed" }>) => void)
+    | ((
+        provider: AgentProvider,
+        stop: Extract<AgentStreamEvent, { type: "turn_failed" }>,
+        model?: string,
+      ) => void)
     | null = null;
 
   /** Receives each live usage-limit stop, including internal and structured-generation runs. */
@@ -1472,6 +1503,8 @@ export class AgentManager {
           : undefined,
       );
     }
+    this.accountQuotaGate?.clearLiveStop(providerId);
+    void this.accountQuotaGate?.recheckWaitingAgents(providerId);
   }
 
   private async clearQuotaPause(agentId: string, resetAt: string): Promise<void> {
@@ -1513,7 +1546,13 @@ export class AgentManager {
   /** An owner message or other non-agent prompt takes over from the automatic continuation. */
   private takeOverUsageLimitHold(agent: ManagedAgent, options: AgentRunOptions | undefined): void {
     const hold = agent.config.usageLimitHold;
-    if (!hold || hold.releasedAt || options?.origin === "agent") return;
+    if (
+      !hold ||
+      hold.releasedAt ||
+      options?.origin === "agent" ||
+      (options?.queuedMessage && !options.queuedMessage.sendNow)
+    )
+      return;
     agent.config.usageLimitHold = { ...hold, releasedAt: new Date(this.now()).toISOString() };
     this.emitState(agent);
   }
@@ -1563,26 +1602,101 @@ export class AgentManager {
     if (!queue) throw new Error("This daemon cannot queue a usage-limit continuation.");
     const snapshot = await this.messageQueueControl?.read?.(agentId);
     if (snapshot?.paused) return false;
-    // The reset ends the team pause the stop latched; queued delivery would refuse otherwise.
-    if (record.config?.quotaPausedAt || this.agents.get(agentId)?.config.quotaPausedAt)
-      await this.releaseQuotaTeam(agentId);
+    await this.prepareUsageLimitRelease(agentId, record, options.manual);
+    const releasedAt = new Date(this.now()).toISOString();
+    // Stamp releasedAt and recover error lifecycle before waking queued work so queue admission
+    // immediately sees the released hold and idle runtime.
+    const updatedHold = await this.stampReleasedUsageLimitHold(agentId, releasedAt, options.manual);
+    const previousError = this.clearHeldAgentErrorLifecycle(agentId);
     // The stable operation keeps a retried release from queueing twice.
-    const outcome = await queue.call(
-      this.messageQueueControl,
-      agentId,
-      `${hold.stoppedAt}-${hold.attempts}`,
-      options.text,
-    );
-    if (outcome === "paused") return false;
-    return this.updateUsageLimitHold(agentId, (current) =>
-      current && !current.releasedAt
-        ? {
-            ...current,
-            attempts: current.attempts + (options.manual ? 0 : 1),
-            releasedAt: new Date(this.now()).toISOString(),
-          }
-        : undefined,
-    );
+    let outcome: "queued" | "existing" | "paused";
+    try {
+      outcome = await queue.call(
+        this.messageQueueControl,
+        agentId,
+        `${hold.stoppedAt}-${hold.attempts}`,
+        options.text,
+      );
+    } catch (error) {
+      await this.rollbackUsageLimitRelease(agentId, releasedAt, hold.attempts, previousError);
+      throw error;
+    }
+    if (outcome === "paused") {
+      await this.rollbackUsageLimitRelease(agentId, releasedAt, hold.attempts, previousError);
+      return false;
+    }
+    return updatedHold;
+  }
+
+  private async prepareUsageLimitRelease(
+    agentId: string,
+    record: StoredAgentRecord,
+    manual: boolean,
+  ): Promise<void> {
+    if (record.config?.quotaPausedAt || this.agents.get(agentId)?.config.quotaPausedAt) {
+      await this.releaseQuotaTeam(agentId);
+    }
+    if (manual) {
+      this.manualQuotaOverrideAgents.add(agentId);
+      this.accountQuotaGate?.clearLiveStop(record.provider, record.config?.model);
+    }
+    this.accountQuotaGate?.clearWaitingAgent(agentId);
+  }
+
+  private stampReleasedUsageLimitHold(
+    agentId: string,
+    releasedAt: string,
+    manual: boolean,
+  ): Promise<UsageLimitHold | null> {
+    return this.updateUsageLimitHold(agentId, (current) => {
+      if (!current || current.releasedAt) return undefined;
+      return {
+        ...current,
+        attempts: current.attempts + (manual ? 0 : 1),
+        releasedAt,
+      };
+    });
+  }
+
+  private clearHeldAgentErrorLifecycle(agentId: string): string | null {
+    const liveAgent = this.agents.get(agentId);
+    if (
+      !liveAgent ||
+      liveAgent.lifecycle !== "error" ||
+      this.hasInFlightRun(agentId) ||
+      liveAgent.activeTurnId !== null
+    ) {
+      return null;
+    }
+    const previousError = liveAgent.lastError;
+    const target = liveAgent as unknown as ManagedAgentIdle;
+    target.lifecycle = "idle";
+    delete target.lastError;
+    this.emitState(target);
+    return previousError;
+  }
+
+  private async rollbackUsageLimitRelease(
+    agentId: string,
+    releasedAt: string,
+    priorAttempts: number,
+    previousError: string | null,
+  ): Promise<void> {
+    this.manualQuotaOverrideAgents.delete(agentId);
+    await this.updateUsageLimitHold(agentId, (current) => {
+      if (!current || current.releasedAt !== releasedAt) return undefined;
+      const rolledBack: UsageLimitHold = { ...current, attempts: priorAttempts };
+      delete rolledBack.releasedAt;
+      return rolledBack;
+    });
+    if (previousError === null) return;
+    const current = this.agents.get(agentId);
+    if (current && current.lifecycle === "idle" && !this.hasInFlightRun(agentId)) {
+      const target = current as unknown as ManagedAgentError;
+      target.lifecycle = "error";
+      target.lastError = previousError;
+      this.emitState(target);
+    }
   }
 
   /** The owner's Resume now or Don't resume choice for a thread held at a usage limit. */
@@ -1606,6 +1720,120 @@ export class AgentManager {
     return result;
   }
 
+  async readHeldThreadsForProvider(
+    provider: AgentProvider,
+  ): Promise<Array<{ model?: string; hold: UsageLimitHold }>> {
+    const records = (await this.registry?.list()) ?? [];
+    const result: Array<{ model?: string; hold: UsageLimitHold }> = [];
+    const seen = new Set<string>();
+    for (const record of records) {
+      if (record.provider !== provider || record.archivedAt) continue;
+      seen.add(record.id);
+      const live = this.agents.get(record.id);
+      const hold = live ? live.config.usageLimitHold : record.config?.usageLimitHold;
+      if (!hold || hold.releasedAt) continue;
+      result.push({
+        model: (live ? live.config.model : record.config?.model) ?? undefined,
+        hold,
+      });
+    }
+    for (const live of this.agents.values()) {
+      if (live.provider !== provider || seen.has(live.id)) continue;
+      const hold = live.config.usageLimitHold;
+      if (!hold || hold.releasedAt) continue;
+      result.push({ model: live.config.model ?? undefined, hold });
+    }
+    return result;
+  }
+
+  /**
+   * Answers whether the account (and Antigravity model bucket when narrowable) has headroom to
+   * start new or automatic work, combining live stops, held threads, and cached usage telemetry.
+   */
+  async isAccountQuotaAllowed(
+    provider: AgentProvider,
+    model?: string | null,
+  ): Promise<AccountQuotaCheck> {
+    if (this.accountQuotaGate) {
+      return this.accountQuotaGate.check(provider, model);
+    }
+    const until = await this.usageLimitedUntil(provider);
+    return until ? { allowed: false, source: "usage_hold", resetsAt: until } : { allowed: true };
+  }
+
+  /**
+   * Checks whether an automatic queued message can start on this thread without hitting a known
+   * quota wall. Registers held threads with `AccountQuotaGate` so recovery wakes their queue.
+   */
+  async admitQueuedMessageQuota(agentId: string): Promise<boolean> {
+    const meta = await this.resolveQueuedAgentQuotaMeta(agentId);
+    if (!meta) return false;
+    if (this.manualQuotaOverrideAgents.has(agentId)) return true;
+
+    if (this.isAwaitingAutoResumeHold(meta.provider, meta.hold)) {
+      // Auto-resumable threads wait for UsageLimitResumeService to send their continuation first.
+      this.accountQuotaGate?.registerWaitingAgent(
+        agentId,
+        meta.provider,
+        meta.model,
+        meta.hold?.resetsAt,
+      );
+      return false;
+    }
+
+    const verdict = await this.isAccountQuotaAllowed(meta.provider, meta.model);
+    if (!verdict.allowed) {
+      this.accountQuotaGate?.registerWaitingAgent(
+        agentId,
+        meta.provider,
+        meta.model,
+        verdict.resetsAt,
+      );
+      return false;
+    }
+    this.accountQuotaGate?.clearWaitingAgent(agentId);
+    await this.recoverQuotaHeldErrorLifecycle(agentId);
+    return true;
+  }
+
+  private async resolveQueuedAgentQuotaMeta(agentId: string): Promise<{
+    provider: AgentProvider;
+    model: string | null | undefined;
+    hold: UsageLimitHold | undefined;
+  } | null> {
+    const live = this.agents.get(agentId);
+    const stored =
+      this.registry?.getLoadedRecord(agentId) ??
+      (live ? undefined : await this.registry?.get(agentId));
+    if (stored?.archivedAt) return null;
+    const provider = live?.provider ?? stored?.provider;
+    if (!provider) return null;
+    return {
+      provider,
+      model: live?.config.model ?? stored?.config?.model,
+      hold: live?.config.usageLimitHold ?? stored?.config?.usageLimitHold,
+    };
+  }
+
+  private isAwaitingAutoResumeHold(
+    provider: AgentProvider,
+    hold: UsageLimitHold | undefined,
+  ): boolean {
+    if (!hold || hold.releasedAt || hold.optOut || hold.gaveUp) return false;
+    return this.autoResumeEnabledLookup ? this.autoResumeEnabledLookup(provider) : true;
+  }
+
+  private async recoverQuotaHeldErrorLifecycle(agentId: string): Promise<void> {
+    const live = this.agents.get(agentId);
+    const hold = live?.config.usageLimitHold;
+    if (!live || live.lifecycle !== "error" || !hold) return;
+    if (this.hasInFlightRun(agentId) || live.activeTurnId !== null) return;
+    if (!hold.releasedAt) {
+      await this.stampReleasedUsageLimitHold(agentId, new Date(this.now()).toISOString(), true);
+    }
+    this.clearHeldAgentErrorLifecycle(agentId);
+  }
+
   /**
    * The latest reset among this account's unreleased usage stops, or null when the account
    * is not known to be limited. A stop without a reset time counts for an hour.
@@ -1618,17 +1846,20 @@ export class AgentManager {
   async usageLimitsByProvider(onlyProvider?: AgentProvider): Promise<ReadonlyMap<string, string>> {
     const now = this.now();
     const limits = new Map<string, string>();
-    for (const record of await this.requireRegistry().list()) {
+    const records = (await this.registry?.list()) ?? [];
+    const seen = new Set<string>();
+    for (const record of records) {
       if ((onlyProvider !== undefined && record.provider !== onlyProvider) || record.archivedAt)
         continue;
-      const hold =
-        this.agents.get(record.id)?.config.usageLimitHold ?? record.config?.usageLimitHold;
-      if (!hold || hold.releasedAt) continue;
-      const end =
-        hold.resetsAt ??
-        new Date(Date.parse(hold.stoppedAt) + USAGE_LIMIT_UNKNOWN_RESET_MS).toISOString();
-      const until = limits.get(record.provider);
-      if (Date.parse(end) > now && (!until || end > until)) limits.set(record.provider, end);
+      seen.add(record.id);
+      const live = this.agents.get(record.id);
+      const hold = live ? live.config.usageLimitHold : record.config?.usageLimitHold;
+      recordProviderHoldEnd(limits, record.provider, hold, now);
+    }
+    for (const live of this.agents.values()) {
+      if ((onlyProvider !== undefined && live.provider !== onlyProvider) || seen.has(live.id))
+        continue;
+      recordProviderHoldEnd(limits, live.provider, live.config.usageLimitHold, now);
     }
     return limits;
   }
@@ -1932,6 +2163,7 @@ export class AgentManager {
             | "queueHostedSessionContinuation"
             | "queueUsageLimitContinuation"
             | "read"
+            | "hasPendingItems"
           >
         >)
     | null = null;
@@ -2324,6 +2556,9 @@ export class AgentManager {
           | "restartContinuationReleased"
           | "abandonRestartContinuation"
           | "queueHostedSessionContinuation"
+          | "queueUsageLimitContinuation"
+          | "read"
+          | "hasPendingItems"
         >
       >,
   ): void {
@@ -2402,7 +2637,8 @@ export class AgentManager {
     };
     if (!eligible()) return false;
     const record = this.registry!.getLoadedRecord(agentId)!;
-    if (await this.usageLimitedUntil(record.provider)) return false;
+    if (!(await this.isAccountQuotaAllowed(record.provider, record.config?.model)).allowed)
+      return false;
     return eligible();
   }
 
@@ -2523,17 +2759,17 @@ export class AgentManager {
           }
         }
         if (!eligible() || !triggerEligible()) return null;
-        if (await this.usageLimitedUntil(agent.provider)) return null;
+        if (!(await this.isAccountQuotaAllowed(agent.provider, agent.config.model)).allowed)
+          return null;
         if (!eligible() || !triggerEligible()) return null;
         return queue.withIdleQueue!(agentId, async (queueAllowsStart) => {
           const admissionAllowsStart = () => eligible() && queueAllowsStart();
           if (!admissionAllowsStart() || !triggerEligible()) return null;
-          if (await this.usageLimitedUntil(agent.provider)) return null;
+          if (!(await this.isAccountQuotaAllowed(agent.provider, agent.config.model)).allowed)
+            return null;
           if (!admissionAllowsStart() || !triggerEligible()) return null;
           if (trigger.kind === "review") {
             if (!(await registry.claimBlockedReview(agentId, this.now()))) return null;
-            if (!admissionAllowsStart()) return null;
-            if (await this.usageLimitedUntil(agent.provider)) return null;
             if (!admissionAllowsStart()) return null;
             // No await between the last admission check and synchronous run reservation.
             return this.streamAgent(agentId, BLOCKED_REVIEW_PROMPT, { origin: "agent" });
@@ -2560,7 +2796,8 @@ export class AgentManager {
               }
             }
             if (!claimsAllowStart()) return null;
-            if (await this.usageLimitedUntil(agent.provider)) return null;
+            if (!(await this.isAccountQuotaAllowed(agent.provider, agent.config.model)).allowed)
+              return null;
             if (!claimsAllowStart()) return null;
             const taskIds: string[] = [];
             for (const claim of claims) taskIds.push(claim.taskId);
@@ -2585,6 +2822,7 @@ export class AgentManager {
     agentId: string,
     prompt: AgentPromptInput,
     item: QueueItem,
+    clientMessageId?: string,
   ): AsyncGenerator<AgentStreamEvent> | null {
     if (this.isRestartDraining() || this.automaticCloses.has(agentId)) return null;
     const agent = this.getAgent(agentId);
@@ -2599,7 +2837,15 @@ export class AgentManager {
     }
     // streamAgent checks reserve state and reserves the run synchronously.
     // Never route automatic delivery through replacement or steering.
-    return this.streamAgent(agentId, prompt, { clientMessageId: item.id, queuedMessage: item });
+    try {
+      return this.streamAgent(agentId, prompt, {
+        clientMessageId: clientMessageId ?? item.id,
+        queuedMessage: item,
+      });
+    } catch (error) {
+      this.manualQuotaOverrideAgents.delete(agentId);
+      throw error;
+    }
   }
 
   setAgentAttentionCallback(callback: AgentAttentionCallback): void {
@@ -2611,6 +2857,7 @@ export class AgentManager {
     prompt: AgentPromptInput,
     item: QueueItem,
     canStart: () => boolean,
+    clientMessageId?: string,
   ): Promise<AsyncGenerator<AgentStreamEvent> | null> {
     return this.runForegroundMutation(agentId, async () => {
       if (this.isRestartDraining() || !canStart()) return null;
@@ -2619,7 +2866,7 @@ export class AgentManager {
         throw new Error("The active turn changed. Review the task before sending now.");
       // An undeliverable message must not stop the turn it would replace.
       this.agents.get(agentId)?.session?.assertPromptFits?.(prompt, {
-        clientMessageId: item.id,
+        clientMessageId: clientMessageId ?? item.id,
         queuedMessage: item,
       });
       if (this.hasInFlightRun(agentId)) {
@@ -2629,8 +2876,18 @@ export class AgentManager {
         if (cancelled.status === "refused")
           throw new Error("The provider did not stop the active turn.");
       }
+      if (
+        agent.lifecycle === "error" &&
+        !this.hasInFlightRun(agentId) &&
+        agent.activeTurnId === null
+      ) {
+        const target = agent as unknown as ManagedAgentIdle;
+        target.lifecycle = "idle";
+        delete target.lastError;
+        this.emitState(target);
+      }
       if (!canStart()) return null;
-      const stream = this.startQueuedMessage(agentId, prompt, item);
+      const stream = this.startQueuedMessage(agentId, prompt, item, clientMessageId);
       if (!stream) throw new Error("The task changed before the queued message could start.");
       return stream;
     });
@@ -4917,8 +5174,6 @@ export class AgentManager {
         .join("\n\n");
       carriedContextChars = context.length;
     }
-    const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
-    const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
     const launchContext = await this.buildLaunchContext(
       agentId,
       client,
@@ -4950,6 +5205,37 @@ export class AgentManager {
     };
     // The record only references this history once registration commits the switch.
     const previousSwitchId = source.profileSwitches?.at(-1)?.marker.switchId ?? null;
+    await this.writeProfileSwitchSegment(agentId, sourceRows, previousSwitchId, record);
+
+    // History and launch preparation yield. Recheck before closing the source; settings
+    // setters share this lifecycle lane and resolve their session only after acquiring it.
+    await this.checkProfileSwitchScope(input, expectedSource);
+    await this.recheckProfileSwitchSource(agentId, input, expectedSource, existing);
+
+    const session = await this.openSwitchedProfileSession({
+      agentId,
+      existing,
+      source,
+      sourceRows,
+      storedConfig,
+      providerLaunchConfig,
+      client,
+      launchContext,
+      paseoToolPolicy,
+      includeStoredRows: Boolean(input.storedSource),
+      record,
+    });
+    void session;
+    await this.finalizeProfileSwitch(agentId, record, source.profileSwitches);
+    return this.requireAgent(agentId);
+  }
+
+  private async writeProfileSwitchSegment(
+    agentId: string,
+    sourceRows: AgentTimelineRow[],
+    previousSwitchId: string | null,
+    record: ProfileSwitchRecord,
+  ): Promise<void> {
     try {
       await this.requireRegistry().switchHistory.writeSegment(agentId, {
         switchId: record.marker.switchId,
@@ -4963,12 +5249,36 @@ export class AgentManager {
         "This thread's history since its last switch is too large to switch accounts safely. Start a new task instead; this thread has not changed.",
       );
     }
+  }
 
-    // History and launch preparation yield. Recheck before closing the source; settings
-    // setters share this lifecycle lane and resolve their session only after acquiring it.
-    await this.checkProfileSwitchScope(input, expectedSource);
-    await this.recheckProfileSwitchSource(agentId, input, expectedSource, existing);
-
+  private async openSwitchedProfileSession(params: {
+    agentId: string;
+    existing: LiveManagedAgent | undefined;
+    source: Awaited<ReturnType<AgentManager["resolveProfileSwitchSource"]>>["source"];
+    sourceRows: AgentTimelineRow[];
+    storedConfig: AgentSessionConfig;
+    providerLaunchConfig: AgentSessionConfig;
+    client: AgentClient;
+    launchContext: AgentLaunchContext;
+    paseoToolPolicy: ProviderPaseoToolsPolicy | undefined;
+    includeStoredRows: boolean;
+    record: ProfileSwitchRecord;
+  }): Promise<AgentSession> {
+    const {
+      agentId,
+      existing,
+      source,
+      sourceRows,
+      storedConfig,
+      providerLaunchConfig,
+      client,
+      launchContext,
+      paseoToolPolicy,
+      includeStoredRows,
+      record,
+    } = params;
+    const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
+    const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
     let session: AgentSession | undefined;
     let closedExisting: ManagedAgentClosed | undefined;
     let handedToRegistration = false;
@@ -4989,6 +5299,7 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
 
       handedToRegistration = true;
+      delete storedConfig.usageLimitHold;
       await this.registerSession(session, storedConfig, agentId, {
         labels: source.labels,
         workspaceId: source.workspaceId,
@@ -4998,11 +5309,12 @@ export class AgentManager {
         updatedAt: source.updatedAt,
         lastUserMessageAt: source.lastUserMessageAt,
         historyPrimed: true,
-        ...(input.storedSource ? { timelineRows: sourceRows } : {}),
+        ...(includeStoredRows ? { timelineRows: sourceRows } : {}),
         attention: source.attention,
         restoring: true,
         profileSwitches: [...(source.profileSwitches ?? []), record],
       });
+      return session;
     } catch (error) {
       if (closedExisting) {
         this.emitClosedAgent(closedExisting, { persist: false });
@@ -5020,20 +5332,28 @@ export class AgentManager {
         }
       }
     }
+  }
+
+  private async finalizeProfileSwitch(
+    agentId: string,
+    record: ProfileSwitchRecord,
+    previousSwitches: ProfileSwitchRecord[] | undefined,
+  ): Promise<void> {
     await this.appendTimelineItem(agentId, record.marker);
     await this.requireRegistry()
       .switchHistory.pruneUnreferenced(agentId, [
-        ...(source.profileSwitches ?? []).map((entry) => entry.marker.switchId),
+        ...(previousSwitches ?? []).map((entry) => entry.marker.switchId),
         record.marker.switchId,
       ])
       .catch((error: unknown) => {
         this.logger.warn({ err: error, agentId }, "Failed to prune superseded switch history");
       });
+    this.accountQuotaGate?.clearWaitingAgent(agentId);
+    this.messageQueueControl?.wake(agentId);
     this.logger.info(
       { agentId, from: record.marker.from.provider, to: record.marker.to.provider },
       "agent.profile.switched",
     );
-    return this.requireAgent(agentId);
   }
 
   private async resolveProfileSwitchSource(
@@ -9502,9 +9822,16 @@ export class AgentManager {
     // it from the completion event.
     agent.lastError = undefined;
     // A completed turn proves the account has room again, so the usage-limit stop is over.
-    if (agent.config.usageLimitHold && !params.options?.fromHistory) {
-      delete agent.config.usageLimitHold;
-      this.emitState(agent);
+    if (!params.options?.fromHistory) {
+      this.manualQuotaOverrideAgents.delete(agent.id);
+      this.accountQuotaGate?.clearLiveStop(agent.provider, agent.config.model, {
+        recordCompletion: true,
+      });
+      if (agent.config.usageLimitHold) {
+        delete agent.config.usageLimitHold;
+        this.emitState(agent);
+      }
+      void this.accountQuotaGate?.recheckWaitingAgents(agent.provider);
     }
     if (
       !isForegroundEvent &&
@@ -9543,8 +9870,11 @@ export class AgentManager {
       "handleStreamEvent: turn_failed",
     );
     if (terminalDisposition === "stale") return;
+    if (!options?.fromHistory) {
+      this.manualQuotaOverrideAgents.delete(agent.id);
+    }
     if (event.code === "quota_exhausted" && !options?.fromHistory) {
-      this.usageLimitObserver?.(agent.provider, event);
+      this.usageLimitObserver?.(agent.provider, event, agent.config.model);
       this.holdForUsageLimit(agent, event.usageLimit);
       await this.pauseQuotaTeam(agent);
     }
@@ -9590,6 +9920,9 @@ export class AgentManager {
       "agent.manager.turn.canceled",
     );
     if (terminalDisposition === "stale") return;
+    if (!options?.fromHistory) {
+      this.manualQuotaOverrideAgents.delete(agent.id);
+    }
     if (!isForegroundEvent && !agent.activeForegroundTurnId && !agent.pendingReplacement) {
       agent.lifecycle = "idle";
     }
@@ -10905,4 +11238,20 @@ export function commandMayHaveChangedExternalState(command: string): boolean {
 function withReportedCost(usage: AgentUsage, previous: AgentUsage | undefined): AgentUsage {
   if (usage.totalCostUsd !== undefined || previous?.totalCostUsd === undefined) return usage;
   return { ...usage, totalCostUsd: previous.totalCostUsd };
+}
+
+function recordProviderHoldEnd(
+  limits: Map<string, string>,
+  provider: string,
+  hold: UsageLimitHold | undefined,
+  now: number,
+): void {
+  if (!hold || hold.releasedAt) return;
+  const end =
+    hold.resetsAt ??
+    new Date(Date.parse(hold.stoppedAt) + USAGE_LIMIT_UNKNOWN_RESET_MS).toISOString();
+  const until = limits.get(provider);
+  if (Date.parse(end) > now && (!until || end > until)) {
+    limits.set(provider, end);
+  }
 }
