@@ -12,31 +12,45 @@ export interface UsageLimitClock {
   locale?: string;
 }
 
+export interface UsageLimitNoticeOptions {
+  queuedCount?: number;
+}
+
+function heldQueueSuffix(queuedCount: number | undefined, untilThen: boolean): string {
+  if (!queuedCount || queuedCount <= 0) return "";
+  const noun = queuedCount === 1 ? "1 queued message is" : `${queuedCount} queued messages are`;
+  return untilThen ? ` ${noun} held until then.` : ` ${noun} held.`;
+}
+
 /** What the thread shows while it waits at a usage limit, or null once it has continued. */
 export function usageLimitNotice(
   hold: UsageLimitHold | undefined,
   clock: UsageLimitClock,
+  options?: UsageLimitNoticeOptions,
 ): UsageLimitNotice | null {
   if (!hold || hold.releasedAt) return null;
   if (hold.gaveUp) {
     const resumes =
       hold.attempts === 1 ? "1 automatic resume" : `${hold.attempts} automatic resumes`;
     return {
-      message: `Usage limit reached again after ${resumes}. Continue when you're ready.`,
+      message: `Usage limit reached again after ${resumes}. Continue when you're ready.${heldQueueSuffix(options?.queuedCount, false)}`,
       canStopResume: false,
     };
   }
   if (hold.optOut) {
     return {
-      message: "Usage limit reached. Automatic resume is off for this thread.",
+      message: `Usage limit reached. Automatic resume is off for this thread.${heldQueueSuffix(options?.queuedCount, false)}`,
       canStopResume: false,
     };
   }
   const reset = formatUsageLimitReset(hold.resetsAt, clock);
-  const message = reset
+  const base = reset
     ? `Usage limit reached. Resumes after the limit resets at ${reset}.`
     : "Usage limit reached. Resumes when the account has room again.";
-  return { message, canStopResume: true };
+  return {
+    message: `${base}${heldQueueSuffix(options?.queuedCount, true)}`,
+    canStopResume: true,
+  };
 }
 
 /** The reset time alone when it falls today, otherwise with its weekday and date. Null once passed. */

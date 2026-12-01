@@ -2196,3 +2196,61 @@ test("plugin provider import launches with runtime MCP servers and returns only 
     await registry.shutdown();
   }
 });
+
+test("forwards quota_exhausted usageLimit metadata from plugin session.turn failures", async () => {
+  const harness = createProviderHarness({
+    handleInput: async (input, emit) => {
+      if (input.type !== "session.prompt") return false;
+      emit({
+        type: "session.prompt_result",
+        sessionId: input.sessionId,
+        clientMessageId: input.prompt.clientMessageId,
+        result: { type: "turn", turnId: "quota-turn" },
+      });
+      emit({
+        type: "session.turn",
+        sessionId: input.sessionId,
+        turnId: "quota-turn",
+        state: "started",
+      });
+      emit({
+        type: "session.turn",
+        sessionId: input.sessionId,
+        turnId: "quota-turn",
+        state: "failed",
+        error: {
+          message: "Individual quota reached",
+          code: "quota_exhausted",
+          usageLimit: { resetsAt: "2026-12-01T00:00:00.000Z", unproductive: true },
+        },
+      });
+      return true;
+    },
+  });
+  const registry = new PluginAgentClientRegistry(createTestLogger());
+  registry.replace([harness.registration]);
+  const session = await registry.clients()[harness.registration.id]!.createSession({
+    provider: harness.registration.id,
+    cwd: "/workspace",
+  });
+  const events: AgentStreamEvent[] = [];
+  session.subscribe((event) => events.push(event));
+
+  try {
+    await expect(session.run("hello", { clientMessageId: "quota-msg" })).rejects.toThrow(
+      "Individual quota reached",
+    );
+    expect(eventsOfType(events, "turn_failed")).toEqual([
+      expect.objectContaining({
+        type: "turn_failed",
+        provider: harness.registration.id,
+        turnId: "quota-turn",
+        code: "quota_exhausted",
+        error: "Individual quota reached",
+        usageLimit: { resetsAt: "2026-12-01T00:00:00.000Z", unproductive: true },
+      }),
+    ]);
+  } finally {
+    await registry.shutdown();
+  }
+});

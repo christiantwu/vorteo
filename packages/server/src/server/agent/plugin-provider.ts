@@ -1603,6 +1603,7 @@ class PluginAgentSession implements AgentSession {
       error: event.error?.message ?? "Provider turn failed",
       code: event.error?.code,
       diagnostic: event.error?.diagnostic,
+      ...(event.error?.usageLimit ? { usageLimit: event.error.usageLimit } : {}),
     };
   }
 
@@ -1710,6 +1711,7 @@ class PluginAgentSession implements AgentSession {
       error: error.message,
       code: error.code,
       diagnostic: error.diagnostic,
+      ...(error.usageLimit ? { usageLimit: error.usageLimit } : {}),
     };
   }
 

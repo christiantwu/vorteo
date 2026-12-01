@@ -110,6 +110,12 @@ function QueueViewContent({
   }, [reviewRequest, setExpanded]);
   const toggleExpanded = useCallback(() => setExpanded((value) => !value), [setExpanded]);
   const edits = useQueueEditDrafts();
+  const quotaHeld = useSessionStore((state) => {
+    const session = state.sessions?.[serverId];
+    const agent = session?.agentDetails?.get?.(agentId) ?? session?.agents?.get?.(agentId);
+    const hold = agent?.usageLimitHold;
+    return Boolean(hold && !hold.releasedAt);
+  });
   const snapshot = control.snapshot;
   if (
     !control.visible ||
@@ -124,7 +130,12 @@ function QueueViewContent({
   return (
     <TaskCard flushBody testID="shared-message-queue" bodyVisible={expanded}>
       <TaskCardHeader testID="message-queue-header">
-        <QueueHeader control={control} expanded={expanded} toggleExpanded={toggleExpanded} />
+        <QueueHeader
+          control={control}
+          expanded={expanded}
+          toggleExpanded={toggleExpanded}
+          quotaHeld={quotaHeld}
+        />
       </TaskCardHeader>
 
       <CollapsibleCardBody expanded={expanded} testID="message-queue-body">
@@ -167,14 +178,17 @@ function QueueHeader({
   control,
   expanded,
   toggleExpanded,
+  quotaHeld,
 }: {
   control: MessageQueueControl;
   expanded: boolean;
   toggleExpanded: () => void;
+  quotaHeld: boolean;
 }) {
   const countBadge = useMemo(() => <QueueCountBadge control={control} />, [control]);
   const snapshot = control.snapshot;
   let status: string | null = null;
+  if (quotaHeld) status = "Waiting for quota";
   if (snapshot?.paused) status = "Paused";
   if (!control.connected) status = "Offline";
   const toggle = useCallback(() => {

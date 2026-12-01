@@ -7585,4 +7585,122 @@ describe("respectful ACP probing defaults and hygiene", () => {
       await connection.close();
     }
   });
+
+  it("lets turnOutcome inspect assistant text, tool counts, and RPC errors to emit usageLimit failures", async () => {
+    const observed: Array<{
+      state: string;
+      assistantText: string;
+      toolCallCount: number;
+      errorCode?: string;
+    }> = [];
+    const harness = connectorHarness({
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        const { prompt } = request.params as { prompt: Array<{ type: string; text?: string }> };
+        const text = prompt.find((part) => part.type === "text")?.text ?? "";
+        if (text === "first") {
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "quota stop" },
+            },
+          });
+          instance.respond(request, { stopReason: "end_turn" });
+          return true;
+        }
+        if (text === "second") {
+          instance.reject(request, "quota rpc error");
+          return true;
+        }
+        return false;
+      },
+    });
+    const registration = runAcpProvider({
+      id: "turn-outcome-test",
+      label: "Turn Outcome Test",
+      connector: harness.connector,
+      transformers: [
+        {
+          turnOutcome({ state, assistantText, toolCallCount, error }) {
+            observed.push({ state, assistantText, toolCallCount, errorCode: error?.code });
+            if (state === "completed" && toolCallCount === 0 && assistantText === "quota stop") {
+              return {
+                state: "failed",
+                error: {
+                  message: assistantText,
+                  code: "quota_exhausted",
+                  usageLimit: { resetsAt: "2026-12-01T00:00:00.000Z", unproductive: true },
+                },
+              };
+            }
+            if (state === "failed" && error?.message.includes("quota rpc")) {
+              return {
+                state: "failed",
+                error: {
+                  ...error,
+                  code: "quota_exhausted",
+                  usageLimit: { unproductive: toolCallCount === 0 },
+                },
+              };
+            }
+            return null;
+          },
+        },
+      ],
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "c1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "first" }] },
+        },
+      });
+
+      const findFailed = () =>
+        events.find((event) => event.type === "session.turn" && event.state === "failed");
+      const failedCount = () =>
+        events.filter((event) => event.type === "session.turn" && event.state === "failed").length;
+
+      await expect.poll(findFailed).toMatchObject({
+        type: "session.turn",
+        state: "failed",
+        error: {
+          message: "quota stop",
+          code: "quota_exhausted",
+          usageLimit: { resetsAt: "2026-12-01T00:00:00.000Z", unproductive: true },
+        },
+      });
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "c2",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "second" }] },
+        },
+      });
+
+      await expect.poll(failedCount).toBe(2);
+      expect(observed).toEqual([
+        { state: "completed", assistantText: "quota stop", toolCallCount: 0, errorCode: undefined },
+        { state: "failed", assistantText: "", toolCallCount: 0, errorCode: "-32603" },
+      ]);
+    } finally {
+      await connection.close();
+    }
+  });
 });

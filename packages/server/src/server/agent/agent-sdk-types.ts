@@ -225,6 +225,8 @@ export type AgentPromptInput = string | AgentPromptContentBlock[];
 export interface UsageLimitReport {
   resetsAt?: string;
   window?: string;
+  /** True when the turn failed before running tools or producing substantive work. */
+  unproductive?: boolean;
 }
 
 export interface AgentRunOptions {

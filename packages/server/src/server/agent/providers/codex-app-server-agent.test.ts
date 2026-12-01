@@ -9418,11 +9418,11 @@ describe("Codex app-server provider", () => {
   });
 
   test.each([
-    { info: "usageLimitExceeded", expectedCode: "quota_exhausted" },
-    { info: "httpConnectionFailed", expectedCode: undefined },
+    { info: "usageLimitExceeded", expectedCode: "quota_exhausted", expectedUnproductive: true },
+    { info: "httpConnectionFailed", expectedCode: undefined, expectedUnproductive: undefined },
   ])(
     "classifies structured quota errors without treating transport failures as exhaustion: $info",
-    async ({ info, expectedCode }) => {
+    async ({ info, expectedCode, expectedUnproductive }) => {
       const { appServer, session, events, terminalEvent } = await startCompactionTurnTest();
       try {
         appServer.completeTurn({
@@ -9432,6 +9432,9 @@ describe("Codex app-server provider", () => {
         await terminalEvent;
         const failure = events.find((event) => event.type === "turn_failed");
         expect(failure?.type === "turn_failed" ? failure.code : null).toBe(expectedCode);
+        expect(failure?.type === "turn_failed" ? failure.usageLimit?.unproductive : undefined).toBe(
+          expectedUnproductive,
+        );
         appServer.assertNoErrors();
       } finally {
         await session.close();
