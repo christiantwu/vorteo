@@ -5,4 +5,4 @@
 
 ## Maintenance review
 
-Verified with focused MCP schema and authority unit tests, `agent-questions.e2e.test.ts`, `scripts/agent-instructions.test.mjs`, and a live real-`agy` ACP test that creates a checklist item and opens a typed `confirm` question end-to-end. Updated the Open questions entry in `docs/vorteo-customizations.md` (covering both `update_questions` and `update_checklist`); README overview and onboarding are unchanged and no protocol wire schema changed.
+Verified with focused MCP schema, checklist, and authority unit tests, `agent-questions.e2e.test.ts`, `scripts/agent-instructions.test.mjs`, and a live real-`agy` ACP test that creates a checklist item and opens a typed `confirm` question end-to-end. Updated the Open questions entry in `docs/vorteo-customizations.md` (covering both `update_questions` and `update_checklist`); README overview and onboarding are unchanged and no protocol wire schema changed.

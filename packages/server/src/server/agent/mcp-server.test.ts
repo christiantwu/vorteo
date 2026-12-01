@@ -9443,6 +9443,7 @@ describe("thread checklist MCP tools", () => {
       registry: storage,
       logger,
     });
+    agentManager.setChecklistWakeConditionsReadiness(() => true);
     const agent = await agentManager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
       workspaceId: undefined,
     });
