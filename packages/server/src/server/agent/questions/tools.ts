@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { QuestionMutationSchema } from "@getpaseo/protocol/agent-questions";
 import type { AgentManager } from "../agent-manager.js";
-import type { PaseoToolDefinition, PaseoToolResult } from "../tools/types.js";
+import {
+  PaseoToolInputError,
+  type PaseoToolDefinition,
+  type PaseoToolResult,
+} from "../tools/types.js";
 import { QUESTION_GUIDANCE } from "./model.js";
 
 const ReadQuestionsSchema = z.object({}).strict();
@@ -10,32 +14,28 @@ const UpdateQuestionsSchema = z.object({ mutation: QuestionMutationSchema }).str
 // Flat MCP input schema without discriminated unions so providers such as Antigravity
 // (Gemini function declarations) register the tool with typed parameters instead of dropping
 // nested oneOf schemas. The handler still validates every call with UpdateQuestionsSchema.
-const QuestionOptionToolSchema = z
-  .object({
-    id: z.string().describe("Stable option ID returned with the answer."),
-    label: z.string().describe("Button text."),
-    description: z.string().optional().describe("Optional one-line detail."),
-  })
-  .strict();
+const QuestionOptionToolSchema = z.object({
+  id: z.string().describe("Stable option ID returned with the answer."),
+  label: z.string().describe("Button text."),
+  description: z.string().optional().describe("Optional one-line detail."),
+});
 
-const QuestionInputToolSchema = z
-  .object({
-    kind: z.enum(["text", "confirm", "choice", "multi"]).describe("How the owner answers."),
-    multiline: z.boolean().optional().describe("For text: use a taller field."),
-    yesLabel: z.string().optional().describe('For confirm: label for "yes". Default Yes.'),
-    noLabel: z.string().optional().describe('For confirm: label for "no". Default No.'),
-    options: z
-      .array(QuestionOptionToolSchema)
-      .optional()
-      .describe("For choice (2-6) or multi (2-12): selectable options."),
-    min: z.number().int().optional().describe("For multi: minimum selections."),
-    max: z.number().int().optional().describe("For multi: maximum selections."),
-    allowOther: z
-      .boolean()
-      .optional()
-      .describe("Offer an Other answer with free text. Defaults to true; set false for binaries."),
-  })
-  .strict();
+const QuestionInputToolSchema = z.object({
+  kind: z.enum(["text", "confirm", "choice", "multi"]).describe("How the owner answers."),
+  multiline: z.boolean().optional().describe("For text: use a taller field."),
+  yesLabel: z.string().optional().describe('For confirm: label for "yes". Default Yes.'),
+  noLabel: z.string().optional().describe('For confirm: label for "no". Default No.'),
+  options: z
+    .array(QuestionOptionToolSchema)
+    .optional()
+    .describe("For choice (2-6) or multi (2-12): selectable options."),
+  min: z.number().int().optional().describe("For multi: minimum selections."),
+  max: z.number().int().optional().describe("For multi: maximum selections."),
+  allowOther: z
+    .boolean()
+    .optional()
+    .describe("Offer an Other answer with free text. Defaults to true; set false for binaries."),
+});
 
 const QuestionMutationToolSchema = z
   .object({
@@ -112,8 +112,13 @@ export function createQuestionTools(
         if (!callerAgentId?.trim()) {
           throw new Error("An agent-scoped caller identity is required");
         }
-        const { mutation } = UpdateQuestionsSchema.parse(input);
-        return result({ questions: await manager.mutateQuestions(callerAgentId, mutation) });
+        const parsed = UpdateQuestionsSchema.safeParse(input);
+        if (!parsed.success) {
+          throw new PaseoToolInputError(parsed.error.message, parsed.error.issues);
+        }
+        return result({
+          questions: await manager.mutateQuestions(callerAgentId, parsed.data.mutation),
+        });
       },
     },
   ];

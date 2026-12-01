@@ -2,7 +2,11 @@ import type { AgentTaskItem } from "@getpaseo/protocol/agent-types";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AgentManager } from "../agent-manager.js";
-import type { PaseoToolDefinition, PaseoToolResult } from "../tools/types.js";
+import {
+  PaseoToolInputError,
+  type PaseoToolDefinition,
+  type PaseoToolResult,
+} from "../tools/types.js";
 import {
   ChecklistMutationSchema,
   ChecklistError,
@@ -22,28 +26,26 @@ const ReadChecklistSchema = z
 // The MCP tool schema uses a flat object shape without discriminated unions so providers such as
 // Antigravity register update_checklist instead of dropping nested oneOf schemas. The handler
 // still validates every single and batched mutation with ChecklistMutationSchema before applying.
-const ChecklistWakeConditionToolSchema = z
-  .object({
-    kind: z.enum([
-      "deadline",
-      "github_pull_request",
-      "github_workflow_run",
-      "github_required_checks",
-    ]),
-    at: z.string().optional().describe("For deadline: ISO UTC timestamp."),
-    owner: z.string().optional().describe("For GitHub conditions: repository owner."),
-    repository: z.string().optional().describe("For GitHub conditions: repository name."),
-    number: z.number().optional().describe("For pull_request or required_checks: PR number."),
-    state: z.enum(["merged", "closed"]).optional().describe("For github_pull_request."),
-    runId: z.number().optional().describe("For github_workflow_run: workflow run ID."),
-    attempt: z.number().optional().describe("For github_workflow_run: workflow run attempt."),
-    headSha: z.string().optional().describe("For github_required_checks: pinned PR head SHA."),
-    checks: z
-      .array(z.string())
-      .optional()
-      .describe("For github_required_checks: required check names."),
-  })
-  .strict();
+const ChecklistWakeConditionToolSchema = z.object({
+  kind: z.enum([
+    "deadline",
+    "github_pull_request",
+    "github_workflow_run",
+    "github_required_checks",
+  ]),
+  at: z.string().optional().describe("For deadline: ISO UTC timestamp."),
+  owner: z.string().optional().describe("For GitHub conditions: repository owner."),
+  repository: z.string().optional().describe("For GitHub conditions: repository name."),
+  number: z.number().optional().describe("For pull_request or required_checks: PR number."),
+  state: z.enum(["merged", "closed"]).optional().describe("For github_pull_request."),
+  runId: z.number().optional().describe("For github_workflow_run: workflow run ID."),
+  attempt: z.number().optional().describe("For github_workflow_run: workflow run attempt."),
+  headSha: z.string().optional().describe("For github_required_checks: pinned PR head SHA."),
+  checks: z
+    .array(z.string())
+    .optional()
+    .describe("For github_required_checks: required check names."),
+});
 
 const ChecklistCheckToolSchema = z
   .object({
@@ -244,9 +246,12 @@ export function createChecklistTools(
         if (!callerAgentId?.trim()) {
           throw new Error("An agent-scoped caller identity is required");
         }
-        const parsed = UpdateChecklistSchema.parse(input);
-        const mutation = parsed.mutation ?? undefined;
-        const mutations = parsed.mutations ?? undefined;
+        const parsed = UpdateChecklistSchema.safeParse(input);
+        if (!parsed.success) {
+          throw new PaseoToolInputError(parsed.error.message, parsed.error.issues);
+        }
+        const mutation = parsed.data.mutation ?? undefined;
+        const mutations = parsed.data.mutations ?? undefined;
         const exactlyOne = "Supply exactly one of mutation or mutations.";
         if (mutation !== undefined && mutations !== undefined) {
           throw new ChecklistError("invalid", exactlyOne);

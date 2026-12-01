@@ -160,7 +160,7 @@ Provider accounts connect to the installation and synchronize to Host and Dev by
 
 Whenever integrating a new agent provider or upgrading a provider's MCP or ACP bridge, verify live end-to-end Vorteo MCP functionality before declaring the integration complete:
 
-- Confirm the provider loads the full `paseo` MCP tool catalog without silently dropping tools or stripping nested union schemas (`oneOf` / `anyOf`) into empty parameter objects.
+- Confirm the provider loads the full `paseo` MCP tool catalog without silently dropping tools or stripping nested object unions (`oneOf` / `anyOf`) into empty parameter objects.
 - Exercise the core thread tools live through the real provider runtime, including `get_questions`, `update_questions` (asking an open question with typed input), `get_checklist`, `update_checklist` (creating and updating a task), and `append_journal`.
 - Confirm the provider surfaces clear in-flight progress (checklist/plan updates and concise phase updates) rather than staying silent across long multi-tool turns.
 
