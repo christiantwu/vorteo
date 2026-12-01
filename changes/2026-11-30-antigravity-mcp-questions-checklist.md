@@ -1,7 +1,7 @@
 ### Fixes
 
 - Flattened the `update_questions` and `update_checklist` MCP input schemas so Antigravity and other providers with strict function-declaration schemas load both tools cleanly while preserving strict Zod validation inside both handlers.
-- Added concise phase-transition progress narration guidance to daemon-owned launch instructions and a mandatory live MCP verification gate for provider integrations in `AGENTS.md`.
+- Added concise phase-transition progress narration guidance to daemon-owned launch instructions and a mandatory live MCP verification gate for provider integrations in `AGENTS.md` and `docs/providers.md`.
 
 ## Maintenance review
 
