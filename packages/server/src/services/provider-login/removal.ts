@@ -53,6 +53,7 @@ export async function signOutClaudeFullSignIn(
     const launch = await resolveProviderLaunch({
       commandConfig: runtimeSettings.command,
       defaultBinary: "claude",
+      includeFallbackDirs: runtimeSettings.env?.PATH === undefined,
     });
     const available = await checkProviderLaunchAvailable(launch);
     if (!available.resolvedPath) return failure;

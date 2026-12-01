@@ -2147,6 +2147,7 @@ export class ClaudeAgentClient implements AgentClient {
     const launch = await resolveProviderLaunch({
       commandConfig: this.runtimeSettings?.command,
       defaultBinary: "claude",
+      includeFallbackDirs: this.runtimeSettings?.env?.PATH === undefined,
     });
     const available = await checkProviderLaunchAvailable(launch);
     if (!available.resolvedPath)
@@ -2195,6 +2196,7 @@ export class ClaudeAgentClient implements AgentClient {
     const launch = await resolveProviderLaunch({
       commandConfig: this.runtimeSettings?.command,
       defaultBinary: "claude",
+      includeFallbackDirs: this.runtimeSettings?.env?.PATH === undefined,
     });
     signal.throwIfAborted();
     const availability = await checkProviderLaunchAvailable(launch);
@@ -2215,6 +2217,7 @@ export class ClaudeAgentClient implements AgentClient {
       const launch = await resolveProviderLaunch({
         commandConfig: this.runtimeSettings?.command,
         defaultBinary: "claude",
+        includeFallbackDirs: this.runtimeSettings?.env?.PATH === undefined,
       });
       const availability = await checkProviderLaunchAvailable(launch);
       const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
@@ -2290,6 +2293,7 @@ async function resolveClaudeBinary(runtimeSettings?: ProviderRuntimeSettings): P
   const launch = await resolveProviderLaunch({
     commandConfig: runtimeSettings?.command,
     defaultBinary: "claude",
+    includeFallbackDirs: runtimeSettings?.env?.PATH === undefined,
   });
   const availability = await checkProviderLaunchAvailable(launch);
   if (availability.available) {
@@ -2370,7 +2374,10 @@ export interface ClaudeCliSelection {
 
 /** Which Claude Code executable this process resolves from PATH by default. */
 export async function describeDefaultClaudeCli(): Promise<ClaudeCliSelection> {
-  const launch = await resolveProviderLaunch({ defaultBinary: "claude" });
+  const launch = await resolveProviderLaunch({
+    defaultBinary: "claude",
+    includeFallbackDirs: true,
+  });
   const { resolvedPath } = await checkProviderLaunchAvailable(launch);
   return {
     source: "path",
@@ -2387,6 +2394,7 @@ export async function resolveClaudeCodeVersion(
   const launch = await resolveProviderLaunch({
     commandConfig: runtimeSettings?.command,
     defaultBinary: "claude",
+    includeFallbackDirs: runtimeSettings?.env?.PATH === undefined,
   });
   signal?.throwIfAborted();
   const availability = await checkProviderLaunchAvailable(launch);

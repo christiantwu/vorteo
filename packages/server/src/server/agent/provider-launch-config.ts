@@ -95,11 +95,13 @@ async function resolveDefaultLaunchPath(
 export interface ResolveProviderLaunchOptions {
   commandConfig?: ProviderCommand;
   defaultBinary?: string | ProviderLaunchDefault;
+  includeFallbackDirs?: boolean;
 }
 
 export async function resolveProviderLaunch({
   commandConfig,
   defaultBinary,
+  includeFallbackDirs,
 }: ResolveProviderLaunchOptions): Promise<ResolvedProviderLaunch> {
   if (commandConfig?.mode === "replace") {
     const command = commandConfig.argv[0];
@@ -119,6 +121,7 @@ export async function resolveProviderLaunch({
     command: normalizedDefault.command,
     args,
     source: commandConfig?.mode === "append" ? "append" : "default",
+    ...(includeFallbackDirs ? { includeFallbackDirs: true } : {}),
   };
 }
 

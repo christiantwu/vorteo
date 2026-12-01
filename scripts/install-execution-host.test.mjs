@@ -2246,6 +2246,33 @@ test("guest client writes private files as Dev without exposing its token in arg
   }
 });
 
+test("legacy Host service environment includes ~/.local/bin so claude resolves from it", async () => {
+  const { legacyHostServiceEnv } = await import("./install-execution-host.mjs");
+  const root = mkdtempSync(path.join(os.tmpdir(), "legacy-host-env-"));
+  const localBin = path.join(root, ".local", "bin");
+  try {
+    mkdirSync(localBin, { recursive: true, mode: 0o755 });
+    const claude = path.join(localBin, "claude");
+    writeFileSync(claude, "#!/bin/sh\necho '2.1.321 (Claude Code)'\n", { mode: 0o755 });
+    const env = legacyHostServiceEnv({
+      platform: "darwin",
+      home: root,
+      nodeDirectory: "/opt/node/bin",
+      envPath: "/usr/bin:/bin",
+      hostHome: path.join(root, ".paseo"),
+      hostClientFile: path.join(root, "host-agent.json"),
+    });
+    expect(env.PATH.split(":")).toContain(localBin);
+    const resolved = execFileSync("/usr/bin/which", ["claude"], {
+      env: { ...process.env, PATH: env.PATH },
+      encoding: "utf8",
+    }).trim();
+    expect(resolved).toBe(claude);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("installer command rejects a closed stdin instead of reporting unwritten input as success", async () => {
   const { run } = await import("./installer/primitives.mjs");
   await expect(
