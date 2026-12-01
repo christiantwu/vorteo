@@ -20,22 +20,45 @@ const QuestionOptionToolSchema = z.object({
   description: z.string().optional().describe("Optional one-line detail."),
 });
 
-const QuestionInputToolSchema = z.object({
-  kind: z.enum(["text", "confirm", "choice", "multi"]).describe("How the owner answers."),
-  multiline: z.boolean().optional().describe("For text: use a taller field."),
-  yesLabel: z.string().optional().describe('For confirm: label for "yes". Default Yes.'),
-  noLabel: z.string().optional().describe('For confirm: label for "no". Default No.'),
-  options: z
-    .array(QuestionOptionToolSchema)
-    .optional()
-    .describe("For choice (2-6) or multi (2-12): selectable options."),
-  min: z.number().int().optional().describe("For multi: minimum selections."),
-  max: z.number().int().optional().describe("For multi: maximum selections."),
-  allowOther: z
-    .boolean()
-    .optional()
-    .describe("Offer an Other answer with free text. Defaults to true; set false for binaries."),
-});
+const QUESTION_INPUT_VARIANT_KEYS: Record<string, readonly string[]> = {
+  text: ["kind", "multiline"],
+  confirm: ["kind", "yesLabel", "noLabel", "allowOther"],
+  choice: ["kind", "options", "allowOther"],
+  multi: ["kind", "options", "min", "max", "allowOther"],
+};
+
+function stripIrrelevantQuestionInputFields(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  const allowedKeys =
+    typeof record.kind === "string" ? QUESTION_INPUT_VARIANT_KEYS[record.kind] : undefined;
+  if (!allowedKeys) return value;
+  const filtered: Record<string, unknown> = {};
+  for (const key of allowedKeys) {
+    if (key in record) filtered[key] = record[key];
+  }
+  return filtered;
+}
+
+const QuestionInputToolSchema = z.preprocess(
+  stripIrrelevantQuestionInputFields,
+  z.object({
+    kind: z.enum(["text", "confirm", "choice", "multi"]).describe("How the owner answers."),
+    multiline: z.boolean().optional().describe("For text: use a taller field."),
+    yesLabel: z.string().optional().describe('For confirm: label for "yes". Default Yes.'),
+    noLabel: z.string().optional().describe('For confirm: label for "no". Default No.'),
+    options: z
+      .array(QuestionOptionToolSchema)
+      .optional()
+      .describe("For choice (2-6) or multi (2-12): selectable options."),
+    min: z.number().int().optional().describe("For multi: minimum selections."),
+    max: z.number().int().optional().describe("For multi: maximum selections."),
+    allowOther: z
+      .boolean()
+      .optional()
+      .describe("Offer an Other answer with free text. Defaults to true; set false for binaries."),
+  }),
+);
 
 const QuestionMutationToolSchema = z
   .object({

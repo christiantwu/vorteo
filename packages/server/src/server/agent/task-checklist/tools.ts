@@ -26,26 +26,49 @@ const ReadChecklistSchema = z
 // The MCP tool schema uses a flat object shape without discriminated unions so providers such as
 // Antigravity register update_checklist instead of dropping nested oneOf schemas. The handler
 // still validates every single and batched mutation with ChecklistMutationSchema before applying.
-const ChecklistWakeConditionToolSchema = z.object({
-  kind: z.enum([
-    "deadline",
-    "github_pull_request",
-    "github_workflow_run",
-    "github_required_checks",
-  ]),
-  at: z.string().optional().describe("For deadline: ISO UTC timestamp."),
-  owner: z.string().optional().describe("For GitHub conditions: repository owner."),
-  repository: z.string().optional().describe("For GitHub conditions: repository name."),
-  number: z.number().optional().describe("For pull_request or required_checks: PR number."),
-  state: z.enum(["merged", "closed"]).optional().describe("For github_pull_request."),
-  runId: z.number().optional().describe("For github_workflow_run: workflow run ID."),
-  attempt: z.number().optional().describe("For github_workflow_run: workflow run attempt."),
-  headSha: z.string().optional().describe("For github_required_checks: pinned PR head SHA."),
-  checks: z
-    .array(z.string())
-    .optional()
-    .describe("For github_required_checks: required check names."),
-});
+const WAKE_CONDITION_VARIANT_KEYS: Record<string, readonly string[]> = {
+  deadline: ["kind", "at"],
+  github_pull_request: ["kind", "owner", "repository", "number", "state"],
+  github_workflow_run: ["kind", "owner", "repository", "runId", "attempt"],
+  github_required_checks: ["kind", "owner", "repository", "number", "headSha", "checks"],
+};
+
+function stripIrrelevantWakeConditionFields(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  const allowedKeys =
+    typeof record.kind === "string" ? WAKE_CONDITION_VARIANT_KEYS[record.kind] : undefined;
+  if (!allowedKeys) return value;
+  const filtered: Record<string, unknown> = {};
+  for (const key of allowedKeys) {
+    if (key in record) filtered[key] = record[key];
+  }
+  return filtered;
+}
+
+const ChecklistWakeConditionToolSchema = z.preprocess(
+  stripIrrelevantWakeConditionFields,
+  z.object({
+    kind: z.enum([
+      "deadline",
+      "github_pull_request",
+      "github_workflow_run",
+      "github_required_checks",
+    ]),
+    at: z.string().optional().describe("For deadline: ISO UTC timestamp."),
+    owner: z.string().optional().describe("For GitHub conditions: repository owner."),
+    repository: z.string().optional().describe("For GitHub conditions: repository name."),
+    number: z.number().optional().describe("For pull_request or required_checks: PR number."),
+    state: z.enum(["merged", "closed"]).optional().describe("For github_pull_request."),
+    runId: z.number().optional().describe("For github_workflow_run: workflow run ID."),
+    attempt: z.number().optional().describe("For github_workflow_run: workflow run attempt."),
+    headSha: z.string().optional().describe("For github_required_checks: pinned PR head SHA."),
+    checks: z
+      .array(z.string())
+      .optional()
+      .describe("For github_required_checks: required check names."),
+  }),
+);
 
 const ChecklistCheckToolSchema = z
   .object({
@@ -124,9 +147,9 @@ function parseBatch(items: Record<string, unknown>[]): ChecklistMutation[] {
     const issues = parsed.error.issues
       .map((issue) => `${issue.path.join(".") || "mutation"}: ${issue.message}`)
       .join("; ");
-    throw new ChecklistError(
-      "invalid",
+    throw new PaseoToolInputError(
       `Mutation ${index + 1} of ${items.length} is invalid, so none were applied: ${issues}`,
+      parsed.error.issues,
     );
   });
 }

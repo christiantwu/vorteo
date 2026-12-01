@@ -9499,6 +9499,13 @@ describe("thread checklist MCP tools", () => {
         catalog.executeTool("update_checklist", { mutation: { operation: "create" } }),
       ).rejects.toBeInstanceOf(PaseoToolInputError);
       await expect(
+        catalog.executeTool("update_checklist", { mutations: [{ operation: "create" }] }),
+      ).rejects.toMatchObject({
+        name: "PaseoToolInputError",
+        message: expect.stringContaining("Mutation 1 of 1 is invalid"),
+        issues: expect.arrayContaining([expect.objectContaining({ path: ["text"] })]),
+      });
+      await expect(
         catalog.executeTool("update_questions", {
           mutation: { operation: "ask", id: "55555555-5555-4555-8555-555555555555" },
         }),
@@ -9525,6 +9532,7 @@ describe("thread checklist MCP tools", () => {
             wakeCondition: {
               kind: "deadline",
               at: "2027-01-01T00:00:00Z",
+              number: null,
               extraNestedKey: "stripped",
             },
           },
@@ -9535,6 +9543,24 @@ describe("thread checklist MCP tools", () => {
         status: "blocked",
         completed: false,
         wakeCondition: { kind: "deadline", at: "2027-01-01T00:00:00Z" },
+      });
+      const textQuestionWithOtherVariantField = await catalog.executeTool("update_questions", {
+        mutation: {
+          operation: "ask",
+          id: "77777777-7777-4777-8777-777777777777",
+          question: "Notes?",
+          why: "Verify cross-variant field stripping on text input.",
+          recommendedDefault: "None",
+          input: {
+            kind: "text",
+            options: null,
+            extraInputKey: "stripped",
+          },
+        },
+      });
+      expect(textQuestionWithOtherVariantField.isError).not.toBe(true);
+      await catalog.executeTool("update_questions", {
+        mutation: { operation: "withdraw", id: "77777777-7777-4777-8777-777777777777" },
       });
       const questionWithExtraNestedKey = await catalog.executeTool("update_questions", {
         mutation: {
