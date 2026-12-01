@@ -1,6 +1,7 @@
 import { readDashboardHistory } from "./dashboard-history.js";
 import { readDashboardScopeHistory } from "./dashboard-scope-history.js";
 import type { DashboardGetScopedRequest, DashboardSample } from "@getpaseo/protocol/messages";
+import { readNewsletterReport } from "./dashboard-newsletter-store.js";
 import { randomBytes } from "node:crypto";
 import { normalizeGitOptions } from "./worktree-session.js";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
@@ -10141,6 +10142,15 @@ export class Session {
   private async readDashboardMetrics(requestId: string): Promise<void> {
     try {
       const samples = await readDashboardHistory(this.paseoHome);
+      const latest = samples.at(-1);
+      if (latest) {
+        // Send the durable portfolio once, without multiplying it by the hourly sample count.
+        try {
+          latest.newsletter = await readNewsletterReport(this.paseoHome);
+        } catch {
+          latest.unavailable.push("Saved newsletter report could not be read.");
+        }
+      }
       this.emit({
         type: "dashboard.get_metrics.response",
         payload: { requestId, samples, error: null },

@@ -21,6 +21,17 @@ import { useDirectoryDemand } from "@/hooks/use-directory-demand";
 import { useFetchQuery } from "@/data/query";
 import { fetchAuthorizedDashboardHistory } from "@/screens/dashboard/cache";
 import { DashboardOverview } from "@/screens/dashboard/overview-view";
+import { NewsletterPortfolio } from "@/screens/dashboard/newsletter-portfolio";
+import {
+  getNewsletterSource,
+  isLegacyNewsletterMetric,
+  selectNewsletterSource,
+  type NewsletterSource,
+} from "@/screens/dashboard/newsletter";
+import {
+  installationHostServerId,
+  readExecutionInstallation,
+} from "@/execution-installation/policy";
 import { DashboardScopeControls } from "@/screens/dashboard/scope-controls";
 import {
   dashboardAuthorizationIdentity,
@@ -338,6 +349,7 @@ function MetricSection({
   days,
   shared,
   coverage,
+  hideNewsletter = false,
 }: {
   title: string;
   scope: string;
@@ -345,6 +357,7 @@ function MetricSection({
   days: number;
   shared?: ReadonlySet<string>;
   coverage?: DashboardCoverage;
+  hideNewsletter?: boolean;
 }) {
   const compact = useIsCompactFormFactor();
   const [editing, setEditing] = useState(false);
@@ -355,7 +368,10 @@ function MetricSection({
     [samples, days],
   );
   const metrics = keys.filter(
-    (key) => !campaignStatus(key) && (!shared || shared.has(sharedMetricIdentity(key) ?? "")),
+    (key) =>
+      !(hideNewsletter && isLegacyNewsletterMetric(key)) &&
+      !campaignStatus(key) &&
+      (!shared || shared.has(sharedMetricIdentity(key) ?? "")),
   );
   // Keep launch results above the longer repository inventory.
   const isCampaignMetric = (key: string) =>
@@ -372,7 +388,7 @@ function MetricSection({
           </PressHighlight>
         )}
       </View>
-      <CampaignStatuses latest={latest} shared={shared} />
+      {!hideNewsletter && <CampaignStatuses latest={latest} shared={shared} />}
       {visible.some(isDashboardIntervalMetric) && (
         <Text style={styles.label}>
           Hourly changes cover only sessions matched across samples. The first sample and session
@@ -430,13 +446,18 @@ function EnvironmentFilter({
 function CombinedDashboard({
   environments,
   days,
+  newsletterSource,
 }: {
   environments: DashboardEnvironment[];
   days: number;
+  newsletterSource: NewsletterSource | null;
 }) {
   const combined = combineDashboardSources(environments);
   return (
     <>
+      {newsletterSource && (
+        <NewsletterPortfolio key={newsletterSource.serverId} source={newsletterSource} />
+      )}
       {combined.latestObservedAt && (
         <Text style={styles.label}>
           Most recent workflow observation · {new Date(combined.latestObservedAt).toLocaleString()}
@@ -461,7 +482,8 @@ function CombinedDashboard({
       </View>
       {environments.map(({ serverId, label, samples }) => {
         const shared = combined.sharedByServer.get(serverId);
-        if (!shared) return null;
+        if (!shared || (newsletterSource && [...shared].every(isLegacyNewsletterMetric)))
+          return null;
         return (
           <MetricSection
             key={serverId}
@@ -470,6 +492,7 @@ function CombinedDashboard({
             days={days}
             samples={samples}
             shared={shared}
+            hideNewsletter={Boolean(newsletterSource)}
           />
         );
       })}
@@ -485,6 +508,7 @@ function IndividualDashboard({
   days: number;
 }) {
   const { serverId, label, samples } = environment;
+  const newsletterSource = getNewsletterSource(toNewsletterEnvironment(environment));
   const latest = getDashboardWindow(samples, days).latest;
   const count = useSessionStore((state) => {
     const session = state.sessions[serverId];
@@ -494,10 +518,19 @@ function IndividualDashboard({
   return (
     <>
       <EnvironmentStatus environment={environment} />
+      {newsletterSource && (
+        <NewsletterPortfolio key={newsletterSource.serverId} source={newsletterSource} />
+      )}
       {showCount && (
         <Text style={styles.label}>{count.toLocaleString()} workspaces in this session</Text>
       )}
-      <MetricSection title={label} scope={serverId} days={days} samples={samples} />
+      <MetricSection
+        title={label}
+        scope={serverId}
+        days={days}
+        samples={samples}
+        hideNewsletter={Boolean(newsletterSource)}
+      />
     </>
   );
 }
@@ -699,7 +732,13 @@ function EnvironmentDetails({
   );
 }
 
-function DashboardDetails({ environments }: { environments: DashboardEnvironment[] }) {
+function DashboardDetails({
+  environments,
+  newsletterSource,
+}: {
+  environments: DashboardEnvironment[];
+  newsletterSource: NewsletterSource | null;
+}) {
   const [selection, setSelection] = useState<string | null>(null);
   const [days, setDays] = useState(1);
   const selected = environments.find(({ serverId }) => serverId === selection);
@@ -742,14 +781,27 @@ function DashboardDetails({ environments }: { environments: DashboardEnvironment
       {selected ? (
         <EnvironmentDetails key={selected.serverId} environment={selected} days={days} />
       ) : (
-        <CombinedDashboard environments={environments} days={days} />
+        <CombinedDashboard
+          environments={environments}
+          days={days}
+          newsletterSource={newsletterSource}
+        />
       )}
     </View>
   );
 }
 
+function toNewsletterEnvironment(environment: DashboardEnvironment) {
+  const { serverId, label, samples, availability, query } = environment;
+  return { serverId, label, samples, online: availability === "available" && !query.isError };
+}
+
 function Dashboard() {
   const environments = useDashboardSources(useHosts());
+  const newsletterSource = selectNewsletterSource(
+    environments.map(toNewsletterEnvironment),
+    installationHostServerId(readExecutionInstallation()),
+  );
   const [expanded, setExpanded] = useState(false);
   const toggleDetails = useCallback(() => setExpanded((current) => !current), []);
   const disclosure = useMemo(() => ({ expanded }), [expanded]);
@@ -759,7 +811,7 @@ function Dashboard() {
         <Text style={styles.label}>Connect an environment to view its dashboard.</Text>
       ) : (
         <>
-          <DashboardOverview environments={environments} />
+          <DashboardOverview environments={environments} newsletterSource={newsletterSource} />
           <Button
             variant="ghost"
             style={styles.detailButton}
@@ -768,7 +820,9 @@ function Dashboard() {
           >
             {expanded ? "Hide details and filters" : "Show details and filters"}
           </Button>
-          {expanded && <DashboardDetails environments={environments} />}
+          {expanded && (
+            <DashboardDetails environments={environments} newsletterSource={newsletterSource} />
+          )}
         </>
       )}
     </PageLayout>

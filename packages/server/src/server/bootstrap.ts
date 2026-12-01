@@ -4,6 +4,7 @@ import {
   summarizeDashboardScopes,
 } from "./dashboard-history.js";
 import { collectDashboardSources } from "./dashboard-sources.js";
+import { createNewsletterAudienceCollector } from "./dashboard-newsletter-audience.js";
 import { createDashboardIntervalUsage } from "./dashboard-usage.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import { BlockedTaskReviewService } from "./agent/task-checklist/review-service.js";
@@ -2338,6 +2339,7 @@ export async function createPaseoDaemon(
   logger.info({ elapsed: elapsed() }, "Loading persisted agent registry");
   const measureInterval = createDashboardIntervalUsage();
   const readDashboardSources = dependencies.collectDashboardSources ?? collectDashboardSources;
+  const newsletterAudience = createNewsletterAudienceCollector({ paseoHome: config.paseoHome });
   const dashboard = createDashboardCollector(
     config.paseoHome,
     async (_signal, at, lastRecordedAt) => {
@@ -2356,7 +2358,14 @@ export async function createPaseoDaemon(
     },
     logger,
     async (home, now, values, signal) =>
-      readDashboardSources(home, now, values, signal, await projectRegistry.list()),
+      readDashboardSources(
+        home,
+        now,
+        values,
+        signal,
+        await projectRegistry.list(),
+        newsletterAudience,
+      ),
   );
   const persistedRecords = await agentStorage.list();
   logger.info(

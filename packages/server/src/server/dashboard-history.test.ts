@@ -13,6 +13,37 @@ import {
   writeDashboardScopeHistory,
 } from "./dashboard-scope-history.js";
 import { createDashboardIntervalUsage } from "./dashboard-usage.js";
+import { readNewsletterReport, saveNewsletterReport } from "./dashboard-newsletter-store.js";
+
+test("newsletter migration retains independent provider IDs and the last successful report", async () => {
+  const home = await createDashboardHome();
+  const signal = new AbortController().signal;
+  const at = "2026-12-01T15:00:00.000Z";
+  const issue = {
+    provider: "brevo",
+    id: "2",
+    name: "Issue one",
+    status: "sent",
+    observedAt: at,
+    stats: { delivered: 100, uniqueClicks: 0 },
+  };
+  await saveNewsletterReport(home, { campaigns: [issue], growth: [] }, signal);
+  const later = "2027-01-01T15:00:00.000Z";
+  const next = { ...issue, provider: "listmonk", name: "Issue two", observedAt: later };
+  await saveNewsletterReport(
+    home,
+    {
+      campaigns: [{ ...issue, observedAt: later, status: "archive", stats: {} }, next],
+      growth: [],
+    },
+    signal,
+    new Set([JSON.stringify(["brevo", "2"])]),
+  );
+  expect((await readNewsletterReport(home))?.campaigns).toEqual([
+    { ...issue, statsUnavailable: true },
+    next,
+  ]);
+});
 
 const logger = pino({ level: "silent" });
 

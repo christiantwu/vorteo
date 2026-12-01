@@ -3,28 +3,38 @@ import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import { collectNewsletter } from "./dashboard-newsletter.js";
-import { collectNewsletterCampaign } from "./dashboard-newsletter-campaign.js";
+import { collectNewsletterReport } from "./dashboard-newsletter-collection.js";
+import { createNewsletterAudienceCollector } from "./dashboard-newsletter-audience.js";
 import { collectMiraCampaign, miraCampaignRefSchema } from "./dashboard-mira-campaign.js";
 import { readDashboardFactory } from "./dashboard-factory.js";
 
 const run = promisify(execFile);
 const repositorySchema = z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i);
+const newsletterProviderId = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9.-]{0,63}$/)
+  .optional();
 const configSchema = z.object({
   repositories: z.array(repositorySchema).max(64).default([]),
   factories: z.array(repositorySchema).max(32).default([]),
   newsletter: z
     .object({
       listId: z.number().int().positive(),
+      providerId: newsletterProviderId,
       apiKeyFile: z.string().min(1),
       sourceNames: z
         .array(z.string().regex(/^[a-z0-9][a-z0-9.-]{0,119}$/i))
         .max(64)
         .optional(),
     })
-    .optional(),
+    .optional()
+    .catch(() => undefined),
   newsletterCampaign: z
-    .object({ campaignId: z.number().int().positive(), apiKeyFile: z.string().min(1) })
+    .object({
+      campaignId: z.number().int().positive().optional(),
+      apiKeyFile: z.string().min(1),
+      providerId: newsletterProviderId,
+    })
     .optional()
     .catch(() => undefined),
   syn3h: z
@@ -161,6 +171,7 @@ export async function collectDashboardSources(
   values: Values,
   signal: AbortSignal,
   projects: readonly { projectId: string; archivedAt: string | null }[] = [],
+  audienceCollector = createNewsletterAudienceCollector({ paseoHome: home }),
 ): Promise<string[]> {
   let config: Sources = { repositories: [], factories: [] };
   const unavailable: string[] = [];
@@ -169,6 +180,8 @@ export async function collectDashboardSources(
       await readFile(path.join(home, "dashboard", "sources.json"), { encoding: "utf8", signal }),
     );
     config = configSchema.parse(raw);
+    if (raw.newsletter !== undefined && !config.newsletter)
+      unavailable.push("Newsletter audience configuration is invalid.");
     if (raw.newsletterCampaign !== undefined && !config.newsletterCampaign)
       unavailable.push("Newsletter campaign configuration is invalid.");
   } catch (error) {
@@ -243,19 +256,19 @@ export async function collectDashboardSources(
   if (!parsedRef.success) unavailable.push("Mira campaign ref is invalid.");
   const campaignRef = parsedRef.data;
   await Promise.all([
-    newsletterSettings && read("Newsletter", () => collectNewsletter(newsletterSettings, signal)),
-    newsletterCampaign &&
-      read("Newsletter campaign", async () => {
-        const metrics = await collectNewsletterCampaign(newsletterCampaign, signal);
-        if (
-          metrics[`newsletterCampaignStatus:${newsletterCampaign.campaignId}:sent`] &&
-          Object.keys(metrics).length === 1
-        )
-          unavailable.push(
-            "Brevo has not returned delivery or engagement counts for the sent campaign.",
-          );
-        return metrics;
-      }),
+    read("Newsletter report", async () => {
+      await collectNewsletterReport(
+        home,
+        now,
+        newsletterSettings,
+        newsletterCampaign,
+        signal,
+        values,
+        unavailable,
+        audienceCollector,
+      );
+      return {};
+    }),
     miraReader && read("Mira", async () => syn3h({ query: await miraReader, day, unavailable })),
     miraReader &&
       campaignRef &&

@@ -3,6 +3,16 @@ import { StyleSheet } from "react-native-unistyles";
 import { useRelativeTimeTick } from "@/usage/use-relative-time-tick";
 import { getDashboardOverview } from "./overview";
 import type { DashboardEnvironment } from "./use-dashboard";
+import {
+  formatNewsletterClickRate,
+  isNewsletterCampaignSent,
+  newsletterCampaigns,
+  newsletterClickRate,
+  newsletterObservationLabel,
+  newsletterReportsThrough,
+  newsletterStat,
+  type NewsletterSource,
+} from "./newsletter";
 
 function SummaryMetric({
   label,
@@ -45,7 +55,39 @@ function datasetDetail(source: string, key: string): string {
   return index < 0 ? source : source + " · " + key.slice(index + 1);
 }
 
-export function DashboardOverview({ environments }: { environments: DashboardEnvironment[] }) {
+function NewsletterHeadline({ source, now }: { source: NewsletterSource; now: number }) {
+  const sent = newsletterCampaigns(source.portfolio).filter(isNewsletterCampaignSent);
+  const delivered = newsletterStat(sent, "delivered");
+  const rate = newsletterClickRate(sent);
+  return (
+    <SummaryMetric
+      label="Newsletter delivered · All sent campaigns"
+      value={sent.length === 0 && source.portfolio.observedAt ? 0 : delivered.value}
+      detail={[
+        source.label,
+        (source.portfolio.observedAt || sent.length > 0) && sent.length + " sent campaigns",
+        partialCount(delivered.observed, sent.length, "campaigns reporting deliveries"),
+        "Unique click rate " + formatNewsletterClickRate(rate.value),
+        partialCount(rate.observed, sent.length, "campaigns reporting click rate"),
+        newsletterObservationLabel(
+          newsletterReportsThrough(sent) ?? source.observedAt,
+          source.online,
+          now,
+        ),
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    />
+  );
+}
+
+export function DashboardOverview({
+  environments,
+  newsletterSource,
+}: {
+  environments: DashboardEnvironment[];
+  newsletterSource: NewsletterSource | null;
+}) {
   const now = useRelativeTimeTick({ enabled: true });
   const overview = getDashboardOverview(
     environments.map(({ serverId, label, samples, availability, query }) => ({
@@ -91,7 +133,8 @@ export function DashboardOverview({ environments }: { environments: DashboardEnv
           value={blocked.value}
           detail={partialCount(blocked.observed, blocked.expected, "repositories reporting")}
         />
-        {newsletter && (
+        {newsletterSource && <NewsletterHeadline source={newsletterSource} now={now} />}
+        {!newsletterSource && newsletter && (
           <SummaryMetric
             label="Newsletter delivered"
             value={newsletter.value}
