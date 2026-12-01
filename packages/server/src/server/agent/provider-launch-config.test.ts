@@ -138,6 +138,25 @@ describe("resolveProviderLaunch", () => {
     });
   });
 
+  test("resolves claude from PATH like other default providers", async () => {
+    const binDir = makeTempDir();
+    const claude = createExecutable(binDir, "claude");
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+
+    const launch = await resolveProviderLaunch({
+      defaultBinary: "claude",
+    });
+    expect(launch).toEqual({
+      command: "claude",
+      args: [],
+      source: "default",
+    });
+    expect(await checkProviderLaunchAvailable(launch)).toEqual({
+      available: true,
+      resolvedPath: claude.path,
+    });
+  });
+
   test("resolves append mode through the default binary", async () => {
     const binDir = makeTempDir();
     const binary = createExecutable(binDir, "default-provider");

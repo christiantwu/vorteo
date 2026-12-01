@@ -8,7 +8,6 @@ import { createNativeMaintenanceServiceExecutor } from "./coordinator-bootstrap-
 import { observeNativeMaintenanceServices } from "./coordinator-bootstrap-maintenance-health.js";
 import { observeNativeRecoveryAccess } from "./coordinator-bootstrap-maintenance-recovery-native-ports.js";
 import { createNativeMaintenanceServiceRouter } from "./coordinator-bootstrap-maintenance-service-routing.js";
-import { initializePackagedClaudeCli } from "../agent/providers/claude/packaged-cli.js";
 import { createPreviewMonitorExecutor } from "./preview-monitor-executor.js";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
@@ -64,8 +63,6 @@ const startupFence = loadCoordinatorStartupFence({
   entrypoint: realpathSync(process.argv[1]!),
   configuration: realpathSync(configFile),
 });
-// This installation entrypoint uses its release CLI, independent of daemon worker markers.
-initializePackagedClaudeCli(true);
 function assertRegistrationReadiness(target: "host" | "container-daemon"): void {
   app.assertRegistrationReadiness(target);
 }
