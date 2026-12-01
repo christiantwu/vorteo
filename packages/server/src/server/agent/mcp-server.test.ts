@@ -9485,7 +9485,7 @@ describe("thread checklist MCP tools", () => {
         expect(schema?.type).toBe("object");
         const serialized = JSON.stringify(schema);
         expect(serialized).not.toContain('"oneOf"');
-        expect(serialized.length).toBeLessThan(4096);
+        expect(Buffer.byteLength(serialized, "utf8")).toBeLessThan(4096);
         assertOnlyNullableAnyOf(schema);
       }
       const catalog = await createPaseoToolCatalog({
@@ -9748,11 +9748,14 @@ describe("thread checklist MCP tools", () => {
         const serializedSchema = JSON.stringify(tool.inputSchema);
         expect(serializedSchema, `${tool.name} must not emit oneOf`).not.toContain('"oneOf"');
         assertOnlyNullableAnyOf(tool.inputSchema);
-        const totalBytes = JSON.stringify({
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.inputSchema,
-        }).length;
+        const totalBytes = Buffer.byteLength(
+          JSON.stringify({
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.inputSchema,
+          }),
+          "utf8",
+        );
         expect(totalBytes, `${tool.name} exceeds 4096 bytes (${totalBytes})`).toBeLessThan(4096);
       }
 

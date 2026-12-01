@@ -30,7 +30,7 @@ export function createThreadGoalTools(
       name: "update_thread_goal",
       title: "Update your thread goal",
       description:
-        "Edit this thread's objective or status while preserving usage and budget. Call get_thread_goal first; copy its observed threadId, objective, status, createdAt, updatedAt, and tokenBudget into expectedGoal, plus state.editRevision into expectedRevision when present. Keep text plain for the owner. Never undo an explicit user pause, raise budgets, bypass limits or holds, edit another thread, or revive completed goals; re-read on conflict.",
+        "Edit this thread's objective or status while preserving usage and budget. Call get_thread_goal first; copy its observed threadId, objective, status, createdAt, updatedAt, and tokenBudget into expectedGoal, plus state.editRevision into expectedRevision when present. Keep text plain for the owner. Revise only within the owner's authorized scope, resume an owner-paused goal only when the owner asks, and mark it complete only when achieved. Never raise budgets, bypass limits or holds, edit another thread, or revive completed goals; re-read on conflict.",
       inputSchema: ThreadGoalEditSchema,
       outputSchema: { state: AgentGoalStateSchema },
       handler: async (input) => {
