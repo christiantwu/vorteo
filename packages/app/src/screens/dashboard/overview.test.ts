@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { DashboardSample } from "@getpaseo/protocol/messages";
-import { getDashboardOverview } from "./overview";
+import { dashboardCost, groupDashboardMetrics } from "./projects";
 import {
   dashboardScope,
   effectiveDashboardScopeSelection,
@@ -11,78 +11,6 @@ import {
 function observation(at: string, values: DashboardSample["values"]): DashboardSample {
   return { at, values, unavailable: [] };
 }
-
-test("headlines use fresh observations, deduplicate repositories, and keep missing data partial", () => {
-  const now = Date.parse("2026-12-02T00:45:00.000Z");
-  const overview = getDashboardOverview(
-    [
-      {
-        serverId: "host",
-        label: "Host",
-        online: true,
-        samples: [
-          observation("2026-12-02T00:19:00.000Z", {
-            workspaces: 3,
-            intervalApiUsd: 0,
-            "issueClosures:Org/Repo": 2,
-            "factory-blocked:Org/Repo": 3,
-            "newsletterCampaignDelivered:42": 25,
-            "miraCampaignPlayers:mira-launch": 0,
-          }),
-        ],
-      },
-      {
-        serverId: "dev",
-        label: "Dev",
-        online: true,
-        samples: [
-          observation("2026-12-02T00:20:00.000Z", {
-            workspaces: 4,
-            "issueClosures:org/repo": 5,
-            "factory-blocked:org/repo": 0,
-          }),
-        ],
-      },
-      {
-        serverId: "late",
-        label: "Late",
-        online: true,
-        samples: [
-          observation("2026-12-01T23:59:00.000Z", {
-            "issueClosures:org/late": 12,
-            "factory-blocked:org/late": 1,
-          }),
-        ],
-      },
-      {
-        serverId: "stale",
-        label: "Stale",
-        online: true,
-        samples: [
-          observation("2026-12-01T22:00:00.000Z", {
-            workspaces: 60,
-            "issueClosures:org/stale": 10,
-            "factory-blocked:org/stale": 80,
-          }),
-        ],
-      },
-      {
-        serverId: "offline",
-        label: "Offline",
-        online: false,
-        samples: [observation("2026-12-02T00:30:00.000Z", { "issueClosures:org/repo": 300 })],
-      },
-    ],
-    now,
-  );
-  expect(overview.workspaces).toEqual({ value: 7, observed: 2, expected: 5 });
-  expect(overview.cost).toEqual({ value: 0, observed: 1, expected: 5 });
-  expect(overview.closures).toEqual({ value: 5, observed: 1, expected: 3 });
-  expect(overview.blocked).toEqual({ value: 1, observed: 2, expected: 3 });
-  expect(overview.freshEnvironments).toBe(3);
-  expect(overview.newsletter).toMatchObject({ value: 25, source: "Host" });
-  expect(overview.play).toMatchObject({ value: 0, source: "Host" });
-});
 
 test("scope cache stays isolated by host, authorization, kind, ID and time range", () => {
   const host = { serverId: "host", authorizationGeneration: 1, connectionEpoch: 2 };
@@ -105,35 +33,6 @@ test("scope cache stays isolated by host, authorization, kind, ID and time range
   expect(scopedDashboardHistoryKey({ ...host, serverId: "dev" }, workspace, 168)).not.toEqual(
     scopedDashboardHistoryKey(host, workspace, 168),
   );
-});
-
-test("daily modeled cost retains authorized morning observations after transport loss", () => {
-  const now = Date.parse("2026-12-02T12:30:00.000Z");
-  const overview = getDashboardOverview(
-    [
-      {
-        serverId: "host",
-        label: "Host",
-        online: true,
-        samples: [observation("2026-12-02T12:05:00.000Z", { workspaces: 2, intervalApiUsd: 1 })],
-      },
-      {
-        serverId: "dev",
-        label: "Dev",
-        online: false,
-        samples: [
-          observation("2026-12-01T23:05:00.000Z", { intervalApiUsd: 100 }),
-          observation("2026-12-02T08:05:00.000Z", { intervalApiUsd: 3 }),
-          observation("2026-12-02T08:27:00.000Z", { intervalApiUsd: 4 }),
-          observation("2026-12-02T09:05:00.000Z", { workspaces: 10, intervalApiUsd: 0 }),
-        ],
-      },
-      { serverId: "denied", label: "Denied", online: false, samples: [] },
-    ],
-    now,
-  );
-  expect(overview.cost).toEqual({ value: 5, observed: 3, expected: 39 });
-  expect(overview.workspaces).toEqual({ value: 2, observed: 1, expected: 3 });
 });
 
 test("detached workspace and thread selections never reach the online scope key", () => {
@@ -163,4 +62,69 @@ test("detached workspace and thread selections never reach the online scope key"
   expect(effectiveDashboardScopeSelection(selection, deleted, true)).toBe(UNSCOPED_DASHBOARD);
   const archiving = { ...original, workspaces: new Map([["alpha", { archivingAt: "now" }]]) };
   expect(effectiveDashboardScopeSelection(selection, archiving, true)).toBe(UNSCOPED_DASHBOARD);
+});
+
+test("metrics group by project with the agreed primary metric first", () => {
+  const keys = [
+    "open:terran-labs/vorteo",
+    "workspaces",
+    "apiUsd",
+    "synSessions",
+    "synPlayers",
+    "miraCampaignJoins:launch",
+    "releases:terran-labs/syn3h",
+    "newsletterCampaignDelivered:42",
+    "newsletterEligible",
+    "newsletterSource:website",
+    "factory-queued:Org/Freed",
+    "releases:Org/Freed",
+    "unknownKey",
+  ];
+  expect(groupDashboardMetrics(keys)).toEqual([
+    {
+      name: "Freed",
+      primary: "releases:Org/Freed",
+      keys: ["releases:Org/Freed", "factory-queued:Org/Freed"],
+    },
+    {
+      name: "Mira",
+      primary: "synPlayers",
+      keys: ["synPlayers", "synSessions", "miraCampaignJoins:launch", "releases:terran-labs/syn3h"],
+    },
+    { name: "Other metrics", primary: "unknownKey", keys: ["unknownKey"] },
+    {
+      name: "Terran Almanac",
+      primary: "newsletterEligible",
+      keys: ["newsletterEligible", "newsletterCampaignDelivered:42", "newsletterSource:website"],
+    },
+    {
+      name: "Vorteo System",
+      primary: "workspaces",
+      keys: ["workspaces", "open:terran-labs/vorteo", "apiUsd"],
+    },
+  ]);
+  expect(groupDashboardMetrics([], ["Terran Almanac"])).toEqual([
+    { name: "Terran Almanac", primary: undefined, keys: [] },
+  ]);
+});
+
+test("a range sums hourly cost while All shows the lifetime thread total", () => {
+  const now = Date.parse("2026-12-02T12:30:00.000Z");
+  const samples = [
+    observation("2026-11-20T12:05:00.000Z", { apiUsd: 50, intervalApiUsd: 9 }),
+    observation("2026-12-02T09:05:00.000Z", { apiUsd: 90, intervalApiUsd: 2 }),
+    observation("2026-12-02T09:40:00.000Z", { apiUsd: 95, intervalApiUsd: 3 }),
+    observation("2026-12-02T12:05:00.000Z", { apiUsd: 100, intervalApiUsd: 1 }),
+  ];
+  const cases = [
+    { range: "1", value: 4 },
+    { range: "30", value: 13 },
+    { range: "all", value: 100 },
+  ] as const;
+  for (const { range, value } of cases) {
+    expect(dashboardCost(samples, range, now).value).toBe(value);
+  }
+  expect(
+    dashboardCost([observation("2026-12-02T12:05:00.000Z", { apiUsd: 1 })], "7", now).value,
+  ).toBeUndefined();
 });
