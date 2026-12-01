@@ -203,7 +203,7 @@ import {
   initializeRunnerProvenance,
 } from "./factory/lean/runner-provenance.js";
 import { createFactoryOrphanRetention } from "./factory/lean/pause.js";
-import { createLeanBootstrap } from "./factory/lean/bootstrap.js";
+import { createLeanBootstrap, type LeanBootstrapDependencies } from "./factory/lean/bootstrap.js";
 import { startManagedLeanOwnerBridge } from "./factory/lean/owner-ingress.js";
 import { readProjectPreviews } from "./factory/lean/project-previews.js";
 import { createNativeDeliveryProvider } from "./factory/lean/delivery-native.js";
@@ -636,6 +636,7 @@ export interface PaseoDaemonDependencies {
   collectDashboardSources?: typeof collectDashboardSources;
   createGovernedScheduleRuntime?: CreateGovernedScheduleRuntime;
   builtinPlugins?: BuiltinPluginLoader;
+  createLeanGitHub?: LeanBootstrapDependencies["createGitHub"];
   hubRelationshipRemote?: HubRelationshipRemote;
   hubRelationshipClock?: HubRelationshipClock;
   hubRelationshipRetryPolicy?: HubRelationshipRetryPolicy;
@@ -2298,6 +2299,7 @@ export async function createPaseoDaemon(
     }
   }
   leanFactory = openLeanFactory({
+    createGitHub: dependencies.createLeanGitHub,
     async hasFactoryWorkspaces() {
       return (await archiveWorkspaceRegistry.list()).some(
         (workspace) => workspace.factoryMembership,

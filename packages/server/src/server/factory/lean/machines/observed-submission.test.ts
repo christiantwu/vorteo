@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { devNull, tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import which from "which";
 import {
   createObservedSubmission,
   type ObservedApprovalPlan,
@@ -13,6 +14,14 @@ const repository = "owner/repo";
 const issue = 8;
 const branch = "factory/issue-8";
 const directories: string[] = [];
+let gitBinary: string;
+
+beforeAll(async () => {
+  const command = process.platform === "win32" ? "git.exe" : "git";
+  const executable = (await which(command, { all: true })).find(isAbsolute);
+  if (!executable) throw new Error("The fixture needs an absolute Git executable on PATH.");
+  gitBinary = realpathSync(executable);
+});
 
 afterEach(() => {
   for (const directory of directories.splice(0))
@@ -26,7 +35,7 @@ function fixture(
   directories.push(cwd);
   const git = (...args: string[]) =>
     execFileSync(
-      "git",
+      gitBinary,
       [
         "-c",
         "user.name=Test",
@@ -35,7 +44,7 @@ function fixture(
         "-c",
         "commit.gpgSign=false",
         "-c",
-        "core.hooksPath=/dev/null",
+        `core.hooksPath=${devNull}`,
         "-C",
         cwd,
         ...args,
@@ -53,7 +62,10 @@ function fixture(
     renameSync(join(cwd, "README.md"), join(cwd, "new.md"));
     files = [{ path: "new.md", previousPath: "README.md" }];
   } else if (change === "symlink") {
-    symlinkSync("README.md", join(cwd, "alias.md"));
+    // The verifier reads Git objects, so stage the symlink mode without creating a filesystem link.
+    writeFileSync(join(cwd, "alias.md"), "README.md");
+    const blob = git("hash-object", "-w", "--no-filters", "--", "alias.md");
+    git("update-index", "--add", "--cacheinfo", `120000,${blob},alias.md`);
     files = [{ path: "alias.md" }];
   } else if (change === "gitlink") {
     git("update-index", "--add", "--cacheinfo", `160000,${assignedHead},module`);
@@ -61,10 +73,12 @@ function fixture(
   } else {
     writeFileSync(join(cwd, "README.md"), "after\n");
   }
-  if (change !== "gitlink") git("add", "-A");
+  if (change !== "symlink" && change !== "gitlink") git("add", "-A");
   const contentTree = git("write-tree");
   git("commit", "--quiet", "-m", "Builder change");
   let headSha = git("rev-parse", "HEAD");
+  if (change === "symlink")
+    expect(git("ls-tree", headSha, "--", "alias.md")).toMatch(/^120000 blob /u);
   if (change === "rewrite") headSha = git("commit-tree", contentTree, "-m", "Unrelated");
   if (change === "moved-base") {
     git("checkout", "--detach", "--quiet", assignedHead);
@@ -111,6 +125,7 @@ function fixture(
   const observe = createObservedSubmission({
     environment: "host",
     repository,
+    gitBinary,
     readApprovedPlan,
     readEvidence,
     sourceForHead,
