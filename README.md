@@ -21,7 +21,7 @@ After sign-in, the setup guide helps you choose an appearance, choose one detect
 
 ## Power Tools to Manage Your Fleet
 
-- **Open Dashboard above All Factories.** Review hourly workspace counts, reported token usage and API-equivalent spend on your phone. Each connected daemon keeps its observations while the app is closed.
+- **Open Dashboard above All Factories.** Review hourly workflow activity across connected environments, or select one environment to inspect its history. Each daemon keeps collecting while the app is closed.
 
 - **Use less data on slow connections.** Vorteo saves data automatically when your browser asks it to, using system fonts and keeping diagrams as readable source until requested. To force it on or off, use Enable data saver on the startup screen; Follow browser in Settings > Interface > Fonts returns to automatic. Remote work still requires a reachable Host. See [data saving](docs/vorteo-customizations.md#projects-devices-and-interface).
 
