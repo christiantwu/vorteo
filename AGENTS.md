@@ -156,6 +156,14 @@ Only [Builds](#builds-coordinator) submits and follows restart, source-update an
 
 Provider accounts connect to the installation and synchronize to Host and Dev by default. Do not add per-environment sign-in flows or another environment selector. Only an explicit post-connection environment exclusion may disable an account in one environment. Report synchronization pending until every non-excluded environment verifies the same account. Follow [installation account connections](docs/providers.md#installation-account-connections) for authentication, refresh and migration requirements; this is the required contract, not a claim that every installation already implements it.
 
+## Provider integration MCP verification
+
+Whenever integrating a new agent provider or upgrading a provider's MCP or ACP bridge, verify live end-to-end Vorteo MCP functionality before declaring the integration complete:
+
+- Confirm the provider loads the full `paseo` MCP tool catalog without silently dropping tools or stripping nested union schemas (`oneOf` / `anyOf`) into empty parameter objects.
+- Exercise the core thread tools live through the real provider runtime, including `get_questions`, `update_questions` (asking an open question with typed input), `get_checklist`, `update_checklist` (creating and updating a task), and `append_journal`.
+- Confirm the provider surfaces clear in-flight progress (checklist/plan updates and concise phase updates) rather than staying silent across long multi-tool turns.
+
 ## Testing budget
 
 Every test costs CI time on every push and maintenance on every change. This budget overrides any broader coverage advice in [testing](docs/testing.md).

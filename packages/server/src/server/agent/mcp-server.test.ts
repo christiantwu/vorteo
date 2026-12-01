@@ -9455,9 +9455,13 @@ describe("thread checklist MCP tools", () => {
     const client = await connectInMemoryMcpClient(server);
     try {
       const { tools } = await client.listTools();
-      expect(tools.find((tool) => tool.name === "update_checklist")?.inputSchema.type).toBe(
-        "object",
-      );
+      for (const toolName of ["update_checklist", "update_questions"]) {
+        const schema = tools.find((tool) => tool.name === toolName)?.inputSchema;
+        expect(schema?.type).toBe("object");
+        const serialized = JSON.stringify(schema);
+        expect(serialized).not.toContain('"oneOf"');
+        expect(serialized.length).toBeLessThan(4096);
+      }
       const created = await client.callTool({
         name: "update_checklist",
         arguments: {
