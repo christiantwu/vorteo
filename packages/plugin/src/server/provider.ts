@@ -531,10 +531,17 @@ export interface ProviderCommand {
   kind?: "command" | "skill";
 }
 
+export interface ProviderUsageLimit {
+  resetsAt?: string;
+  window?: string;
+  unproductive?: boolean;
+}
+
 export interface ProviderError {
   message: string;
   code?: string;
   diagnostic?: string;
+  usageLimit?: ProviderUsageLimit;
 }
 
 export interface ProviderNotice {
@@ -874,8 +881,20 @@ export function requireProviderCapabilities(
 
 const idSchema = z.string().min(1);
 const jsonObjectSchema = z.record(z.string(), z.json());
+const providerUsageLimitSchema = z
+  .object({
+    resetsAt: z.string().optional(),
+    window: z.string().optional(),
+    unproductive: z.boolean().optional(),
+  })
+  .strip();
 const providerErrorSchema = z
-  .object({ message: z.string(), code: z.string().optional(), diagnostic: z.string().optional() })
+  .object({
+    message: z.string(),
+    code: z.string().optional(),
+    diagnostic: z.string().optional(),
+    usageLimit: providerUsageLimitSchema.optional(),
+  })
   .strip();
 const persistenceSchema = z
   .object({ version: z.number().int().nonnegative(), data: z.json() })

@@ -1385,6 +1385,8 @@ export class VoiceAssistantWebSocketServer {
         agent.lifecycle,
         agent.activeTurnId,
         agent.pendingPermissions.size,
+        agent.provider,
+        agent.config.usageLimitHold,
         agent.config.quotaReserve,
         agent.config.quotaPausedAt,
         agent.goalState?.status,

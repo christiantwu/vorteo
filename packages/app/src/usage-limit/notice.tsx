@@ -5,16 +5,26 @@ import { useShallow } from "zustand/shallow";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { useReportActionError } from "@/hooks/use-action-error";
+import { requestProfilePicker } from "@/profile-switch/picker-request";
+import { useHostFeature } from "@/runtime/host-features";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
 import { usageLimitNotice } from "./model";
 
 /** Shown above the composer while the thread waits for its account's usage limit to reset. */
-export function UsageLimitNotice({ serverId, agentId }: { serverId: string; agentId: string }) {
+export function UsageLimitNotice({
+  serverId,
+  agentId,
+  queuedCount = 0,
+}: {
+  serverId: string;
+  agentId: string;
+  queuedCount?: number;
+}) {
   const { supported, hold, archived } = useSessionStore(
     useShallow((state) => {
-      const session = state.sessions[serverId];
-      const agent = session?.agentDetails.get(agentId) ?? session?.agents.get(agentId);
+      const session = state.sessions?.[serverId];
+      const agent = session?.agentDetails?.get?.(agentId) ?? session?.agents?.get?.(agentId);
       return {
         supported: session?.serverInfo?.features?.usageLimitResume === true,
         hold: agent?.usageLimitHold,
@@ -22,6 +32,7 @@ export function UsageLimitNotice({ serverId, agentId }: { serverId: string; agen
       };
     }),
   );
+  const canSwitch = useHostFeature(serverId, "agentProfileSwitch");
   const client = useHostRuntimeClient(serverId);
   const connected = useHostRuntimeIsConnected(serverId);
   const reportError = useReportActionError();
@@ -36,13 +47,27 @@ export function UsageLimitNotice({ serverId, agentId }: { serverId: string; agen
   const { mutate } = mutation;
   const resumeNow = useCallback(() => mutate("resume_now"), [mutate]);
   const dontResume = useCallback(() => mutate("dont_resume"), [mutate]);
+  const switchAccount = useCallback(
+    () => requestProfilePicker({ serverId, agentId }),
+    [serverId, agentId],
+  );
   if (!supported || archived) return null;
-  const notice = usageLimitNotice(hold, { now: new Date() });
+  const notice = usageLimitNotice(hold, { now: new Date() }, { queuedCount });
   if (!notice) return null;
   const disabled = !connected || mutation.isPending;
   const pendingAction = mutation.isPending ? mutation.variables : null;
   return (
     <Alert variant="warning" size="sm" description={notice.message} testID="usage-limit-notice">
+      {canSwitch ? (
+        <Button
+          variant="outline"
+          size="sm"
+          onPress={switchAccount}
+          testID="usage-limit-switch-account"
+        >
+          Switch account
+        </Button>
+      ) : null}
       {notice.canStopResume ? (
         <Button
           variant="ghost"

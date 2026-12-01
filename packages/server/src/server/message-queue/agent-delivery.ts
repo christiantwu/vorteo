@@ -112,12 +112,14 @@ export function createAgentQueueDelivery(
       }
       if (agentManager.isRestartDraining()) return false;
       await agentManager.prepareQuotaReserveAdmission(agentId);
+      if (!item.sendNow && !(await agentManager.admitQueuedMessageQuota(agentId))) return false;
       return !!item.sendNow || (agent.lifecycle === "idle" && agent.pendingPermissions.size === 0);
     },
     load: (item) => options.attachments.prompt(item),
-    start(agentId, item, prompt, canStart) {
-      if (item.sendNow) return agentManager.startQueuedMessageNow(agentId, prompt, item, canStart);
-      return agentManager.startQueuedMessage(agentId, prompt, item);
+    start(agentId, item, prompt, canStart, clientMessageId) {
+      if (item.sendNow)
+        return agentManager.startQueuedMessageNow(agentId, prompt, item, canStart, clientMessageId);
+      return agentManager.startQueuedMessage(agentId, prompt, item, clientMessageId);
     },
     failed(error, agentId) {
       logger.error({ err: error, agentId }, "Queued message delivery stopped");

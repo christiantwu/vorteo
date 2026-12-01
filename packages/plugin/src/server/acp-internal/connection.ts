@@ -47,6 +47,7 @@ import {
   type ProviderConfigState,
   type ProviderConnectRequest,
   type ProviderConnection,
+  type ProviderError,
   type ProviderEvent,
   type ProviderInput,
   type ProviderLaunch,
@@ -545,7 +546,7 @@ interface PendingPermission {
 type DeferredTurnOutcome =
   | { type: "complete"; terminalizeTools: boolean }
   | { type: "cancel" }
-  | { type: "fail"; error: { message: string } };
+  | { type: "fail"; error: ProviderError };
 
 interface DeferredTurnState {
   timer: ReturnType<typeof setTimeout> | null;
@@ -553,6 +554,8 @@ interface DeferredTurnState {
 }
 
 type DeferredReplyState = "idle" | "open" | "settled_with_open_tools" | "settled";
+
+const ACTIVE_PROMPT_TEXT_CAP = 4096;
 
 interface ActivePrompt {
   turnId: string;
@@ -564,6 +567,8 @@ interface ActivePrompt {
   crossedEndTurn: boolean;
   replyState: DeferredReplyState;
   deferred: DeferredTurnState | null;
+  assistantText: string;
+  toolCallCount: number;
 }
 
 const DEFAULT_DEFERRED_SETTLE_DELAY_MS = 500;
@@ -979,6 +984,8 @@ class AcpRuntime {
       crossedEndTurn: false,
       replyState: "idle",
       deferred: null,
+      assistantText: "",
+      toolCallCount: 0,
     };
     // The SDK dispatches notifications without awaiting them, so the prompt response can resolve
     // while earlier session updates are still queued. Apply them before the turn ends.
@@ -1007,13 +1014,20 @@ class AcpRuntime {
           await this.settleDeferredPrompt(activePrompt);
           return undefined;
         }
-        this.finishPromptTurn(turnId, state);
+        const resolved = this.resolveTurnOutcome(
+          activePrompt,
+          state,
+          undefined,
+          response.stopReason,
+        );
+        this.finishPromptTurn(turnId, resolved.state, resolved.error);
         return undefined;
       },
       async (error): Promise<void> => {
         await this.drainNotifications();
         activePrompt.wirePromptsInFlight -= 1;
-        this.finishPromptTurn(turnId, "failed", { message: describeError(error) });
+        const resolved = this.resolveTurnOutcome(activePrompt, "failed", extractPromptError(error));
+        this.finishPromptTurn(turnId, resolved.state, resolved.error);
         return undefined;
       },
     );
@@ -1581,6 +1595,15 @@ class AcpRuntime {
       );
       this.fallbackChunkIds.delete("user_message_chunk");
       if (update.content.type !== "text") return;
+      if (
+        update.sessionUpdate === "agent_message_chunk" &&
+        this.activePrompt &&
+        this.replayWindow === null
+      ) {
+        const remaining = ACTIVE_PROMPT_TEXT_CAP - this.activePrompt.assistantText.length;
+        if (remaining > 0)
+          this.activePrompt.assistantText += update.content.text.slice(0, remaining);
+      }
       const id = this.resolveChunkId(update.sessionUpdate, update.messageId);
       const text = `${this.messages.get(id) ?? ""}${update.content.text}`;
       this.messages.set(id, text);
@@ -1802,6 +1825,9 @@ class AcpRuntime {
     }
     if (update.sessionUpdate === "tool_call") {
       this.canceledToolCallIds.delete(update.toolCallId);
+      if (this.activePrompt && this.replayWindow === null) {
+        this.activePrompt.toolCallCount += 1;
+      }
     }
     const tool = this.toolCalls.get(update.toolCallId);
     const current = tool?.presentation;
@@ -1849,6 +1875,9 @@ class AcpRuntime {
       else this.emitConfigSnapshot(update.config);
     } else if (update.type === "timeline") {
       if (update.item.type === "tool_call") {
+        if (this.activePrompt && this.replayWindow === null && update.item.status === "running") {
+          this.activePrompt.toolCallCount += 1;
+        }
         if (update.item.status === "running") this.vendorToolCalls.set(update.item.id, update.item);
         else this.vendorToolCalls.delete(update.item.id);
       }
@@ -1913,10 +1942,32 @@ class AcpRuntime {
     this.commandWaiter = null;
   }
 
+  private resolveTurnOutcome(
+    active: ActivePrompt,
+    state: "completed" | "failed" | "canceled",
+    error?: ProviderError,
+    stopReason?: string,
+  ): { state: "completed" | "failed" | "canceled"; error?: ProviderError } {
+    for (const transformer of this.transformers) {
+      const outcome = transformer.turnOutcome?.({
+        sessionId: this.options.boundarySessionId,
+        turnId: active.turnId,
+        state,
+        stopReason,
+        assistantText: active.assistantText,
+        toolCallCount: active.toolCallCount,
+        error,
+        now: Date.now,
+      });
+      if (outcome) return outcome;
+    }
+    return { state, error };
+  }
+
   private finishPromptTurn(
     turnId: string,
     state: "completed" | "failed" | "canceled",
-    error?: { message: string },
+    error?: ProviderError,
     options?: { preserveQualifyingOpenTools?: boolean; suppressTrailingToolEcho?: boolean },
   ): void {
     this.fallbackChunkIds.clear();
@@ -2062,18 +2113,25 @@ class AcpRuntime {
     });
     if (this.closing || this.deferredRetirement) return;
     if (outcome.type === "fail") {
-      this.finishPromptTurn(active.turnId, "failed", outcome.error);
+      const resolved = this.resolveTurnOutcome(active, "failed", outcome.error);
+      this.finishPromptTurn(active.turnId, resolved.state, resolved.error);
       return;
     }
-    this.finishPromptTurn(
-      active.turnId,
-      outcome.type === "cancel" ? "canceled" : "completed",
+    const baseState = outcome.type === "cancel" ? "canceled" : "completed";
+    const resolved = this.resolveTurnOutcome(
+      active,
+      baseState,
       undefined,
-      {
-        preserveQualifyingOpenTools: outcome.type === "complete" && !outcome.terminalizeTools,
-        suppressTrailingToolEcho: outcome.type === "cancel",
-      },
+      outcome.type === "complete" ? "end_turn" : undefined,
     );
+    if (resolved.state === "failed") {
+      this.finishPromptTurn(active.turnId, "failed", resolved.error);
+      return;
+    }
+    this.finishPromptTurn(active.turnId, resolved.state, undefined, {
+      preserveQualifyingOpenTools: outcome.type === "complete" && !outcome.terminalizeTools,
+      suppressTrailingToolEcho: outcome.type === "cancel",
+    });
   }
 
   private toolKeepsTurnOpen(snapshot: AcpToolCallSnapshot): boolean {
@@ -2620,8 +2678,44 @@ function jsonRecord(value: unknown): Record<string, ReturnType<typeof jsonValue>
   return parsed;
 }
 
+function extractNestedErrorDetail(data: unknown): string | null {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const record = data as Record<string, unknown>;
+  for (const key of ["details", "errorMessage", "message", "detail", "title"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return extractNestedErrorDetail(record.error);
+}
+
+function extractPromptError(error: unknown): ProviderError {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "message" in error &&
+    typeof error.message === "string"
+  ) {
+    const record = error as { message: string; code?: unknown; data?: unknown };
+    const code =
+      typeof record.code === "number" || typeof record.code === "string"
+        ? String(record.code)
+        : undefined;
+    const detail = extractNestedErrorDetail(record.data);
+    const message =
+      detail && detail !== record.message ? `${record.message}: ${detail}` : record.message;
+    const diagnostic =
+      record.data !== undefined ? `${message} | data=${JSON.stringify(record.data)}` : undefined;
+    return {
+      message,
+      ...(code !== undefined ? { code } : {}),
+      ...(diagnostic !== undefined ? { diagnostic } : {}),
+    };
+  }
+  return { message: String(error) };
+}
+
 function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return extractPromptError(error).message;
 }
 
 function withTimeout<Value>(

@@ -3,7 +3,11 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
-import { createAntigravityProvider } from "./provider.js";
+import {
+  classifyAntigravityQuotaMessage,
+  createAntigravityProvider,
+  parseAntigravityResetDurationMs,
+} from "./provider.js";
 import { AntigravityUsage, stripAcpSubcommand } from "./usage.js";
 
 const directories: string[] = [];
@@ -1352,4 +1356,206 @@ it("adds legacy thinking aliases during discovery only for non-empty legacy leve
   } finally {
     await connection.close();
   }
+});
+
+describe("antigravity quota classification", () => {
+  it("parses relative reset durations and classifies quota refusals", () => {
+    const now = Date.parse("2026-11-30T11:45:00.000Z");
+    const expectedMs = ((104 * 60 + 56) * 60 + 6) * 1000;
+    expect(parseAntigravityResetDurationMs("Resets in 104h56m6s.")).toBe(expectedMs);
+    expect(parseAntigravityResetDurationMs("Resets in 1d 2h 3m 4s")).toBe(
+      (((1 * 24 + 2) * 60 + 3) * 60 + 4) * 1000,
+    );
+    expect(parseAntigravityResetDurationMs("Resets in soon")).toBeNull();
+    expect(parseAntigravityResetDurationMs("Resets in 0s")).toBeNull();
+
+    expect(
+      classifyAntigravityQuotaMessage(
+        "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 104h56m6s.",
+        now,
+      ),
+    ).toEqual({
+      message:
+        "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 104h56m6s.",
+      resetsAt: new Date(now + expectedMs).toISOString(),
+    });
+  });
+
+  it("promotes an unproductive Individual quota reached end_turn to quota_exhausted failure", async () => {
+    const { directory, launch } = await launchAgent(`
+      const { createInterface } = require("node:readline");
+      const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+      createInterface({ input: process.stdin }).on("line", (line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        if (method === "session/new") {
+          send({
+            id,
+            result: {
+              sessionId: "native",
+              modes: {
+                currentModeId: "default",
+                availableModes: [{ id: "default", name: "Default" }],
+              },
+            },
+          });
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "native",
+              update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+            },
+          });
+        }
+        if (method === "session/prompt") {
+          const text = params.prompt.map((part) => part.text ?? "").join("");
+          if (text.includes("explain")) {
+            send({ method: "session/update", params: { sessionId: "native", update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "The screenshot shows Individual quota reached.\\n\\nHere is why that happens." },
+            } } });
+            send({ id, result: { stopReason: "end_turn" } });
+            return;
+          }
+          if (text.includes("after-tool")) {
+            send({ method: "session/update", params: { sessionId: "native", update: {
+              sessionUpdate: "tool_call", toolCallId: "t1", name: "read", title: "Read", status: "completed", kind: "read",
+            } } });
+            send({ method: "session/update", params: { sessionId: "native", update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "⚠️ Individual quota reached. Resets in 1h0m0s." },
+            } } });
+            send({ id, result: { stopReason: "end_turn" } });
+            return;
+          }
+          if (text.includes("rpc-quota-with-text")) {
+            send({ method: "session/update", params: { sessionId: "native", update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Individual quota reached. Resets in 2h0m0s." },
+            } } });
+            send({
+              id,
+              error: {
+                code: -32603,
+                message: "Individual quota reached. Resets in 2h0m0s.",
+              },
+            });
+            return;
+          }
+          send({ method: "session/update", params: { sessionId: "native", update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "⚠️ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 104h56m6s.",
+            },
+          } } });
+          send({ id, result: { stopReason: "end_turn" } });
+        }
+        if (method === "session/close") send({ id, result: {} });
+      });
+    `);
+    const connection = await createAntigravityProvider().connect({
+      launch,
+      versions: [1],
+      capabilities: ["prompt.message"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send({
+        type: "session.open",
+        requestId: "open",
+        sessionId: "s1",
+        history: "skip",
+        config: { cwd: directory, env: {}, mcpServers: {}, settings: {}, persist: false },
+      });
+      const findReady = () =>
+        events.find((event) => event.type === "session.ready" || event.type === "request.failed");
+      const findFailed = () =>
+        events.find((event) => event.type === "session.turn" && event.state === "failed");
+      const findCompleted = () =>
+        events.filter((event) => event.type === "session.turn" && event.state === "completed");
+
+      await expect.poll(findReady, { timeout: 3_000 }).toMatchObject({ type: "session.ready" });
+
+      const beforeMs = Date.now();
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "s1",
+        prompt: {
+          clientMessageId: "m1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "trigger quota" }] },
+        },
+      });
+      await expect.poll(findFailed).toMatchObject({
+        type: "session.turn",
+        state: "failed",
+        error: {
+          code: "quota_exhausted",
+          message: expect.stringContaining("Individual quota reached"),
+          usageLimit: {
+            unproductive: true,
+            resetsAt: expect.any(String),
+          },
+        },
+      });
+      const failedEvent = events.find(
+        (event): event is Extract<ProviderEvent, { type: "session.turn" }> =>
+          event.type === "session.turn" && event.state === "failed",
+      )!;
+      const resetMs = Date.parse(failedEvent.error!.usageLimit!.resetsAt!);
+      const expectedDurationMs = ((104 * 60 + 56) * 60 + 6) * 1000;
+      expect(resetMs).toBeGreaterThanOrEqual(beforeMs + expectedDurationMs - 1000);
+      expect(resetMs).toBeLessThanOrEqual(Date.now() + expectedDurationMs + 1000);
+
+      // Normal multi-paragraph explanation mentioning quota stays completed.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "s1",
+        prompt: {
+          clientMessageId: "m2",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "explain this" }] },
+        },
+      });
+      await expect.poll(findCompleted).toHaveLength(1);
+
+      // Turn that already ran tools stays completed.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "s1",
+        prompt: {
+          clientMessageId: "m3",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "after-tool" }] },
+        },
+      });
+      await expect.poll(findCompleted).toHaveLength(2);
+
+      // RPC error after streamed single-paragraph quota text remains unproductive.
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "s1",
+        prompt: {
+          clientMessageId: "m4",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "rpc-quota-with-text" }] },
+        },
+      });
+      const twoFailed = () =>
+        events.filter((event) => event.type === "session.turn" && event.state === "failed");
+      await expect.poll(twoFailed).toHaveLength(2);
+      expect(twoFailed()[1]).toMatchObject({
+        type: "session.turn",
+        state: "failed",
+        error: {
+          code: "quota_exhausted",
+          usageLimit: { unproductive: true },
+        },
+      });
+    } finally {
+      await connection.close();
+    }
+  });
 });
