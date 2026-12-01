@@ -1,4 +1,8 @@
-import { createDashboardCollector, summarizeDashboard } from "./dashboard-history.js";
+import {
+  createDashboardCollector,
+  summarizeDashboard,
+  summarizeDashboardScopes,
+} from "./dashboard-history.js";
 import { collectDashboardSources } from "./dashboard-sources.js";
 import { createDashboardIntervalUsage } from "./dashboard-usage.js";
 import { loadPersistedConfig } from "./persisted-config.js";
@@ -2343,8 +2347,11 @@ export async function createPaseoDaemon(
         agentStorage.list(),
       ]);
       return {
-        ...summarizeDashboard(projects, workspaces, agents),
-        ...measureInterval(agents, at, lastRecordedAt),
+        values: {
+          ...summarizeDashboard(projects, workspaces, agents),
+          ...measureInterval(agents, at, lastRecordedAt),
+        },
+        scopes: summarizeDashboardScopes(workspaces, agents),
       };
     },
     logger,

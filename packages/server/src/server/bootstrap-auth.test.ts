@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { createTestPaseoDaemon } from "./test-utils/paseo-daemon.js";
 import { DaemonAuthenticationError, DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { readLocalCredentialForTarget } from "./local-credential.js";
+import { writeDashboardScopeHistory } from "./dashboard-scope-history.js";
 
 const originalEnv = { ...process.env };
 const CORRECT_PASSWORD_HASH = "$2b$12$OLxyuuP9uLK30Uzc4wQX0O6liuU/Q1t5P2b0Ebf36mULvpVK3DRZW";
@@ -460,6 +461,19 @@ describe("service principals", () => {
         expect(dashboard.error).toBeNull();
         expect(dashboard.samples[0]?.values).toHaveProperty("workspaces", expect.any(Number));
       });
+      expect(owner.getLastServerInfoMessage()?.features?.dashboardScopedMetrics).toBe(true);
+      const scope = { kind: "workspace", id: "scoped-test-workspace" } as const;
+      const observedValues = { threads: 2, reporting: 1, tokens: 10 };
+      await writeDashboardScopeHistory(
+        daemonHandle.paseoHome,
+        Date.now(),
+        [{ scope, values: observedValues }],
+        new AbortController().signal,
+      );
+      await expect(owner.getDashboardScopedMetrics({ scope })).resolves.toMatchObject({
+        samples: [{ values: observedValues }],
+        error: null,
+      });
       for (const permission of ["access.manage", "daemon.read", "workspace.write"] as const) {
         const refused = await owner.createServicePrincipal({
           label: "escalation",
@@ -490,6 +504,7 @@ describe("service principals", () => {
       await expect(service.fetchAgents()).resolves.toBeDefined();
       await expect(service.listProjects()).resolves.toBeDefined();
       await expect(service.getDashboardMetrics()).rejects.toThrow(/not authorized/);
+      await expect(service.getDashboardScopedMetrics({ scope })).rejects.toThrow(/not authorized/);
       // Daemon-wide read returns projected directory data and no single-agent reads.
       const owned = await owner.createAgent({ provider: "codex", cwd: daemonHandle.staticDir });
       const listed = await service.fetchAgents();

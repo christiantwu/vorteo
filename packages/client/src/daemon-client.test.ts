@@ -434,6 +434,35 @@ test.each([
   },
 );
 
+test("keeps aggregate dashboard metrics working when a host has no scoped capability", async () => {
+  const transport = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "legacy-dashboard",
+    transportFactory: () => transport.transport,
+    reconnect: { enabled: false },
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  transport.triggerOpen({ features: { dashboardMetrics: true } });
+  await connecting;
+
+  await expect(
+    client.getDashboardScopedMetrics({ scope: { kind: "workspace", id: "workspace" } }),
+  ).rejects.toThrow(/does not support scoped dashboard metrics/);
+  expect(transport.sent).toEqual([]);
+  const aggregate = client.getDashboardMetrics();
+  const request = parseSentFrame(transport.sent[0]);
+  expect(request).toMatchObject({ type: "dashboard.get_metrics.request" });
+  transport.triggerMessage(
+    wrapSessionMessage({
+      type: "dashboard.get_metrics.response",
+      payload: { requestId: request.requestId, samples: [], error: null },
+    }),
+  );
+  await expect(aggregate).resolves.toMatchObject({ samples: [], error: null });
+});
+
 test.each([{ git: { createWorktree: true } }, { worktreeName: "legacy-worktree" }])(
   "legacy agent creation preserves placement %j",
   async (placement) => {

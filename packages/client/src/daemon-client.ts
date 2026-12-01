@@ -1,6 +1,10 @@
 import type { SidebarStateChange } from "@getpaseo/protocol/sidebar-state";
 import type { HeldRestart } from "@getpaseo/protocol/messages";
 import type {
+  DashboardGetScopedRequest,
+  DashboardGetScopedResponse,
+} from "@getpaseo/protocol/messages";
+import type {
   CoordinatorBootstrapPreparation,
   CoordinatorSubmissionProof,
   CoordinatorBootstrapDecision,
@@ -6688,6 +6692,18 @@ export class DaemonClient {
     return this.sendCorrelatedSessionRequest({
       message: { type: "dashboard.get_metrics.request" },
       responseType: "dashboard.get_metrics.response",
+    });
+  }
+
+  async getDashboardScopedMetrics(
+    options: Omit<DashboardGetScopedRequest, "type" | "requestId">,
+  ): Promise<DashboardGetScopedResponse["payload"]> {
+    if (this.lastServerInfoMessage?.features?.dashboardScopedMetrics !== true) {
+      throw new Error("The host does not support scoped dashboard metrics yet.");
+    }
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "dashboard.get_scoped_metrics.request", ...options },
+      responseType: "dashboard.get_scoped_metrics.response",
     });
   }
 

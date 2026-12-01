@@ -1899,6 +1899,27 @@ export const DashboardGetResponseSchema = z.object({
   }),
 });
 
+export const DASHBOARD_SCOPE_MAX_HOURS = 90 * 24;
+export const DashboardScopeSchema = z.object({
+  kind: z.enum(["workspace", "thread"]),
+  id: z.string().min(1).max(256),
+});
+export type DashboardScope = z.infer<typeof DashboardScopeSchema>;
+
+export const DashboardGetScopedRequestSchema = z.object({
+  type: z.literal("dashboard.get_scoped_metrics.request"),
+  requestId: z.string(),
+  scope: DashboardScopeSchema,
+  hours: z.number().int().min(1).max(DASHBOARD_SCOPE_MAX_HOURS).optional(),
+});
+export type DashboardGetScopedRequest = z.infer<typeof DashboardGetScopedRequestSchema>;
+
+export const DashboardGetScopedResponseSchema = z.object({
+  type: z.literal("dashboard.get_scoped_metrics.response"),
+  payload: DashboardGetResponseSchema.shape.payload,
+});
+export type DashboardGetScopedResponse = z.infer<typeof DashboardGetScopedResponseSchema>;
+
 export const DaemonGetStatusRequestSchema = z.object({
   type: z.literal("daemon.get_status.request"),
   requestId: z.string(),
@@ -4025,6 +4046,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   SendAgentMessageRequestSchema,
   WaitForFinishRequestSchema,
   DashboardGetRequestSchema,
+  DashboardGetScopedRequestSchema,
   DaemonGetStatusRequestSchema,
   DaemonGetPairingOfferRequestSchema,
   AccessServicePrincipalsListRequestSchema,
@@ -4497,6 +4519,8 @@ export const ServerInfoStatusPayloadSchema = z
         forgeSearch: z.boolean().optional(),
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         dashboardMetrics: z.boolean().optional(),
+        // COMPAT(dashboardScopedMetrics): clients gate the separate scoped request on this flag.
+        dashboardScopedMetrics: z.boolean().optional(),
         daemonStatusRpc: z.boolean().optional(),
         // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
         daemonConfigReload: z.boolean().optional(),
@@ -8359,6 +8383,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   SendAgentMessageResponseMessageSchema,
   SetVoiceModeResponseMessageSchema,
   DashboardGetResponseSchema,
+  DashboardGetScopedResponseSchema,
   DaemonGetStatusResponseSchema,
   DaemonGetPairingOfferResponseSchema,
   AccessServicePrincipalsListResponseSchema,

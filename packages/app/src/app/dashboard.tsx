@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { router } from "expo-router";
@@ -8,8 +8,30 @@ import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-bo
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { Button } from "@/components/ui/button";
 import { useIsCompactFormFactor } from "@/constants/layout";
-import { useHosts } from "@/runtime/host-runtime";
+import { isWeb } from "@/constants/platform";
+import {
+  getHostRuntimeStore,
+  useHosts,
+  useHostRuntimeSnapshot,
+  type HostRuntimeSnapshot,
+} from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
+import { useShallow } from "zustand/react/shallow";
+import { useDirectoryDemand } from "@/hooks/use-directory-demand";
+import { useFetchQuery } from "@/data/query";
+import { fetchAuthorizedDashboardHistory } from "@/screens/dashboard/cache";
+import { DashboardOverview } from "@/screens/dashboard/overview-view";
+import { DashboardScopeControls } from "@/screens/dashboard/scope-controls";
+import {
+  dashboardAuthorizationIdentity,
+  dashboardDirectoryReady,
+  dashboardScope,
+  effectiveDashboardScopeSelection,
+  isDashboardThreadActive,
+  isDashboardWorkspaceActive,
+  scopedDashboardHistoryKey,
+  UNSCOPED_DASHBOARD,
+} from "@/screens/dashboard/scope";
 import {
   campaignStatus,
   combineDashboardSources,
@@ -35,10 +57,11 @@ const titles: Record<string, string> = {
   projects: "Active projects",
   projectRegistrations: "Active project registrations",
   tokens: "Latest reported token counts",
-  apiUsd: "API-equivalent spend",
+  apiUsd: "Modeled API-equivalent cost",
   intervalTokens: "Observed tokens since last hourly sample",
-  intervalApiUsd: "Observed API-equivalent cost since last hourly sample",
+  intervalApiUsd: "Modeled API-equivalent cost since last hourly sample",
   reporting: "Threads reporting token usage",
+  threads: "Recorded threads",
   subscribers: "Newsletter subscribers",
   newsletterEligible: "Eligible newsletter subscribers",
   synPlayers: "Mira active players today",
@@ -199,6 +222,13 @@ function formatChartTime(time: number, dateOnly: boolean) {
 const SELECTED = { selected: true };
 const CHECKED = { checked: true };
 const UNCHECKED = { checked: false };
+const PRESSED_WEB = { "aria-pressed": true };
+const UNPRESSED_WEB = { "aria-pressed": false };
+
+function webPressedState(selected: boolean) {
+  if (!isWeb) return undefined;
+  return selected ? PRESSED_WEB : UNPRESSED_WEB;
+}
 function RangeButton({
   days,
   selected,
@@ -213,6 +243,7 @@ function RangeButton({
     <PressHighlight
       accessibilityRole="button"
       accessibilityState={selected ? SELECTED : undefined}
+      {...webPressedState(selected)}
       style={styles.control}
       onPress={onPress}
     >
@@ -387,6 +418,7 @@ function EnvironmentFilter({
     <PressHighlight
       accessibilityRole="button"
       accessibilityState={selected ? SELECTED : undefined}
+      {...webPressedState(selected)}
       style={styles.control}
       onPress={onPress}
     >
@@ -470,44 +502,273 @@ function IndividualDashboard({
   );
 }
 
-function Dashboard() {
-  const environments = useDashboardSources(useHosts());
+function ScopedEnvironmentDashboard({
+  environment,
+  snapshot,
+  days,
+}: {
+  environment: DashboardEnvironment;
+  snapshot: HostRuntimeSnapshot;
+  days: number;
+}) {
+  const { serverId } = environment;
+  const [selection, setSelection] = useState(UNSCOPED_DASHBOARD);
+  const hours = days * 24;
+  const client = snapshot.client;
+  const online = environment.availability === "available" && Boolean(client);
+  useDirectoryDemand(online ? serverId : null);
+  const directory = useSessionStore(
+    useShallow((state) => {
+      const session = state.sessions[serverId];
+      if (!session) return undefined;
+      const { workspaces, agents, hasHydratedWorkspaces, hasHydratedAgents } = session;
+      return { workspaces, agents, hasHydratedWorkspaces, hasHydratedAgents };
+    }),
+  );
+  const ready = dashboardDirectoryReady(directory) && snapshot.agentDirectoryStatus === "ready";
+  const effective = useMemo(() => {
+    if (online && !ready) return UNSCOPED_DASHBOARD;
+    return effectiveDashboardScopeSelection(selection, directory, online);
+  }, [selection, directory, online, ready]);
+  useEffect(() => {
+    if (online && ready && effective !== selection) {
+      setSelection((current) => (current === selection ? effective : current));
+    }
+  }, [online, ready, effective, selection]);
+  const chooseWorkspace = useCallback(
+    (id: string | null) => {
+      if (!online || !ready) return;
+      if (id !== null && !isDashboardWorkspaceActive(directory?.workspaces.get(id))) return;
+      setSelection({ workspaceId: id, thread: null });
+    },
+    [directory, online, ready],
+  );
+  const chooseThread = useCallback(
+    (id: string | null) => {
+      if (!online || !ready) return;
+      const { workspaceId } = effective;
+      const agent = id === null ? undefined : directory?.agents.get(id);
+      if (id !== null && !isDashboardThreadActive(agent, workspaceId, directory)) return;
+      setSelection({
+        workspaceId,
+        thread: id === null ? null : { id, workspaceId: agent?.workspaceId ?? null },
+      });
+    },
+    [directory, effective, online, ready],
+  );
+  const scope = dashboardScope(effective.workspaceId, effective.thread?.id ?? null);
+  const query = useFetchQuery({
+    dataShape: "value",
+    queryKey: scopedDashboardHistoryKey(snapshot, scope, hours),
+    enabled: online && scope !== null,
+    gcTime: 5 * 60_000,
+    staleTimeMs: 60_000,
+    refetchInterval: 60_000,
+    retry: false,
+    queryFn: async () => {
+      const current = getHostRuntimeStore().getSnapshot(serverId);
+      const currentDirectory = useSessionStore.getState().sessions[serverId];
+      if (
+        !client ||
+        !scope ||
+        !current ||
+        current.client !== client ||
+        current.connectionStatus !== "online" ||
+        current.authFailureReason ||
+        current.authorizationGeneration !== snapshot.authorizationGeneration ||
+        current.connectionEpoch !== snapshot.connectionEpoch ||
+        current.agentDirectoryStatus !== "ready" ||
+        effectiveDashboardScopeSelection(effective, currentDirectory, true) !== effective
+      ) {
+        throw new Error("The dashboard scope is no longer available.");
+      }
+      return fetchAuthorizedDashboardHistory(() =>
+        client.getDashboardScopedMetrics({ scope, hours }),
+      );
+    },
+  });
+  return (
+    <>
+      <DashboardScopeControls
+        directory={directory}
+        online={online}
+        ready={ready}
+        workspaceId={effective.workspaceId}
+        threadId={effective.thread?.id ?? null}
+        chooseWorkspace={chooseWorkspace}
+        chooseThread={chooseThread}
+      />
+      {scope ? (
+        <ScopedMetrics
+          query={query}
+          online={online}
+          days={days}
+          preferenceKey={JSON.stringify([environment.serverId, scope.kind, scope.id])}
+        />
+      ) : (
+        <IndividualDashboard environment={environment} days={days} />
+      )}
+    </>
+  );
+}
+
+function ScopedMetrics({
+  query,
+  online,
+  days,
+  preferenceKey,
+}: {
+  query: ReturnType<
+    typeof useFetchQuery<Awaited<ReturnType<typeof fetchAuthorizedDashboardHistory>>>
+  >;
+  online: boolean;
+  days: number;
+  preferenceKey: string;
+}) {
+  const { data, refetch, isError, isPending, isFetching } = query;
+  const retry = useCallback(() => void refetch(), [refetch]);
+  const samples = data?.access === "granted" ? data.samples : [];
+  let status: string | undefined;
+  if (data?.access === "denied") status = "Dashboard access denied";
+  else if (!online) status = "Environment offline";
+  else if (isError) status = "Could not refresh scoped dashboard data";
+  else if (isPending) status = "Loading observations...";
+  else if (!samples.length) status = "No observations for this scope and time range";
+  const latest = getDashboardWindow(samples, days).latest;
+  return (
+    <>
+      {status && <Text style={styles.label}>{status}</Text>}
+      {latest && (
+        <Text style={styles.label}>
+          Latest scoped observation · {new Date(latest.at).toLocaleString()}
+        </Text>
+      )}
+      {online && isError && (
+        <Button variant="outline" onPress={retry} loading={isFetching}>
+          Retry
+        </Button>
+      )}
+      {samples.length > 0 && (
+        <MetricSection
+          title="Scoped observations"
+          scope={preferenceKey}
+          days={days}
+          samples={samples}
+        />
+      )}
+    </>
+  );
+}
+
+function EnvironmentDetails({
+  environment,
+  days,
+}: {
+  environment: DashboardEnvironment;
+  days: number;
+}) {
+  const snapshot = useHostRuntimeSnapshot(environment.serverId);
+  const supported = useSessionStore(
+    (state) =>
+      state.sessions[environment.serverId]?.serverInfo?.features?.dashboardScopedMetrics === true,
+  );
+  if (
+    snapshot &&
+    !snapshot.authFailureReason &&
+    supported &&
+    environment.query.data?.access === "granted"
+  ) {
+    return (
+      <ScopedEnvironmentDashboard
+        key={JSON.stringify(dashboardAuthorizationIdentity(snapshot))}
+        environment={environment}
+        snapshot={snapshot}
+        days={days}
+      />
+    );
+  }
+  return (
+    <>
+      {environment.availability === "available" && !supported && (
+        <Text style={styles.label}>
+          Workspace and thread filters need a newer environment version
+        </Text>
+      )}
+      <IndividualDashboard environment={environment} days={days} />
+    </>
+  );
+}
+
+function DashboardDetails({ environments }: { environments: DashboardEnvironment[] }) {
   const [selection, setSelection] = useState<string | null>(null);
   const [days, setDays] = useState(1);
   const selected = environments.find(({ serverId }) => serverId === selection);
+  const reset = useCallback(() => {
+    setSelection(null);
+    setDays(1);
+  }, []);
+  return (
+    <View style={styles.details}>
+      <View style={styles.range} accessibilityLabel="Dashboard environment">
+        <EnvironmentFilter
+          value={null}
+          label="All environments"
+          selected={!selected}
+          choose={setSelection}
+        />
+        {environments.map(({ serverId, label }) => (
+          <EnvironmentFilter
+            key={serverId}
+            value={serverId}
+            label={label}
+            selected={selected?.serverId === serverId}
+            choose={setSelection}
+          />
+        ))}
+      </View>
+      <View style={styles.range} accessibilityLabel="Dashboard time range">
+        {[1, 7, 30, 90].map((span) => (
+          <RangeButton key={span} days={span} selected={days === span} choose={setDays} />
+        ))}
+      </View>
+      {(selected || days !== 1) && (
+        <Button variant="ghost" style={styles.retry} onPress={reset}>
+          Reset filters
+        </Button>
+      )}
+      {!selected && (
+        <Text style={styles.label}>Choose an environment to filter by workspace or thread</Text>
+      )}
+      {selected ? (
+        <EnvironmentDetails key={selected.serverId} environment={selected} days={days} />
+      ) : (
+        <CombinedDashboard environments={environments} days={days} />
+      )}
+    </View>
+  );
+}
+
+function Dashboard() {
+  const environments = useDashboardSources(useHosts());
+  const [expanded, setExpanded] = useState(false);
+  const toggleDetails = useCallback(() => setExpanded((current) => !current), []);
+  const disclosure = useMemo(() => ({ expanded }), [expanded]);
   return (
     <PageLayout title="Dashboard" wide onBack={leaveDashboard}>
       {environments.length === 0 ? (
         <Text style={styles.label}>Connect an environment to view its dashboard.</Text>
       ) : (
         <>
-          <View style={styles.range} accessibilityLabel="Dashboard environment">
-            <EnvironmentFilter
-              value={null}
-              label="All environments"
-              selected={!selected}
-              choose={setSelection}
-            />
-            {environments.map(({ serverId, label }) => (
-              <EnvironmentFilter
-                key={serverId}
-                value={serverId}
-                label={label}
-                selected={selected?.serverId === serverId}
-                choose={setSelection}
-              />
-            ))}
-          </View>
-          <View style={styles.range} accessibilityLabel="Dashboard time range">
-            {[1, 7, 30, 90].map((span) => (
-              <RangeButton key={span} days={span} selected={days === span} choose={setDays} />
-            ))}
-          </View>
-          {selected ? (
-            <IndividualDashboard key={selected.serverId} environment={selected} days={days} />
-          ) : (
-            <CombinedDashboard environments={environments} days={days} />
-          )}
+          <DashboardOverview environments={environments} />
+          <Button
+            variant="ghost"
+            style={styles.detailButton}
+            accessibilityState={disclosure}
+            onPress={toggleDetails}
+          >
+            {expanded ? "Hide details and filters" : "Show details and filters"}
+          </Button>
+          {expanded && <DashboardDetails environments={environments} />}
         </>
       )}
     </PageLayout>
@@ -521,6 +782,8 @@ export default function DashboardRoute() {
   );
 }
 const styles = StyleSheet.create((theme) => ({
+  details: { gap: theme.spacing[3] },
+  detailButton: { alignSelf: "flex-start", marginVertical: theme.spacing[3] },
   range: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[2] },
   rangeLabel: { color: theme.colors.foregroundMuted, padding: theme.spacing[2] },
   control: { minHeight: 44, justifyContent: "center" },
