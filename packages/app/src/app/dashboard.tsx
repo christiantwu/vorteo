@@ -92,6 +92,7 @@ function CombinedDashboard({
       {...filters}
       sources={sources}
       vitalSamples={combined.samples}
+      vitalCoverage={combined.coverage}
       days={days}
       newsletterSource={newsletterSource}
       footnote={
@@ -149,8 +150,11 @@ function ScopedEnvironmentDashboard({
 }) {
   const { serverId } = environment;
   const [selection, setSelection] = useState(UNSCOPED_DASHBOARD);
-  const days = dashboardRangeDays(filters.range, environment.samples);
-  const hours = Math.min(days * 24, DASHBOARD_SCOPE_MAX_HOURS);
+  // "All" asks for every scoped hour the daemon keeps; the scoped history is its own dataset.
+  const hours =
+    filters.range === "all"
+      ? DASHBOARD_SCOPE_MAX_HOURS
+      : Math.min(Number(filters.range) * 24, DASHBOARD_SCOPE_MAX_HOURS);
   const client = snapshot.client;
   const online = environment.availability === "available" && Boolean(client);
   useDirectoryDemand(online ? serverId : null);
@@ -239,7 +243,6 @@ function ScopedEnvironmentDashboard({
         <ScopedMetrics
           query={query}
           online={online}
-          days={days}
           filters={filters}
           sourceId={JSON.stringify([environment.serverId, scope.kind, scope.id])}
           label={environment.label}
@@ -256,7 +259,6 @@ const EMPTY_SAMPLES: readonly DashboardSample[] = [];
 function ScopedMetrics({
   query,
   online,
-  days,
   filters,
   sourceId,
   label,
@@ -265,7 +267,6 @@ function ScopedMetrics({
     typeof useFetchQuery<Awaited<ReturnType<typeof fetchAuthorizedDashboardHistory>>>
   >;
   online: boolean;
-  days: number;
   filters: ViewFilters;
   sourceId: string;
   label: string;
@@ -274,6 +275,7 @@ function ScopedMetrics({
   const retry = useCallback(() => void refetch(), [refetch]);
   const samples = data?.access === "granted" ? data.samples : EMPTY_SAMPLES;
   const sources = useMemo(() => [{ id: sourceId, label, samples }], [sourceId, label, samples]);
+  const days = dashboardRangeDays(filters.range, samples);
   let status: string | undefined;
   if (data?.access === "denied") status = "Dashboard access denied";
   else if (!online) status = "Environment offline";

@@ -71,3 +71,19 @@ export function metricValue(key: string, value: number) {
     ? value.toLocaleString(undefined, { style: "currency", currency: "USD" })
     : value.toLocaleString(undefined, { maximumFractionDigits: 1 });
 }
+
+const UTC_DAY_KINDS = new Set([
+  "closed",
+  "arrivals",
+  "qualifiedMerges",
+  "firstAdmissions",
+  "issueClosures",
+]);
+
+/**
+ * Counters that reset at midnight UTC and are titled "today". A value from an earlier UTC day
+ * must not be shown as today's.
+ */
+export function isUtcDayMetric(key: string) {
+  return key.startsWith("syn") || UTC_DAY_KINDS.has(key.slice(0, key.indexOf(":")));
+}

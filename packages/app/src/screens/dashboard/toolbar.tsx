@@ -45,7 +45,7 @@ export function useDashboardProjectNames(
   const keys = new Set(environments.flatMap(({ samples }) => sampleKeys(samples)));
   // A joined string keeps the selector stable across renders with the same projects.
   return groupDashboardMetrics([...keys], newsletter ? [NEWSLETTER_PROJECT] : [])
-    .map(({ name }) => name)
+    .map(({ id, name }) => id + "\t" + name)
     .join("\n");
 }
 
@@ -105,11 +105,10 @@ export function DashboardToolbar({
   const projectOptions = useMemo<SelectFieldOption<string | null>[]>(
     () => [
       { id: "all", value: null, label: "All projects" },
-      ...(projects ? projects.split("\n") : []).map((name) => ({
-        id: "project:" + name,
-        value: name,
-        label: name,
-      })),
+      ...(projects ? projects.split("\n") : []).map((line) => {
+        const [id = "", name = ""] = line.split("\t");
+        return { id: "project:" + id, value: id, label: name };
+      }),
     ],
     [projects],
   );

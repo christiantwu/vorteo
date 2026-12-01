@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { DashboardSample } from "@getpaseo/protocol/messages";
-import { dashboardCost, groupDashboardMetrics } from "./projects";
+import { dashboardCost, dashboardRangeDays, groupDashboardMetrics } from "./projects";
 import {
   dashboardScope,
   effectiveDashboardScopeSelection,
@@ -78,33 +78,45 @@ test("metrics group by project with the agreed primary metric first", () => {
     "newsletterSource:website",
     "factory-queued:Org/Freed",
     "releases:Org/Freed",
+    "open:org/freed",
+    "releases:Other/freed",
     "unknownKey",
   ];
   expect(groupDashboardMetrics(keys)).toEqual([
     {
-      name: "Freed",
-      primary: "releases:Org/Freed",
-      keys: ["releases:Org/Freed", "factory-queued:Org/Freed"],
-    },
-    {
+      id: "Mira",
       name: "Mira",
       primary: "synPlayers",
       keys: ["synPlayers", "synSessions", "miraCampaignJoins:launch", "releases:terran-labs/syn3h"],
     },
-    { name: "Other metrics", primary: "unknownKey", keys: ["unknownKey"] },
     {
+      id: "org/freed",
+      name: "org/freed",
+      primary: "releases:Org/Freed",
+      keys: ["releases:Org/Freed", "factory-queued:Org/Freed", "open:org/freed"],
+    },
+    { id: "Other metrics", name: "Other metrics", primary: "unknownKey", keys: ["unknownKey"] },
+    {
+      id: "other/freed",
+      name: "other/freed",
+      primary: "releases:Other/freed",
+      keys: ["releases:Other/freed"],
+    },
+    {
+      id: "Terran Almanac",
       name: "Terran Almanac",
       primary: "newsletterEligible",
       keys: ["newsletterEligible", "newsletterCampaignDelivered:42", "newsletterSource:website"],
     },
     {
+      id: "Vorteo System",
       name: "Vorteo System",
       primary: "workspaces",
       keys: ["workspaces", "open:terran-labs/vorteo", "apiUsd"],
     },
   ]);
   expect(groupDashboardMetrics([], ["Terran Almanac"])).toEqual([
-    { name: "Terran Almanac", primary: undefined, keys: [] },
+    { id: "Terran Almanac", name: "Terran Almanac", primary: undefined, keys: [] },
   ]);
 });
 
@@ -124,6 +136,21 @@ test("a range sums hourly cost while All shows the lifetime thread total", () =>
   for (const { range, value } of cases) {
     expect(dashboardCost(samples, range, now).value).toBe(value);
   }
+  // Two combined environments: missing environment-hours are disclosed, never filled in.
+  const coverage = {
+    total: 2,
+    byHour: new Map([[Date.parse("2026-12-02T12:00:00.000Z"), { intervalApiUsd: 1, apiUsd: 2 }]]),
+  };
+  const combined = [observation("2026-12-02T12:00:00.000Z", { apiUsd: 7, intervalApiUsd: 1 })];
+  expect(dashboardCost(combined, "1", now, coverage)).toMatchObject({ observed: 1, expected: 48 });
+  expect(dashboardCost(combined, "all", now, coverage)).toMatchObject({ value: 7, observed: 2 });
+  // All spans UTC calendar days, as the chart buckets do, so the first sample stays in view.
+  const boundary = [
+    observation("2026-01-01T23:50:00.000Z", {}),
+    observation("2026-01-03T00:10:00.000Z", {}),
+  ];
+  expect(dashboardRangeDays("all", boundary)).toBe(3);
+  expect(dashboardRangeDays("all", boundary.slice(0, 1))).toBe(1);
   expect(
     dashboardCost([observation("2026-12-02T12:05:00.000Z", { apiUsd: 1 })], "7", now).value,
   ).toBeUndefined();

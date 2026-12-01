@@ -4,7 +4,8 @@
 
 ### Fixes
 
-- The modeled cost total now says it covers all recorded threads. A selected range shows the cost observed during that range.
+- The modeled cost total now says it covers all recorded threads. A selected range shows the cost observed during that range, and partial totals say how many environments or hours reported.
+- Counters titled today show as unavailable once their latest sample is from an earlier UTC day.
 
 ## Maintenance review
 
