@@ -2144,11 +2144,7 @@ export class ClaudeAgentClient implements AgentClient {
   async openAccountLoginSession() {
     if (process.env.VORTEO_INSTALLATION_CLIENT_CONFIG)
       throw new Error("Connect Claude through the installation subscription controls.");
-    const launch = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: "claude",
-      includeFallbackDirs: this.runtimeSettings?.env?.PATH === undefined,
-    });
+    const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
     const available = await checkProviderLaunchAvailable(launch);
     if (!available.resolvedPath)
       throw new Error("Install Claude Code on this host before signing in.");
@@ -2193,11 +2189,7 @@ export class ClaudeAgentClient implements AgentClient {
   }
 
   private async checkAvailability(signal: AbortSignal): Promise<boolean> {
-    const launch = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: "claude",
-      includeFallbackDirs: this.runtimeSettings?.env?.PATH === undefined,
-    });
+    const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
     signal.throwIfAborted();
     const availability = await checkProviderLaunchAvailable(launch);
     // Executable resolution can still be running when shutdown starts.
@@ -2214,11 +2206,7 @@ export class ClaudeAgentClient implements AgentClient {
 
   async getDiagnostic(): Promise<{ diagnostic: string }> {
     try {
-      const launch = await resolveProviderLaunch({
-        commandConfig: this.runtimeSettings?.command,
-        defaultBinary: "claude",
-        includeFallbackDirs: this.runtimeSettings?.env?.PATH === undefined,
-      });
+      const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
       const availability = await checkProviderLaunchAvailable(launch);
       const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
       const setupToken = await readClaudeSetupToken(env);
@@ -2289,12 +2277,21 @@ async function readClaudeAccessToken(configDir: string): Promise<string | null> 
   }
 }
 
-async function resolveClaudeBinary(runtimeSettings?: ProviderRuntimeSettings): Promise<string> {
-  const launch = await resolveProviderLaunch({
+async function resolveClaudeProviderLaunch(
+  runtimeSettings?: ProviderRuntimeSettings,
+): Promise<ResolvedProviderLaunch> {
+  return resolveProviderLaunch({
     commandConfig: runtimeSettings?.command,
     defaultBinary: "claude",
+    env: createProviderEnv({ runtimeSettings }),
     includeFallbackDirs: runtimeSettings?.env?.PATH === undefined,
   });
+}
+
+export async function resolveClaudeBinary(
+  runtimeSettings?: ProviderRuntimeSettings,
+): Promise<string> {
+  const launch = await resolveClaudeProviderLaunch(runtimeSettings);
   const availability = await checkProviderLaunchAvailable(launch);
   if (availability.available) {
     return availability.resolvedPath ?? launch.command;
@@ -2374,10 +2371,7 @@ export interface ClaudeCliSelection {
 
 /** Which Claude Code executable this process resolves from PATH by default. */
 export async function describeDefaultClaudeCli(): Promise<ClaudeCliSelection> {
-  const launch = await resolveProviderLaunch({
-    defaultBinary: "claude",
-    includeFallbackDirs: true,
-  });
+  const launch = await resolveClaudeProviderLaunch();
   const { resolvedPath } = await checkProviderLaunchAvailable(launch);
   return {
     source: "path",
@@ -2391,11 +2385,7 @@ export async function resolveClaudeCodeVersion(
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const launch = await resolveProviderLaunch({
-    commandConfig: runtimeSettings?.command,
-    defaultBinary: "claude",
-    includeFallbackDirs: runtimeSettings?.env?.PATH === undefined,
-  });
+  const launch = await resolveClaudeProviderLaunch(runtimeSettings);
   signal?.throwIfAborted();
   const availability = await checkProviderLaunchAvailable(launch);
   signal?.throwIfAborted();
