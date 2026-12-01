@@ -9510,6 +9510,27 @@ describe("thread checklist MCP tools", () => {
           mutation: { operation: "ask", id: "55555555-5555-4555-8555-555555555555" },
         }),
       ).rejects.toBeInstanceOf(PaseoToolInputError);
+      await expect(
+        catalog.executeTool("update_questions", {
+          mutation: {
+            operation: "ask",
+            id: "88888888-8888-4888-8888-888888888888",
+            question: "Prototype key?",
+            why: "Verify inherited property names fail as input errors.",
+            recommendedDefault: "No",
+            input: { kind: "toString" },
+          },
+        }),
+      ).rejects.toBeInstanceOf(PaseoToolInputError);
+      await expect(
+        catalog.executeTool("update_checklist", {
+          mutation: {
+            operation: "create",
+            text: "Prototype wake key",
+            wakeCondition: { kind: "toString" },
+          },
+        }),
+      ).rejects.toBeInstanceOf(PaseoToolInputError);
       const created = await client.callTool({
         name: "update_checklist",
         arguments: {

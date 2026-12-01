@@ -37,11 +37,13 @@ function stripIrrelevantWakeConditionFields(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const record = value as Record<string, unknown>;
   const allowedKeys =
-    typeof record.kind === "string" ? WAKE_CONDITION_VARIANT_KEYS[record.kind] : undefined;
+    typeof record.kind === "string" && Object.hasOwn(WAKE_CONDITION_VARIANT_KEYS, record.kind)
+      ? WAKE_CONDITION_VARIANT_KEYS[record.kind]
+      : undefined;
   if (!allowedKeys) return value;
   const filtered: Record<string, unknown> = {};
   for (const key of allowedKeys) {
-    if (key in record) filtered[key] = record[key];
+    if (Object.hasOwn(record, key)) filtered[key] = record[key];
   }
   return filtered;
 }
