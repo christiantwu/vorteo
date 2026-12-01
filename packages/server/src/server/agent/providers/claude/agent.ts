@@ -14,12 +14,6 @@ import { ClaudeLoginSession } from "./login.js";
 import { CLAUDE_SIGN_IN_ENV, claudeSignInMode } from "./sign-in-mode.js";
 import { ClaudeResetCreditSession, noteClaudeCodeVersion } from "./reset-credits.js";
 import {
-  isPackagedClaudeCommand,
-  managedClaudeCli,
-  PACKAGED_CLAUDE_VERSION,
-  packagedClaudeCliManaged,
-} from "./packaged-cli.js";
-import {
   claudeKeychainAccount,
   claudeKeychainServiceForConfigDir,
   readClaudeAccountKeychainCredentials,
@@ -2318,7 +2312,6 @@ export async function claudeExecutableVersion(
   executable: string,
   runtimeSettings?: ProviderRuntimeSettings,
 ): Promise<string | null> {
-  if (isPackagedClaudeCommand(executable)) return PACKAGED_CLAUDE_VERSION;
   let file: string;
   try {
     const info = await promises.stat(executable);
@@ -2369,24 +2362,14 @@ async function assertClaudeModelRunsOn(
   );
 }
 
-export type ClaudeCliSelection =
-  | { source: "release"; executable: string; version: string }
-  | { source: "path"; executable: string | null; version: string | null }
-  | { source: "release-unavailable"; error: string };
+export interface ClaudeCliSelection {
+  source: "path";
+  executable: string | null;
+  version: string | null;
+}
 
-/**
- * Which Claude Code this process launches by default. A process that should use the release's
- * validated CLI and cannot reports the failure instead of quietly running whatever is on PATH.
- */
+/** Which Claude Code executable this process resolves from PATH by default. */
 export async function describeDefaultClaudeCli(): Promise<ClaudeCliSelection> {
-  if (packagedClaudeCliManaged()) {
-    try {
-      const executable = await managedClaudeCli();
-      if (executable) return { source: "release", executable, version: PACKAGED_CLAUDE_VERSION };
-    } catch (error) {
-      return { source: "release-unavailable", error: String(error) };
-    }
-  }
   const launch = await resolveProviderLaunch({ defaultBinary: "claude" });
   const { resolvedPath } = await checkProviderLaunchAvailable(launch);
   return {

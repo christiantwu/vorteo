@@ -135,25 +135,17 @@ async function recordRelease(directory: string, logger: Logger): Promise<void> {
   }
 }
 
-/**
- * Records which Claude Code hosted agents launch. The host outlives worker restarts, so a host
- * that runs PATH `claude` instead of the release's CLI must say so where an operator will look.
- */
+/** Records which Claude Code executable hosted agents resolve from PATH. */
 async function reportClaudeCliSelection(logger: Logger): Promise<void> {
   try {
     const { describeDefaultClaudeCli } = await import("../agent/providers/claude/agent.js");
     const selection = await describeDefaultClaudeCli();
-    if (selection.source === "release")
-      logger.info(selection, "Hosted Claude agents use the release's Claude Code");
-    else if (selection.source === "release-unavailable")
-      logger.error(
-        selection,
-        "The release's Claude Code failed validation; hosted Claude agents cannot start until it is repaired",
-      );
+    if (selection.executable)
+      logger.info(selection, "Hosted Claude agents use Claude Code from PATH");
     else
       logger.warn(
         selection,
-        "Hosted Claude agents use Claude Code from PATH because this host does not run from an installed release",
+        "Claude Code was not found on PATH; hosted Claude agents require claude on PATH",
       );
   } catch (error) {
     logger.warn({ err: error }, "Could not determine which Claude Code hosted agents use");
