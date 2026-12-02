@@ -14,6 +14,10 @@ const fixture = vi.hoisted(() => {
     error: vi.fn(),
     confirm: vi.fn(),
     lean: false,
+    setup: false,
+    openExternal: vi.fn(),
+    ownerInvoke: vi.fn(),
+    ownerStatus: "unlocked",
     desktopManaged: false,
     installation: null as { environments: { kind: string; serverId: string }[] } | null,
     clients: [] as string[],
@@ -34,19 +38,31 @@ vi.mock("@/stores/session-store", () => ({
       },
     }),
 }));
-vi.mock("@/execution-installation/policy", () => ({
-  readExecutionInstallation: () => fixture.installation,
-}));
 vi.mock("./factory-instructions", () => ({ openFactoryInstructions: vi.fn() }));
 vi.mock("@/runtime/host-runtime", () => ({
   useHosts: () => [{ serverId: "host", label: "Studio Mac" }],
   getHostRuntimeStore: () => ({
     getClient: (serverId: string) => {
       fixture.clients.push(serverId);
-      return { getCheckoutStatus: fixture.checkout };
+      return {
+        getCheckoutStatus: fixture.checkout,
+        getLastServerInfoMessage: () => ({ features: { factoryLeanSetup: fixture.setup } }),
+      };
     },
   }),
 }));
+vi.mock("@/execution-installation/client", () => ({
+  requestInstallationOwner: fixture.ownerInvoke,
+}));
+vi.mock("@/execution-installation/panel", () => ({
+  useInstallationOwnerAccess: () => ({ status: fixture.ownerStatus }),
+}));
+vi.mock("@/execution-installation/policy", () => ({
+  readExecutionInstallation: () => fixture.installation,
+  installationHostServerId: () =>
+    fixture.installation?.environments.find((env) => env.kind === "host")?.serverId ?? null,
+}));
+vi.mock("@/utils/open-external-url", () => ({ openExternalUrl: fixture.openExternal }));
 vi.mock("@/contexts/toast-context", () => ({ useToast: () => ({ error: fixture.error }) }));
 vi.mock("@/utils/confirm-dialog", () => ({ confirmDialog: fixture.confirm }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: fixture.t }) }));
@@ -122,6 +138,10 @@ beforeEach(() => {
   fixture.confirm.mockReset();
   fixture.t.mockClear();
   fixture.lean = false;
+  fixture.setup = false;
+  fixture.openExternal.mockReset();
+  fixture.ownerInvoke.mockReset();
+  fixture.ownerStatus = "unlocked";
   fixture.clients = [];
   fixture.desktopManaged = false;
   fixture.installation = {
@@ -296,6 +316,7 @@ it("sends mode lean explicitly for the named repository and says where Builders 
   renderActions(true);
   fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
   await screen.findByTestId("factory-lean-where");
+  expect(fixture.invoke).not.toHaveBeenCalledWith("factory.lean.config.read", expect.anything());
   expect(screen.getByTestId("factory-lean-project")).toBeTruthy();
   // The consent names the receiving server, the verified Host, and the repository.
   expect(fixture.t).toHaveBeenCalledWith("projectFactory.leanWhereHost", {
@@ -349,60 +370,171 @@ it("keeps the later project's dialog when an earlier remote lookup finishes last
   );
 });
 
-it("a pending submit that finishes after a new open keeps the new dialog and its own fields", async () => {
-  let finishFirst: (state: unknown) => void = () => {};
-  fixture.invoke.mockReturnValueOnce(new Promise((resolve) => (finishFirst = resolve)));
-  const firstResult = vi.fn();
-  const open = (serverId: string, repository: string, onResult = vi.fn()) =>
-    openFactoryDialog({
-      serverId,
-      projectId: "project",
-      projectPath: "/project",
-      repository,
-      action: "enable",
-      mode: "lean",
-      invoke: fixture.invoke,
-      onResult,
-    });
-  await act(async () => {
-    await open("host", "owner/first", firstResult);
+const baseCommit = "a".repeat(40);
+const mergedCommit = "b".repeat(40);
+const savedPolicy = {
+  schema: "vorteo-factory",
+  version: 1,
+  order: ["primary/project"],
+  builder: { provider: "existing-provider" },
+  reviewer: { provider: "existing-reviewer" },
+  futureSetting: { keep: true },
+};
+const leanPolicy = { ...savedPolicy, mode: "lean" };
+
+function policyRead(proposalMode: "app" | "github", merged: boolean) {
+  const value = merged ? leanPolicy : savedPolicy;
+  const commit = merged ? mergedCommit : baseCommit;
+  return {
+    repository: "owner/repo",
+    defaultBranch: "main",
+    proposalMode,
+    activationBlock: null,
+    file: JSON.stringify(value),
+    commit,
+    effective: {
+      value,
+      fromFile: Object.keys(value),
+      defaults: [],
+      notUnderstood: [],
+      sectionErrors: [],
+      source: { path: ".github/vorteo-factory.json", commit },
+    },
+    installations: [],
+  };
+}
+
+async function openLeanSetup() {
+  fixture.lean = true;
+  fixture.setup = true;
+  fixture.checkout.mockResolvedValue({ remoteUrl: "git@github.com:owner/repo.git" });
+  renderActions(true);
+  fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
+  await screen.findByText("factorySetup.checkPolicy");
+}
+
+function setupConfirmation() {
+  return screen.getByRole("button", { name: "projectFactory.enableLean" }) as HTMLButtonElement;
+}
+
+it("hands fresh policy to the owner on GitHub, then enables the matching repository once", async () => {
+  let merged = false;
+  let placementApproved = false;
+  let finishEnable: (result: unknown) => void = () => {};
+  const enableResponse = new Promise((resolve) => {
+    finishEnable = resolve;
   });
-  render(<ProjectFactoryDialog />);
-  fireEvent.click(screen.getByText("projectFactory.enableLean"));
-  // Same project and action on another server, opened while the first submit is pending.
-  await act(async () => {
-    await open("dev", "owner/second");
+  fixture.invoke.mockImplementation(async (method: string) => {
+    if (method === "factory.project.get") return off;
+    if (method === "factory.lean.config.read") {
+      const read = policyRead("github", merged);
+      if (merged)
+        return { ...read, activationBlock: placementApproved ? null : "Review runner placement" };
+      return {
+        ...read,
+        file: null,
+        installations: [{ id: "host/project", friendlyName: null, seenAs: ["this"] }],
+      };
+    }
+    if (method === "factory.project.enable") return enableResponse;
+    throw new Error(`Unexpected RPC ${method}`);
   });
-  expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
-    "owner/second",
+
+  await openLeanSetup();
+  const confirm = setupConfirmation();
+  const editor = await screen.findByText("factorySetup.openGitHubEditor");
+  expect(confirm.disabled).toBe(true);
+  expect(JSON.parse(screen.getByText(/"host\/project"/).textContent ?? "")).toEqual({
+    schema: "vorteo-factory",
+    version: 1,
+    mode: "lean",
+    order: ["host/project"],
+  });
+  fireEvent.click(editor);
+  expect(fixture.openExternal).toHaveBeenCalledExactlyOnceWith(
+    "https://github.com/owner/repo/new/main?filename=.github%2Fvorteo-factory.json",
   );
-  await act(async () => finishFirst({ ...off, state: "on", mode: "lean" }));
-  expect(firstResult).toHaveBeenCalledTimes(1);
-  expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
-    "owner/second",
+
+  fireEvent.click(screen.getByText("factorySetup.checkPolicy"));
+  await screen.findByText("factorySetup.openGitHubEditor");
+  expect(confirm.disabled).toBe(true);
+  merged = true;
+  fireEvent.click(screen.getByText("factorySetup.checkPolicy"));
+  await screen.findByText("Review runner placement");
+  expect(confirm.disabled).toBe(true);
+  placementApproved = true;
+  fireEvent.click(screen.getByText("factorySetup.checkPolicy"));
+  await screen.findByText("factorySetup.policyReady");
+
+  const repository = screen.getByLabelText("projectFactory.repository");
+  fireEvent.change(repository, { target: { value: "other/repo" } });
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  fireEvent.change(repository, { target: { value: "owner/repo" } });
+  expect(confirm.disabled).toBe(false);
+  act(() => {
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+  });
+  expect(confirm.disabled).toBe(true);
+  expect(
+    fixture.invoke.mock.calls.filter(([method]) => method === "factory.project.enable"),
+  ).toEqual([
+    [
+      "factory.project.enable",
+      {
+        projectId: "project",
+        repository: "owner/repo",
+        mode: "lean",
+        approvedPolicy: { branch: "main", commit: mergedCommit },
+      },
+    ],
+  ]);
+  expect(fixture.invoke).not.toHaveBeenCalledWith("factory.lean.config.propose", expect.anything());
+  await act(async () =>
+    finishEnable({ ...off, state: "on", mode: "lean", repository: "owner/repo" }),
   );
+  await screen.findByText("projectFactory.leanOn");
 });
 
-it("sends one enable when confirm is pressed twice in the same batch", async () => {
-  fixture.invoke.mockReturnValue(new Promise(() => {}));
-  await act(async () => {
-    await openFactoryDialog({
-      ...target,
-      projectPath: "/project",
-      repository: "owner/repo",
-      action: "enable",
-      mode: "lean",
-      invoke: fixture.invoke,
-      onResult: vi.fn(),
-    });
+it("retries the exact pinned policy after a lost response and preserves assignments and profiles", async () => {
+  fixture.ownerStatus = "locked";
+  fixture.ownerInvoke.mockRejectedValueOnce(new Error("Response lost")).mockResolvedValueOnce({
+    output: { pullRequest: 42, url: "https://github.com/owner/repo/pull/42" },
   });
-  render(<ProjectFactoryDialog />);
-  const confirm = screen.getByText("projectFactory.enableLean");
-  act(() => {
-    confirm.click();
-    confirm.click();
+  fixture.invoke.mockImplementation(async (method: string) => {
+    if (method === "factory.project.get") return off;
+    if (method === "factory.lean.config.read") return policyRead("app", false);
+    throw new Error(`Unexpected RPC ${method}`);
   });
-  expect(fixture.invoke).toHaveBeenCalledTimes(1);
+
+  await openLeanSetup();
+  const confirm = setupConfirmation();
+  await screen.findByText("factorySetup.unlockOwner");
+  expect(screen.queryByText("factorySetup.propose")).toBeNull();
+  expect(fixture.ownerInvoke).not.toHaveBeenCalled();
+  fixture.ownerStatus = "unlocked";
+  fireEvent.click(screen.getByText("factorySetup.checkPolicy"));
+  fireEvent.click(await screen.findByText("factorySetup.propose"));
+  await screen.findByText("Response lost");
+  fireEvent.click(screen.getByText("factorySetup.propose"));
+  fireEvent.click(await screen.findByText("factorySetup.reviewProposal"));
+  expect(fixture.openExternal).toHaveBeenCalledExactlyOnceWith(
+    "https://github.com/owner/repo/pull/42",
+  );
+  const request = {
+    projectId: "project",
+    repository: "owner/repo",
+    baseCommit,
+    defaultBranch: "main",
+    content: JSON.stringify(leanPolicy, null, 2) + "\n",
+  };
+  expect(fixture.ownerInvoke.mock.calls).toEqual([
+    ["factory/lean", "", { method: "factory.lean.config.propose", input: request }],
+    ["factory/lean", "", { method: "factory.lean.config.propose", input: request }],
+  ]);
+  expect(confirm.disabled).toBe(true);
+  expect(fixture.invoke).not.toHaveBeenCalledWith("factory.project.enable", expect.anything());
 });
 
 it("in an installation offers Lean only from the Host, reading its own checkout path", async () => {
@@ -420,7 +552,9 @@ it("in an installation offers Lean only from the Host, reading its own checkout 
   render(actionsTree(true, { ...target, projectPath: "/Users/owner/host-checkout" }));
   fireEvent.click(await screen.findByText("projectFactory.enableLeanMenu"));
   await screen.findByTestId("factory-lean-where");
-  expect(fixture.clients).toEqual(["host"]);
+  // Setup may read the Host more than once; every read must address the Host, never Dev.
+  expect(fixture.clients.length).toBeGreaterThan(0);
+  expect(new Set(fixture.clients)).toEqual(new Set(["host"]));
   expect(fixture.checkout).toHaveBeenCalledWith("/Users/owner/host-checkout");
   expect((screen.getByLabelText("projectFactory.repository") as HTMLInputElement).value).toBe(
     "owner/host",

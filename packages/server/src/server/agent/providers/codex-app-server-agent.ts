@@ -12,6 +12,12 @@ import {
 } from "./codex/factory-boundary.js";
 import { getProviderProbeCwd } from "../../../utils/provider-probe-cwd.js";
 import {
+  isPrivateAcceptanceNativeSession,
+  isPrivateAcceptanceWorkspace,
+  privateAcceptanceLogger,
+  protectAcceptanceNativeSession,
+} from "../private-acceptance-workspace.js";
+import {
   verifySkillSnapshot,
   sessionSkillSnapshot,
 } from "../../orchestration-skills/internal/policy.js";
@@ -1129,10 +1135,7 @@ async function readCodexThreadWindow(
       // seen, so the loop is bounded by the window. A page that brings none
       // would let a Codex-side cursor bug (a stuck cursor, or a cycle) page for
       // ever behind a caller that has already timed out.
-      logger.warn(
-        { cursor: nextCursor },
-        "codex thread/list returned no new threads mid-scan, stopping the session scan",
-      );
+      logger.warn("codex thread/list returned no new threads mid-scan, stopping the session scan");
       break;
     }
     cursor = nextCursor;
@@ -3747,7 +3750,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       "account" | "guard" | "permissionProfile" | "processCustody" | "externalChatgptAuth"
     >,
   ) {
-    this.logger = logger.child({
+    this.logger = privateAcceptanceLogger(logger, config.cwd, {
       module: "agent",
       provider: CODEX_PROVIDER,
       agentId: this.agentId,
@@ -4084,6 +4087,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private traceContext(): CodexAppServerTraceContext {
     return {
+      privateAcceptance: isPrivateAcceptanceWorkspace(this.config.cwd),
       agentId: this.agentId,
       sessionId: this.currentThreadId ?? undefined,
       turnId: this.activeForegroundTurnId ?? undefined,
@@ -5069,6 +5073,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         await this.ensureThread();
       }
 
+      await this.protectPrivateNativeThread(this.currentThreadId);
       const turnStart = await this.buildTurnStartParams(effectivePrompt, options);
       const quotaPermit = await this.assertQuotaAdmission("start");
       const turnId = this.beginForegroundTurn(options);
@@ -6328,8 +6333,15 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.currentMode = "auto-review";
       this.cachedRuntimeInfo = null;
     }
+    await this.protectPrivateNativeThread(threadId);
     this.currentThreadId = threadId;
     if (this.goalsEnabled) await this.refreshGoalState();
+  }
+
+  private async protectPrivateNativeThread(id: string | null): Promise<void> {
+    if (!isPrivateAcceptanceWorkspace(this.config.cwd)) return;
+    if (!id) throw new Error("Codex private turn requires verified native custody.");
+    await protectAcceptanceNativeSession("codex", id);
   }
 
   private buildThreadStartRequest(model: string): {
@@ -8770,7 +8782,7 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async resumeSession(
-    handle: { sessionId: string; metadata?: Record<string, unknown> },
+    handle: Pick<AgentPersistenceHandle, "sessionId" | "nativeHandle" | "metadata">,
     overrides?: Partial<AgentSessionConfig>,
     launchContext?: AgentLaunchContext,
     options?: AgentResumeSessionOptions,
@@ -8782,6 +8794,12 @@ export class CodexAppServerAgentClient implements AgentClient {
       provider: CODEX_PROVIDER,
       cwd: overrides?.cwd ?? storedConfig.cwd ?? process.cwd(),
     };
+    if (!isPrivateAcceptanceWorkspace(merged.cwd)) {
+      for (const id of new Set([handle.sessionId, handle.nativeHandle])) {
+        if (id && (await isPrivateAcceptanceNativeSession("codex", id)))
+          throw new Error("Private Factory Acceptance sessions cannot be imported.");
+      }
+    }
     this.restoreFactoryBoundary(handle.metadata, merged, overrides);
     const boundary = merged.factoryCodexBoundary;
     const goalsEnabled = !boundary && (await this.resolveGoalsEnabled());
@@ -8896,9 +8914,14 @@ export class CodexAppServerAgentClient implements AgentClient {
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]> {
     const child = await this.spawnAppServer();
+    const logger = this.logger.child({}, { level: "silent" });
+    const traceContext = (): CodexAppServerTraceContext => ({
+      privateAcceptance: true,
+      sessionListing: true,
+    });
     const client =
-      this.deps._createCodexClient?.(child, this.logger, () => ({})) ??
-      new CodexAppServerClient(child, this.logger);
+      this.deps._createCodexClient?.(child, logger, traceContext) ??
+      new CodexAppServerClient(child, logger, traceContext);
 
     try {
       await client.request("initialize", buildCodexAppServerInitializeParams());
@@ -8926,7 +8949,16 @@ export class CodexAppServerAgentClient implements AgentClient {
         cwd: options?.cwd,
         ...(modelProviders ? { modelProviders } : {}),
       });
-      const threads = filterCodexThreadsByCwd(allThreads, options?.cwd);
+      const candidates = filterCodexThreadsByCwd(allThreads, options?.cwd);
+      const publicThreads = await Promise.all(
+        candidates.map(async (thread) => {
+          if (typeof thread.id !== "string" || !thread.id) return null;
+          if (typeof thread.cwd === "string" && isPrivateAcceptanceWorkspace(thread.cwd))
+            return null;
+          return (await isPrivateAcceptanceNativeSession("codex", thread.id)) ? null : thread;
+        }),
+      );
+      const threads = publicThreads.filter((thread) => thread !== null);
       return threads.slice(0, limit).map((thread) => {
         const threadId = typeof thread.id === "string" ? thread.id : "";
         const cwd = typeof thread.cwd === "string" ? thread.cwd : process.cwd();
@@ -8952,12 +8984,52 @@ export class CodexAppServerAgentClient implements AgentClient {
   }
 
   async importSession(input: ImportProviderSessionInput, context: ImportProviderSessionContext) {
+    await this.assertPublicHistory(input, context.launchContext?.env);
     return importSessionFromPersistence({
       provider: CODEX_PROVIDER,
       request: input,
       context,
       resumeSession: this.resumeSession.bind(this),
     });
+  }
+
+  async assertPublicHistory(
+    input: Pick<ImportProviderSessionInput, "providerHandleId">,
+    launchEnv?: Record<string, string>,
+  ) {
+    if (await isPrivateAcceptanceNativeSession("codex", input.providerHandleId))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
+    let thread: ReturnType<typeof toObjectRecord>;
+    try {
+      const child = await this.spawnAppServer(launchEnv);
+      const logger = this.logger.child({}, { level: "silent" });
+      const traceContext = () => ({ privateAcceptance: true });
+      const client =
+        this.deps._createCodexClient?.(child, logger, traceContext) ??
+        new CodexAppServerClient(child, logger, traceContext);
+      try {
+        await client.request("initialize", buildCodexAppServerInitializeParams());
+        client.notify("initialized", {});
+        const reply = toObjectRecord(
+          await client.request("thread/read", {
+            threadId: input.providerHandleId,
+            includeTurns: false,
+          }),
+        );
+        thread = toObjectRecord(reply?.thread);
+      } finally {
+        await client.dispose();
+      }
+    } catch {
+      // An archived thread or an older app-server may not support this optional metadata read.
+      // The ordinary history path retains its own provider diagnostics.
+      this.logger.debug("Native Codex import metadata unavailable");
+      return;
+    }
+    if (thread && thread.id !== input.providerHandleId)
+      throw new Error("Codex returned a different native thread identity.");
+    if (typeof thread?.cwd === "string" && isPrivateAcceptanceWorkspace(thread.cwd))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
   }
 
   async getCatalogCacheKey(_options: FetchCatalogOptions): Promise<string> {
@@ -9057,9 +9129,15 @@ export class CodexAppServerAgentClient implements AgentClient {
   ): Promise<void> {
     const threadId = handle.nativeHandle ?? handle.sessionId;
     if (!threadId) return;
+    const privateNative = await isPrivateAcceptanceNativeSession("codex", threadId);
+    if (privateNative && state === "restore")
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
 
     const child = await this.spawnAppServer();
-    const client = new CodexAppServerClient(child, this.logger);
+    const logger = privateNative ? this.logger.child({}, { level: "silent" }) : this.logger;
+    const client = new CodexAppServerClient(child, logger, () => ({
+      privateAcceptance: privateNative,
+    }));
 
     try {
       await client.request("initialize", buildCodexAppServerInitializeParams());

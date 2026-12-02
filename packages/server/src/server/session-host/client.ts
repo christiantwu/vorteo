@@ -10,7 +10,7 @@ import {
   type LoggedHistoryPage,
   MAX_FRAME_BYTES,
   SESSION_HOST_PROTOCOL_VERSION,
-  FACTORY_CLOSE_HELLO_SUFFIX,
+  FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX,
   SELF_PROBE_RELEASE,
   type FactoryManagedCodexBinding,
   type FactoryOrphanClose,
@@ -83,6 +83,7 @@ export type HostedEventListener = (event: JsonValue, seq: number) => void;
 interface Greeting {
   factoryOrphanClose?: true;
   factoryManagedCodex?: true;
+  factoryPrivateAcceptance?: true;
   host: HostIdentity;
   mcpToken: string;
 }
@@ -115,6 +116,7 @@ export interface SessionHostClient {
   /** Bearer token the worker's agent tool endpoint must accept for hosted providers. */
   readonly mcpToken: string;
   readonly factoryManagedCodex?: true;
+  readonly factoryPrivateAcceptance?: true;
   /** True once the connection has ended. */
   readonly closed: boolean;
   closeFactoryOrphan?(input: FactoryOrphanClose): Promise<void>;
@@ -125,12 +127,14 @@ export interface SessionHostClient {
     provider: string;
     config: JsonValue;
     factoryManagedCodex?: FactoryManagedCodexBinding;
+    requirePrivateAcceptance?: true;
   }): Promise<HostedSession>;
   /** afterSeq null attaches at the newest event, without replay. */
   attach(input: {
     sessionId: string;
     afterSeq: number | null;
     factoryManagedCodex?: FactoryManagedCodexBinding;
+    requirePrivateAcceptance?: true;
   }): Promise<HostedSession>;
   /** Called once when the connection ends for any reason. */
   onClose(listener: (error: SessionHostClientError) => void): void;
@@ -219,6 +223,7 @@ export async function connectSessionHost(
           mcpToken: reply.mcpToken,
           factoryManagedCodex: reply.factoryManagedCodex,
           factoryOrphanClose: reply.factoryOrphanClose,
+          factoryPrivateAcceptance: reply.factoryPrivateAcceptance,
         });
         greeted = null;
         return;
@@ -343,14 +348,25 @@ export async function connectSessionHost(
           release:
             options.release === SELF_PROBE_RELEASE
               ? options.release
-              : (options.release ?? "").slice(0, 200 - FACTORY_CLOSE_HELLO_SUFFIX.length) +
-                FACTORY_CLOSE_HELLO_SUFFIX,
+              : (options.release ?? "").slice(
+                  0,
+                  200 - FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX.length,
+                ) + FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX,
         },
       }),
     );
   });
 
-  const { host, mcpToken, factoryManagedCodex, factoryOrphanClose } = greeting;
+  const { host, mcpToken, factoryManagedCodex, factoryOrphanClose, factoryPrivateAcceptance } =
+    greeting;
+
+  function assertPrivateAcceptance(required: true | undefined): void {
+    if (required && !factoryPrivateAcceptance)
+      throw new SessionHostClientError(
+        "version",
+        "The session host does not support private Factory Acceptance.",
+      );
+  }
 
   function hosted(sessionId: string, channel: SessionChannel, attach: AttachResult): HostedSession {
     return {
@@ -444,6 +460,7 @@ export async function connectSessionHost(
     host,
     mcpToken,
     factoryManagedCodex,
+    factoryPrivateAcceptance,
     closeFactoryOrphan: factoryOrphanClose
       ? async (input) => {
           const value = await call((requestId) => ({
@@ -465,7 +482,14 @@ export async function connectSessionHost(
     get closed() {
       return closeError !== null;
     },
-    async open({ sessionId, provider, config, factoryManagedCodex: binding }) {
+    async open({
+      sessionId,
+      provider,
+      config,
+      factoryManagedCodex: binding,
+      requirePrivateAcceptance,
+    }) {
+      assertPrivateAcceptance(requirePrivateAcceptance);
       if (binding && !factoryManagedCodex) throw unsupportedManagedCodex();
       return bind(sessionId, 0, (requestId) => ({
         type: "open",
@@ -476,7 +500,8 @@ export async function connectSessionHost(
         factoryManagedCodex: binding,
       }));
     },
-    async attach({ sessionId, afterSeq, factoryManagedCodex: binding }) {
+    async attach({ sessionId, afterSeq, factoryManagedCodex: binding, requirePrivateAcceptance }) {
+      assertPrivateAcceptance(requirePrivateAcceptance);
       if (binding && !factoryManagedCodex) throw unsupportedManagedCodex();
       return bind(sessionId, afterSeq, (requestId) => ({
         type: "attach",

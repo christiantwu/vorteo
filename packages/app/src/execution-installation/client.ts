@@ -262,9 +262,22 @@ export class InstallationClient {
     return true;
   }
 
-  async lock(): Promise<void> {
-    if (this.sessionsSupported) await this.request("lock", {});
-    this.password = null;
+  // Lock and unlock both change the owner session cookie and this client's password. They run one
+  // at a time, so an old lock's cookie deletion and password reset can never settle after a newer
+  // unlock and end that new session.
+  private sessionChange: Promise<unknown> = Promise.resolve();
+
+  private changeSession<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.sessionChange.then(run, run);
+    this.sessionChange = next.catch(() => undefined);
+    return next;
+  }
+
+  lock(): Promise<void> {
+    return this.changeSession(async () => {
+      if (this.sessionsSupported) await this.request("lock", {});
+      this.password = null;
+    });
   }
 
   constructor(
@@ -272,9 +285,11 @@ export class InstallationClient {
     private readonly ports: InstallationClientPorts,
   ) {}
 
-  async unlock(password: string): Promise<void> {
-    await this.installConnections(await this.ports.request("unlock", password, {}));
-    this.password = this.sessionsSupported ? "" : password;
+  unlock(password: string): Promise<void> {
+    return this.changeSession(async () => {
+      await this.installConnections(await this.ports.request("unlock", password, {}));
+      this.password = this.sessionsSupported ? "" : password;
+    });
   }
 
   private async installConnections(payload: unknown): Promise<void> {

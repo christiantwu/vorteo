@@ -39,7 +39,12 @@ import {
   type SessionHost,
   type SessionHostLimits,
 } from "./host.js";
-import { MAX_FRAME_BYTES, SELF_PROBE_RELEASE, SESSION_HOST_PROTOCOL_VERSION } from "./protocol.js";
+import {
+  FACTORY_CLOSE_HELLO_SUFFIX,
+  MAX_FRAME_BYTES,
+  SELF_PROBE_RELEASE,
+  SESSION_HOST_PROTOCOL_VERSION,
+} from "./protocol.js";
 
 const token = "test-session-host-token";
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -111,6 +116,7 @@ async function hostWith(
     socketPath?: string;
     token?: string | (() => Promise<string>);
     openSession?: () => Promise<HostedSessionPort>;
+    factoryCapabilities?: { factoryManagedCodex: true; factoryPrivateAcceptance?: true };
   } = {},
 ) {
   const socketPath = input.socketPath ?? join(scratchDirectory(), "host.sock");
@@ -121,6 +127,7 @@ async function hostWith(
     openSession: input.openSession ?? (async () => session.port),
     limits: input.limits,
     audit: input.audit,
+    ...input.factoryCapabilities,
   });
   cleanups.push(() => host.close());
   return { socketPath, host };
@@ -169,17 +176,86 @@ async function rawPeer(socketPath: string) {
     frames,
     closed,
     send: (frame: unknown) => socket.write(`${JSON.stringify(frame)}\n`),
-    hello: (helloToken = token) =>
+    hello: (helloToken = token, release?: string) =>
       socket.write(
         `${JSON.stringify({
           type: "hello",
           protocolVersion: SESSION_HOST_PROTOCOL_VERSION,
           token: helloToken,
-          client: { pid: process.pid },
+          client: { pid: process.pid, release },
         })}\n`,
       ),
   };
 }
+
+test("private Acceptance requires negotiation on the exact Host connection", async () => {
+  const provider = controllableSession();
+  const { socketPath, host } = await hostWith(provider, {
+    factoryCapabilities: { factoryManagedCodex: true, factoryPrivateAcceptance: true },
+  });
+  const legacyPeer = await rawPeer(socketPath);
+  // The intermediate worker knew transport redaction, but did not require native ID custody.
+  legacyPeer.hello(
+    token,
+    `previous-worker [factory-private-acceptance-v1]${FACTORY_CLOSE_HELLO_SUFFIX}`,
+  );
+  await expect
+    .poll(() => legacyPeer.frames[0])
+    .toMatchObject({
+      type: "hello",
+      factoryManagedCodex: true,
+      factoryOrphanClose: true,
+    });
+  expect(legacyPeer.frames[0]).not.toHaveProperty("factoryPrivateAcceptance");
+  legacyPeer.send({
+    type: "open",
+    requestId: "legacy-ordinary",
+    sessionId: "legacy-ordinary",
+    provider: "fake",
+    config: {},
+  });
+  await expect
+    .poll(() => legacyPeer.frames[1])
+    .toMatchObject({
+      type: "result",
+      requestId: "legacy-ordinary",
+    });
+
+  const capable = await worker(socketPath);
+  expect(capable.factoryPrivateAcceptance).toBe(true);
+  const open = { sessionId: "acceptance", provider: "fake", config: {} };
+  const attach = { sessionId: open.sessionId, afterSeq: 0 };
+  await capable.open({ ...open, requirePrivateAcceptance: true });
+  const reconnected = await worker(socketPath);
+  await expect(
+    reconnected.attach({ ...attach, requirePrivateAcceptance: true }),
+  ).resolves.toMatchObject({ sessionId: open.sessionId });
+
+  await host.close();
+  const ordinary = controllableSession();
+  await hostWith(ordinary, { socketPath, factoryCapabilities: { factoryManagedCodex: true } });
+  const replacement = await worker(socketPath);
+  expect(replacement.host.id).not.toBe(capable.host.id);
+  expect(replacement.factoryManagedCodex).toBe(true);
+  expect(replacement.closeFactoryOrphan).toBeTypeOf("function");
+  expect(replacement.factoryPrivateAcceptance).toBeUndefined();
+  const refusal = {
+    code: "version",
+    message: "The session host does not support private Factory Acceptance.",
+  };
+  await expect(replacement.open({ ...open, requirePrivateAcceptance: true })).rejects.toMatchObject(
+    refusal,
+  );
+  expect(await replacement.list()).toEqual([]);
+  const ordinarySession = await replacement.open(open);
+  await expect(
+    replacement.attach({ ...attach, requirePrivateAcceptance: true }),
+  ).rejects.toMatchObject(refusal);
+  // A refused attach never reaches the Host or fences the ordinary attachment.
+  await expect(ordinarySession.call({ method: "startTurn", prompt: "ordinary" })).resolves.toEqual({
+    turnId: "turn-1",
+  });
+});
 
 test("a running turn survives its worker; the next worker replays what it missed and finishes it", async () => {
   const provider = controllableSession();

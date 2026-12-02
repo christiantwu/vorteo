@@ -6,7 +6,9 @@ import { projectFactoryClaimBranch } from "@getpaseo/server/factory-project";
 import { z } from "zod";
 
 import type { FactoryGitHub } from "../project/claims.js";
+import { activeIssueHold } from "./issue-judgment.js";
 import { protectedChanges } from "./protected-paths.js";
+import type { ClaimSnapshot, MachineLeasePort } from "./machines/claims.js";
 import { LEAN_PROTOCOL_MAJOR, type LeanLedger, type LeanStateStore } from "./types.js";
 
 export const BUILDER_UPLOAD_LIMIT_BYTES = 4 * 1024 * 1024;
@@ -58,6 +60,13 @@ interface BuilderBinding {
   issue: number;
   branch: string;
   authority: BuilderGitAuthority;
+  machineClaim?: BuilderClaimBinding;
+}
+
+interface BuilderClaimBinding {
+  issue: number;
+  generation: string;
+  providerType: string;
 }
 
 export interface BuilderPublishReceipt {
@@ -71,6 +80,8 @@ export interface BuilderPublishReceipt {
   paths: string[];
   preparedAt: string;
   pushedAt: string | null;
+  claimGeneration?: string;
+  builderProviderType?: string;
 }
 
 interface ReceiptLedger extends LeanLedger {
@@ -85,11 +96,15 @@ export interface BuilderGitDependencies {
   privateRoot: string;
   state: LeanStateStore;
   github: FactoryGitHub;
+  authorizeGitPush(): Promise<string>;
   now(): Date;
   /** Read local caller/workspace identity, authenticated issue facts and the recorded approved plan. */
   readAuthority(callerAgentId: string, issue: number): Promise<BuilderGitAuthority | null>;
   /** Authorize Builder writes in live/rehearsal mode and fence dry runs, foreign and paused projects. */
   allowWrites(): Promise<boolean>;
+  /** Recheck the current machine reservation at the private publication boundary. */
+  machineClaims?: Pick<MachineLeasePort, "readClaim"> &
+    Partial<Pick<MachineLeasePort, "publishWork">>;
 }
 
 interface Bytes {
@@ -108,8 +123,8 @@ const pull = z.object({
 });
 
 export class BuilderGitRefusal extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "BuilderGitRefusal";
   }
 }
@@ -127,6 +142,7 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
   const prefix = `repos/${deps.repository}`;
   const remote = `https://github.com/${deps.repository}.git`;
   const owner = deps.repository.split("/")[0];
+  const machineClaims = deps.machineClaims;
   let tail = Promise.resolve();
 
   function serialize<T>(action: () => Promise<T>): Promise<T> {
@@ -145,6 +161,8 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
       deps.state.read(deps.projectId),
       deps.readAuthority(callerAgentId, issue),
     ]);
+    if (activeIssueHold(ledger, issue, deps.now()))
+      throw new BuilderGitRefusal("Factory is holding this issue.");
     const runner = ledger.runners[callerAgentId];
     const branch = projectFactoryClaimBranch(issue);
     const lease = ledger.leases[issue];
@@ -160,6 +178,40 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
         "Only the active, authenticated Builder for this issue may publish.",
       );
     }
+    requireLocalLease(lease, issue, branch);
+    assertNoProtectedChanges(authority.approvedPaths, authority.protectedPaths);
+    const binding: BuilderBinding = { agentId: callerAgentId, issue, branch, authority };
+    if (machineClaims) {
+      if (!runner.providerType) {
+        throw new BuilderGitRefusal("The authenticated Builder has no recorded provider.");
+      }
+      const claim = await ownMachineClaim(issue);
+      const machineClaim = {
+        issue,
+        generation: claim.record.generation,
+        providerType: runner.providerType,
+      };
+      const launch = ledger.hostBuilderAssignments?.[callerAgentId];
+      if (
+        !launch ||
+        launch.issue !== issue ||
+        launch.branch !== branch ||
+        launch.workspaceId !== authority.workspaceId ||
+        launch.account !== runner.account ||
+        launch.generation !== machineClaim.generation
+      ) {
+        throw new BuilderGitRefusal("The Builder has no matching launch for this machine claim.");
+      }
+      binding.machineClaim = machineClaim;
+    }
+    return binding;
+  }
+
+  function requireLocalLease(
+    lease: LeanLedger["leases"][string] | undefined,
+    issue: number,
+    branch: string,
+  ): void {
     if (
       lease?.issue !== issue ||
       lease.branch !== branch ||
@@ -170,8 +222,20 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
     ) {
       throw new BuilderGitRefusal("Factory no longer holds the issue's assigned branch.");
     }
-    assertNoProtectedChanges(authority.approvedPaths, authority.protectedPaths);
-    return { agentId: callerAgentId, issue, branch, authority };
+  }
+
+  async function ownMachineClaim(issue: number, generation?: string): Promise<ClaimSnapshot> {
+    const claim = await machineClaims?.readClaim(issue);
+    if (
+      !claim ||
+      claim.record.installation !== deps.installation ||
+      claim.record.released ||
+      claim.record.expiresAt * 1000 <= +deps.now() ||
+      (generation !== undefined && generation !== claim.record.generation)
+    ) {
+      throw new BuilderGitRefusal("The Builder no longer holds its signed machine claim.");
+    }
+    return claim;
   }
 
   async function requireSame(binding: BuilderBinding, paths: string[]): Promise<void> {
@@ -181,7 +245,9 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
     if (
       before.workspaceId !== after.workspaceId ||
       before.planId !== after.planId ||
-      before.baseBranch !== after.baseBranch
+      before.baseBranch !== after.baseBranch ||
+      binding.machineClaim?.generation !== fresh.machineClaim?.generation ||
+      binding.machineClaim?.providerType !== fresh.machineClaim?.providerType
     ) {
       throw new BuilderGitRefusal("The Builder binding changed before publication.");
     }
@@ -203,7 +269,12 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
   ): Promise<BuilderPublishReceipt> {
     await deps.state.mutate(deps.projectId, (ledger: ReceiptLedger) => {
       const saved = ledger.builderPublications?.[key];
-      if (!saved || saved.head !== receipt.head)
+      if (
+        !saved ||
+        saved.head !== receipt.head ||
+        saved.claimGeneration !== receipt.claimGeneration ||
+        saved.builderProviderType !== receipt.builderProviderType
+      )
         throw new BuilderGitRefusal("The saved publication receipt changed.");
       saved.pushedAt ??= deps.now().toISOString();
     });
@@ -222,6 +293,7 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
     const actual = await branchHead(binding.branch);
     if (prior?.head === actual) {
       await requireSame(binding, paths);
+      await requireAtomicPublication(binding, prior.head);
       return finish(key, prior);
     }
     if (actual !== input.expectedHead)
@@ -254,6 +326,12 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
         paths: committed.paths,
         preparedAt: at,
         pushedAt: null,
+        ...(binding.machineClaim
+          ? {
+              claimGeneration: binding.machineClaim.generation,
+              builderProviderType: binding.machineClaim.providerType,
+            }
+          : {}),
       };
       await requireSame(binding, committed.paths);
       await deps.state.mutate(deps.projectId, (ledger: ReceiptLedger) => {
@@ -264,14 +342,45 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
         publications[key] ??= receipt;
       });
       await requireSame(binding, committed.paths);
-      await git(isolated, [
-        "push",
-        "--no-verify",
-        `--force-with-lease=${ref}:${input.expectedHead}`,
-        "--",
-        remote,
-        `${committed.head}:${ref}`,
-      ]);
+      const claim = binding.machineClaim;
+      if (claim) {
+        if (!machineClaims?.publishWork)
+          throw new BuilderGitRefusal("Factory lacks atomic machine publication authority.");
+        const current = await ownMachineClaim(binding.issue, claim.generation);
+        try {
+          await machineClaims.publishWork({
+            issue: binding.issue,
+            claimRevision: current.revision,
+            claimGeneration: claim.generation,
+            expectedHead: input.expectedHead,
+            head: committed.head,
+            builderProviderType: claim.providerType,
+            sourceGitDirectory: isolated,
+            authorize: () => requireSame(binding, committed.paths),
+          });
+        } catch (error) {
+          throw new BuilderGitRefusal("Factory could not publish against both assigned refs.", {
+            cause: error,
+          });
+        }
+        await requireSame(binding, paths);
+        await requireAtomicPublication(binding, committed.head);
+      } else {
+        const token = await deps.authorizeGitPush();
+        await requireSame(binding, committed.paths);
+        await git(
+          isolated,
+          [
+            "push",
+            "--no-verify",
+            `--force-with-lease=${ref}:${input.expectedHead}`,
+            "--",
+            remote,
+            `${committed.head}:${ref}`,
+          ],
+          { token },
+        );
+      }
       return await finish(key, receipt);
     } finally {
       await rm(isolated, { recursive: true });
@@ -289,6 +398,20 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
     return matches[0];
   }
 
+  async function requireAtomicPublication(binding: BuilderBinding, expected: string) {
+    const claim = binding.machineClaim;
+    if (!claim) return;
+    const { record } = await ownMachineClaim(binding.issue, claim.generation);
+    const published =
+      record.publishedHead === expected ||
+      (record.submission?.head === expected &&
+        record.submission.builderProviderType === claim.providerType);
+    if (!published || (await branchHead(binding.branch)) !== expected)
+      throw new BuilderGitRefusal(
+        "The exact head lacks matching atomic claim publication evidence.",
+      );
+  }
+
   async function findRemotePublication(binding: BuilderBinding, expected: string) {
     const ledger: ReceiptLedger = await deps.state.read(deps.projectId);
     const publication = Object.entries(ledger.builderPublications ?? {}).find(
@@ -297,11 +420,13 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
         entry.branch === binding.branch &&
         entry.workspaceId === binding.authority.workspaceId &&
         entry.planId === binding.authority.planId &&
-        entry.head === expected,
+        entry.head === expected &&
+        matchesMachinePublication(binding, entry),
     );
     if (!publication) return null;
     const [key, receipt] = publication;
     await requireSame(binding, receipt.paths);
+    await requireAtomicPublication(binding, expected);
     return receipt.pushedAt === null ? finish(key, receipt) : receipt;
   }
 
@@ -318,7 +443,12 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
         "The exact head has no Factory publication receipt for this plan.",
       );
     const existing = await findPull(binding);
-    if (existing) return verifiedPull(existing, binding, deps.repository, input.expectedHead);
+    if (existing) {
+      const result = verifiedPull(existing, binding, deps.repository, input.expectedHead);
+      await requireSame(binding, receipt.paths);
+      await requireAtomicPublication(binding, input.expectedHead);
+      return result;
+    }
     const body = [
       "(AI Generated)",
       "",
@@ -330,6 +460,8 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
     if ((await branchHead(binding.branch)) !== input.expectedHead) {
       throw new BuilderGitRefusal("The issue branch moved before opening its pull request.");
     }
+    await requireSame(binding, receipt.paths);
+    await requireAtomicPublication(binding, input.expectedHead);
     const result = await deps.github.rest("POST", `${prefix}/pulls`, {
       title: publicationTitle(binding.issue),
       body,
@@ -341,7 +473,9 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
       throw new BuilderGitRefusal(
         "GitHub did not open an identifiable pull request for this Builder.",
       );
-    return verifiedPull(opened, binding, deps.repository, input.expectedHead);
+    const verified = verifiedPull(opened, binding, deps.repository, input.expectedHead);
+    await requireAtomicPublication(binding, input.expectedHead);
+    return verified;
   }
 
   return {
@@ -361,6 +495,18 @@ export function createBuilderGit(deps: BuilderGitDependencies) {
       });
     },
   };
+}
+
+function matchesMachinePublication(
+  binding: BuilderBinding,
+  receipt: BuilderPublishReceipt,
+): boolean {
+  const pinned = binding.machineClaim;
+  return pinned === undefined
+    ? receipt.claimGeneration === undefined
+    : receipt.builderAgentId === binding.agentId &&
+        receipt.claimGeneration === pinned.generation &&
+        receipt.builderProviderType === pinned.providerType;
 }
 
 function assertApproved(paths: string[], authority: BuilderGitAuthority): void {
@@ -427,6 +573,15 @@ function publicationKey(binding: BuilderBinding, input: PublishInput, changes: B
       input.expectedHead,
     ]),
   );
+  if (binding.machineClaim) {
+    digest.update(
+      JSON.stringify([
+        binding.agentId,
+        binding.machineClaim.generation,
+        binding.machineClaim.providerType,
+      ]),
+    );
+  }
   for (const entry of changes) {
     const sha = entry.data && createHash("sha256").update(entry.data).digest("hex");
     digest.update(JSON.stringify([entry.path, entry.mode, sha]));
@@ -466,16 +621,19 @@ async function createCommit(
     const record =
       entry.data === null
         ? `0 ${"0".repeat(40)}\t${entry.path}\0`
-        : `${entry.mode} ${await git(cwd, ["hash-object", "--stdin", "--no-filters", "-w"], entry.data)}\t${entry.path}\0`;
+        : `${entry.mode} ${await git(cwd, ["hash-object", "--stdin", "--no-filters", "-w"], { input: entry.data })}\t${entry.path}\0`;
     records.push(record);
   }
-  await git(cwd, ["update-index", "-z", "--index-info"], Buffer.from(records.join("")));
+  await git(cwd, ["update-index", "-z", "--index-info"], { input: Buffer.from(records.join("")) });
   const tree = await git(cwd, ["write-tree"]);
   const baseTree = await git(cwd, ["rev-parse", `${fetched}^{tree}`]);
   if (tree === baseTree)
     throw new BuilderGitRefusal("The approved upload would make no change to the branch.");
   const commit = head.parse(
-    await git(cwd, ["commit-tree", tree, "-p", fetched], Buffer.from(publicationTitle(issue)), at),
+    await git(cwd, ["commit-tree", tree, "-p", fetched], {
+      input: Buffer.from(publicationTitle(issue)),
+      at,
+    }),
   );
   const diff = await git(cwd, [
     "diff-tree",
@@ -521,7 +679,13 @@ function verifiedPull(
   };
 }
 
-function git(cwd: string, args: string[], input?: Buffer, at?: string): Promise<string> {
+interface GitOptions {
+  input?: Buffer;
+  at?: string;
+  token?: string;
+}
+
+function git(cwd: string, args: string[], { input, at, token }: GitOptions = {}): Promise<string> {
   const passthrough = [
     "PATH",
     "HOME",
@@ -545,6 +709,7 @@ function git(cwd: string, args: string[], input?: Buffer, at?: string): Promise<
     GIT_COMMITTER_NAME: "Vorteo Factory",
     GIT_COMMITTER_EMAIL: "factory@localhost",
     ...(at ? { GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at } : {}),
+    ...(token ? { GH_TOKEN: token, GITHUB_TOKEN: undefined } : {}),
   });
   const flags = [
     "-c",

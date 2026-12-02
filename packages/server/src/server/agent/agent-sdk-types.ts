@@ -714,6 +714,8 @@ export interface AgentSessionConfig {
 }
 
 export interface AgentLaunchContext {
+  /** Trusted launch-only requirement. Never persisted or sent to a provider. */
+  requirePrivateAcceptance?: true;
   /** Launch-only plugin MCP servers and their owners; never persisted. */
   mcpServers?: Record<string, McpServerConfig>;
   mcpServerOwners?: Record<string, string>;
@@ -1001,6 +1003,8 @@ export interface ProviderResetCreditSession {
 }
 
 export interface AgentClient {
+  /** Can enforce the private Acceptance requirement at the Session Host connection. */
+  readonly supportsHostedPrivateAcceptance?: true;
   readonly provider: AgentProvider;
   readonly capabilities: AgentCapabilityFlags;
   createSession(
@@ -1008,6 +1012,11 @@ export interface AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentCreateSessionOptions,
   ): Promise<AgentSession>;
+  /** Claims a boot-proven Delivery attachment; may never open or resume a provider. */
+  attachFactoryDeliverySession?(
+    config: AgentSessionConfig,
+    context: AgentLaunchContext,
+  ): Promise<AgentSession | null>;
   resumeSession(
     handle: AgentPersistenceHandle,
     overrides?: Partial<AgentSessionConfig>,
@@ -1044,6 +1053,11 @@ export interface AgentClient {
     input: ImportProviderSessionInput,
     context: ImportProviderSessionContext,
   ): Promise<ImportedProviderSession>;
+  assertPublicHistory?(
+    input: Partial<Pick<ImportProviderSessionInput, "cwd">> &
+      Pick<ImportProviderSessionInput, "providerHandleId">,
+    launchEnv?: Record<string, string>,
+  ): Promise<void>;
   /**
    * Check availability in the catalogue target when supplied (CLI binary is installed).
    * Returns true if available, false otherwise.

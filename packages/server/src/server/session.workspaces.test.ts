@@ -68,6 +68,8 @@ import { createTerminalManager } from "../terminal/terminal-manager.js";
 import { AgentManager, type AgentManagerEvent, type ManagedAgent } from "./agent/agent-manager.js";
 import { InMemoryAgentTimelineStore } from "./agent/agent-timeline-store.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
+import { buildProviderRegistry } from "./agent/provider-registry.js";
+import { claudeProjectDirSync } from "./agent/providers/claude/project-dir.js";
 
 import type { ProviderSubagentDescriptor } from "./agent/provider-subagents/store.js";
 
@@ -2840,6 +2842,175 @@ test("workspace placements preserve checkout facts independently from the projec
       }),
     }),
   );
+});
+
+test("resolved native provider refuses a private handle with no agent record and resumes an ordinary handle", async () => {
+  const home = mkdtempSync(path.join(tmpdir(), "acceptance-registry-resume-"));
+  vi.stubEnv("PASEO_HOME", home);
+  const logger = createTestLogger();
+  const provider = "resume-fixture";
+  const configDir = path.join(home, "claude");
+  const privateCwd = path.join(
+    home,
+    "factory",
+    "lean",
+    "runner-workspaces",
+    "a".repeat(64),
+    `acceptance-private-1-${"b".repeat(40)}`,
+  );
+  const publicCwd = path.join(home, "ordinary");
+  const registry = buildProviderRegistry(logger, {
+    providerOverrides: {
+      [provider]: {
+        extends: "claude",
+        label: "Resume fixture",
+        env: { CLAUDE_CONFIG_DIR: configDir },
+      },
+    },
+  });
+  const client = registry[provider].createClient(logger);
+  vi.spyOn(client, "isAvailable").mockResolvedValue(true);
+  const resume = vi.spyOn(client, "resumeSession");
+  const storage = new AgentStorage(path.join(home, "agents"), logger);
+  const manager = new AgentManager({ clients: { [provider]: client }, registry: storage, logger });
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForWorkspaceTests({
+    liveAgentManager: manager,
+    onMessage: (message) => messages.push(message),
+    agentStorage: {
+      get: (id: string) => storage.get(id),
+      listByProviderSession: (id: string, handle: string) =>
+        storage.listByProviderSession(id, handle),
+    },
+  });
+  const privateId = "private-native-resume";
+  const withheldId = "private-native-no-transcript";
+  const publicId = "ordinary-native-resume";
+  const send = (sessionId: string) =>
+    session.handleMessage({
+      type: "resume_agent_request",
+      requestId: sessionId,
+      handle: { provider, sessionId },
+      overrides: { cwd: publicCwd },
+    });
+  try {
+    for (const [sessionId, cwd] of [
+      [privateId, privateCwd],
+      [publicId, publicCwd],
+    ]) {
+      mkdirSync(cwd, { recursive: true });
+      const projectDir = claudeProjectDirSync(cwd, { configDir });
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(
+        path.join(projectDir, `${sessionId}.jsonl`),
+        JSON.stringify({
+          sessionId,
+          cwd,
+          type: "user",
+          message: { role: "user", content: "Fixture prompt" },
+        }) + "\n",
+      );
+    }
+    expect(await storage.list()).toEqual([]);
+    await send(privateId);
+    expect(resume.mock.calls).toHaveLength(0);
+    expect(findByType(messages, "rpc_error")?.payload).toMatchObject({
+      requestId: privateId,
+      code: "agent_resume_failed",
+      error: expect.stringContaining("Private Factory Acceptance"),
+    });
+    await protectAcceptanceNativeSession("claude", withheldId);
+    const firstMissingTranscriptReply = messages.length;
+    await session.handleMessage({
+      type: "resume_agent_request",
+      requestId: withheldId,
+      handle: { provider, sessionId: withheldId },
+    });
+    expect(
+      findByType(messages.slice(firstMissingTranscriptReply), "rpc_error")?.payload,
+    ).toMatchObject({
+      requestId: withheldId,
+      code: "agent_resume_failed",
+      error: expect.stringContaining("Private Factory Acceptance"),
+    });
+    await expect(
+      manager.importProviderSession({
+        provider,
+        providerHandleId: withheldId,
+        cwd: publicCwd,
+        workspaceId: "ordinary-workspace",
+      }),
+    ).rejects.toThrow("Private Factory Acceptance");
+    expect(resume).not.toHaveBeenCalled();
+    expect(await storage.list()).toEqual([]);
+    await send(publicId);
+    expect(resume).toHaveBeenCalledOnce();
+    expect(findByType(messages, "status")?.payload).toMatchObject({
+      requestId: publicId,
+      status: "agent_resumed",
+      agent: { provider },
+    });
+  } finally {
+    for (const agent of manager.listAgents()) await manager.closeAgent(agent.id);
+    await manager.flush();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the workspace history endpoint refuses a private Acceptance checkout without agent privacy metadata", async () => {
+  const session = createSessionForWorkspaceTests({ appVersion: "0.1.45" });
+  const finding = "private Acceptance stored snapshot sentinel";
+  const record = {
+    ...makeStoredAgent({
+      id: "saved-acceptance",
+      cwd: `/var/example/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-1-${"b".repeat(40)}`,
+      updatedAt: "2026-03-01T12:00:00.000Z",
+    }),
+    factoryAcceptanceReply: finding,
+  };
+  session.agentStorage.get = async () => record;
+  const saved = vi.fn();
+  session.agentManager.fetchSavedTimeline = saved;
+  const emitted: SessionOutboundMessage[] = [];
+  session.emit = (message) => emitted.push(message);
+  await session.handleMessage({
+    type: "fetch_agent_timeline_request",
+    requestId: "private-history",
+    agentId: record.id,
+  });
+  expect(saved).not.toHaveBeenCalled();
+  expect(findByType(emitted, "fetch_agent_timeline_response")?.payload).toMatchObject({
+    agent: null,
+    entries: [],
+    error: "The private Factory Acceptance transcript is unavailable.",
+  });
+  session.resolveAgentIdentifier = async () => ({ ok: true, agentId: record.id });
+  session.agentManager.getLastAssistantMessage = async () => null;
+  await session.handleMessage({
+    type: "fetch_agent_request",
+    requestId: "private-snapshot",
+    agentId: record.id,
+  });
+  expect(findByType(emitted, "fetch_agent_response")?.payload).toMatchObject({
+    agent: { id: record.id },
+    error: null,
+  });
+  session.agentStorage.listByProviderSession = async () => [record];
+  const resume = vi.fn();
+  session.agentManager.resumeAgentFromPersistence = resume;
+  await session.handleMessage({
+    type: "resume_agent_request",
+    requestId: "private-native-resume",
+    handle: { provider: "codex", sessionId: "private-native-id" },
+    overrides: { cwd: "/tmp/caller-supplied" },
+  });
+  expect(resume).not.toHaveBeenCalled();
+  expect(findByType(emitted, "rpc_error")?.payload).toMatchObject({
+    requestId: "private-native-resume",
+    code: "agent_resume_failed",
+  });
+  expect(JSON.stringify(emitted)).not.toContain(finding);
 });
 
 test("timeline requests read saved history without resuming an unavailable provider", async () => {
@@ -11195,3 +11366,4 @@ test("forwarded governance is admitted only from the host-link socket that sent 
     rmSync(workdir, { recursive: true, force: true });
   }
 });
+import { protectAcceptanceNativeSession } from "./agent/private-acceptance-workspace.js";

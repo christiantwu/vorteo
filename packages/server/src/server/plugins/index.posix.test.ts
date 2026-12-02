@@ -21,6 +21,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { DaemonConfigStore } from "../daemon-config-store.js";
 import { PluginService } from "./index.js";
 import { createLeanHandlers, type LeanProjectRuntime } from "../factory/lean/handlers.js";
+import {
+  forwardLeanOwnerAction,
+  leanOwnerSocketPath,
+  startManagedLeanOwnerBridge,
+} from "../factory/lean/owner-ingress.js";
+import { readProjectPreviews } from "../factory/lean/project-previews.js";
+import { OwnerSessions } from "../execution-installation/owner-sessions.js";
 import { emptyLedger } from "../factory/lean/state.js";
 import { BuiltinPluginLoader } from "./builtin/index.js";
 import { ManagedPluginSources } from "./managed-source.js";
@@ -53,6 +60,13 @@ it.each([
   { builtin: true, loaded: false, method: "factory.project.get", delegated: false },
   { builtin: true, loaded: true, method: "factory.command", delegated: false },
   { builtin: true, loaded: true, method: "factory.lean.status", lean: true, delegated: true },
+  {
+    builtin: true,
+    loaded: true,
+    method: "factory.lean.releases.list",
+    lean: true,
+    delegated: true,
+  },
   {
     builtin: true,
     loaded: true,
@@ -140,12 +154,11 @@ it.each([
   },
 );
 
-it("Lean read availability does not authorize owner writes without a ready verified ingress", async () => {
-  const ledger = emptyLedger();
+function leanReadRuntime(ledger = emptyLedger()): LeanProjectRuntime {
   const unexpected = () => {
     throw new Error("Unexpected Factory effect");
   };
-  const runtime: LeanProjectRuntime = {
+  return {
     state: { read: async () => ledger, mutate: async () => unexpected() },
     get acceptance() {
       return unexpected();
@@ -172,6 +185,10 @@ it("Lean read availability does not authorize owner writes without a ready verif
     notifyEscalation: async () => unexpected(),
     applyAnswer: async () => unexpected(),
   };
+}
+
+it("Lean read availability does not authorize owner writes without a ready verified ingress", async () => {
+  const runtime = leanReadRuntime();
   const mutate = { projectId: "project", issue: 1, quotes: ["Approved"], notes: "" };
   const owner = { principalId: "owner", credential: "password" };
   for (const ports of [
@@ -199,6 +216,231 @@ it("Lean read availability does not authorize owner writes without a ready verif
   await expect(
     ready.invokeSocket("factory.lean.view", { projectId: "project" }, owner),
   ).resolves.toMatchObject({ readiness: { ownerActions: true, deliveryActions: false } });
+});
+
+it("lists the recorded releases and sends exact production selections through the owner socket", async () => {
+  const ledger = emptyLedger();
+  const at = "2026-11-28T12:00:00.000Z";
+  const fields = {
+    at,
+    artifact: "frozen",
+    commit: "abc",
+    by: { runner: null, ownerAction: null },
+    contents: [],
+    gates: [],
+  };
+  const prior = { ...fields, id: "prior", kind: "promote", channel: "stable", version: "1.0" };
+  const live = { ...fields, id: "live", kind: "promote", channel: "stable", version: "2.0" };
+  const beta = { ...fields, id: "beta", kind: "beta", channel: "beta", version: "3.0" };
+  ledger.releases.push(prior, live, beta);
+  const runtime = leanReadRuntime(ledger);
+  const projectId = "project";
+  const queued = {
+    queued: true,
+    jobId: "job",
+    behind: null,
+    waitingOn: null,
+    cancelled: [],
+  } as const;
+  const receipt = { runId: "job", behind: null, waitingOn: null, cancelled: [] };
+  const queuePromote = vi.fn(async () => receipt);
+  const queueRollback = vi.fn(async () => receipt);
+  const handlers = createLeanHandlers((id) => (id === projectId ? runtime : null), undefined, {
+    ownerIngressReady: async () => true,
+    delivery: () => ({
+      ready: async () => true,
+      executor: {
+        snapshot: async () => ({ pendingBeta: null, active: null, needsOwner: null, queued: [] }),
+        hold: async () => ({ refused: "unused" }),
+        resolve: async () => ({ refused: "unused" }),
+        queuePromote,
+        queueRollback,
+      },
+    }),
+  });
+  const caller = { principalId: "owner", credential: "password" };
+  await expect(
+    handlers.invokeSocket("factory.lean.releases.list", { projectId }, caller),
+  ).resolves.toMatchObject({ production: live, events: [beta, live, prior] });
+  const promote = {
+    method: "factory.lean.releases.promote",
+    input: {
+      projectId,
+      eventId: beta.id,
+      expectedProduction: live.id,
+      version: beta.version,
+      words: "Promote 3.0 to production",
+    },
+  };
+  const rollback = {
+    method: "factory.lean.releases.rollback",
+    input: {
+      projectId,
+      targetEventId: prior.id,
+      expectedProduction: live.id,
+      version: prior.version,
+      words: "Roll back production to 1.0",
+    },
+  };
+  await expect(
+    handlers.invokeSocket(promote.method, promote.input, caller),
+  ).resolves.toHaveProperty("refused");
+  await expect(handlers.invokeAgent("runner", rollback.method, rollback.input)).rejects.toThrow(
+    "Verified owner",
+  );
+  const scope = { installationId: randomUUID(), serverId: "host" };
+  const home = await mkdtemp(path.join(tmpdir(), "lo-"));
+  roots.push(home);
+  const clientConfigFile = path.join(home, "host-agent.json");
+  const stateDir = path.join(home, "coordinator-state");
+  const localOrigin = "http://localhost:6670";
+  await mkdir(stateDir, { mode: 0o700 });
+  await writeFile(
+    clientConfigFile,
+    JSON.stringify({ origin: "http://127.0.0.1:6670", kind: "host-agent", token: "fixture" }),
+    { mode: 0o600 },
+  );
+  await writeFile(
+    path.join(home, "coordinator.json"),
+    JSON.stringify({
+      public: {
+        installationId: scope.installationId,
+        environments: [{ kind: "host", serverId: scope.serverId }],
+      },
+      listenPort: 6670,
+      stateDir,
+      host: { startupValidation: { home } },
+    }),
+    { mode: 0o600 },
+  );
+  const sessions = new OwnerSessions(path.join(stateDir, "owner-sessions.json"));
+  const ownerSession = sessions.create(localOrigin);
+  let authorized = true;
+  const bridge = await startManagedLeanOwnerBridge({
+    clientConfigFile,
+    paseoHome: home,
+    serverId: scope.serverId,
+    handlers,
+    verifyAuthority: async (binding) =>
+      authorized &&
+      binding.installationId === scope.installationId &&
+      binding.serverId === scope.serverId,
+  });
+  const socketPath = leanOwnerSocketPath(home);
+  try {
+    const forward = (action: typeof promote | typeof rollback, token = ownerSession) =>
+      forwardLeanOwnerAction({ ...scope, socketPath, localOrigin, ownerSession: token, action });
+    await expect(forward(promote, "b".repeat(43))).resolves.toMatchObject({ status: 401 });
+    authorized = false;
+    await expect(bridge.ready()).resolves.toBe(false);
+    await expect(forward(promote)).resolves.toMatchObject({ status: 401 });
+    expect(queuePromote).not.toHaveBeenCalled();
+    authorized = true;
+    await expect(bridge.ready()).resolves.toBe(true);
+    await expect(forward(promote)).resolves.toMatchObject({
+      status: 200,
+      body: { output: queued },
+    });
+    expect(queuePromote).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        eventId: beta.id,
+        expectedProduction: live.id,
+        approval: expect.objectContaining({
+          eventId: beta.id,
+          version: beta.version,
+          words: promote.input.words,
+        }),
+      }),
+    );
+    await expect(forward(rollback)).resolves.toMatchObject({
+      status: 200,
+      body: { output: queued },
+    });
+    expect(queueRollback).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        targetEventId: prior.id,
+        expectedProduction: live.id,
+        approval: expect.objectContaining({
+          eventId: prior.id,
+          version: prior.version,
+          words: rollback.input.words,
+        }),
+      }),
+    );
+  } finally {
+    await bridge.close();
+  }
+  await expect(bridge.ready()).resolves.toBe(false);
+  await expect(
+    forwardLeanOwnerAction({
+      ...scope,
+      socketPath,
+      localOrigin,
+      ownerSession,
+      action: promote,
+    }),
+  ).resolves.toMatchObject({ status: 503 });
+});
+
+it("projects only open managed previews in the release project's active workspaces", async () => {
+  const checkedAt = Date.parse("2026-11-28T12:00:00.000Z") / 1000;
+  const running = { desired: "running", status: "ready", checkedAt };
+  const origin = vi.fn(async () => "https://preview.example.ts.net");
+  const workspaces = [
+    {
+      projectId: "project",
+      workspaceId: "active",
+      archivedAt: null,
+      displayName: "Preview",
+      title: null,
+    },
+    {
+      projectId: "project",
+      workspaceId: "archived",
+      archivedAt: "archived",
+      displayName: "Old",
+      title: null,
+    },
+    {
+      projectId: "other",
+      workspaceId: "unrelated",
+      archivedAt: null,
+      displayName: "Other",
+      title: null,
+    },
+  ];
+  await expect(
+    readProjectPreviews(
+      "project",
+      { list: async () => workspaces },
+      {
+        status: async () => ({
+          publishedAt: checkedAt,
+          lastVisitAt: checkedAt,
+          services: new Map([
+            ["active.web", { ...running, workspaceId: "active", service: "web" }],
+            [
+              "active.closed",
+              { ...running, desired: "stopped", workspaceId: "active", service: "closed" },
+            ],
+            ["archived.web", { ...running, workspaceId: "archived", service: "web" }],
+            ["unrelated.web", { ...running, workspaceId: "unrelated", service: "web" }],
+          ]),
+        }),
+        origin,
+        now: () => checkedAt * 1000,
+      },
+    ),
+  ).resolves.toEqual([
+    {
+      workspaceId: "active",
+      title: "Preview · web",
+      state: "ready",
+      url: "https://preview.example.ts.net",
+      updatedAt: "2026-11-28T12:00:00.000Z",
+    },
+  ]);
+  expect(origin).toHaveBeenCalledExactlyOnceWith("active", "web");
 });
 
 it("Factory delegation rejects native project failure without plugin fallback", async () => {

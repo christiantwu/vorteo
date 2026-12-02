@@ -34,6 +34,10 @@ const LabelSchema = z.string().max(200);
 export const FACTORY_CODEX_HELLO_SUFFIX = " [factory-managed-codex-v1]";
 // COMPAT(factory-orphan-close): keep the managed Codex suffix last for older Hosts.
 export const FACTORY_CLOSE_HELLO_SUFFIX = ` [factory-orphan-close-v1]${FACTORY_CODEX_HELLO_SUFFIX}`;
+// COMPAT(factoryPrivateAcceptance): v1 covered transport redaction only. Keep it disjoint from
+// v2, which requires native transcript custody too. Older peers still negotiate the trailing
+// managed Codex and orphan close capabilities.
+export const FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX = ` [factory-private-acceptance-native-history-v2]${FACTORY_CLOSE_HELLO_SUFFIX}`;
 export const FactoryCodexBoundarySchema = z.enum(["checkout-write", "no-tool-effects"]);
 export const FactoryCodexPlacementSchema = z
   .object({
@@ -236,6 +240,7 @@ export const SessionHostReplySchema = z.discriminatedUnion("type", [
       mcpToken: z.string().min(1).max(512),
       factoryManagedCodex: z.literal(true).optional(),
       factoryOrphanClose: z.literal(true).optional(),
+      factoryPrivateAcceptance: z.literal(true).optional(),
     })
     .strict(),
   z.object({ type: z.literal("result"), requestId: IdSchema, value: JsonSchema }).strict(),

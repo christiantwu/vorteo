@@ -19,9 +19,11 @@ import { hashDaemonPassword } from "../auth.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { createInstallationServer } from "./server.js";
 import type { InstallationConfig } from "./config.js";
+import { publishInstalledMountTopology } from "./managed-mount-topology.js";
 import {
   releaseIntegrationCommit,
   adoptionRequired,
+  createDevTopologyDeadline,
   createReleaseUpgradeRuntime,
   legacyHostCommit,
   takeSafetySnapshot,
@@ -45,10 +47,51 @@ beforeEach(() => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+posixTest(
+  "a slow topology command is killed and cannot publish after its shared deadline",
+  async () => {
+    const observation = createDevTopologyDeadline(() => undefined, 200);
+    await expect(
+      observation.observe(process.execPath, ["-e", "setInterval(() => {}, 1000)"]),
+    ).rejects.toMatchObject({ cause: { killed: true, signal: "SIGKILL" } });
+    // execFile floors the final command's allowance to whole milliseconds.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(observation.beforePublish).toThrow("exceeded");
+  },
+);
+
 function touch(file: string, content = "") {
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, content);
 }
+
+posixTest(
+  "the coordinator refuses an installed producer that lacks the publication fence",
+  async () => {
+    const installed = realpathSync(root);
+    touch(
+      path.join(installed, "managed-mount-topology.mjs"),
+      'export function writeManagedMountTopology() { throw new Error("Legacy writer ran"); }',
+    );
+    const command = vi.fn();
+    await expect(
+      publishInstalledMountTopology(installed, {
+        root: installed,
+        docker: "/fixture/docker",
+        binding: {
+          installationId: "installation",
+          hostServerId: "host",
+          devServerId: "dev",
+          containerName: "dev-paseo-1",
+        },
+        beforePublish() {},
+        readDevId: async () => "dev",
+        command,
+      }),
+    ).rejects.toThrow("lacks bounded publication support");
+    expect(command).not.toHaveBeenCalled();
+  },
+);
 
 /**
  * The configuration scripts/install-execution-host.mjs wrote, beside its installation.json,

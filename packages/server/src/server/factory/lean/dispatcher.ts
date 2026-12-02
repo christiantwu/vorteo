@@ -1,3 +1,4 @@
+import { allowsMachineAction, resolveMachineRoles } from "./machines/roles.js";
 import type {
   DispatchAction,
   DispatchContext,
@@ -50,7 +51,7 @@ function action(issue: number, stage: IssueStage, ctx: DispatchContext): Dispatc
     case "claimed":
       return open("lead", "Plan the admitted issue and wait for permission to build.");
     case "queued":
-      return ctx.lanesHeld.has("intake") ? { kind: "claim", issue } : null;
+      return (ctx.canClaim ?? ctx.lanesHeld.has("intake")) ? { kind: "claim", issue } : null;
     default:
       return null;
   }
@@ -67,12 +68,18 @@ export const plan: PlanActions = (stages, _ledger, ctx) => {
     "claimed",
     "queued",
   ];
+  const multi = ctx.config?.machines !== undefined;
+  const roles = multi ? resolveMachineRoles(ctx.config, ctx.here).roles : null;
   const actions: DispatchAction[] = [];
   for (const kind of order) {
     for (const [issue, stage] of stages) {
       if (stage.kind !== kind) continue;
       const next = action(issue, stage, ctx);
-      if (next) actions.push(next);
+      if (
+        next &&
+        (!multi || allowsMachineAction(roles, next, "lease" in stage ? stage.lease : null))
+      )
+        actions.push(next);
     }
   }
   return actions;

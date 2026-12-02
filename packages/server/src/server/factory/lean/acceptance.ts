@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { acceptanceEventId } from "./router.js";
 import {
   RevisionConflictError,
@@ -41,6 +42,7 @@ interface AcceptanceEffects {
 interface DecisionContext {
   eventIds: readonly string[];
   expectedRevision: number;
+  privateFollowUp?: string;
 }
 
 type Decision = { accepted: boolean } | { round: number; escalated: boolean } | { refused: string };
@@ -170,7 +172,7 @@ export function createAcceptance(input: {
     session: RunnerRef,
     record: Acceptance,
     escalation: Escalation | undefined,
-    revision: number,
+    context: Pick<DecisionContext, "expectedRevision" | "privateFollowUp">,
   ): Promise<{ refused: string } | null> {
     const eventId = acceptanceEventId(issue, record.sha);
     try {
@@ -181,9 +183,17 @@ export function createAcceptance(input: {
           (ledger.acceptances[issue] ??= []).push(record);
           ledger.answeredEvents[eventId] = record.at;
           if (escalation) ledger.escalations.push(escalation);
+          if (record.outcome === "accepted" && context.privateFollowUp) {
+            (ledger.privateAcceptanceFollowUps ??= {})[eventId] = {
+              id: randomUUID(),
+              issue,
+              sha: record.sha,
+              text: context.privateFollowUp,
+            };
+          }
           return true;
         },
-        revision,
+        context.expectedRevision,
       );
       return applied
         ? null
@@ -265,7 +275,7 @@ export function createAcceptance(input: {
       session,
       record,
       escalation,
-      context?.expectedRevision ?? before.revision,
+      context ?? { expectedRevision: before.revision },
     );
     if (refusal) return refusal;
 

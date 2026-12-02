@@ -124,6 +124,7 @@
       },
       "rollback": {
         "kind": "redeploy",
+        "target": "release-number",
         "where": "host",
         "run": "exec tools/rollback.sh \"$VORTEO_RELEASE_TARGET\""
       }

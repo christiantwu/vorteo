@@ -26,7 +26,15 @@ function enrollmentStatusModel(
   services: Partial<
     Pick<
       InstallationClient,
-      "maintenanceServices" | "cancelMaintenanceService" | "recoveryAccess" | "restoreSession"
+      | "maintenanceServices"
+      | "cancelMaintenanceService"
+      | "recoveryAccess"
+      | "restoreSession"
+      | "decide"
+      | "lock"
+      | "unlock"
+      | "dismissHealthFailure"
+      | "listHealthDismissals"
     >
   > = {},
 ) {
@@ -1489,4 +1497,157 @@ test("estimates come only from measured history of the same target and kind", ()
     maxMs: 8 * 60_000,
     samples: 3,
   });
+});
+
+test("an expiry seen outside the panel locks at once, even while an owner action is busy", async () => {
+  const job = serviceViewFixture();
+  let finishCancel: () => void = () => {};
+  const model = enrollmentStatusModel(async () => enrollmentStatusFixture, undefined, {
+    maintenanceServices: async () => ({
+      installationId: enrollmentStatusFixture.installationId,
+      available: true,
+      jobs: [job],
+    }),
+    cancelMaintenanceService: () =>
+      new Promise((resolve) => {
+        finishCancel = () => resolve({ ...job, status: "rejected", cancelable: false });
+      }),
+  });
+  await model.initialize();
+  expect(model.getState().unlocked).toBe(true);
+  const cancel = model.cancelMaintenanceService(job);
+  expect(model.getState().busy).toBe(true);
+  // lock() would return early here because the panel is busy; expiry does not.
+  model.expireSession();
+  expect(model.getState().unlocked).toBe(false);
+  finishCancel();
+  await cancel;
+  // The cancel began under the expired session, so its completion cannot restore access.
+  expect(model.getState().unlocked).toBe(false);
+  expect(model.getState().notice).toBeNull();
+  // A new unlock creates a new session and unlocks again.
+  model.setPassword("owner-password");
+  await model.unlock();
+  expect(model.getState().unlocked).toBe(true);
+});
+
+test("a session check still in flight when the session expires cannot restore access", async () => {
+  let answer: (authenticated: boolean) => void = () => {};
+  const model = enrollmentStatusModel(async () => enrollmentStatusFixture, undefined, {
+    restoreSession: () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+  });
+  const starting = model.initialize();
+  model.expireSession();
+  answer(true);
+  await starting;
+  expect(model.getState().unlocked).toBe(false);
+});
+
+/** A promise the test settles by hand, standing in for a request still on the wire. */
+function held<T>() {
+  let resolve: (value: T) => void = () => {};
+  let reject: (error: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function expireAndUnlockAgain(model: InstallationPanelModel) {
+  model.expireSession();
+  expect(model.getState().unlocked).toBe(false);
+  model.setPassword("owner-password");
+  await model.unlock();
+  expect(model.getState().unlocked).toBe(true);
+}
+
+test("an old decision's expired answer after a new unlock leaves the new session unlocked", async () => {
+  const answer = held<void>();
+  const model = enrollmentStatusModel(async () => enrollmentStatusFixture, undefined, {
+    decide: () => answer.promise,
+  });
+  await model.initialize();
+  const decision = model.decide(progressJob({ id: "restart-1" }), "approve");
+  expect(model.getState().busy).toBe(true);
+  await expireAndUnlockAgain(model);
+  answer.reject(new OwnerAccessExpired("old session"));
+  await decision;
+  expect(model.getState().unlocked).toBe(true);
+  expect(model.getState().error).toBeNull();
+  expect(model.getState().busy).toBe(false);
+});
+
+test("an old decision's late success after a new unlock publishes nothing into the new session", async () => {
+  const answer = held<void>();
+  const model = enrollmentStatusModel(async () => enrollmentStatusFixture, undefined, {
+    decide: () => answer.promise,
+  });
+  await model.initialize();
+  const decision = model.decide(progressJob({ id: "restart-1" }), "approve");
+  await expireAndUnlockAgain(model);
+  answer.resolve();
+  await decision;
+  expect(model.getState().unlocked).toBe(true);
+  expect(model.getState().notice).toBeNull();
+});
+
+test("an old refresh's expired answer after a new unlock leaves the new session unlocked", async () => {
+  let summary: Promise<null> = Promise.resolve(null);
+  const model = enrollmentStatusModel(
+    async () => enrollmentStatusFixture,
+    () => summary,
+  );
+  await model.initialize();
+  const answer = held<null>();
+  summary = answer.promise;
+  const refresh = model.refresh();
+  await expireAndUnlockAgain(model);
+  answer.reject(new OwnerAccessExpired("old session"));
+  await refresh;
+  expect(model.getState().unlocked).toBe(true);
+  expect(model.getState().error).toBeNull();
+});
+
+test("an old lock that settles after a new unlock does not lock the new session", async () => {
+  const locking = held<void>();
+  let lockCalls = 0;
+  const model = enrollmentStatusModel(async () => enrollmentStatusFixture, undefined, {
+    lock: () => {
+      lockCalls++;
+      return lockCalls === 1 ? locking.promise : Promise.resolve();
+    },
+  });
+  await model.initialize();
+  const lock = model.lock();
+  expect(model.getState().busy).toBe(true);
+  await expireAndUnlockAgain(model);
+  locking.resolve();
+  await lock;
+  expect(model.getState().unlocked).toBe(true);
+  expect(model.getState().busy).toBe(false);
+  // A lock the owner starts now still locks.
+  await model.lock();
+  expect(model.getState().unlocked).toBe(false);
+});
+
+test("an old dismissal that settles after a new unlock does not publish its data", async () => {
+  const answer = held<{ dismissals: { queue: string; id: string; dismissedAt: string }[] }>();
+  const current = { dismissals: [] };
+  const model = enrollmentStatusModel(async () => enrollmentStatusFixture, undefined, {
+    listHealthDismissals: async () => current,
+    dismissHealthFailure: () => answer.promise,
+  });
+  await model.initialize();
+  expect(model.getState().healthDismissals).toEqual(current);
+  const dismiss = model.dismissHealthFailure("restart", "restart-1");
+  await expireAndUnlockAgain(model);
+  answer.resolve({
+    dismissals: [{ queue: "restart", id: "restart-1", dismissedAt: "2026-11-29T10:00:00.000Z" }],
+  });
+  await dismiss;
+  expect(model.getState().healthDismissals).toEqual(current);
 });

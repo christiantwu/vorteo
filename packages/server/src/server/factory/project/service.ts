@@ -594,6 +594,7 @@ export class ProjectFactoryService {
 
   async enable(request: {
     mode?: "lean" | "crew";
+    approvedPolicy?: { branch: string; commit: string };
     projectId: string;
     repository: string;
     adopt?: Partial<Record<ProjectFactoryRoleId, string>>;
@@ -696,7 +697,9 @@ export class ProjectFactoryService {
       throw new ProjectFactoryError("Lean Factory is unavailable on this daemon.");
     if (request.adopt && Object.keys(request.adopt).length > 0)
       throw new ProjectFactoryError("Lean Factory creates a dedicated Lead conversation.");
-    await lean.validateRepositoryMode(repository);
+    if (lean.validateSetupActivation)
+      await lean.validateSetupActivation({ ...request, repository });
+    else await lean.validateRepositoryMode(repository);
     if (existing?.enabled && existing.paused) await this.finishLeanPause(request.projectId);
   }
 

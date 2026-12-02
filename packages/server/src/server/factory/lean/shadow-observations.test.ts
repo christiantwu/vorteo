@@ -103,6 +103,7 @@ it("attempts an acknowledged hosted close after interruption fails and retains t
         serverId,
         paseoHome: home,
         state,
+        claimMode: async () => "legacy",
         readProject: async () => ({
           enabled: true,
           paused: true,
@@ -496,6 +497,59 @@ it("preserves damaged shadow evidence and recovers from a failed write", async (
     await expect(store.list(projectId, repository)).resolves.toEqual([
       { ...observation[0], mode: "dry-run", observedAt: date },
     ]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("binds serialized setup validation to the current checkout and reviewed policy", async () => {
+  vi.resetAllMocks();
+  configureGitHub("dry-run");
+  const home = await mkdtemp(join(tmpdir(), "factory-setup-approval-"));
+  let origin = repository;
+  const bootstrap = createLeanBootstrap({
+    paseoHome: home,
+    serverId,
+    setupRepository: async () => origin,
+    workspace: {
+      projects: {
+        get: async () =>
+          createPersistedProjectRecord({
+            projectId,
+            kind: "git",
+            rootPath: home,
+            displayName: "Fixture",
+            createdAt: date,
+            updatedAt: date,
+          }),
+      },
+    },
+  } as unknown as LeanBootstrapDependencies);
+  const request = { projectId, repository, approvedPolicy: { branch: "main", commit: base } };
+  try {
+    await expect(bootstrap.mode.validateSetupActivation?.(request)).resolves.toBeUndefined();
+    await expect(
+      bootstrap.mode.validateSetupActivation?.({ projectId, repository }),
+    ).rejects.toThrow("Reload Vorteo");
+    await expect(
+      bootstrap.mode.validateSetupActivation?.({
+        ...request,
+        approvedPolicy: { branch: "replacement", commit: base },
+      }),
+    ).rejects.toThrow("approved Factory policy changed");
+    origin = "example/other";
+    ports.rest.mockImplementation(async (_method, route) => {
+      if (route === "repos/example/other")
+        return { status: 200, body: { full_name: origin, default_branch: "main" } };
+      return {
+        status: 200,
+        body: { ref: "refs/heads/main", object: { type: "commit", sha: base } },
+      };
+    });
+    await expect(bootstrap.mode.validateSetupActivation?.(request)).rejects.toThrow(
+      "approved Factory policy changed",
+    );
+    expect(ports.rest.mock.calls.every(([method]) => method === "GET")).toBe(true);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

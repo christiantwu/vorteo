@@ -8,6 +8,7 @@ import {
   mkdirSync,
   realpathSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -37,15 +38,21 @@ export function xml(value) {
 }
 
 /** Writes atomically with mode 600, creating private parents. */
-export function privateWrite(file, data) {
+export function privateWrite(file, data, beforeRename) {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
   writeFileSync(temporary, data, { mode: 0o600, flag: "wx" });
-  renameSync(temporary, file);
+  try {
+    beforeRename?.();
+    renameSync(temporary, file);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
-export function writeJson(file, data) {
-  privateWrite(file, JSON.stringify(data, null, 2) + "\n");
+export function writeJson(file, data, beforeRename) {
+  privateWrite(file, JSON.stringify(data, null, 2) + "\n", beforeRename);
 }
 
 // Commands still running, so a stopped installer never leaves a build or Docker step behind.

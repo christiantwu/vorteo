@@ -4,16 +4,22 @@ import {
   factoryLeanActivityList,
   factoryLeanAnswer,
   factoryLeanAsk,
+  factoryLeanConfigRead,
+  factoryLeanConfigPropose,
   factoryLeanDecide,
   factoryLeanDeliveryResolve,
+  factoryLeanDeliveryRecipeInspect,
+  factoryLeanDeliveryRecipeApprove,
   factoryLeanEscalate,
   factoryLeanIntentSet,
   factoryLeanReleasesHold,
+  factoryLeanReleasesList,
   factoryLeanReleasesPromote,
   factoryLeanReleasesRelease,
   factoryLeanReleasesRollback,
   factoryLeanRulesAdd,
   factoryLeanRulesList,
+  factoryLeanPrivateFollowUps,
   factoryLeanRulesRemove,
   factoryLeanSendBack,
   factoryLeanStatus,
@@ -24,6 +30,7 @@ import {
 import { z } from "zod";
 import { FACTORY_OWNER_ONLY_CODE, FactoryRefusal } from "../project/owner-writes.js";
 import type { createAcceptance } from "./acceptance.js";
+import { isIssueBlockQuestion } from "./issue-judgment.js";
 import {
   RevisionConflictError,
   type ActivityLog,
@@ -35,7 +42,12 @@ import {
   type RoutedEvent,
   type RunnerRef,
 } from "./types.js";
-import { createLeanView, type LeanDeliverySnapshot, type LeanViewDetails } from "./view.js";
+import {
+  createLeanView,
+  describeReleaseHistory,
+  type LeanDeliverySnapshot,
+  type LeanViewDetails,
+} from "./view.js";
 import { emptyLedger } from "./state.js";
 
 const deliveryRefusal = z.object({ refused: z.string() });
@@ -88,6 +100,7 @@ const deliveryMethods: ReadonlySet<string> = new Set(
 const contracts = [
   factoryLeanStatus,
   factoryLeanView,
+  factoryLeanReleasesList,
   factoryLeanActivityList,
   factoryLeanDecide,
   factoryLeanEscalate,
@@ -111,6 +124,39 @@ interface SessionDecision {
 type DecideInput = ReturnType<typeof factoryLeanDecide.input.parse>;
 type EscalationInput = ReturnType<typeof factoryLeanEscalate.input.parse>;
 type AskInput = ReturnType<typeof factoryLeanAsk.input.parse>;
+
+class OwnerAnswerRefusal extends Error {}
+
+class OwnerAnswerStale extends Error {
+  constructor(readonly revision: number) {
+    super("That Factory question changed or already has a different answer.");
+  }
+}
+
+class OwnerAnswerAlreadySaved extends Error {
+  constructor(readonly escalation: Escalation) {
+    super("Factory already saved this answer.");
+  }
+}
+
+export function ownerAnswerBinding(projectId: string, entry: Escalation): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        projectId,
+        entry.id,
+        entry.kind,
+        entry.openedAt,
+        entry.question,
+        entry.why,
+        entry.options,
+        entry.recommended,
+        entry.blocksIssues,
+        entry.eventIds,
+      ]),
+    )
+    .digest("hex");
+}
 
 export interface LeanProjectRuntime {
   state: LeanStateStore;
@@ -150,7 +196,7 @@ type DeliveryResolution = z.infer<typeof factoryLeanDeliveryResolve.input>["acti
 /** Existing executor operations, narrowed to the project owner surface. */
 export interface LeanDeliveryConnection {
   executor: {
-    snapshot(): Promise<LeanDeliverySnapshot>;
+    snapshot(options?: { includeRunnerRecovery?: boolean }): Promise<LeanDeliverySnapshot>;
     hold(runId: string, ownerAction: string): Promise<{ cancelled: true } | Refused>;
     queuePromote(input: {
       eventId: string;
@@ -163,7 +209,6 @@ export interface LeanDeliveryConnection {
       targetEventId: string;
       expectedProduction: string;
       approval: OwnerApproval;
-      target: string;
     }): Promise<QueuedDelivery | Refused>;
     resolve(
       runId: string,
@@ -172,14 +217,28 @@ export interface LeanDeliveryConnection {
   };
   /** Check the fresh local delivery fence and whether the configured executor can act. */
   ready(): Promise<boolean>;
-  /** Resolve recipe-specific rollback target text from trusted release configuration. */
-  rollbackTarget?(eventId: string): Promise<string | null>;
 }
 
 export interface LeanHandlerPorts {
+  readSetupConfig?(
+    projectId: string,
+  ): Promise<ReturnType<typeof factoryLeanConfigRead.output.parse>>;
+  proposeSetupConfig?(
+    input: ReturnType<typeof factoryLeanConfigPropose.input.parse>,
+    verifyOwner: () => Promise<void>,
+  ): Promise<ReturnType<typeof factoryLeanConfigPropose.output.parse>>;
   /** True only while the daemon's managed owner ingress is accepting verified sessions. */
   ownerIngressReady?(projectId: string): Promise<boolean>;
+  recipeGrantSupported?(): boolean;
+  inspectRecipeGrant?(
+    projectId: string,
+  ): Promise<ReturnType<typeof factoryLeanDeliveryRecipeInspect.output.parse>>;
+  approveRecipeGrant?(
+    input: ReturnType<typeof factoryLeanDeliveryRecipeApprove.input.parse>,
+    verifyOwner: () => Promise<void>,
+  ): Promise<ReturnType<typeof factoryLeanDeliveryRecipeApprove.output.parse>>;
   readViewDetails?(projectId: string): Promise<LeanViewDetails | null>;
+  readReleaseRecipe?(projectId: string): Promise<LeanViewDetails["recipe"]>;
   readShadow?(projectId: string): Promise<{
     installation: string;
     entries: FactoryShadowObservation[];
@@ -283,6 +342,39 @@ export function createLeanHandlers(
     }
   }
 
+  async function invokeRecipeGrant(
+    method: string,
+    raw: unknown,
+    verifySession?: () => Promise<boolean>,
+  ) {
+    const contract =
+      method === factoryLeanDeliveryRecipeInspect.name
+        ? factoryLeanDeliveryRecipeInspect
+        : factoryLeanDeliveryRecipeApprove;
+    const { projectId } = contract.input.parse(raw);
+    async function verifyOwner() {
+      await requireOwnerIngress(projectId);
+      if (!(await verifySession?.()))
+        throw new FactoryRefusal(
+          "Unlock installation owner controls to review delivery recipes.",
+          FACTORY_OWNER_ONLY_CODE,
+        );
+    }
+    await verifyOwner();
+    if (!ports.recipeGrantSupported?.()) return { refused: "Recipe approval is unavailable." };
+    if (method === factoryLeanDeliveryRecipeInspect.name) {
+      const result = await ports.inspectRecipeGrant?.(projectId);
+      await verifyOwner();
+      return factoryLeanDeliveryRecipeInspect.output.parse(result);
+    }
+    return factoryLeanDeliveryRecipeApprove.output.parse(
+      await ports.approveRecipeGrant?.(
+        factoryLeanDeliveryRecipeApprove.input.parse(raw),
+        verifyOwner,
+      ),
+    );
+  }
+
   async function deliveryReady(
     delivery: LeanDeliveryConnection | null | undefined,
   ): Promise<boolean> {
@@ -293,14 +385,19 @@ export function createLeanHandlers(
     }
   }
 
-  async function readView(projectId: string, runtime: LeanProjectRuntime) {
+  async function readView(
+    projectId: string,
+    runtime: LeanProjectRuntime,
+    includeRunnerRecovery: boolean,
+  ) {
     const delivery = ports.delivery?.(projectId);
-    const [status, ledger, ingress, details, snapshot, shadow] = await Promise.all([
+    const [status, ledger, ingress, details, recipe, snapshot, shadow] = await Promise.all([
       runtime.status(),
       runtime.state.read(projectId),
       ingressReady(projectId),
       ports.readViewDetails?.(projectId),
-      delivery?.executor.snapshot().catch(() => null),
+      ports.readReleaseRecipe?.(projectId),
+      delivery?.executor.snapshot({ includeRunnerRecovery }).catch(() => null),
       ports.readShadow?.(projectId),
     ]);
     const [ownerActions, deliveryActions] = ingress
@@ -309,8 +406,14 @@ export function createLeanHandlers(
     return createLeanView({
       status,
       ledger,
-      readiness: { ownerActions, deliveryActions: deliveryActions && Boolean(snapshot) },
-      details,
+      readiness: {
+        ownerActions,
+        deliveryActions: deliveryActions && Boolean(snapshot),
+        ownerAnswerRevision: ownerActions,
+        ...(ingress && { ownerPrivateFollowUps: true }),
+        ...(ingress && ports.recipeGrantSupported?.() && { ownerRecipeGrant: true }),
+      },
+      details: recipe ? { ...details, recipe } : details,
       deliverySnapshot: snapshot,
       shadow: shadow?.entries,
     });
@@ -377,14 +480,9 @@ export function createLeanHandlers(
       case verifiedRollback.name: {
         const { targetEventId, expectedProduction, version, words } =
           verifiedRollback.input.parse(raw);
-        const target = await delivery.rollbackTarget?.(targetEventId);
-        if (!target || !(await deliveryReady(delivery))) {
-          return { refused: "Factory could not verify the rollback target." };
-        }
         const result = await executor.queueRollback({
           targetEventId,
           expectedProduction,
-          target,
           approval: approval(targetEventId, version, words),
         });
         return verifiedRollback.output.parse(queuedResult(result));
@@ -400,18 +498,61 @@ export function createLeanHandlers(
 
   async function answer(
     runtime: LeanProjectRuntime,
-    { projectId, escalationId, decision }: ReturnType<typeof factoryLeanAnswer.input.parse>,
+    {
+      projectId,
+      escalationId,
+      decision,
+      expectedRevision,
+      expectedAnswerBinding,
+    }: ReturnType<typeof factoryLeanAnswer.input.parse>,
   ) {
-    const escalation = await runtime.state.mutate(projectId, (ledger) => {
-      const entry = ledger.escalations.find(({ id }) => id === escalationId);
-      if (!entry) return null;
-      if (entry.answeredAt !== null && entry.answer !== decision) return null;
-      entry.answeredAt ??= now().toISOString();
-      entry.answer = decision;
-      return entry;
-    });
-    if (!escalation)
-      return { refused: "That Factory question is missing or already has a different answer." };
+    let escalation: Escalation;
+    try {
+      escalation = await runtime.state.mutate(projectId, (ledger) => {
+        const entry = ledger.escalations.find(({ id }) => id === escalationId);
+        if (
+          expectedAnswerBinding !== undefined &&
+          (!entry || ownerAnswerBinding(projectId, entry) !== expectedAnswerBinding)
+        )
+          throw new OwnerAnswerStale(ledger.revision);
+        if (entry?.answeredAt != null && entry.answer === decision)
+          throw new OwnerAnswerAlreadySaved(entry);
+        if (
+          expectedAnswerBinding === undefined &&
+          expectedRevision !== undefined &&
+          ledger.revision !== expectedRevision
+        )
+          throw new RevisionConflictError(expectedRevision, ledger.revision);
+        if (expectedAnswerBinding !== undefined && entry?.answeredAt != null)
+          throw new OwnerAnswerStale(ledger.revision);
+        if (!entry || entry.answeredAt !== null)
+          throw new OwnerAnswerRefusal(
+            "That Factory question is missing or already has a different answer.",
+          );
+        if (
+          expectedAnswerBinding !== undefined ||
+          expectedRevision !== undefined ||
+          isIssueBlockQuestion(entry.id)
+        ) {
+          const allowed =
+            entry.options.length > 0
+              ? entry.options.includes(decision)
+              : decision.trim().length > 0;
+          if (!allowed) throw new OwnerAnswerRefusal("Choose an offered answer or enter a reply.");
+        }
+        entry.answeredAt = now().toISOString();
+        entry.answer = decision;
+        return entry;
+      });
+    } catch (error) {
+      if (error instanceof OwnerAnswerStale)
+        return { refused: error.message, code: "stale_revision", revision: error.revision };
+      if (error instanceof RevisionConflictError)
+        return { refused: error.message, code: "stale_revision", revision: error.actual };
+      if (error instanceof OwnerAnswerRefusal) return { refused: error.message };
+      if (!(error instanceof OwnerAnswerAlreadySaved)) throw error;
+      escalation = error.escalation;
+    }
     await runtime.applyAnswer(escalation);
     return { applied: true };
   }
@@ -578,17 +719,19 @@ export function createLeanHandlers(
     }
   }
 
+  function readInactiveProject(caller: Caller, method: string, projectId: string) {
+    if (method === factoryLeanView.name && caller.kind !== "agent")
+      return readInactiveShadowView(projectId);
+    throw new Error("Lean Factory is unavailable in that project.");
+  }
+
   async function invoke(caller: Caller, method: string, raw: unknown): Promise<unknown> {
     const contract = contracts.find(({ name }) => name === method);
     if (!contract) throw new Error("Unknown Lean Factory operation.");
     const input = contract.input.parse(raw);
     const { projectId } = input;
     const runtime = registry(projectId);
-    if (!runtime) {
-      if (method === factoryLeanView.name && caller.kind !== "agent")
-        return readInactiveShadowView(projectId);
-      throw new Error("Lean Factory is unavailable in that project.");
-    }
+    if (!runtime) return readInactiveProject(caller, method, projectId);
 
     const ledger = caller.kind === "agent" ? await runtime.state.read(projectId) : null;
     const runner = caller.kind === "agent" ? ledger?.runners[caller.agentId] : undefined;
@@ -600,7 +743,16 @@ export function createLeanHandlers(
       case factoryLeanStatus.name:
         return factoryLeanStatus.output.parse(await runtime.status());
       case factoryLeanView.name:
-        return readView(projectId, runtime);
+        return readView(projectId, runtime, caller.kind !== "agent");
+      case factoryLeanReleasesList.name: {
+        const [releaseLedger, recipe] = await Promise.all([
+          runtime.state.read(projectId),
+          ports.readReleaseRecipe?.(projectId),
+        ]);
+        return factoryLeanReleasesList.output.parse(
+          describeReleaseHistory(releaseLedger, { recipe }),
+        );
+      }
       case factoryLeanActivityList.name:
         return factoryLeanActivityList.output.parse(
           await runtime.activity.list(factoryLeanActivityList.input.parse(raw)),
@@ -645,6 +797,25 @@ export function createLeanHandlers(
 
   return {
     async invokeSocket(method: string, raw: unknown, caller?: SocketCaller): Promise<unknown> {
+      if (method === factoryLeanConfigRead.name && caller?.principalId === "owner") {
+        if (
+          (caller.credential === "password" || caller.credential === "local") &&
+          ports.readSetupConfig
+        ) {
+          const { projectId } = factoryLeanConfigRead.input.parse(raw);
+          return factoryLeanConfigRead.output.parse(await ports.readSetupConfig(projectId));
+        }
+      }
+      if (recipeGrantMethod(method))
+        throw new FactoryRefusal(
+          "Unlock installation owner controls to review delivery recipes.",
+          FACTORY_OWNER_ONLY_CODE,
+        );
+      if (method === factoryLeanConfigPropose.name)
+        throw new FactoryRefusal(
+          "Unlock installation owner controls to propose Factory policy.",
+          FACTORY_OWNER_ONLY_CODE,
+        );
       // A WebSocket owner principal label can also come from local, open or forwarded access.
       // Password admission is sufficient for the read surface only.
       if (caller?.principalId !== "owner" || caller.credential !== "password") {
@@ -661,12 +832,59 @@ export function createLeanHandlers(
       return invoke({ kind: "reader" }, method, raw);
     },
     invokeAgent(agentId: string, method: string, raw: unknown): Promise<unknown> {
-      if (deliveryMethods.has(method))
+      if (recipeGrantMethod(method) || deliveryMethods.has(method))
         return Promise.reject(new FactoryRefusal(deliveryUnavailable, FACTORY_OWNER_ONLY_CODE));
       return invoke({ kind: "agent", agentId }, method, raw);
     },
     /** For an in-process ingress that already verified the installation owner session. */
-    invokeOwner(method: string, raw: unknown): Promise<unknown> {
+    async invokeOwner(
+      method: string,
+      raw: unknown,
+      verifySession?: () => Promise<boolean>,
+    ): Promise<unknown> {
+      if (recipeGrantMethod(method)) return invokeRecipeGrant(method, raw, verifySession);
+      if (method === factoryLeanPrivateFollowUps.name) {
+        const { projectId, before } = factoryLeanPrivateFollowUps.input.parse(raw);
+        await requireOwnerIngress(projectId);
+        const runtime = registry(projectId);
+        if (!runtime) throw new Error("Lean Factory is unavailable in that project.");
+        const ledger = await runtime.state.read(projectId);
+        if (!(await verifySession?.()))
+          throw new FactoryRefusal(
+            "Unlock installation owner controls to review private findings.",
+            FACTORY_OWNER_ONLY_CODE,
+          );
+        const finding = factoryLeanPrivateFollowUps.output.shape.findings.element;
+        // Older rows can lack a verified head. Exclude them before computing the page.
+        const entries = Object.values(ledger.privateAcceptanceFollowUps ?? {})
+          .toReversed()
+          .flatMap((row) => {
+            const parsed = finding.safeParse(row);
+            return parsed.success ? [parsed.data] : [];
+          });
+        const cursor = before === undefined ? -1 : entries.findIndex(({ id }) => id === before);
+        if (before !== undefined && cursor < 0)
+          throw new Error("Factory follow-up cursor is unavailable.");
+        const findings = entries.slice(cursor + 1, cursor + 26);
+        const nextBefore = entries.length > cursor + 26 ? (findings.at(-1)?.id ?? null) : null;
+        return factoryLeanPrivateFollowUps.output.parse({ findings, nextBefore });
+      }
+      if (method === factoryLeanConfigPropose.name) {
+        const input = factoryLeanConfigPropose.input.parse(raw);
+        async function verifyOwner() {
+          if (!(await verifySession?.()))
+            throw new FactoryRefusal(
+              "Unlock installation owner controls to propose Factory policy.",
+              FACTORY_OWNER_ONLY_CODE,
+            );
+          await requireOwnerIngress(input.projectId);
+        }
+        await verifyOwner();
+        if (!ports.proposeSetupConfig) throw new Error("Factory policy proposals are unavailable.");
+        return factoryLeanConfigPropose.output.parse(
+          await ports.proposeSetupConfig(input, verifyOwner),
+        );
+      }
       if (deliveryMethods.has(method)) return invokeOwnerDelivery(method, raw);
       return invoke({ kind: "owner" }, method, raw);
     },
@@ -675,6 +893,19 @@ export function createLeanHandlers(
 
 export type LeanHandlers = ReturnType<typeof createLeanHandlers>;
 
+function recipeGrantMethod(method: string): boolean {
+  return (
+    method === factoryLeanDeliveryRecipeInspect.name ||
+    method === factoryLeanDeliveryRecipeApprove.name
+  );
+}
+
 export function isLeanFactoryMethod(method: string): boolean {
-  return methods.has(method) || deliveryMethods.has(method);
+  return (
+    method === factoryLeanConfigRead.name ||
+    method === factoryLeanConfigPropose.name ||
+    recipeGrantMethod(method) ||
+    methods.has(method) ||
+    deliveryMethods.has(method)
+  );
 }

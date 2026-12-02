@@ -58,9 +58,28 @@ and current intake authority. The second needs the verified transport and a read
 delegate. A password-authenticated WebSocket can report readiness. Writes require the verified
 installation owner ingress, which rechecks the applicable authority for each request.
 
+Clients that submit revision-bound answers require `readiness.ownerAnswerRevision` and use the
+exact choice and revision from Lean status. The daemon compares that revision when saving a new
+answer and returns `stale_revision` with the current revision when it has changed. An identical
+saved answer can retry regardless of revision. Older clients may omit the revision. This is the
+`COMPAT(factoryLeanOwnerAnswerRevision)` compatibility path.
+
+Content-bound answers use the optional `answerBinding` from the escalation in Lean status.
+The interface sends it as `expectedAnswerBinding` only if the coordinator confirms support
+in the owner session query. The query opts in with `factoryLeanAnswerBinding: true`; existing
+interfaces still receive the original session response. A coordinator without support receives
+the legacy revision-bound answer. With content binding, unrelated ledger writes leave the
+answer valid. Changes to the escalation return the existing `stale_revision` response.
+
 Both compatibility guards were staged on 26.11.2700. After 2027-05-28, retire the older-daemon
 absence handling only when the supported daemon floor implements this negotiation. Preserve
 optional wire parsing and the checks for runtime availability and owner authority.
+
+Recipe enrollment uses `COMPAT(factoryLeanRecipeGrant)`. The app requires the Host's optional
+`readiness.ownerRecipeGrant` flag and requests `factoryLeanRecipeGrant: true` on the installation
+owner session. It sends the inspect request only after the coordinator confirms support. Approval
+uses the binding and previous grant ID from that inspection. Older clients receive their original
+session response. An absent capability leaves enrollment unavailable.
 
 ### Account switch previews and preconditions
 

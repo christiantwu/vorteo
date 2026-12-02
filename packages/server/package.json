@@ -79,6 +79,11 @@
       "source": "./source/factory-lean.ts",
       "default": "./dist/server/factory-shared/lean.js"
     },
+    "./factory-machine-identity": {
+      "types": "./dist/server/server/factory/lean/machines/cli.d.ts",
+      "source": "./src/server/factory/lean/machines/cli.ts",
+      "default": "./dist/server/server/factory/lean/machines/cli.js"
+    },
     "./browser-automation/*": {
       "types": "./dist/server/server/browser-tools/engine/*.d.ts",
       "source": "./src/server/browser-tools/engine/*.ts",

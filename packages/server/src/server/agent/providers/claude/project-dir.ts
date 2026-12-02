@@ -36,17 +36,19 @@ export function claudeProjectDirSync(cwd: string, options?: ClaudeProjectDirOpti
 // cwd under another name (a Windows binary under WSL). Returns the expected path when no
 // transcript exists anywhere.
 export async function claudeTranscriptPath(input: {
-  cwd: string;
+  cwd?: string;
   sessionId: string;
   configDir?: string;
 }): Promise<string> {
   const options = { configDir: input.configDir };
   const fileName = `${input.sessionId}.jsonl`;
-  const expected = join(await claudeProjectDir(input.cwd, options), fileName);
-  if (await exists(expected)) {
+  const projectsRoot = join(resolveConfigDir(options), "projects");
+  const expected = input.cwd
+    ? join(await claudeProjectDir(input.cwd, options), fileName)
+    : join(projectsRoot, fileName);
+  if (input.cwd && (await exists(expected))) {
     return expected;
   }
-  const projectsRoot = join(resolveConfigDir(options), "projects");
   let projectDirs: string[];
   try {
     projectDirs = await readdir(projectsRoot);

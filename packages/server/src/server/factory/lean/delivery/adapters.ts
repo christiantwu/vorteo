@@ -38,6 +38,7 @@ import type {
   PrepareRequest,
   DeliveryStepAdapter,
   DeliveryStepRequest,
+  RecordsCommit,
   RecordsCommitRequest,
   RecordsCommitResult,
   StepNotStarted,
@@ -483,9 +484,14 @@ export async function pathExists(target: string): Promise<boolean> {
   }
 }
 
-async function gitOrNull(git: GitRunner, cwd: string, args: string[]): Promise<string | null> {
+async function gitOrNull(
+  git: GitRunner,
+  cwd: string,
+  args: string[],
+  env?: Record<string, string>,
+): Promise<string | null> {
   try {
-    return await git.run(cwd, args);
+    return await git.run(cwd, args, env);
   } catch (error) {
     if (error instanceof Error && "code" in error && typeof error.code === "number") return null;
     throw error;
@@ -538,13 +544,16 @@ export function createDeliveryCheckout(input: {
   links: readonly CheckoutLink[];
   /** The project's authenticated origin; the only remote the pool ever talks to. */
   remoteUrl: string;
-  /** Fetch and push need credentials: give this runner HOME and SSH_AUTH_SOCK, nothing more. */
   git: GitRunner;
+  /** Charged credential is passed only to the protected Git push subprocess. */
+  authorizeGitPush(): Promise<string>;
   defaultBranch: string;
   /** Author and committer of Factory's records commits. */
   identity: { name: string; email: string };
   exists?: (target: string) => Promise<boolean>;
   readWorking?: (file: string) => Promise<string>;
+  /** Recheck native target custody at the point where the link is used. */
+  authorizeLink?: () => Promise<boolean>;
 }): DeliveryCheckoutPort {
   const { git, pool, remoteUrl, defaultBranch } = input;
   const remote = "origin";
@@ -553,6 +562,10 @@ export function createDeliveryCheckout(input: {
   const readWorking =
     input.readWorking ?? ((file: string) => readFile(path.join(dir, file), "utf8"));
   const commonDir = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+
+  async function push(args: string[], token: string): Promise<string | null> {
+    return gitOrNull(git, dir, ["push", ...args], { GH_TOKEN: token, GITHUB_TOKEN: "" });
+  }
 
   /** Built in a staging directory and renamed into place, so a crash never leaves half a pool. */
   async function ensurePool(): Promise<StepNotStarted | null> {
@@ -607,6 +620,8 @@ export function createDeliveryCheckout(input: {
       }
       const beside = path.join(path.dirname(dir), link.name);
       const existing = await lstat(beside).catch(() => null);
+      if (input.authorizeLink && !(await input.authorizeLink()))
+        return { notStarted: "The private delivery artifact directory changed." };
       if (existing === null) {
         await symlink(link.target, beside, "dir");
         continue;
@@ -700,26 +715,158 @@ export function createDeliveryCheckout(input: {
     return tags;
   }
 
-  async function alreadyPushed(
-    request: RecordsCommitRequest,
-    paths: string[],
-  ): Promise<RecordsCommitResult> {
-    const line = await git.run(dir, [
-      "log",
-      "-1",
-      "--first-parent",
-      "--format=%H %P%x00%s",
-      request.expectedHead,
-      "--",
-      ...paths,
+  const objectId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+
+  async function observeTagPush(tags: readonly { name: string; object: string }[]) {
+    const expected = new Map(tags.map(({ name, object }) => [`refs/tags/${name}`, object]));
+    const listing = await git.run(dir, [
+      "ls-remote",
+      "--refs",
+      "--tags",
+      remote,
+      ...expected.keys(),
     ]);
+    const observed = new Map<string, string>();
+    for (const line of listing.split("\n").filter(Boolean)) {
+      const [object, ref, extra] = line.split("\t");
+      if (extra !== undefined || !expected.has(ref) || observed.has(ref) || !objectId.test(object))
+        throw new Error("The remote returned unexpected release tag evidence.");
+      observed.set(ref, object);
+    }
+    if ([...observed].some(([ref, object]) => expected.get(ref) !== object)) return "conflict";
+    if (observed.size === 0) return "absent";
+    return observed.size === expected.size ? "published" : "partial";
+  }
+
+  async function recoverRecords(
+    request: RecordsCommitRequest,
+    previousPush: string,
+  ): Promise<RecordsCommitResult> {
+    const refused = {
+      refused: "The default branch no longer proves the previous Factory records push.",
+    };
+    const remoteHead = await git.run(pool, ["rev-parse", `refs/remotes/origin/${defaultBranch}`]);
+    if (remoteHead !== request.expectedHead) return refused;
+    const candidates = [...new Set([previousPush, ...(request.earlierPushes ?? [])])];
+    const landed: RecordsCommit[] = [];
+    for (const candidate of candidates) {
+      const record = await readRecordsAttempt(request, candidate);
+      if (!record) return refused;
+      if (!(await isAncestor(candidate, remoteHead))) continue;
+      if (!(await onFirstParent(record, remoteHead))) return refused;
+      landed.push(record);
+    }
+    if (landed.length > 1) return refused;
+    if (landed[0]) return { recovered: landed[0] };
+    if (!request.retryAbsent) return refused;
+    const record = await readRecordsAttempt(request, previousPush);
+    if (!record || !(await isAncestor(record.parent, remoteHead))) return refused;
+    if (remoteHead === record.parent) return pushRecords(request, record);
+    return rebuildRecords(request, record);
+  }
+
+  async function isAncestor(ancestor: string, head: string): Promise<boolean> {
+    if (!/^[a-f0-9]{40}$/u.test(ancestor)) throw new Error("Invalid records commit identity.");
+    try {
+      await git.run(pool, ["merge-base", "--is-ancestor", ancestor, head]);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === 1) return false;
+      throw error;
+    }
+  }
+
+  async function readRecordsAttempt(request: RecordsCommitRequest, previousPush: string) {
+    if (!/^[a-f0-9]{40}$/u.test(previousPush)) return null;
+    const line = await gitOrNull(git, dir, ["show", "-s", "--format=%H %P%x00%s", previousPush]);
+    if (line === null) return null;
     const [ids = "", subject] = line.split("\0");
-    const [commit = "", parent = ""] = ids.split(" ");
-    if (subject !== request.message) return null;
+    const [commit = "", parent = "", otherParent] = ids.split(" ");
+    if (commit !== previousPush || !parent || otherParent || subject !== request.message)
+      return null;
     const touched = (
       await git.run(dir, ["diff-tree", "--no-commit-id", "--name-only", "-r", commit])
     ).split("\n");
+    if (!touched.length || touched.some((file) => !request.records.includes(file))) return null;
     return { commit, parent, paths: touched };
+  }
+
+  async function onFirstParent(record: RecordsCommit, head: string) {
+    const history = await git.run(pool, [
+      "rev-list",
+      "--first-parent",
+      "--ancestry-path",
+      `${record.parent}..${head}`,
+    ]);
+    return history.split("\n").includes(record.commit);
+  }
+
+  async function rebuildRecords(
+    request: RecordsCommitRequest,
+    previous: RecordsCommit,
+  ): Promise<RecordsCommitResult> {
+    const base = request.expectedHead;
+    const scratch = await mkdtemp(path.join(tmpdir(), "vorteo-records-"));
+    const index = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    const blobAt = (commit: string, file: string) =>
+      gitOrNull(git, dir, ["rev-parse", "--verify", `${commit}:${file}`]);
+    const entryAt = (commit: string, file: string) =>
+      git.run(dir, ["ls-tree", "--full-tree", "-z", commit, "--", file]);
+    try {
+      await git.run(dir, ["read-tree", base], index);
+      for (const file of previous.paths) {
+        const [before, current, attempted] = await Promise.all([
+          entryAt(previous.parent, file),
+          entryAt(base, file),
+          blobAt(previous.commit, file),
+        ]);
+        if (before !== current || !attempted) {
+          return {
+            refused: `${file} changed since the previous records attempt. Factory did not merge or overwrite the rows.`,
+          };
+        }
+        await git.run(
+          dir,
+          ["update-index", "--add", "--cacheinfo", `100644,${attempted},${file}`],
+          index,
+        );
+      }
+      const commit = await writeRecordsCommit(request, index);
+      return pushRecords(request, { commit, parent: base, paths: previous.paths }, previous.commit);
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
+  async function pushRecords(
+    request: RecordsCommitRequest,
+    record: RecordsCommit,
+    replaces?: string,
+  ): Promise<RecordsCommitResult> {
+    const { commit, parent } = record;
+    if (parent !== request.expectedHead) return { withheld: true };
+    const token = await input.authorizeGitPush();
+    if (
+      !(await request.authorizePush({
+        commit,
+        parent,
+        expectedHead: request.expectedHead,
+        ...(replaces && { replaces }),
+      }))
+    )
+      return { withheld: true };
+    // The exact lease prevents writing onto a ref that moved after the last authority check.
+    const ref = `refs/heads/${defaultBranch}`;
+    const pushed = await push(
+      ["--quiet", `--force-with-lease=${ref}:${parent}`, remote, `${commit}:${ref}`],
+      token,
+    );
+    return pushed === null
+      ? {
+          unknown:
+            "Git did not confirm the records push. Verify the default branch before retrying.",
+        }
+      : record;
   }
 
   async function fetchDefault(): Promise<void> {
@@ -727,8 +874,24 @@ export function createDeliveryCheckout(input: {
     await git.run(pool, ["fetch", "--quiet", "--no-tags", remote, fetched]);
   }
 
+  async function writeRecordsCommit(request: RecordsCommitRequest, index: Record<string, string>) {
+    const tree = await git.run(dir, ["write-tree"], index);
+    const who = {
+      GIT_AUTHOR_NAME: input.identity.name,
+      GIT_AUTHOR_EMAIL: input.identity.email,
+      GIT_COMMITTER_NAME: input.identity.name,
+      GIT_COMMITTER_EMAIL: input.identity.email,
+    };
+    return git.run(
+      dir,
+      ["commit-tree", tree, "-p", request.expectedHead, "-m", request.message],
+      who,
+    );
+  }
+
   async function commitRecords(request: RecordsCommitRequest): Promise<RecordsCommitResult> {
     await fetchDefault();
+    if (request.previousPush) return recoverRecords(request, request.previousPush);
     if (
       (await gitOrNull(git, dir, ["cat-file", "-e", `${request.expectedHead}^{commit}`])) === null
     ) {
@@ -743,8 +906,6 @@ export function createDeliveryCheckout(input: {
         refused: `The delivery checkout changed ${outside.join(", ")}, which are not release records.`,
       };
     if (changed.length === 0) return null;
-    const earlier = await alreadyPushed(request, changed);
-    if (earlier !== null) return earlier;
     const scratch = await mkdtemp(path.join(tmpdir(), "vorteo-records-"));
     const index = { GIT_INDEX_FILE: path.join(scratch, "index") };
     try {
@@ -765,39 +926,8 @@ export function createDeliveryCheckout(input: {
           index,
         );
       }
-      const tree = await git.run(dir, ["write-tree"], index);
-      const who = {
-        GIT_AUTHOR_NAME: input.identity.name,
-        GIT_AUTHOR_EMAIL: input.identity.email,
-        GIT_COMMITTER_NAME: input.identity.name,
-        GIT_COMMITTER_EMAIL: input.identity.email,
-      };
-      const commit = await git.run(
-        dir,
-        ["commit-tree", tree, "-p", request.expectedHead, "-m", request.message],
-        who,
-      );
-      if (
-        !(await request.authorizePush({
-          commit,
-          parent: request.expectedHead,
-          expectedHead: request.expectedHead,
-        }))
-      ) {
-        return { withheld: true };
-      }
-      // No force: the remote accepts only a fast-forward of the expected head.
-      const pushed = await gitOrNull(git, dir, [
-        "push",
-        "--quiet",
-        remote,
-        `${commit}:refs/heads/${defaultBranch}`,
-      ]);
-      if (pushed === null)
-        return {
-          refused: "The records push was rejected; the default branch moved or refused it.",
-        };
-      return { commit, parent: request.expectedHead, paths: changed };
+      const commit = await writeRecordsCommit(request, index);
+      return pushRecords(request, { commit, parent: request.expectedHead, paths: changed });
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
@@ -834,18 +964,46 @@ export function createDeliveryCheckout(input: {
         request.dependencies ? path.join(dir, request.dependencies.link) : null,
       ),
     async pushTags(request) {
-      const all = await localTags(request.names);
-      const tags = request.names.map((name) => ({ name, object: all[name] ?? "" }));
-      if (tags.some((tag) => tag.object === ""))
-        return { refused: "A tag to publish is missing locally." };
+      const prior = request.recovery;
+      const all = prior ? null : await localTags(request.names);
+      const tags = prior
+        ? [...prior.tags]
+        : request.names.map((name) => ({ name, object: all?.[name] ?? "" }));
+      if (!tags.length || new Set(tags.map(({ name }) => name)).size !== tags.length)
+        return { refused: "Factory has no unique tag set to publish." };
+      for (const { name, object } of tags) {
+        if (
+          !objectId.test(object) ||
+          (await gitOrNull(git, dir, ["check-ref-format", `refs/tags/${name}`])) === null
+        )
+          return { refused: "A tag has an invalid ref or object ID." };
+      }
+      const conflict = {
+        refused: "The origin has a release tag with a different object. Factory never moves a tag.",
+      };
+      const unknown = {
+        unknown:
+          "Git did not confirm the full release tag set. Verify the remote tags before retrying.",
+      };
+      if (prior) {
+        const observed = await observeTagPush(tags);
+        if (observed === "published") return { recovered: tags };
+        if (observed === "conflict") return conflict;
+        if (observed !== "absent" || !prior.retryAbsent) return unknown;
+      }
+      for (const { object } of tags) {
+        if ((await gitOrNull(git, dir, ["cat-file", "-e", object])) === null)
+          return { refused: "A tag to publish is missing locally." };
+      }
+      const token = await input.authorizeGitPush();
       if (!(await request.authorizePush(tags))) return { withheld: true };
-      // Atomic and without force: the origin refuses the whole push if any name exists elsewhere.
-      const refs = tags.map((tag) => `refs/tags/${tag.name}`);
-      const pushed = await gitOrNull(git, dir, ["push", "--quiet", "--atomic", remote, ...refs]);
+      // Send the recorded objects even if a local tag changes after authorization.
+      const refs = tags.map(({ name, object }) => `${object}:refs/tags/${name}`);
+      const pushed = await push(["--quiet", "--atomic", remote, ...refs], token);
       if (pushed === null) {
-        return {
-          refused: `The origin refused the tags ${request.names.join(", ")}; one may already name another object there.`,
-        };
+        const observed = await observeTagPush(tags);
+        if (observed === "conflict") return conflict;
+        if (observed !== "published") return unknown;
       }
       return { pushed: tags };
     },

@@ -10,6 +10,7 @@ import type {
   AgentSession,
   AgentSessionConfig,
 } from "../agent/agent-sdk-types.js";
+import { isPrivateAcceptanceWorkspace } from "../agent/private-acceptance-workspace.js";
 import { createProviderEnv } from "../agent/provider-launch-config.js";
 import type { ProviderRuntimeSettings } from "../agent/provider-launch-config.js";
 import { SessionHostClientError, type HostedSession, type SessionHostClient } from "./client.js";
@@ -58,8 +59,10 @@ export interface HostedAdoption {
   channel: HostedSession;
   hostId: string;
   factoryManagedCodex?: FactoryManagedCodexBinding;
+  privateAcceptanceConnection?: SessionHostClient;
   throughSeq: number;
   lossy: boolean;
+  deliveryOnly?: true;
   /** Receives the adopted session, so startup can release its held events. */
   onAdopted?(session: HostedAgentSession): void;
 }
@@ -85,6 +88,7 @@ interface EligibilityInput {
   config: AgentSessionConfig;
   launchContext?: AgentLaunchContext;
   persistSession?: boolean;
+  requirePrivateAcceptance?: true;
 }
 
 /**
@@ -101,8 +105,26 @@ function isHostable(input: EligibilityInput): input is EligibilityInput & {
     input.persistSession !== false &&
     input.config.internal !== true &&
     // A session host built before tool access existed would launch with default tools.
-    (input.config.toolAccess !== "none" || input.config.factoryCodexBoundary !== undefined)
+    (input.config.toolAccess !== "none" ||
+      input.requirePrivateAcceptance === true ||
+      input.config.factoryCodexBoundary !== undefined)
   );
+}
+
+function privateAcceptanceRequirement(
+  config: AgentSessionConfig,
+  launchContext?: AgentLaunchContext,
+  savedCwd?: unknown,
+): true | undefined {
+  return launchContext?.requirePrivateAcceptance ||
+    isPrivateAcceptanceWorkspace(config.cwd ?? "") ||
+    (typeof savedCwd === "string" && isPrivateAcceptanceWorkspace(savedCwd))
+    ? true
+    : undefined;
+}
+
+function privateHostRequired() {
+  return new Error("Private Factory Acceptance requires a compatible Session Host.");
 }
 
 function toJson<T>(value: unknown): T {
@@ -196,15 +218,22 @@ export function createHostedAgentClient(input: {
    * slow to answer or at its connection limit, throws HostedReattachPendingError so the session
    * tries again instead of failing a turn the provider is still running.
    */
-  function reattacher(agentId: string, config: AgentSessionConfig) {
+  function reattacher(
+    agentId: string,
+    config: AgentSessionConfig,
+    requirePrivateAcceptance?: true,
+    expectedHost?: string,
+  ) {
     return async (afterSeq: number): Promise<HostedReattachment | null> => {
       const client = await routing.connector.connect({ force: true });
       if (!client) throw new HostedReattachPendingError("The session host is not answering yet.");
+      if (expectedHost && client.host.id !== expectedHost) return null;
       const factoryManagedCodex = await managedBinding(config, client);
       const attach = (seq: number | null) =>
         client.attach({
           sessionId: agentId,
           afterSeq: seq,
+          requirePrivateAcceptance,
           ...(factoryManagedCodex ? { factoryManagedCodex } : {}),
         });
       try {
@@ -225,13 +254,20 @@ export function createHostedAgentClient(input: {
     hostId: string;
     config: AgentSessionConfig;
     launchEnv: Record<string, string> | undefined;
+    requirePrivateAcceptance?: true;
     rebuild?: { throughSeq: number; lossy: boolean };
+    deliveryOnly?: true;
   }): HostedAgentSession {
     return new HostedAgentSession({
       provider: inner.provider,
       capabilities: inner.capabilities,
       channel: params.channel,
-      reattach: reattacher(params.agentId, params.config),
+      reattach: reattacher(
+        params.agentId,
+        params.config,
+        params.requirePrivateAcceptance,
+        params.deliveryOnly ? params.hostId : undefined,
+      ),
       reattachPolicy: routing.reattach,
       hostState: () => routing.connector.hostState(),
       usage: {
@@ -246,7 +282,10 @@ export function createHostedAgentClient(input: {
         ? { store: routing.applied, agentId: params.agentId, hostId: params.hostId }
         : undefined,
       rebuild: params.rebuild,
-      onLost: (loss, reason) => routing.onSessionLost?.(params.agentId, loss, reason),
+      onLost:
+        params.deliveryOnly || params.requirePrivateAcceptance
+          ? undefined
+          : (loss, reason) => routing.onSessionLost?.(params.agentId, loss, reason),
       logger,
     });
   }
@@ -260,13 +299,15 @@ export function createHostedAgentClient(input: {
     agentId: string;
     config: AgentSessionConfig;
     launchEnv: Record<string, string> | undefined;
+    requirePrivateAcceptance?: true;
   }): Promise<HostedAgentSession | null> {
-    const { client, agentId } = params;
+    const { client, agentId, requirePrivateAcceptance } = params;
     const factoryManagedCodex = await managedBinding(params.config, client);
     const attach = (afterSeq: number | null) =>
       client.attach({
         sessionId: agentId,
         afterSeq,
+        requirePrivateAcceptance,
         ...(factoryManagedCodex ? { factoryManagedCodex } : {}),
       });
     const record = await routing.applied?.read(agentId);
@@ -291,6 +332,7 @@ export function createHostedAgentClient(input: {
       hostId: client.host.id,
       config: params.config,
       launchEnv: params.launchEnv,
+      requirePrivateAcceptance,
       rebuild: { throughSeq, lossy },
     });
   }
@@ -326,10 +368,13 @@ export function createHostedAgentClient(input: {
     agentId: string | undefined,
     config: AgentSessionConfig,
     launchEnv: Record<string, string> | undefined,
+    requirePrivateAcceptance?: true,
   ): Promise<HostedAgentSession | null> {
     if (!agentId || !routing.applied || !(await routing.applied.read(agentId))) return null;
     const client = await connectWhileHostLives(agentId);
-    const session = client ? await attachExisting({ client, agentId, config, launchEnv }) : null;
+    const session = client
+      ? await attachExisting({ client, agentId, config, launchEnv, requirePrivateAcceptance })
+      : null;
     if (!session) await routing.applied.remove(agentId);
     return session;
   }
@@ -383,11 +428,7 @@ export function createHostedAgentClient(input: {
       const returned = await routing.connector.connect({ force: true });
       if (returned) return returned;
       if (lastAttempt) {
-        if (waiting)
-          logger.warn(
-            { agentId },
-            "The session host did not return; the session runs in the worker",
-          );
+        if (waiting) logger.warn({ agentId }, "The session host did not return");
         return null;
       }
     }
@@ -399,11 +440,13 @@ export function createHostedAgentClient(input: {
       agentId: string;
       config: AgentSessionConfig;
       launchContext: AgentLaunchContext;
+      requirePrivateAcceptance?: true;
     },
     retried = false,
   ): Promise<AgentSession | null> {
     const client: SessionHostClient | null = await connectForOpen(params.agentId);
     if (!client) {
+      if (params.requirePrivateAcceptance) throw privateHostRequired();
       if (
         params.config.factoryCodexBoundary !== undefined &&
         (await routing.connector.hostState()) !== "gone"
@@ -425,6 +468,7 @@ export function createHostedAgentClient(input: {
       channel = await client.open({
         sessionId: params.agentId,
         provider: inner.provider,
+        requirePrivateAcceptance: params.requirePrivateAcceptance,
         config: request as unknown as JsonValue,
         ...(factoryManagedCodex ? { factoryManagedCodex } : {}),
       });
@@ -436,14 +480,15 @@ export function createHostedAgentClient(input: {
           agentId: params.agentId,
           config: params.config,
           launchEnv: params.launchContext.env,
+          requirePrivateAcceptance: params.requirePrivateAcceptance,
         });
         if (existing) return existing;
         // It ended between the open and the attach: open once more, never loop.
         if (!retried) return open(params, true);
-        if (factoryManagedCodex) throw error;
+        if (factoryManagedCodex || params.requirePrivateAcceptance) throw error;
         return null;
       }
-      if (factoryManagedCodex) throw error;
+      if (factoryManagedCodex || params.requirePrivateAcceptance) throw error;
       logger.warn(
         { err: error, agentId: params.agentId },
         "The session host could not open a session; it runs in the worker",
@@ -457,7 +502,71 @@ export function createHostedAgentClient(input: {
       hostId: client.host.id,
       config: params.config,
       launchEnv: params.launchContext.env,
+      requirePrivateAcceptance: params.requirePrivateAcceptance,
     });
+  }
+
+  async function hasDeliveryAttachment(
+    agentId: string,
+    config: AgentSessionConfig,
+    adoption: HostedAdoption,
+  ): Promise<boolean> {
+    if (!adoption.deliveryOnly || config.factoryCodexBoundary !== "no-tool-effects") return false;
+    const original = await routing.connector.connect();
+    return Boolean(
+      original &&
+      !original.closed &&
+      original.host.id === adoption.hostId &&
+      adoption.channel.sessionId === agentId &&
+      adoption.channel.lastSeq() === 0,
+    );
+  }
+
+  async function hasPrivateAttachment(
+    proof: SessionHostClient | undefined,
+    required: true | undefined,
+  ): Promise<boolean> {
+    if (!required) {
+      if (proof) throw privateHostRequired();
+      return true;
+    }
+    // An adoption only proves the authenticated connection that attached its channel.
+    return (
+      proof?.factoryPrivateAcceptance === true &&
+      (await routing.connector.connect()) === proof &&
+      !proof.closed
+    );
+  }
+
+  async function takeAdoption(params: {
+    agentId: string;
+    config: AgentSessionConfig;
+    requirePrivateAcceptance?: true;
+    deliveryOnly: boolean;
+  }) {
+    const { agentId, config, requirePrivateAcceptance, deliveryOnly } = params;
+    const adoption = routing.adoptions?.get(agentId);
+    if (!adoption) return null;
+    if (deliveryOnly && !(await hasDeliveryAttachment(agentId, config, adoption))) return null;
+    if (!deliveryOnly && adoption.deliveryOnly)
+      throw new Error("Factory Delivery owns this hosted session attachment.");
+    // Only a privacy-capable Host can attach a tool-less Acceptance session.
+    if (
+      config.toolAccess === "none" &&
+      !requirePrivateAcceptance &&
+      config.factoryCodexBoundary === undefined
+    )
+      return null;
+    const factoryManagedCodex = await managedBinding(config);
+    if (!isDeepStrictEqual(adoption.factoryManagedCodex, factoryManagedCodex))
+      throw new Error("The hosted Factory account binding changed before adoption.");
+    const verified = await hasPrivateAttachment(
+      adoption.privateAcceptanceConnection,
+      requirePrivateAcceptance,
+    );
+    if (routing.adoptions?.get(agentId) !== adoption) return null;
+    routing.adoptions.delete(agentId);
+    return verified ? adoption : null;
   }
 
   /**
@@ -467,24 +576,28 @@ export function createHostedAgentClient(input: {
   async function adopt(
     config: AgentSessionConfig,
     launchContext: AgentLaunchContext | undefined,
+    requirePrivateAcceptance?: true,
+    deliveryOnly = false,
   ): Promise<HostedAgentSession | null> {
     const agentId = launchContext?.agentId;
-    const adoption = agentId ? routing.adoptions?.get(agentId) : undefined;
-    if (!agentId || !adoption) return null;
-    // A hosted session was launched with whatever tools its host gave it; a tool-less
-    // agent never adopts one and launches locally instead.
-    if (config.toolAccess === "none" && config.factoryCodexBoundary === undefined) return null;
-    const factoryManagedCodex = await managedBinding(config);
-    if (!isDeepStrictEqual(adoption.factoryManagedCodex, factoryManagedCodex))
-      throw new Error("The hosted Factory account binding changed before adoption.");
-    routing.adoptions?.delete(agentId);
+    if (!agentId) return null;
+    const adoption = await takeAdoption({
+      agentId,
+      config,
+      requirePrivateAcceptance,
+      deliveryOnly,
+    });
+    if (!adoption) return null;
     const session = hostedSession({
       channel: adoption.channel,
       agentId,
       hostId: adoption.hostId,
       config,
       launchEnv: launchContext?.env,
-      rebuild: { throughSeq: adoption.throughSeq, lossy: adoption.lossy },
+      requirePrivateAcceptance,
+      ...(adoption.deliveryOnly
+        ? { deliveryOnly: true as const }
+        : { rebuild: { throughSeq: adoption.throughSeq, lossy: adoption.lossy } }),
     });
     adoption.onAdopted?.(session);
     logger.info({ agentId, throughSeq: adoption.throughSeq }, "Adopted a hosted session");
@@ -496,14 +609,21 @@ export function createHostedAgentClient(input: {
     launchContext?: AgentLaunchContext,
     options?: AgentCreateSessionOptions,
   ): Promise<AgentSession> {
-    const adopted = await adopt(config, launchContext);
+    const requirePrivateAcceptance = privateAcceptanceRequirement(config, launchContext);
+    const adopted = await adopt(config, launchContext, requirePrivateAcceptance);
     if (adopted) return adopted;
-    const eligibility = { config, launchContext, persistSession: options?.persistSession };
-    if (routing.isEnabled() && isHostable(eligibility)) {
+    const eligibility = {
+      config,
+      launchContext,
+      persistSession: options?.persistSession,
+      requirePrivateAcceptance,
+    };
+    if ((requirePrivateAcceptance || routing.isEnabled()) && isHostable(eligibility)) {
       const hosted = await open({
         agentId: eligibility.launchContext.agentId,
         config,
         launchContext: eligibility.launchContext,
+        requirePrivateAcceptance,
         request: {
           kind: "create",
           agentId: eligibility.launchContext.agentId,
@@ -516,9 +636,33 @@ export function createHostedAgentClient(input: {
       });
       if (hosted) return hosted;
     }
-    const existing = await remnant(launchContext?.agentId, config, launchContext?.env);
+    const existing = await remnant(
+      launchContext?.agentId,
+      config,
+      launchContext?.env,
+      requirePrivateAcceptance,
+    );
     if (existing) return existing;
+    if (requirePrivateAcceptance) throw privateHostRequired();
     return inner.createSession(config, launchContext, options);
+  }
+
+  function resumeRequest(
+    handle: AgentPersistenceHandle,
+    config: AgentSessionConfig,
+    overrides: Partial<AgentSessionConfig> | undefined,
+    context: AgentLaunchContext & { agentId: string },
+  ): HostedOpenRequest {
+    return {
+      kind: "resume",
+      agentId: context.agentId,
+      config: toJson({ ...config, provider: inner.provider, cwd: config.cwd ?? "" }),
+      launchEnv: context.env,
+      runtimeSettings: input.runtimeSettings ? toJson(input.runtimeSettings) : undefined,
+      handle: toJson(handle),
+      overrides: overrides ? toJson(overrides) : undefined,
+      ...(input.customProvider ? { customProvider: input.customProvider } : {}),
+    };
   }
 
   async function resumeSession(
@@ -528,42 +672,51 @@ export function createHostedAgentClient(input: {
     options?: Parameters<AgentClient["resumeSession"]>[3],
   ): Promise<AgentSession> {
     const { config, overrides } = resumeConfig(handle, requestedOverrides);
-    const eligibility = { config, launchContext };
-    const adopted = options?.purpose === "history" ? null : await adopt(config, launchContext);
+    const requirePrivateAcceptance = privateAcceptanceRequirement(
+      config,
+      launchContext,
+      handle.metadata?.cwd,
+    );
+    // Ordinary saved history requires no running provider.
+    if (options?.purpose === "history") {
+      if (requirePrivateAcceptance) throw privateHostRequired();
+      return inner.resumeSession(handle, overrides, launchContext, options);
+    }
+    const adopted = await adopt(config, launchContext, requirePrivateAcceptance);
     if (adopted) return adopted;
-    // Reading saved history needs no running provider, so it stays in the worker.
-    if (options?.purpose !== "history" && routing.isEnabled() && isHostable(eligibility)) {
+    const eligibility = { config, launchContext, requirePrivateAcceptance };
+    if ((requirePrivateAcceptance || routing.isEnabled()) && isHostable(eligibility)) {
+      const context = eligibility.launchContext;
       const hosted = await open({
-        agentId: eligibility.launchContext.agentId,
+        agentId: context.agentId,
         config,
-        launchContext: eligibility.launchContext,
-        request: {
-          kind: "resume",
-          agentId: eligibility.launchContext.agentId,
-          config: toJson({ ...config, provider: inner.provider, cwd: config.cwd ?? "" }),
-          launchEnv: launchContext?.env,
-          runtimeSettings: input.runtimeSettings ? toJson(input.runtimeSettings) : undefined,
-          handle: toJson(handle),
-          overrides: overrides ? toJson(overrides) : undefined,
-          ...(input.customProvider ? { customProvider: input.customProvider } : {}),
-        },
+        launchContext: context,
+        requirePrivateAcceptance,
+        request: resumeRequest(handle, config, overrides, context),
       });
       if (hosted) return hosted;
     }
-    if (options?.purpose !== "history") {
-      const existing = await remnant(launchContext?.agentId, config, launchContext?.env);
-      if (existing) return existing;
-    }
+    const existing = await remnant(
+      launchContext?.agentId,
+      config,
+      launchContext?.env,
+      requirePrivateAcceptance,
+    );
+    if (existing) return existing;
+    if (requirePrivateAcceptance) throw privateHostRequired();
     return inner.resumeSession(handle, overrides, launchContext, options);
   }
 
   // Every member forwards unless the host changes it, so new client capabilities are not lost.
   return {
     provider: inner.provider,
+    supportsHostedPrivateAcceptance: true,
     get capabilities() {
       return inner.capabilities;
     },
     createSession,
+    attachFactoryDeliverySession: (config, context) =>
+      adopt(config, context, privateAcceptanceRequirement(config, context), true),
     resumeSession,
     getCatalogCacheKey: inner.getCatalogCacheKey?.bind(inner),
     fetchCatalog: (options, context) => inner.fetchCatalog(options, context),
@@ -575,6 +728,7 @@ export function createHostedAgentClient(input: {
     listFeatures: inner.listFeatures?.bind(inner),
     listImportableSessions: inner.listImportableSessions?.bind(inner),
     importSession: inner.importSession?.bind(inner),
+    assertPublicHistory: inner.assertPublicHistory?.bind(inner),
     isAvailable: (signal, options) => inner.isAvailable(signal, options),
     getDiagnostic: inner.getDiagnostic?.bind(inner),
     openResetCreditSession: inner.openResetCreditSession?.bind(inner),

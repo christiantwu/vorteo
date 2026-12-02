@@ -92,6 +92,7 @@ interface PluginServiceDependencies {
   /** Startup-owned observer; plugin reload cannot create or replace its owner. */
   factoryProject?: () => Pick<ProjectFactoryService, "invoke"> | null;
   factoryLean?: LeanHandlers;
+  factoryLeanSetupAvailable?(): boolean;
   usageAgents?: AgentUsageLookup;
   /** Keeps each account's last good usage reading across daemon restarts. */
   usageSnapshotPath?: string;
@@ -772,6 +773,12 @@ export class PluginService {
 
   supportsLeanFactoryReads(): boolean {
     return this.loadedLeanFactory() !== undefined;
+  }
+
+  supportsLeanFactorySetup(): boolean {
+    return (
+      this.supportsLeanFactoryReads() && this.dependencies.factoryLeanSetupAvailable?.() === true
+    );
   }
 
   private loadedLeanFactory(): LeanHandlers | undefined {

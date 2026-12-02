@@ -124,6 +124,28 @@ function portBindings(table) {
   return sorted(ports);
 }
 
+function managedMountRecord(raw) {
+  const { HostConfig: config } = raw;
+  const labels = raw.Config?.Labels ?? {};
+  const capAdd = config.CapAdd ?? [];
+  const deviceAccess = [config.Devices, config.DeviceRequests, config.DeviceCgroupRules];
+  return {
+    startedAt: raw.State.StartedAt ?? null,
+    composeProject: labels["com.docker.compose.project"] ?? null,
+    composeService: labels["com.docker.compose.service"] ?? null,
+    legacyMounts: config.Binds ?? [],
+    isolatedMounts:
+      config.Privileged === false &&
+      Array.isArray(config.CapDrop) &&
+      config.CapDrop.includes("ALL") &&
+      capAdd.every((capability) => ["CHOWN", "SETUID", "SETGID", "SETPCAP"].includes(capability)) &&
+      !config.PidMode &&
+      ["", "private", "shareable"].includes(config.IpcMode ?? "") &&
+      deviceAccess.every((entries) => !entries?.length) &&
+      !config.VolumesFrom?.length,
+  };
+}
+
 function containerRecord(raw, canonicalize, overlapsSocket) {
   requireField(record(raw) && fullId.test(raw.Id) && text(raw.Name) && text(raw.State?.Status));
   requireField(
@@ -143,6 +165,7 @@ function containerRecord(raw, canonicalize, overlapsSocket) {
     id: raw.Id,
     name: raw.Name,
     state: raw.State.Status,
+    ...managedMountRecord(raw),
     imageId: raw.Image ?? null,
     imageDigest: raw.ImageManifestDescriptor?.digest ?? null,
     mounts,
