@@ -5,4 +5,4 @@
 
 ## Maintenance review
 
-Verified `publishAdoptedMountTopology` and `verifyAdoptedContainerArtifactCustody` across live directory and file challenge probes, replaced-inode refusal during both verification and republication, missing snapshot refusal, archive-stat mismatch refusal, initial-publication post-start birthtime refusal, bind-backed volume refusal, paused-container refusal, double-observation TOCTOU checks, and `verifyFactoryCodexConfig` on `0.169.0-alpha.11.1` for both boundaries.
+Verified `publishAdoptedMountTopology` and `verifyAdoptedContainerArtifactCustody` across live directory and regular-file challenge probes (including baseline verification, high-entropy timestamp transition, verified restore convergence, and owned-probe cleanup), replaced-inode refusal during both verification and republication, missing snapshot refusal, archive-stat mismatch refusal, initial-publication post-start birthtime refusal, bind-backed volume refusal, paused-container refusal, double-observation TOCTOU checks, and `verifyFactoryCodexConfig` on `0.169.0-alpha.11.1` for both boundaries.

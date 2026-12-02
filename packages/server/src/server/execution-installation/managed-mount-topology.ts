@@ -811,6 +811,58 @@ async function waitForArchiveMtimeSync(
   );
 }
 
+async function removeOwnedProbeFile(
+  probeHost: string,
+  owned: { dev: bigint; ino: bigint },
+): Promise<boolean> {
+  try {
+    const current = await lstat(probeHost, { bigint: true });
+    if (current.isSymbolicLink() || current.dev !== owned.dev || current.ino !== owned.ino)
+      return false;
+    await unlink(probeHost);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function archiveMatchesRegularFile(
+  live: z.infer<typeof adoptedArchiveStat>,
+  expectedSize: bigint,
+  expectedMtimeNs: bigint,
+): boolean {
+  const liveIsDir = (live.mode & 0x80000000) !== 0;
+  return (
+    live.linkTarget === "" &&
+    !liveIsDir &&
+    BigInt(live.size) === expectedSize &&
+    parseIsoNanoseconds(live.mtime) === expectedMtimeNs
+  );
+}
+
+async function restoreProbedFileTimes(
+  handle: Awaited<ReturnType<typeof open>>,
+  before: { dev: bigint; ino: bigint; size: bigint },
+  expectedMtimeNs: bigint,
+  atimeSec: number,
+  origMtimeSec: number,
+): Promise<boolean> {
+  try {
+    const current = await handle.stat({ bigint: true });
+    const intact =
+      current.isFile() &&
+      current.dev === before.dev &&
+      current.ino === before.ino &&
+      current.size === before.size &&
+      current.mtimeNs === expectedMtimeNs;
+    if (!intact) return false;
+    await handle.utimes(atimeSec, origMtimeSec);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function proveActiveDirectoryBind(
   socketPath: string,
   targetContainerId: string,
@@ -827,7 +879,9 @@ async function proveActiveDirectoryBind(
   const nonce = randomBytes(32).toString("hex");
   const probeHost = join(hostPath, probeName);
   const probeDest = destination === "/" ? `/${probeName}` : `${destination}/${probeName}`;
+  let ownedProbe: { dev: bigint; ino: bigint } | null = null;
   let matched = false;
+  let cleanedUp = true;
   try {
     const handle = await open(
       probeHost,
@@ -835,6 +889,8 @@ async function proveActiveDirectoryBind(
       0o600,
     );
     try {
+      const probeStat = await handle.stat({ bigint: true });
+      ownedProbe = { dev: probeStat.dev, ino: probeStat.ino };
       await handle.writeFile(nonce, "utf8");
     } finally {
       await handle.close();
@@ -851,10 +907,12 @@ async function proveActiveDirectoryBind(
       signal,
     );
   } finally {
-    await unlink(probeHost).catch(() => undefined);
+    if (ownedProbe) {
+      cleanedUp = await removeOwnedProbeFile(probeHost, ownedProbe);
+    }
   }
-  if (!matched) return null;
-  await waitForArchiveMtimeSync(
+  if (!matched || !cleanedUp) return null;
+  const synced = await waitForArchiveMtimeSync(
     socketPath,
     targetContainerId,
     destination,
@@ -862,6 +920,7 @@ async function proveActiveDirectoryBind(
     probeTimeoutMs,
     signal,
   );
+  if (!synced) return null;
   const after = await lstat(hostPath, { bigint: true });
   const unchanged =
     after.dev === before.dev &&
@@ -884,34 +943,42 @@ async function proveActiveFileBind(
   const handle = await open(hostPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
   const atimeSec = Number(before.atimeNs) / 1e9;
   const origMtimeSec = Number((before.mtimeNs + 999n) / 1_000n) / 1e6;
+  let mutated = false;
+  let expectedNs = 0n;
   let matched = false;
+  let restoredOk = true;
   try {
     const fdStat = await handle.stat({ bigint: true });
-    if (!fdStat.isFile() || fdStat.dev !== before.dev || fdStat.ino !== before.ino) return null;
+    const fdMatches =
+      fdStat.isFile() &&
+      fdStat.dev === before.dev &&
+      fdStat.ino === before.ino &&
+      fdStat.size === before.size &&
+      fdStat.mtimeNs === before.mtimeNs;
+    if (!fdMatches) return null;
+    const baseline = await engineArchiveStat(socketPath, targetContainerId, destination, signal);
+    if (!archiveMatchesRegularFile(baseline, before.size, before.mtimeNs)) return null;
     const baseSec = Number(before.mtimeNs / 1_000_000_000n);
-    const probeSec = baseSec + 11 + randomInt(87);
-    const expectedNs = BigInt(probeSec) * 1_000_000_000n;
+    const probeSec = baseSec + 10 + randomInt(0, 100_000_000);
+    expectedNs = BigInt(probeSec) * 1_000_000_000n;
     await handle.utimes(atimeSec, probeSec);
+    mutated = true;
     matched = await waitUntilMatch(
       async () => {
         const live = await engineArchiveStat(socketPath, targetContainerId, destination, signal);
-        const liveIsDir = (live.mode & 0x80000000) !== 0;
-        return (
-          live.linkTarget === "" &&
-          !liveIsDir &&
-          BigInt(live.size) === before.size &&
-          parseIsoNanoseconds(live.mtime) === expectedNs
-        );
+        return archiveMatchesRegularFile(live, before.size, expectedNs);
       },
       probeTimeoutMs,
       signal,
     );
   } finally {
-    await handle.utimes(atimeSec, origMtimeSec).catch(() => undefined);
+    if (mutated) {
+      restoredOk = await restoreProbedFileTimes(handle, before, expectedNs, atimeSec, origMtimeSec);
+    }
     await handle.close();
   }
-  if (!matched) return null;
-  await waitForArchiveMtimeSync(
+  if (!matched || !restoredOk) return null;
+  const restoredSynced = await waitForArchiveMtimeSync(
     socketPath,
     targetContainerId,
     destination,
@@ -919,10 +986,12 @@ async function proveActiveFileBind(
     probeTimeoutMs,
     signal,
   );
+  if (!restoredSynced) return null;
   const after = await lstat(hostPath, { bigint: true });
   const unchanged =
     after.dev === before.dev &&
     after.ino === before.ino &&
+    after.size === before.size &&
     after.birthtimeNs === before.birthtimeNs;
   return unchanged ? `${before.dev}:${before.ino}` : null;
 }
