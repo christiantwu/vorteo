@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import which from "which";
+import { createEvidenceGit } from "../gate-bootstrap.js";
 import {
   createObservedSubmission,
   type ObservedApprovalPlan,
@@ -153,6 +154,30 @@ it("verifies the exact primary-approved pull against independently fetched Git o
     planRevision: "approved",
   });
   expect(f.sourceForHead).toHaveBeenCalledExactlyOnceWith({ issue, headSha, baseSha });
+});
+
+it("isolates global Git configuration and removes temporary files after success and failure", async () => {
+  const f = fixture();
+  const { gitDirectory } = await f.sourceForHead();
+  const temp = mkdtempSync(join(tmpdir(), "vorteo-evidence-git-test-"));
+  directories.push(temp);
+  const inheritedConfig = join(temp, ".gitconfig");
+  writeFileSync(inheritedConfig, "[user]\n\tname = Should not be read\n");
+  vi.stubEnv("HOME", temp);
+  vi.stubEnv("TEMP", temp);
+  vi.stubEnv("TMPDIR", temp);
+  vi.stubEnv("GIT_CONFIG_GLOBAL", inheritedConfig);
+  try {
+    const git = createEvidenceGit(gitBinary);
+    await expect(git(gitDirectory, ["config", "--global", "--list"])).resolves.toBe("");
+    expect(readdirSync(temp)).toEqual([".gitconfig"]);
+    await expect(
+      git(gitDirectory, ["rev-parse", "--verify", "refs/heads/not-created"]),
+    ).rejects.toMatchObject({ code: 128 });
+    expect(readdirSync(temp)).toEqual([".gitconfig"]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 it("requires a primary-approved plan and the caller's exact pull number and head", async () => {
