@@ -473,9 +473,9 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
           corners={compactGesturesEnabled ? "both" : appChromeLayout.contentCorners}
         >
           <View style={flexStyle}>
-            {/* On phones the sidebar is closed, so running maintenance shows above the page. The
-                wrapper is always rendered; only its bar switches, so a layout or chrome change
-                never remounts the page (#720). */}
+            {/* On phones the sidebar is closed, so running maintenance shows beneath each screen's
+                mobile toolbar. The context provider stays mounted so toggling never remounts the
+                page (#720). */}
             <MaintenancePhoneEntry enabled={isCompactLayout && chromeEnabled}>
               {children}
             </MaintenancePhoneEntry>

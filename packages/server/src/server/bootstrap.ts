@@ -9,10 +9,12 @@ import { createDashboardIntervalUsage } from "./dashboard-usage.js";
 import { loadPersistedConfig } from "./persisted-config.js";
 import { BlockedTaskReviewService } from "./agent/task-checklist/review-service.js";
 import { ChecklistWakeService } from "./agent/task-checklist/wake-service.js";
+import { AccountQuotaGate } from "./agent/usage-limit/account-quota-gate.js";
 import {
   readingFromProviderUsage,
   UsageLimitResumeService,
 } from "./agent/usage-limit/resume-service.js";
+import { usageForLaunchModel } from "./agent/account-pool/model-windows.js";
 import {
   createConfiguredBootstrapReview,
   deferBootstrapReview,
@@ -1409,8 +1411,35 @@ export async function createPaseoDaemon(
     historyFile: path.join(config.paseoHome, "provider-usage-history.json"),
   });
   providerUsageService.startHistorySampling();
-  agentManager.setUsageLimitObserver((provider, stop) => {
+  let notifyScheduleQuotaRecovered: ((provider: string) => void) | null = null;
+  const accountQuotaGate = new AccountQuotaGate({
+    readCachedUsage: async (options) => {
+      if (options?.forceRefresh) {
+        return providerUsageService.listUsage({ forceRefresh: true });
+      }
+      return (
+        providerUsageService.peekCachedUsage() ?? {
+          fetchedAt: new Date().toISOString(),
+          providers: [],
+        }
+      );
+    },
+    readHeldThreads: (provider) => agentManager.readHeldThreadsForProvider(provider),
+    resolveProviderType: (provider) => agentManager.resolveProviderType(provider),
+    onQueueWake: (agentId) => agentManager.wakeMessageQueue(agentId),
+    onProviderRecovered: (provider) => {
+      notifyScheduleQuotaRecovered?.(provider);
+    },
+  });
+  agentManager.setAccountQuotaGate(
+    accountQuotaGate,
+    (provider) =>
+      daemonConfigStore.get().providers?.[provider]?.autoResumeAfterUsageLimit !== false,
+  );
+  agentManager.setUsageLimitObserver((provider, stop, model) => {
     providerUsageService.recordUsageLimitStop(provider, stop);
+    providerUsageService.invalidate(provider);
+    accountQuotaGate.recordLiveStop(provider, stop, model);
   });
   const quotaReservePolling = new QuotaReservePolling({
     agentManager,
@@ -1977,6 +2006,8 @@ export async function createPaseoDaemon(
   const scheduleService = new ScheduleService({
     canStartWork: () => !agentManager.isRestartDraining(),
     quotaRunner: quotaPreflight,
+    checkAccountQuota: ({ provider, model }) => agentManager.isAccountQuotaAllowed(provider, model),
+    isAgentQueueWaiting: (agentId) => agentManager.hasPendingQueuedMessages(agentId),
     paseoHome: config.paseoHome,
     logger,
     agentManager,
@@ -1986,6 +2017,7 @@ export async function createPaseoDaemon(
     createPaseoWorktreeWorkspace: createSchedulePaseoWorktreeExternal,
     archiveWorkspace: archiveScheduleWorkspaceExternal,
   });
+  notifyScheduleQuotaRecovered = (provider) => scheduleService.notifyQuotaRecovered(provider);
   let checklistMonitoring = false;
   const checklistReady = () => checklistMonitoring && !agentManager.isRestartDraining();
   const checklistWakes = new ChecklistWakeService({
@@ -2056,13 +2088,21 @@ export async function createPaseoDaemon(
     logger,
     autoResumeEnabled: (provider) =>
       daemonConfigStore.get().providers?.[provider]?.autoResumeAfterUsageLimit !== false,
-    readUsage: async (provider) => {
+    readUsage: async (provider, model) => {
       const usage = await providerUsageService.listUsage({ forceRefresh: true });
-      return readingFromProviderUsage(
-        usage.providers.find((entry) => entry.providerId === provider),
-        Date.now(),
-      );
+      const entry = usage.providers.find((candidate) => candidate.providerId === provider);
+      const scoped = entry
+        ? usageForLaunchModel(entry, agentManager.resolveProviderType(provider), model)
+        : undefined;
+      return readingFromProviderUsage(scoped, Date.now());
     },
+    onProviderRecovered: (provider, model) => {
+      accountQuotaGate.clearLiveStop(provider, model, { recordCompletion: true });
+      providerUsageService.invalidate(provider);
+      void accountQuotaGate.recheckWaitingAgents(provider);
+      notifyScheduleQuotaRecovered?.(provider);
+    },
+    recheckWaitingQueues: () => accountQuotaGate.recheckWaitingAgents(),
   });
   quotaReservePolling.start();
   // Hosted sessions still running a turn are attached and registered for adoption before any

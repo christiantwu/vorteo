@@ -143,6 +143,19 @@ export class ProviderUsageService {
   }
 
   /**
+   * Returns the in-memory cached usage snapshot if still fresh, without triggering network
+   * or CLI fetches. Hot admission paths use this so a cold cache or slow provider never
+   * stalls queue or schedule dispatch.
+   */
+  peekCachedUsage(): ProviderUsageListResult | null {
+    const nowMs = this.now();
+    if (this.cached && nowMs - this.cached.fetchedAtMs < this.cacheTtlMs) {
+      return this.cached.result;
+    }
+    return null;
+  }
+
+  /**
    * `forceRefresh` bypasses the 2-minute list cache. A forced read from a client also skips
    * back-off; the background sampler's never does. Only an explicit `userRefresh` bypasses a
    * fetcher's `minPollIntervalMs` floor.

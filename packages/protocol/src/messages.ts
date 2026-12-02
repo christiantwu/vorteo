@@ -7641,6 +7641,8 @@ export const ProviderUsageStatusSchema = z.enum(["available", "unavailable", "er
 export const ProviderUsageWindowSchema = z.object({
   /** Exact, unambiguous family from a Claude model-scoped limit. Absent for older or ambiguous reports. */
   claudeModelFamily: z.enum(["opus", "sonnet", "haiku", "fable", "mythos"]).optional(),
+  /** Exact, unambiguous model group from an Antigravity quota report. Absent when unknown or older daemon. */
+  antigravityModelGroup: z.enum(["gemini", "third_party"]).optional(),
   id: z.string(),
   label: z.string(),
   /**

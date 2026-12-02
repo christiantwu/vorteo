@@ -350,8 +350,14 @@ export function PresetControls({
   );
 }
 const styles = StyleSheet.create((theme) => ({
-  inline: { height: NEW_WORKSPACE_CARD_HEIGHT, width: "100%" },
-  inlineCompact: { height: 340, width: "100%" },
+  inline: {
+    height: NEW_WORKSPACE_CARD_HEIGHT,
+    maxHeight: "100%",
+    flexShrink: 1,
+    minHeight: 0,
+    width: "100%",
+  },
+  inlineCompact: { height: 340, maxHeight: "100%", flexShrink: 1, minHeight: 0, width: "100%" },
   touchControls: { flexShrink: 1, flexWrap: "nowrap" },
   centerControls: { justifyContent: "center", marginHorizontal: 8 },
   controls: {

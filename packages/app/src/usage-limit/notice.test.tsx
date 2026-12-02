@@ -13,12 +13,15 @@ vi.hoisted(async () => {
 
 const state = vi.hoisted(() => ({
   supported: true,
+  canSwitchProfile: true,
   connected: true,
+  omitAgentMaps: false,
   hold: undefined as UsageLimitHold | undefined,
   autoResume: undefined as boolean | undefined,
   setResume: vi.fn(),
   patchConfig: vi.fn(),
   reportError: vi.fn(),
+  requestProfilePicker: vi.fn(),
 }));
 
 vi.mock("@/stores/session-store", () => ({
@@ -27,8 +30,12 @@ vi.mock("@/stores/session-store", () => ({
       sessions: {
         host: {
           serverInfo: { features: { usageLimitResume: state.supported } },
-          agentDetails: new Map(),
-          agents: new Map([["agent", { usageLimitHold: state.hold, archivedAt: null }]]),
+          ...(state.omitAgentMaps
+            ? {}
+            : {
+                agentDetails: new Map(),
+                agents: new Map([["agent", { usageLimitHold: state.hold, archivedAt: null }]]),
+              }),
         },
       },
     }),
@@ -39,7 +46,11 @@ vi.mock("@/runtime/host-runtime", () => ({
 }));
 vi.mock("@/runtime/host-features", () => ({
   useHostFeature: (_serverId: string, feature: string) =>
-    feature === "usageLimitResume" && state.supported,
+    (feature === "usageLimitResume" && state.supported) ||
+    (feature === "agentProfileSwitch" && state.canSwitchProfile),
+}));
+vi.mock("@/profile-switch/picker-request", () => ({
+  requestProfilePicker: state.requestProfilePicker,
 }));
 vi.mock("@/hooks/use-daemon-config", () => ({
   useDaemonConfig: () => ({
@@ -77,7 +88,9 @@ let queryClient: QueryClient;
 
 beforeEach(() => {
   state.supported = true;
+  state.canSwitchProfile = true;
   state.connected = true;
+  state.omitAgentMaps = false;
   state.hold = { stoppedAt: "2026-10-22T17:00:00.000Z", attempts: 0 };
   state.autoResume = undefined;
   vi.clearAllMocks();
@@ -160,4 +173,21 @@ it("hides the account switch on hosts without the feature", async () => {
     <UsageLimitResumeSwitch serverId="host" providerId="claude" providerLabel="Claude" />,
   );
   expect(find("provider-auto-resume-claude")).toBeNull();
+});
+
+it("offers Switch account when profile switching is supported and shows held queue count", async () => {
+  await render(<UsageLimitNotice serverId="host" agentId="agent" queuedCount={2} />);
+  expect(container.textContent).toContain("2 queued messages are held until then.");
+  const switchButton = find("usage-limit-switch-account");
+  expect(switchButton).not.toBeNull();
+  await act(async () => switchButton?.click());
+  expect(state.requestProfilePicker).toHaveBeenCalledWith({ serverId: "host", agentId: "agent" });
+
+  state.canSwitchProfile = false;
+  await render(<UsageLimitNotice serverId="host" agentId="agent" />);
+  expect(find("usage-limit-switch-account")).toBeNull();
+
+  state.omitAgentMaps = true;
+  await render(<UsageLimitNotice serverId="host" agentId="agent" />);
+  expect(container.textContent).toBe("");
 });

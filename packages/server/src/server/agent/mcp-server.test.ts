@@ -9485,7 +9485,7 @@ describe("thread checklist MCP tools", () => {
         expect(schema?.type).toBe("object");
         const serialized = JSON.stringify(schema);
         expect(serialized).not.toContain('"oneOf"');
-        expect(serialized.length).toBeLessThan(4096);
+        expect(Buffer.byteLength(serialized, "utf8")).toBeLessThan(4096);
         assertOnlyNullableAnyOf(schema);
       }
       const catalog = await createPaseoToolCatalog({
@@ -9658,12 +9658,175 @@ describe("thread checklist MCP tools", () => {
         arguments: { mutation: { operation: "update", id: "two", text: "Two" }, mutations: null },
       });
       expect(withNull.isError).not.toBe(true);
+      const withNullMutation = await client.callTool({
+        name: "update_checklist",
+        arguments: {
+          mutation: null,
+          mutations: [{ operation: "update", id: "two", text: "Two updated" }],
+        },
+      });
+      expect(withNullMutation.isError).not.toBe(true);
+      await expect(
+        catalog.executeTool("update_checklist", {
+          mutation: { operation: "update", id: "two", text: "Extra" },
+          unexpectedTopKey: true,
+        }),
+      ).rejects.toBeInstanceOf(PaseoToolInputError);
       expect((await storage.get(agent.id))?.tasks?.map((item) => item.id)).toEqual([
         "verify",
         "one",
         "two",
       ]);
     } finally {
+      await client.close();
+      await server.close();
+      await agentManager.closeAgent(agent.id);
+      await agentManager.flush();
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps every advertised MCP tool compact and union-free, including respond_to_permission", async () => {
+    const logger = createTestLogger();
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-catalog-compact-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const agentManager = new AgentManager({
+      clients: createTestAgentClients(),
+      registry: storage,
+      logger,
+    });
+    const agent = await agentManager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    const respondSpy = vi
+      .spyOn(agentManager, "respondToPermission")
+      .mockImplementation(async () => undefined);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage: storage,
+      callerAgentId: agent.id,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      browserToolsEnabled: true,
+      browserToolsBroker: new FakeBrowserToolsBroker({
+        requestId: "req-compact",
+        ok: true,
+        result: { command: "list_tabs", tabs: [] },
+      }) as BrowserToolsBroker,
+      paseoHome: workdir,
+      logger,
+    });
+    const client = await connectInMemoryMcpClient(server);
+    try {
+      const assertOnlyNullableAnyOf = (node: unknown) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) assertOnlyNullableAnyOf(item);
+          return;
+        }
+        for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+          if (key === "anyOf") {
+            expect(Array.isArray(value)).toBe(true);
+            const branches = value as unknown[];
+            expect(branches).toHaveLength(2);
+            expect(
+              branches.some(
+                (branch) =>
+                  typeof branch === "object" &&
+                  branch !== null &&
+                  (branch as { type?: unknown }).type === "null",
+              ),
+            ).toBe(true);
+          }
+          assertOnlyNullableAnyOf(value);
+        }
+      };
+
+      const { tools } = await client.listTools();
+      expect(tools.length).toBeGreaterThanOrEqual(70);
+      for (const tool of tools) {
+        expect(tool.inputSchema.type, `${tool.name} root schema must be object`).toBe("object");
+        const serializedSchema = JSON.stringify(tool.inputSchema);
+        expect(serializedSchema, `${tool.name} must not emit oneOf`).not.toContain('"oneOf"');
+        assertOnlyNullableAnyOf(tool.inputSchema);
+        const totalBytes = Buffer.byteLength(
+          JSON.stringify({
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.inputSchema,
+          }),
+          "utf8",
+        );
+        expect(totalBytes, `${tool.name} exceeds 4096 bytes (${totalBytes})`).toBeLessThan(4096);
+      }
+
+      const checklistSchema = tools.find((tool) => tool.name === "update_checklist")?.inputSchema
+        .properties as Record<string, { type?: unknown; anyOf?: unknown }> | undefined;
+      expect(checklistSchema?.mutation?.type).toBe("object");
+      expect(checklistSchema?.mutation?.anyOf).toBeUndefined();
+      expect(checklistSchema?.mutations?.type).toBe("array");
+      expect(checklistSchema?.mutations?.anyOf).toBeUndefined();
+
+      const permissionSchema = tools.find((tool) => tool.name === "respond_to_permission")
+        ?.inputSchema.properties?.response as
+        | { type?: unknown; properties?: Record<string, unknown> }
+        | undefined;
+      expect(permissionSchema?.type).toBe("object");
+      expect(Object.keys(permissionSchema?.properties ?? {}).sort()).toEqual([
+        "behavior",
+        "interrupt",
+        "message",
+        "selectedActionId",
+        "updatedInput",
+        "updatedPermissions",
+      ]);
+
+      const catalog = await createPaseoToolCatalog({
+        agentManager,
+        agentStorage: storage,
+        callerAgentId: agent.id,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+      await expect(
+        catalog.executeTool("respond_to_permission", {
+          agentId: agent.id,
+          requestId: "req-proto",
+          response: { behavior: "toString" },
+        }),
+      ).rejects.toBeInstanceOf(PaseoToolInputError);
+
+      await catalog.executeTool("respond_to_permission", {
+        agentId: agent.id,
+        requestId: "req-allow",
+        response: {
+          behavior: "allow",
+          updatedInput: { ok: true },
+          message: "stripped-from-allow",
+          interrupt: true,
+        },
+      });
+      expect(respondSpy).toHaveBeenLastCalledWith(agent.id, "req-allow", {
+        behavior: "allow",
+        updatedInput: { ok: true },
+      });
+
+      await catalog.executeTool("respond_to_permission", {
+        agentId: agent.id,
+        requestId: "req-deny",
+        response: {
+          behavior: "deny",
+          message: "No",
+          interrupt: false,
+          updatedInput: { stripped: true },
+        },
+      });
+      expect(respondSpy).toHaveBeenLastCalledWith(agent.id, "req-deny", {
+        behavior: "deny",
+        message: "No",
+        interrupt: false,
+      });
+    } finally {
+      respondSpy.mockRestore();
       await client.close();
       await server.close();
       await agentManager.closeAgent(agent.id);

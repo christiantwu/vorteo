@@ -306,6 +306,16 @@ export class MessageQueueService {
     return this.store.read(agentId);
   }
 
+  async hasPendingItems(agentId: string): Promise<boolean> {
+    const snapshot = await this.read(agentId);
+    return (
+      !snapshot.paused &&
+      snapshot.items.some(
+        (item) => item.delivery.status === "queued" || item.delivery.status === "dispatching",
+      )
+    );
+  }
+
   async acceptedHistory(agentId: string, options?: { passive: boolean }) {
     // Passive timeline reads must not recover pending deliveries or publish queue changes.
     if (!options?.passive) await this.initialize();
