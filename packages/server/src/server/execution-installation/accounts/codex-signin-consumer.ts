@@ -127,7 +127,14 @@ export async function resolveFactoryCodexAccount(
     : Boolean(definition.accountId && entry.data.installationAccountId === definition.accountId);
   if (!matchesAccount) return null;
   pinCodexHome(codexHome);
-  const codexBinary = await resolveBinary();
+  const baseEntry = ProviderOverrideSchema.safeParse(store.get().providers.codex);
+  const configuredCommand =
+    entry.data.command ?? (baseEntry.success ? baseEntry.data.command : undefined);
+  const configuredBinary =
+    configuredCommand?.length === 1 && isAbsolute(configuredCommand[0])
+      ? configuredCommand[0]
+      : null;
+  const codexBinary = configuredBinary ?? (await resolveBinary());
   if (!codexBinary || !isAbsolute(codexBinary)) return null;
   return { providerId, accountKey: definition.id, codexHome, codexBinary };
 }

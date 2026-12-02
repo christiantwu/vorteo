@@ -250,6 +250,48 @@ test("daemon provider runtime routes the installed account through the session h
   );
 });
 
+test("resolveFactoryCodexAccount uses configured base codex command when PATH lookup is empty", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "factory-configured-codex-")));
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const creationId = "00000000-0000-4000-8000-000000000002";
+  const providerId = `codex-account-${creationId}`;
+  const codexHome = join(home, "codex-accounts", providerId);
+  mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+  const configuredPath = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex";
+  const store = {
+    readInstallationSettingsAuthority: async () => ({
+      environment: "host",
+      serverId: "host",
+      settings: {
+        providerDefinitions: [
+          {
+            id: "fixture-configured",
+            providerType: "codex",
+            bindings: { host: providerId },
+            policy: { enabled: true },
+            accountSetup: { provider: "codex", creationId },
+          },
+        ],
+        resourceExclusions: {},
+      },
+    }),
+    get: () => ({
+      providers: {
+        codex: { command: [configuredPath], enabled: false },
+        [providerId]: { extends: "codex", label: "Fixture", env: { CODEX_HOME: codexHome } },
+      },
+    }),
+  } as unknown as DaemonConfigStore;
+  await expect(
+    resolveFactoryCodexAccount(store, home, "host", providerId, async () => null),
+  ).resolves.toEqual({
+    providerId,
+    accountKey: "fixture-configured",
+    codexHome,
+    codexBinary: configuredPath,
+  });
+});
+
 test("confined Codex opens and resumes only with the current daemon-resolved account", async () => {
   let current: FactoryManagedCodexAccount | null = managedAccount;
   let reads = 0;

@@ -3949,7 +3949,10 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private verifiedThreadRollback(userAgent: unknown): boolean {
     if (!this.config.factoryCodexBoundary) return codexServerHasThreadRollback(userAgent);
-    if (typeof userAgent !== "string" || !/\b0\.162\.1\b/u.test(userAgent))
+    if (
+      typeof userAgent !== "string" ||
+      !/\b(?:0\.162\.1|0\.169\.0-alpha\.11\.1)\b/u.test(userAgent)
+    )
       throw new Error("This Codex build has no verified Factory sandbox contract.");
     return false;
   }

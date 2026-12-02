@@ -7,6 +7,7 @@ import { InstallationConfigSchema } from "../../../execution-installation/config
 import { readPrivateBootstrapConfigurationBytes } from "../../../execution-installation/coordinator-bootstrap-private-configuration.js";
 import {
   installedTopologyObserver,
+  verifyAdoptedContainerArtifactCustody,
   verifyManagedMountTopology,
 } from "../../../execution-installation/managed-mount-topology.js";
 import type { LeanBootstrapDependencies } from "../bootstrap.js";
@@ -132,7 +133,10 @@ export async function loadNativeArtifactTopology(input: NativeGateBootstrapInput
     if (config.public.environments.find(({ kind }) => kind === "host")?.serverId !== input.serverId)
       return undefined;
     const hostOnly = !config.container && config.public.environments.length === 1;
-    const paired = hostOnly ? null : await loadPairedMountTopology(input, config, root);
+    const paired = hostOnly
+      ? null
+      : ((await loadPairedMountTopology(input, config, root)) ??
+        (await loadAdoptedContainerArtifactTopology(input, config, root)));
     if (!hostOnly && !paired) return undefined;
     return async (path: string) => {
       try {
@@ -188,6 +192,41 @@ async function loadPairedMountTopology(
     return (
       currentPin?.socket === pin.socket &&
       isDeepStrictEqual(await fileIdentity(pin.socket), socket) &&
+      (await realpath(releaseLink)) === runtime
+    );
+  };
+}
+
+async function loadAdoptedContainerArtifactTopology(
+  input: NativeGateBootstrapInput,
+  config: ReturnType<typeof InstallationConfigSchema.parse>,
+  root: string,
+) {
+  const { clientConfigFile, paseoHome, serverId, runningRuntime } = input;
+  const gate = config.container?.factoryGate;
+  if (!clientConfigFile || !gate) return null;
+  const releaseLink =
+    config.deployment?.hostReleaseLink ??
+    config.sourceUpdates?.currentReleaseLink ??
+    join(root, "current");
+  const runtime = await realpath(runningRuntime);
+  if (runtime !== (await realpath(releaseLink))) return null;
+  const socket = await fileIdentity(gate.socket);
+  return async (paths: readonly string[], physicalProtectedDirectories?: readonly string[]) => {
+    if ((await realpath(releaseLink)) !== runtime) return false;
+    const verified = await verifyAdoptedContainerArtifactCustody({
+      clientConfigFile,
+      paseoHome,
+      serverId,
+      environment: "host",
+      socket: gate.socket,
+      containerId: gate.container,
+      protectedPaths: [runtime, ...paths],
+      physicalProtectedDirectories,
+    });
+    return (
+      verified &&
+      isDeepStrictEqual(await fileIdentity(gate.socket), socket) &&
       (await realpath(releaseLink)) === runtime
     );
   };

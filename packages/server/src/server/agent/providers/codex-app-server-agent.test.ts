@@ -426,9 +426,12 @@ test.skipIf(process.platform !== "darwin")(
       sandbox: { type: "readOnly", networkAccess: false },
     };
 
-    function fixture(effectiveConfig: Record<string, unknown> = safeConfig) {
+    function fixture(
+      effectiveConfig: Record<string, unknown> = safeConfig,
+      userAgent = "codex/0.162.1",
+    ) {
       const rpc = createFakeCodexAppServer({
-        initialize: () => ({ userAgent: "codex/0.162.1" }),
+        initialize: () => ({ userAgent }),
         "config/read": () => ({ config: effectiveConfig }),
         "thread/start": () => response,
         "thread/resume": () => response,
@@ -535,6 +538,13 @@ test.skipIf(process.platform !== "darwin")(
         customProvider,
       });
       await expect(noBinding.createSession(config)).rejects.toThrow(/no verified managed account/);
+      const verified169 = fixture(safeConfig, "codex/0.169.0-alpha.11.1");
+      const session169 = await verified169.provider.createSession(config);
+      await session169.close();
+      const unverified = fixture(safeConfig, "codex/0.999.0");
+      await expect(unverified.provider.createSession(config)).rejects.toThrow(
+        /no verified Factory sandbox contract/,
+      );
       const customCommand = new CodexAppServerAgentClient(
         createTestLogger(),
         {

@@ -469,3 +469,129 @@ it("revokes managed Host peers when a Dev mount or a changed credential compromi
     await Promise.all([a.dispose(), b.dispose()]);
   }
 }, 30_000);
+
+it("verifies artifact directory custody on an adopted paired Host+Dev installation", async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "ng-adopted-"));
+  const runtime = join(root, "current");
+  const paseoHome = join(root, "state", "host");
+  const engine = join(root, "engine");
+  const artifact = join(paseoHome, "artifacts", "Syn3h-stable");
+  const devMount = join(root, "guest-mount");
+  await Promise.all(
+    [runtime, paseoHome, engine, artifact, devMount].map((dir) =>
+      mkdir(dir, { mode: 0o700, recursive: true }),
+    ),
+  );
+  const socket = join(engine, "docker.sock");
+  const clientConfigFile = join(root, "host-agent.json");
+  const serverId = "srv_adopted_host";
+  const devServerId = "srv_adopted_dev";
+  const file = (path: string, value: unknown) =>
+    writeFile(path, JSON.stringify(value), { mode: 0o600 });
+  await Promise.all([
+    writeFile(join(paseoHome, "server-id"), serverId, { mode: 0o600 }),
+    file(clientConfigFile, { kind: "host-agent" }),
+    file(join(root, "installation.json"), {
+      version: 1,
+      installationId,
+      root,
+      hostHome: paseoHome,
+    }),
+    file(join(root, "coordinator.json"), {
+      public: {
+        version: 1,
+        installationId,
+        origin: "https://adopted.example",
+        environments: [
+          { kind: "host", serverId, endpoint: "localhost:1", useTls: false },
+          { kind: "container", serverId: devServerId, endpoint: "localhost:2", useTls: false },
+        ],
+      },
+      listenPort: 4000,
+      webDistDir: runtime,
+      stateDir: paseoHome,
+      ownerPasswordHash: "$2-fixture",
+      hostAgentTokenHash: "c".repeat(64),
+      containerAgentTokenHash: "d".repeat(64),
+      host: {
+        endpoint: "127.0.0.1:1",
+        password: "host-fixture",
+        launchdService: "gui/501/local.vorteo.adopted",
+      },
+      container: {
+        endpoint: "127.0.0.1:2",
+        password: "dev-fixture",
+        factoryGate: {
+          docker: "/usr/bin/docker",
+          socket,
+          container: devId,
+          verify: {
+            script: join(root, "verify.sh"),
+            sha256: "a".repeat(64),
+            lockInode: 1,
+            ownerMode: "paused",
+          },
+        },
+      },
+    }),
+  ]);
+  let mounts: Array<Record<string, unknown>> = [
+    { Type: "bind", Source: devMount, Destination: "/workspace" },
+    {
+      Type: "volume",
+      Source: "/var/lib/docker/volumes/adopted-tailscale/_data",
+      Destination: "/var/lib/tailscale",
+    },
+  ];
+  let privileged = false;
+  const fake = createServer((request, response) => {
+    const devRow = {
+      Id: devId,
+      State: { Status: "running" },
+      HostConfig: { Privileged: privileged, NetworkMode: "adopted_default" },
+      Mounts: mounts,
+    };
+    const paths = new Map<string, unknown>([
+      [`/containers/${devId}/json`, devRow],
+      ["/containers/json?all=1", [{ Id: devId, Mounts: mounts }]],
+    ]);
+    const value = request.method === "GET" ? paths.get(request.url ?? "") : undefined;
+    response.statusCode = value ? 200 : 404;
+    response.end(JSON.stringify(value ?? null));
+  }).listen(socket);
+  await once(fake, "listening");
+  try {
+    const delivery = await loadNativeArtifactTopology({
+      environment: "host",
+      runningRuntime: runtime,
+      paseoHome,
+      clientConfigFile,
+      serverId,
+      logger: pino({ level: "silent" }),
+    });
+    expect(delivery).toBeTypeOf("function");
+    expect(await delivery!(artifact)).toBe(true);
+    expect(await delivery!(paseoHome)).toBe(true);
+
+    // Direct bind mount or Docker Desktop /host_mnt overlap must deny custody.
+    mounts = [{ Type: "bind", Source: artifact, Destination: "/leaked" }];
+    expect(await delivery!(artifact)).toBe(false);
+    mounts = [{ Type: "bind", Source: `/host_mnt${artifact}`, Destination: "/leaked" }];
+    expect(await delivery!(artifact)).toBe(false);
+
+    // Privileged Dev container or Docker socket exposure must deny custody.
+    mounts = [{ Type: "bind", Source: devMount, Destination: "/workspace" }];
+    privileged = true;
+    expect(await delivery!(artifact)).toBe(false);
+    privileged = false;
+    mounts = [
+      { Type: "bind", Source: devMount, Destination: "/workspace" },
+      { Type: "bind", Source: socket, Destination: "/var/run/docker.sock" },
+    ];
+    expect(await delivery!(artifact)).toBe(false);
+  } finally {
+    fake.closeAllConnections();
+    await new Promise<void>((resolve) => fake.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+}, 20_000);
