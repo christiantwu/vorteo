@@ -17,7 +17,10 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import pino from "pino";
 import { expect, it } from "vitest";
-import { installedTopologyObserver } from "../../../execution-installation/managed-mount-topology.js";
+import {
+  installedTopologyObserver,
+  publishAdoptedMountTopology,
+} from "../../../execution-installation/managed-mount-topology.js";
 import { createDockerGateBoundary } from "../gate-command-runner.js";
 import {
   loadNativeArtifactTopology,
@@ -578,6 +581,15 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     mtime: `${new Date(Number(devMountStat.mtimeNs / 1_000_000n)).toISOString().slice(0, 19)}.${String(devMountStat.mtimeNs % 1_000_000_000n).padStart(9, "0")}Z`,
     linkTarget: "",
   };
+  const tarHeader = Buffer.alloc(512, 0);
+  const devIdContent = Buffer.from(`${devServerId}\n`, "utf8");
+  tarHeader.write("server-id", 0, "utf8");
+  tarHeader.write(devIdContent.length.toString(8).padStart(11, "0"), 124, "utf8");
+  const devIdTar = Buffer.concat([
+    tarHeader,
+    devIdContent,
+    Buffer.alloc(512 - devIdContent.length),
+  ]);
   const fake = createServer((request, response) => {
     if (request.method === "HEAD" && request.url?.startsWith(`/containers/${devId}/archive?`)) {
       const payload = archiveStatOverride ?? devMountArchiveStat;
@@ -587,6 +599,14 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
         Buffer.from(JSON.stringify(payload)).toString("base64"),
       );
       response.end();
+      return;
+    }
+    if (
+      request.method === "GET" &&
+      request.url === `/containers/${devId}/archive?path=%2Fhome%2Fpaseo%2F.paseo%2Fserver-id`
+    ) {
+      response.statusCode = 200;
+      response.end(devIdTar);
       return;
     }
     if (request.url === `/containers/${devId}/json`) {
@@ -609,6 +629,7 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
       ...(extraRow ? [{ Id: extraRow.id, State: extraRow.state, Mounts: extraRow.mounts }] : []),
     ];
     const paths = new Map<string, unknown>([
+      ["/info", { ID: "adopted-engine" }],
       [`/containers/${devId}/json`, devRow],
       ...(extraRow
         ? [
@@ -641,6 +662,7 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
   }).listen(socket);
   await once(fake, "listening");
   try {
+    const baselineMounts = [...mounts];
     const delivery = await loadNativeArtifactTopology({
       environment: "host",
       runningRuntime: runtime,
@@ -650,6 +672,16 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
       logger: pino({ level: "silent" }),
     });
     expect(delivery).toBeTypeOf("function");
+    // Missing trusted adopted-mount-topology.json must deny custody.
+    expect(await delivery!(artifact)).toBe(false);
+
+    await publishAdoptedMountTopology({
+      clientConfigFile,
+      paseoHome,
+      serverId,
+      socket,
+      containerId: devId,
+    });
     expect(await delivery!(artifact)).toBe(true);
     expect(await delivery!(paseoHome)).toBe(true);
 
@@ -657,6 +689,7 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     volumeOptions = { type: "none", o: "bind", device: artifact };
     expect(await delivery!(artifact)).toBe(false);
     volumeOptions = null;
+    expect(await delivery!(artifact)).toBe(true);
 
     // Direct bind mount or Docker Desktop /host_mnt overlap must deny custody.
     mounts = [{ Type: "bind", Source: artifact, Destination: "/leaked" }];
@@ -670,19 +703,44 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     mounts = [{ Type: "bind", Source: alias, Destination: "/leaked-runtime" }];
     expect(await delivery!(artifact)).toBe(false);
 
+    // Restore ordinary bind mounts and confirm baseline passes before testing archive/birth checks.
+    mounts = baselineMounts;
+    expect(await delivery!(artifact)).toBe(true);
+
     // Replaced bind source whose live container mount stat differs must deny custody.
     archiveStatOverride = { ...devMountArchiveStat, size: devMountArchiveStat.size + 64 };
     expect(await delivery!(artifact)).toBe(false);
     archiveStatOverride = null;
+    expect(await delivery!(artifact)).toBe(true);
 
     // Bind source born after container start must deny custody.
     const origStartedAt = startedAt;
     startedAt = "2020-01-01T00:00:00Z";
     expect(await delivery!(artifact)).toBe(false);
     startedAt = origStartedAt;
+    expect(await delivery!(artifact)).toBe(true);
+
+    // Replaced bind directory with a different inode (even with matching archive stat) must deny custody.
+    await rm(devMount, { recursive: true, force: true });
+    await mkdir(devMount, { mode: 0o700 });
+    const refreshedStat = await lstat(devMount, { bigint: true });
+    archiveStatOverride = {
+      size: Number(refreshedStat.size),
+      mode: 0x800001c0,
+      mtime: `${new Date(Number(refreshedStat.mtimeNs / 1_000_000n)).toISOString().slice(0, 19)}.${String(refreshedStat.mtimeNs % 1_000_000_000n).padStart(9, "0")}Z`,
+      linkTarget: "",
+    };
+    expect(await delivery!(artifact)).toBe(false);
+    await publishAdoptedMountTopology({
+      clientConfigFile,
+      paseoHome,
+      serverId,
+      socket,
+      containerId: devId,
+    });
+    expect(await delivery!(artifact)).toBe(true);
 
     // Unresolved bind mount on another running or paused container must fail closed.
-    mounts = [{ Type: "bind", Source: devMount, Destination: "/workspace" }];
     for (const state of ["running", "paused"]) {
       extraRow = {
         id: gateId,
@@ -700,12 +758,15 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     };
     expect(await delivery!(artifact)).toBe(false);
     extraRow = null;
+    expect(await delivery!(artifact)).toBe(true);
 
     // Container topology mutation between observations must fail closed.
     inspectCalls = 0;
     mutateOnSecondRead = true;
     expect(await delivery!(artifact)).toBe(false);
     mutateOnSecondRead = false;
+    startedAt = origStartedAt;
+    expect(await delivery!(artifact)).toBe(true);
 
     // Missing security fields, privileged Dev container, or Docker socket exposure must deny custody.
     privileged = undefined;

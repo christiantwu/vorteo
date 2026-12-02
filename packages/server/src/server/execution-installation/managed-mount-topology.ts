@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { ExecutionInstallationSchema } from "@getpaseo/protocol/execution-installation";
+import { writePrivateFileAtomicSync } from "../private-files.js";
 import { readPrivateBootstrapConfigurationBytes } from "./coordinator-bootstrap-private-configuration.js";
 
 const fileName = "managed-mount-topology.json";
@@ -417,11 +418,44 @@ export async function verifyManagedMountTopology(input: ManagedMountTopologyInpu
   }
 }
 
+export const ADOPTED_MOUNT_TOPOLOGY_FILE = "adopted-mount-topology.json";
 const adoptedContainerMount = z.object({
   Type: identifier,
   Name: z.string().optional(),
   Source: z.string().optional(),
   Destination: z.string().optional(),
+});
+const adoptedStoredMount = z
+  .strictObject({
+    type: identifier,
+    name: z.string().nullable(),
+    source: nativePath.nullable(),
+    sourceIdentity: z
+      .string()
+      .regex(/^\d+:\d+$/u)
+      .nullable(),
+    destination: z.string().startsWith("/").nullable(),
+  })
+  .refine(
+    (value) => value.type !== "bind" || (value.source !== null && value.sourceIdentity !== null),
+  );
+const adoptedStoredContainer = z.strictObject({
+  id: containerId,
+  state: identifier,
+  startedAt: z.string().min(1),
+  mounts: z.array(adoptedStoredMount),
+});
+const adoptedTopologySchema = z.strictObject({
+  version: z.literal(1),
+  installationId: identifier,
+  hostServerId: identifier,
+  devServerId: identifier,
+  engineId: identifier,
+  engineSocket: nativePath,
+  engineSocketIdentity: z.string().regex(/^\d+:\d+$/u),
+  containerId,
+  startedAt: z.string().min(1),
+  containers: z.array(adoptedStoredContainer).min(1),
 });
 const adoptedContainerDetail = z.object({
   Id: containerId,
@@ -503,49 +537,97 @@ async function resolveExistingHostPath(candidate: string): Promise<string | null
   }
 }
 
-async function readAdoptedNativeScope(input: AdoptedContainerArtifactCustodyInput, uid: number) {
+function adoptedStoredScopeMatches(
+  stored: z.infer<typeof adoptedTopologySchema> | null,
+  expected: {
+    installationId: string;
+    hostServerId: string;
+    devServerId: string | undefined;
+    engineSocket: string;
+    containerId: string;
+  },
+): boolean {
+  if (!stored) return true;
+  return (
+    stored.installationId === expected.installationId &&
+    stored.hostServerId === expected.hostServerId &&
+    stored.devServerId === expected.devServerId &&
+    stored.engineSocket === expected.engineSocket &&
+    stored.containerId === expected.containerId
+  );
+}
+
+async function isPrivateAdoptedDirectory(path: string, uid: number): Promise<boolean> {
+  if ((await realpath(path)) !== path) return false;
+  const info = await lstat(path);
+  return info.isDirectory() && info.uid === uid && (info.mode & 0o077) === 0;
+}
+
+async function readAdoptedNativeScope(
+  input: AdoptedContainerArtifactCustodyInput,
+  uid: number,
+  requireTopologyFile: boolean,
+) {
   const root = dirname(input.clientConfigFile);
   const home = join(root, "state", "host");
-  if (
-    home !== input.paseoHome ||
-    !nativePath.safeParse(root).success ||
-    !nativePath.safeParse(input.socket).success ||
-    (await realpath(home)) !== home ||
-    (await realpath(input.socket)) !== input.socket
-  )
-    return null;
-  const homeIdentity = await lstat(home);
-  if (!homeIdentity.isDirectory() || homeIdentity.uid !== uid || homeIdentity.mode & 0o077)
-    return null;
+  const validPaths =
+    home === input.paseoHome &&
+    nativePath.safeParse(root).success &&
+    nativePath.safeParse(input.socket).success &&
+    (await realpath(input.socket)) === input.socket &&
+    (await isPrivateAdoptedDirectory(home, uid));
+  if (!validPaths) return null;
   const read = (file: string) => readPrivateBootstrapConfigurationBytes(file, uid);
-  const files = [
+  const baseFiles = [
     input.clientConfigFile,
     join(root, "installation.json"),
     join(root, "coordinator.json"),
     join(home, "server-id"),
   ];
+  const files = requireTopologyFile
+    ? [...baseFiles, join(root, ADOPTED_MOUNT_TOPOLOGY_FILE)]
+    : baseFiles;
   const saved = files.map(read);
-  const [client, installation, coordinator, localServer] = saved;
+  const [client, installation, coordinator, localServer, storedBytes] = saved;
   hostClient.parse(JSON.parse(client.toString()));
   const installed = installationRecord.parse(JSON.parse(installation.toString()));
   const parsedCoordinator = adoptedCoordinatorRecord.parse(JSON.parse(coordinator.toString()));
   const configured = parsedCoordinator.public;
   const host = configured.environments.find((entry) => entry.kind === "host");
   const dev = configured.environments.find((entry) => entry.kind === "container");
-  const matches =
+  const stored = storedBytes
+    ? adoptedTopologySchema.parse(JSON.parse(storedBytes.toString()))
+    : null;
+  const installationMatches =
     installed.root === root &&
     installed.hostHome === home &&
     installed.installationId === configured.installationId &&
     host?.serverId === input.serverId &&
-    localServer.toString().trim() === input.serverId &&
+    localServer.toString().trim() === input.serverId;
+  const containerMatches =
     Boolean(dev && dev.serverId !== input.serverId) &&
     parsedCoordinator.container.factoryGate.socket === input.socket &&
     parsedCoordinator.container.factoryGate.container === input.containerId;
-  if (!matches) return null;
+  if (
+    !installationMatches ||
+    !containerMatches ||
+    !dev ||
+    !adoptedStoredScopeMatches(stored, {
+      installationId: configured.installationId,
+      hostServerId: input.serverId,
+      devServerId: dev.serverId,
+      engineSocket: input.socket,
+      containerId: input.containerId,
+    })
+  )
+    return null;
   return {
     root,
     home,
     files,
+    installationId: configured.installationId,
+    devServerId: dev.serverId,
+    stored,
     unchanged: () => files.every((file, index) => read(file).equals(saved[index])),
   };
 }
@@ -638,6 +720,57 @@ function engineArchiveStat(
   });
 }
 
+function engineArchiveBytes(
+  socketPath: string,
+  targetContainerId: string,
+  destination: string,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    get(
+      {
+        socketPath,
+        path: `/containers/${encodeURIComponent(targetContainerId)}/archive?path=${encodeURIComponent(destination)}`,
+        signal,
+      },
+      async (response) => {
+        try {
+          if (response.statusCode !== 200)
+            throw new Error("The local engine refused container archive read.");
+          const chunks: Buffer[] = [];
+          let bytes = 0;
+          for await (const chunk of response) {
+            const data = Buffer.from(chunk);
+            bytes += data.length;
+            if (bytes > 64 * 1024) throw new Error("The container archive exceeded its limit.");
+            chunks.push(data);
+          }
+          resolve(Buffer.concat(chunks));
+        } catch (error) {
+          response.destroy();
+          reject(error);
+        }
+      },
+    ).once("error", reject);
+  });
+}
+
+function extractTarRegularFileUtf8(archive: Buffer): string {
+  if (archive.length < 512) throw new Error("Truncated container archive.");
+  const sizeField = archive.subarray(124, 136);
+  const nulIndex = sizeField.indexOf(0);
+  const sizeText = (nulIndex >= 0 ? sizeField.subarray(0, nulIndex) : sizeField)
+    .toString("utf8")
+    .trim();
+  const size = Number.parseInt(sizeText, 8);
+  if (!Number.isFinite(size) || size < 0 || 512 + size > archive.length)
+    throw new Error("Invalid container archive size.");
+  return archive
+    .subarray(512, 512 + size)
+    .toString("utf8")
+    .trim();
+}
+
 async function verifyActiveBindIdentity(
   socketPath: string,
   targetContainerId: string,
@@ -645,9 +778,9 @@ async function verifyActiveBindIdentity(
   destination: string,
   hostPath: string,
   signal: AbortSignal,
-): Promise<boolean> {
+): Promise<string | null> {
   const before = await lstat(hostPath, { bigint: true });
-  if (before.isSymbolicLink() || before.birthtimeNs > startedAtNs) return false;
+  if (before.isSymbolicLink() || before.birthtimeNs > startedAtNs) return null;
   const live = await engineArchiveStat(socketPath, targetContainerId, destination, signal);
   const liveMtimeNs = parseIsoNanoseconds(live.mtime);
   const liveIsDir = (live.mode & 0x80000000) !== 0;
@@ -658,15 +791,15 @@ async function verifyActiveBindIdentity(
     BigInt(live.size) !== before.size ||
     liveMtimeNs !== before.mtimeNs
   )
-    return false;
+    return null;
   const after = await lstat(hostPath, { bigint: true });
-  return (
+  const stable =
     after.dev === before.dev &&
     after.ino === before.ino &&
     after.mtimeNs === before.mtimeNs &&
     after.size === before.size &&
-    after.birthtimeNs === before.birthtimeNs
-  );
+    after.birthtimeNs === before.birthtimeNs;
+  return stable ? `${before.dev}:${before.ino}` : null;
 }
 
 async function addAdoptedMountEntry(
@@ -676,11 +809,35 @@ async function addAdoptedMountEntry(
   signal: AbortSignal,
   guestRoots: Set<string>,
   physicalGuestPaths: Set<string>,
-): Promise<boolean> {
-  if (entry.Type === "tmpfs") return true;
-  if (entry.Type === "volume")
-    return verifyAdoptedNamedVolume(socketPath, entry, signal, guestRoots, physicalGuestPaths);
-  if (entry.Type !== "bind") return false;
+): Promise<z.infer<typeof adoptedStoredMount> | null> {
+  if (entry.Type === "tmpfs") {
+    return {
+      type: "tmpfs",
+      name: null,
+      source: null,
+      sourceIdentity: null,
+      destination: entry.Destination ?? null,
+    };
+  }
+  if (entry.Type === "volume") {
+    const ok = await verifyAdoptedNamedVolume(
+      socketPath,
+      entry,
+      signal,
+      guestRoots,
+      physicalGuestPaths,
+    );
+    return ok
+      ? {
+          type: "volume",
+          name: entry.Name ?? null,
+          source: entry.Source ?? null,
+          sourceIdentity: null,
+          destination: entry.Destination ?? null,
+        }
+      : null;
+  }
+  if (entry.Type !== "bind") return null;
   const source = nativePath.parse(entry.Source);
   guestRoots.add(source);
   const stripped = stripHostMountPrefix(source);
@@ -689,10 +846,18 @@ async function addAdoptedMountEntry(
   const strippedHost = stripped ? await resolveExistingHostPath(stripped) : null;
   if (directHost) physicalGuestPaths.add(directHost);
   if (strippedHost) physicalGuestPaths.add(strippedHost);
-  if (!activeBinding) return true;
+  if (!activeBinding) {
+    return {
+      type: "bind",
+      name: null,
+      source,
+      sourceIdentity: null,
+      destination: entry.Destination ?? null,
+    };
+  }
   const resolvedHost = directHost ?? strippedHost;
-  if (!resolvedHost || !entry.Destination?.startsWith("/")) return false;
-  return verifyActiveBindIdentity(
+  if (!resolvedHost || !entry.Destination?.startsWith("/")) return null;
+  const identity = await verifyActiveBindIdentity(
     socketPath,
     activeBinding.containerId,
     activeBinding.startedAtNs,
@@ -700,6 +865,14 @@ async function addAdoptedMountEntry(
     resolvedHost,
     signal,
   );
+  if (!identity) return null;
+  return {
+    type: "bind",
+    name: null,
+    source: resolvedHost,
+    sourceIdentity: identity,
+    destination: entry.Destination,
+  };
 }
 
 async function collectAdoptedGuestMounts(
@@ -710,6 +883,7 @@ async function collectAdoptedGuestMounts(
 ) {
   const guestRoots = new Set<string>();
   const physicalGuestPaths = new Set<string>();
+  const activeContainers: Array<z.infer<typeof adoptedStoredContainer>> = [];
   for (const row of rows) {
     const detail = activeDetails.get(row.Id);
     const mounts = detail?.Mounts ?? row.Mounts;
@@ -719,26 +893,36 @@ async function collectAdoptedGuestMounts(
       if (!detail || startedAtNs === null) return null;
       activeBinding = { containerId: row.Id, startedAtNs };
     }
+    const storedMounts: Array<z.infer<typeof adoptedStoredMount>> = [];
     for (const entry of mounts) {
-      if (
-        !(await addAdoptedMountEntry(
-          socketPath,
-          entry,
-          activeBinding,
-          signal,
-          guestRoots,
-          physicalGuestPaths,
-        ))
-      )
-        return null;
+      const recorded = await addAdoptedMountEntry(
+        socketPath,
+        entry,
+        activeBinding,
+        signal,
+        guestRoots,
+        physicalGuestPaths,
+      );
+      if (!recorded) return null;
+      if (activeBinding) storedMounts.push(recorded);
+    }
+    if (activeBinding && detail) {
+      activeContainers.push({
+        id: row.Id,
+        state: detail.State.Status,
+        startedAt: detail.State.StartedAt,
+        mounts: storedMounts,
+      });
     }
   }
-  return { roots: [...guestRoots], physicalGuestPaths };
+  activeContainers.sort((a, b) => a.id.localeCompare(b.id));
+  return { roots: [...guestRoots], physicalGuestPaths, activeContainers };
 }
 
 async function observeAdoptedContainers(socketPath: string, pinnedId: string) {
   const signal = AbortSignal.timeout(15_000);
-  const [pinned, rows] = await Promise.all([
+  const [info, pinned, rows] = await Promise.all([
+    engineJson(socketPath, "/info", signal).then((value) => engineIdentity.parse(value)),
     engineJson(socketPath, `/containers/${encodeURIComponent(pinnedId)}/json`, signal).then(
       (value) => adoptedContainerDetail.parse(value),
     ),
@@ -774,15 +958,17 @@ async function observeAdoptedContainers(socketPath: string, pinnedId: string) {
     !exposesEngineSocket(pinned.Mounts, socketPath) &&
     !activeExposesSocket &&
     rows.some(({ Id, State }) => Id === pinnedId && State === "running");
-  return valid ? { pinned, rows, activeDetails, signal } : null;
+  return valid ? { engineId: info.ID, pinned, rows, activeDetails, signal } : null;
 }
 
 function adoptedObservationSignature(observed: {
+  engineId: string;
   pinned: z.infer<typeof adoptedContainerDetail>;
   rows: z.infer<typeof adoptedContainerList>;
   activeDetails: ReadonlyMap<string, z.infer<typeof adoptedContainerDetail>>;
 }) {
   return {
+    engineId: observed.engineId,
     pinned: {
       id: observed.pinned.Id,
       startedAt: observed.pinned.State.StartedAt,
@@ -818,9 +1004,107 @@ async function verifyAdoptedPhysicalIsolation(
   return true;
 }
 
+async function confirmAdoptedObservationStable(
+  socketPath: string,
+  pinnedContainerId: string,
+  observed: NonNullable<Awaited<ReturnType<typeof observeAdoptedContainers>>>,
+  socket: { dev: bigint; ino: bigint },
+  unchanged: () => boolean,
+): Promise<boolean> {
+  const reobserved = await observeAdoptedContainers(socketPath, pinnedContainerId);
+  if (
+    !reobserved ||
+    !isDeepStrictEqual(
+      adoptedObservationSignature(observed),
+      adoptedObservationSignature(reobserved),
+    )
+  )
+    return false;
+  const retained = await lstat(socketPath, { bigint: true });
+  return socket.dev === retained.dev && socket.ino === retained.ino && unchanged();
+}
+
 /**
- * Verifies Host artifact-directory custody on an adopted paired Host+Dev installation whose
- * private coordinator.json pins the Dev container ID and local Docker socket directly.
+ * Publishes the private 0600 adopted-mount-topology.json snapshot after verifying Dev's
+ * server-id inside the pinned container and recording active bind dev:ino identities.
+ */
+export async function publishAdoptedMountTopology(input: {
+  clientConfigFile: string;
+  paseoHome: string;
+  serverId: string;
+  socket: string;
+  containerId: string;
+  devServerIdPath?: string;
+}): Promise<z.infer<typeof adoptedTopologySchema>> {
+  const uid = process.getuid?.();
+  if (uid === undefined || process.env.PASEO_NETWORK_MODE)
+    throw new Error("Adopted mount topology requires the native Host environment.");
+  const scope = await readAdoptedNativeScope(
+    { ...input, environment: "host", protectedPaths: [input.paseoHome] },
+    uid,
+    false,
+  );
+  if (!scope) throw new Error("Adopted Host installation scope could not be verified.");
+  if (!(await isPrivateAdoptedDirectory(scope.root, uid)))
+    throw new Error("The managed installation root is not private.");
+  const socket = await lstat(input.socket, { bigint: true });
+  if (!socket.isSocket()) throw new Error("The pinned Docker engine socket is unavailable.");
+  const observed = await observeAdoptedContainers(input.socket, input.containerId);
+  if (!observed) throw new Error("The adopted Dev container failed security observation.");
+  const collected = await collectAdoptedGuestMounts(
+    input.socket,
+    observed.activeDetails,
+    observed.rows,
+    observed.signal,
+  );
+  if (!collected) throw new Error("Active container mounts could not be verified.");
+  const devIdPath = input.devServerIdPath ?? "/home/paseo/.paseo/server-id";
+  const observedDevId = extractTarRegularFileUtf8(
+    await engineArchiveBytes(input.socket, input.containerId, devIdPath, observed.signal),
+  );
+  if (observedDevId !== scope.devServerId)
+    throw new Error("The pinned container does not match this installation's Dev server ID.");
+  if ([scope.root, scope.home].some((path) => collected.roots.some((guest) => within(path, guest))))
+    throw new Error("A container mount overlaps the managed installation root or Host home.");
+  if (
+    !(await verifyAdoptedPhysicalIsolation(
+      [scope.root, scope.home, ...scope.files, input.socket],
+      collected.physicalGuestPaths,
+    ))
+  )
+    throw new Error("A container mount physically overlaps protected Host storage.");
+  if (
+    !(await confirmAdoptedObservationStable(
+      input.socket,
+      input.containerId,
+      observed,
+      socket,
+      scope.unchanged,
+    ))
+  )
+    throw new Error("The adopted container topology changed during publication.");
+  const snapshot = adoptedTopologySchema.parse({
+    version: 1,
+    installationId: scope.installationId,
+    hostServerId: input.serverId,
+    devServerId: scope.devServerId,
+    engineId: observed.engineId,
+    engineSocket: input.socket,
+    engineSocketIdentity: `${socket.dev}:${socket.ino}`,
+    containerId: observed.pinned.Id,
+    startedAt: observed.pinned.State.StartedAt,
+    containers: collected.activeContainers,
+  });
+  writePrivateFileAtomicSync(
+    join(scope.root, ADOPTED_MOUNT_TOPOLOGY_FILE),
+    `${JSON.stringify(snapshot, null, 2)}\n`,
+  );
+  return snapshot;
+}
+
+/**
+ * Verifies Host artifact-directory custody on an adopted paired Host+Dev installation against
+ * its trusted private adopted-mount-topology.json snapshot and live Docker engine state.
  */
 export async function verifyAdoptedContainerArtifactCustody(
   input: AdoptedContainerArtifactCustodyInput,
@@ -834,19 +1118,25 @@ export async function verifyAdoptedContainerArtifactCustody(
   )
     return false;
   try {
-    const scope = await readAdoptedNativeScope(input, uid);
-    if (!scope) return false;
+    const scope = await readAdoptedNativeScope(input, uid, true);
+    if (!scope?.stored) return false;
     const socket = await lstat(input.socket, { bigint: true });
-    if (!socket.isSocket()) return false;
+    if (!socket.isSocket() || `${socket.dev}:${socket.ino}` !== scope.stored.engineSocketIdentity)
+      return false;
     const observed = await observeAdoptedContainers(input.socket, input.containerId);
-    if (!observed) return false;
+    const observedMatches =
+      observed &&
+      observed.engineId === scope.stored.engineId &&
+      observed.pinned.State.StartedAt === scope.stored.startedAt;
+    if (!observedMatches) return false;
     const collected = await collectAdoptedGuestMounts(
       input.socket,
       observed.activeDetails,
       observed.rows,
       observed.signal,
     );
-    if (!collected) return false;
+    if (!collected || !isDeepStrictEqual(collected.activeContainers, scope.stored.containers))
+      return false;
     const { roots, physicalGuestPaths } = collected;
     const allProtected = [
       scope.root,
@@ -861,17 +1151,13 @@ export async function verifyAdoptedContainerArtifactCustody(
     if (!(await pathsArePrivate([...scope.files, input.socket, ...input.protectedPaths], roots)))
       return false;
     if (!(await verifyAdoptedPhysicalIsolation(allProtected, physicalGuestPaths))) return false;
-    const reobserved = await observeAdoptedContainers(input.socket, input.containerId);
-    if (
-      !reobserved ||
-      !isDeepStrictEqual(
-        adoptedObservationSignature(observed),
-        adoptedObservationSignature(reobserved),
-      )
-    )
-      return false;
-    const retained = await lstat(input.socket, { bigint: true });
-    return socket.dev === retained.dev && socket.ino === retained.ino && scope.unchanged();
+    return await confirmAdoptedObservationStable(
+      input.socket,
+      input.containerId,
+      observed,
+      socket,
+      scope.unchanged,
+    );
   } catch {
     return false;
   }
