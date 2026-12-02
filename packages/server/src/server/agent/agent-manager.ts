@@ -2862,16 +2862,32 @@ export class AgentManager {
       );
     if (!notify || this.restartDrainId !== requestId || !this.hasInFlightRun(agentId)) return;
     if ((agent.activeForegroundTurnId ?? agent.activeTurnId) !== turnId) return;
-    // Steering never replaces or interrupts a turn. Unsupported providers finish normally.
+    // Steering never replaces or interrupts an actively working turn. Unsupported or busy
+    // providers finish normally, and the timeline records when the warning could not be delivered.
+    let steerDelivered = false;
     try {
-      await this.steerAgentRun(agentId, warning, {
+      const steerResult = await this.steerAgentRun(agentId, warning, {
         clientMessageId: `restart-warning-${requestId}-${agentId}`,
       });
+      steerDelivered = steerResult.status === "accepted";
+      if (!steerDelivered) {
+        this.logger.warn(
+          { agentId, provider: agent.provider, status: steerResult.status },
+          "Restart warning was not accepted by the provider; waiting for its current turn",
+        );
+      }
     } catch (error) {
       this.logger.warn(
         { err: error, agentId },
         "Restart warning could not reach the provider; waiting for its current turn",
       );
+    }
+    if (
+      !steerDelivered &&
+      this.restartDrainId === requestId &&
+      this.hasInFlightRun(agentId) &&
+      (agent.activeForegroundTurnId ?? agent.activeTurnId) === turnId
+    ) {
       await this.appendTimelineItem(agentId, {
         type: "notification",
         level: "warning",

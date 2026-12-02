@@ -553,6 +553,7 @@ interface DeferredTurnState {
 }
 
 type DeferredReplyState = "idle" | "open" | "settled_with_open_tools" | "settled";
+type InFlightReplyState = "idle" | "open" | "settled";
 
 interface ActivePrompt {
   turnId: string;
@@ -563,7 +564,9 @@ interface ActivePrompt {
   lastPromptResponseWireSeq: number | null;
   crossedEndTurn: boolean;
   replyState: DeferredReplyState;
+  inFlightReplyState: InFlightReplyState;
   deferred: DeferredTurnState | null;
+  wakeupForSteer: { prompt: ContentBlock[]; cancel: Promise<unknown> } | null;
 }
 
 const DEFAULT_DEFERRED_SETTLE_DELAY_MS = 500;
@@ -978,45 +981,77 @@ class AcpRuntime {
       lastPromptResponseWireSeq: null,
       crossedEndTurn: false,
       replyState: "idle",
+      inFlightReplyState: "idle",
       deferred: null,
+      wakeupForSteer: null,
     };
     // The SDK dispatches notifications without awaiting them, so the prompt response can resolve
     // while earlier session updates are still queued. Apply them before the turn ends.
-    const settled = this.call(
-      this.connection.prompt({ sessionId: this.nativeSessionId, prompt }),
-    ).then(
-      async (response): Promise<void> => {
-        await this.drainNotifications();
-        activePrompt.wirePromptsInFlight -= 1;
-        if (response.usage) {
-          this.lastUsage = {
-            ...this.lastUsage,
-            inputTokens: response.usage.inputTokens,
-            outputTokens: response.usage.outputTokens,
-            cachedInputTokens: response.usage.cachedReadTokens ?? undefined,
-          };
-          this.emit({
-            type: "session.usage",
-            sessionId: this.options.boundarySessionId,
-            turnId,
-            usage: this.lastUsage,
-          });
+    const settled = (async (): Promise<void> => {
+      let nextPrompt: ContentBlock[] | null = prompt;
+      while (nextPrompt !== null) {
+        const currentPrompt = nextPrompt;
+        nextPrompt = null;
+        activePrompt.inFlightReplyState = "idle";
+        try {
+          const response = await this.call(
+            this.connection.prompt({ sessionId: this.nativeSessionId, prompt: currentPrompt }),
+          );
+          await this.drainNotifications();
+          activePrompt.wirePromptsInFlight -= 1;
+          if (response.usage) {
+            this.lastUsage = {
+              ...this.lastUsage,
+              inputTokens: response.usage.inputTokens,
+              outputTokens: response.usage.outputTokens,
+              cachedInputTokens: response.usage.cachedReadTokens ?? undefined,
+            };
+            this.emit({
+              type: "session.usage",
+              sessionId: this.options.boundarySessionId,
+              turnId,
+              usage: this.lastUsage,
+            });
+          }
+          // When a steer wakes an in-flight prompt sleeping on non-qualifying tools (such as
+          // an agy one-shot schedule timer), cancel ends the sleeping wire prompt so this loop
+          // immediately delivers the steer prompt in the same turn.
+          if (
+            activePrompt.wakeupForSteer &&
+            !activePrompt.cancelling &&
+            !this.closing &&
+            !this.processFailed
+          ) {
+            const wakeup = activePrompt.wakeupForSteer;
+            activePrompt.wakeupForSteer = null;
+            await wakeup.cancel;
+            if (!activePrompt.cancelling && !this.closing && !this.processFailed) {
+              this.fallbackChunkIds.clear();
+              activePrompt.lastPromptResponseWireSeq = null;
+              activePrompt.crossedEndTurn = false;
+              activePrompt.replyState = "idle";
+              activePrompt.wirePromptsInFlight += 1;
+              nextPrompt = wakeup.prompt;
+              continue;
+            }
+          }
+          activePrompt.wakeupForSteer = null;
+          const state = response.stopReason === "cancelled" ? "canceled" : "completed";
+          if (response.stopReason === "end_turn" && this.shouldDeferTurn(activePrompt)) {
+            await this.settleDeferredPrompt(activePrompt);
+            return;
+          }
+          this.finishPromptTurn(turnId, state);
+          return;
+        } catch (error) {
+          await this.drainNotifications();
+          activePrompt.wirePromptsInFlight -= 1;
+          activePrompt.wakeupForSteer = null;
+          this.finishPromptTurn(turnId, "failed", { message: describeError(error) });
+          return;
         }
-        const state = response.stopReason === "cancelled" ? "canceled" : "completed";
-        if (response.stopReason === "end_turn" && this.shouldDeferTurn(activePrompt)) {
-          await this.settleDeferredPrompt(activePrompt);
-          return undefined;
-        }
-        this.finishPromptTurn(turnId, state);
-        return undefined;
-      },
-      async (error): Promise<void> => {
-        await this.drainNotifications();
-        activePrompt.wirePromptsInFlight -= 1;
-        this.finishPromptTurn(turnId, "failed", { message: describeError(error) });
-        return undefined;
-      },
-    );
+      }
+    })();
     activePrompt.settled = settled;
     this.activePrompt = activePrompt;
     void settled.finally(() => {
@@ -1496,6 +1531,9 @@ class AcpRuntime {
     const { presentation } = this.presentToolCall(request.toolCall);
     return new Promise((resolve) => {
       this.permissions.set(permissionId, { request, resolve, turnId: this.activePrompt?.turnId });
+      if (this.activePrompt && !this.activePrompt.deferred) {
+        this.activePrompt.inFlightReplyState = "idle";
+      }
       if (this.activePrompt?.deferred) this.scheduleDeferredSettle();
       this.emit({
         type: "session.permission",
@@ -1597,6 +1635,7 @@ class AcpRuntime {
         },
       });
       this.noteDeferredChunk(update.sessionUpdate, wireSeq);
+      this.noteInFlightChunk(update.sessionUpdate);
       return;
     }
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -1714,11 +1753,17 @@ class AcpRuntime {
         usage: this.lastUsage,
       });
       this.noteDeferredUsageUpdate(wireSeq);
+      this.noteInFlightUsageUpdate();
       return;
     }
     if (update.sessionUpdate === "compaction_update") {
       if (update.status === "completed") this.pendingCompactions.delete(update.compactionId);
-      else this.pendingCompactions.add(update.compactionId);
+      else {
+        this.pendingCompactions.add(update.compactionId);
+        if (this.activePrompt && !this.activePrompt.deferred) {
+          this.activePrompt.inFlightReplyState = "idle";
+        }
+      }
       this.emit({
         type: "timeline.item",
         sessionId: this.options.boundarySessionId,
@@ -1823,6 +1868,14 @@ class AcpRuntime {
     });
     const isOpenQualifying =
       this.liveOpenToolIds.has(snapshot.id) && this.toolKeepsTurnOpen(snapshot);
+    if (
+      this.replayWindow === null &&
+      this.activePrompt &&
+      !this.activePrompt.deferred &&
+      this.activePrompt.wirePromptsInFlight > 0
+    ) {
+      this.activePrompt.inFlightReplyState = "idle";
+    }
     this.noteDeferredToolTransition(wasOpenQualifying, isOpenQualifying, isOpen, snapshot, wireSeq);
   }
 
@@ -1943,7 +1996,25 @@ class AcpRuntime {
   private steerDeferredPrompt(input: Extract<ProviderInput, { type: "session.prompt" }>): void {
     const active = this.activePrompt;
     const deferred = active?.deferred;
-    if (!active || !deferred || active.cancelling || this.closing || this.processFailed) {
+    if (!active || active.cancelling || this.closing || this.processFailed) {
+      this.emit({
+        type: "session.prompt_result",
+        sessionId: this.options.boundarySessionId,
+        clientMessageId: input.prompt.clientMessageId,
+        result: {
+          type: "failed",
+          error: {
+            message: "ACP session can only steer while waiting on deferred background tools",
+          },
+        },
+      });
+      return;
+    }
+    if (!deferred) {
+      if (this.isSleepingOnNonQualifyingTools(active)) {
+        this.steerSleepingPrompt(active, input);
+        return;
+      }
       this.emit({
         type: "session.prompt_result",
         sessionId: this.options.boundarySessionId,
@@ -2139,6 +2210,108 @@ class AcpRuntime {
     if (kind === "agent_message_chunk") active.replyState = "open";
     else if (active.replyState !== "open") active.replyState = "idle";
     if (active.deferred) this.scheduleDeferredSettle();
+  }
+
+  private isSleepingOnNonQualifyingTools(active: ActivePrompt): boolean {
+    if (!this.options.options.acpOptions?.deferTurnOnRunningTools) return false;
+    if (
+      active.deferred !== null ||
+      active.wirePromptsInFlight !== 1 ||
+      active.lastPromptResponseWireSeq !== null ||
+      active.cancelling ||
+      active.wakeupForSteer !== null ||
+      this.closing ||
+      this.processFailed
+    ) {
+      return false;
+    }
+    return (
+      active.inFlightReplyState === "settled" &&
+      this.liveOpenToolIds.size > 0 &&
+      !this.hasQualifyingOpenTools() &&
+      this.permissions.size === 0 &&
+      this.pendingCompactions.size === 0
+    );
+  }
+
+  private steerSleepingPrompt(
+    active: ActivePrompt,
+    input: Extract<ProviderInput, { type: "session.prompt" }>,
+  ): void {
+    if (input.prompt.clearPendingPermissions) {
+      this.finishTurnPermissions(active.turnId);
+    }
+    const prompt = toAcpPrompt(input.prompt);
+    active.inFlightReplyState = "idle";
+    this.replayWindow = null;
+    this.fallbackChunkIds.clear();
+    this.emit({
+      type: "timeline.item",
+      sessionId: this.options.boundarySessionId,
+      item: {
+        type: "user_message",
+        id: input.prompt.clientMessageId,
+        text: prompt
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+        clientMessageId: input.prompt.clientMessageId,
+      },
+    });
+    this.emit({
+      type: "session.prompt_result",
+      sessionId: this.options.boundarySessionId,
+      clientMessageId: input.prompt.clientMessageId,
+      result: { type: "steer", turnId: active.turnId },
+    });
+    // Cancel the sleeping wire prompt (e.g. an agy one-shot schedule timer) so prompt()'s loop
+    // awaits this cancel before delivering the steer prompt into the same turn.
+    const cancel = this.call(this.connection.cancel({ sessionId: this.nativeSessionId })).catch(
+      (error) => {
+        if (this.closing || this.deferredRetirement || active.cancelling) return;
+        if (active.wakeupForSteer?.prompt === prompt) active.wakeupForSteer = null;
+        this.emit({
+          type: "session.notice",
+          sessionId: this.options.boundarySessionId,
+          notice: {
+            id: `acp:steer-error:${input.prompt.clientMessageId}`,
+            severity: "error",
+            title: "Follow-up prompt failed",
+            description: describeError(error),
+          },
+        });
+      },
+    );
+    active.wakeupForSteer = { prompt, cancel };
+  }
+
+  private noteInFlightChunk(kind: "agent_message_chunk" | "agent_thought_chunk"): void {
+    const active = this.activePrompt;
+    if (!active || active.deferred || active.wirePromptsInFlight === 0) return;
+    if (kind === "agent_message_chunk") active.inFlightReplyState = "open";
+    else active.inFlightReplyState = "idle";
+  }
+
+  private noteInFlightUsageUpdate(): void {
+    const active = this.activePrompt;
+    if (
+      !active ||
+      active.deferred ||
+      active.wirePromptsInFlight === 0 ||
+      active.inFlightReplyState !== "open" ||
+      active.cancelling ||
+      active.wakeupForSteer
+    ) {
+      return;
+    }
+    if (
+      this.liveOpenToolIds.size > 0 &&
+      !this.hasQualifyingOpenTools() &&
+      this.permissions.size === 0 &&
+      this.pendingCompactions.size === 0
+    ) {
+      active.inFlightReplyState = "settled";
+    }
   }
 
   private noteDeferredUsageUpdate(wireSeq: number): void {

@@ -2577,6 +2577,7 @@ const animatedStaticStyles = RNStyleSheet.create({
     flexDirection: "column",
     // Propagate the viewport's height constraint down to the scrolling input.
     flexShrink: 1,
+    minHeight: 0,
     position: "relative",
   },
   fullscreenContainer: {
@@ -2642,6 +2643,7 @@ const styles = StyleSheet.create((theme: Theme) => ({
   },
   inputAreaContent: {
     flexShrink: 1,
+    minHeight: 0,
     width: "100%",
     maxWidth: theme.contentMaxWidth,
     gap: theme.spacing[3],

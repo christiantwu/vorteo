@@ -8,6 +8,7 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useIsFloatingHeader } from "@/components/floating-header";
 import { HeaderToggleButton } from "@/components/headers/header-toggle-button";
 import { SidebarMenuToggle } from "@/components/headers/sidebar-menu-toggle";
+import { MaintenancePhoneBar } from "@/execution-installation/maintenance-status";
 import {
   IconButtonChromeProvider,
   iconButtonChromeGlyphSize,
@@ -77,23 +78,26 @@ export function CompactHeader({
 
   return (
     <IconButtonChromeProvider value="header-island">
-      <View style={rootStyle}>
-        <View style={styles.row}>
-          <View style={styles.island}>
-            {navigation === "menu" ? <SidebarMenuToggle /> : <BackButton onBack={onBack} />}
+      <View>
+        <View style={rootStyle}>
+          <View style={styles.row}>
+            <View style={styles.island}>
+              {navigation === "menu" ? <SidebarMenuToggle /> : <BackButton onBack={onBack} />}
+            </View>
+            <View style={titleGroupStyle}>
+              {titleContent ?? (
+                <CompactHeaderTitle
+                  loading={loading}
+                  title={title}
+                  titleTestID={titleTestID}
+                  subtitle={subtitle}
+                />
+              )}
+            </View>
+            {actions ? <View style={styles.island}>{actions}</View> : null}
           </View>
-          <View style={titleGroupStyle}>
-            {titleContent ?? (
-              <CompactHeaderTitle
-                loading={loading}
-                title={title}
-                titleTestID={titleTestID}
-                subtitle={subtitle}
-              />
-            )}
-          </View>
-          {actions ? <View style={styles.island}>{actions}</View> : null}
         </View>
+        <MaintenancePhoneBar />
       </View>
     </IconButtonChromeProvider>
   );
