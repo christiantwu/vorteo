@@ -2595,7 +2595,7 @@ function NewWorkspaceLayout({
 const PROJECT_ICON_FALLBACK_FONT_SIZE = 10;
 
 const styles = StyleSheet.create((theme) => ({
-  composerSlot: { width: "100%" },
+  composerSlot: { width: "100%", flexShrink: 1, minHeight: 0 },
   // Fixed, not absolute, for the dock's reason: touch pans must reach the visual viewport.
   // React Native Web renders `fixed`; React Native's style type omits it.
   fullscreenComposer: {

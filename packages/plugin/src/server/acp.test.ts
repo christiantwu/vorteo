@@ -7703,4 +7703,132 @@ describe("respectful ACP probing defaults and hygiene", () => {
       await connection.close();
     }
   });
+
+  it("does not send a sleeping-timer steer follow-up when its cancel write rejects after prompt resolution", async () => {
+    let pendingPrompt: ConnectorRequest | null = null;
+    let promptCount = 0;
+    const harness = connectorHarness({
+      handleRequest(instance, request) {
+        if (request.method !== "session/prompt") return false;
+        promptCount += 1;
+        if (promptCount === 1) {
+          pendingPrompt = request;
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "sleep-timer",
+              name: "schedule",
+              status: "in_progress",
+              kind: "other",
+              title: "Schedule timer",
+              rawInput: { DurationSeconds: 14400 },
+            },
+          });
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Sleeping on timer." },
+            },
+          });
+          instance.notify("session/update", {
+            sessionId: "connector-session",
+            update: { sessionUpdate: "usage_update", used: 100, size: 1000 },
+          });
+          return true;
+        }
+        instance.respond(request, { stopReason: "end_turn" });
+        return true;
+      },
+    });
+    const connector = async () => {
+      const inner = await harness.connector();
+      const writer = inner.writable.getWriter();
+      const writable = new WritableStream<AcpStreamMessage>({
+        async write(message) {
+          if ("method" in message && message.method === "session/cancel") {
+            const instance = harness.instances[harness.instances.length - 1]!;
+            if (pendingPrompt) {
+              const req = pendingPrompt;
+              pendingPrompt = null;
+              instance.respond(req, { stopReason: "end_turn" });
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            throw new Error("cancel write failed");
+          }
+          await writer.write(message);
+        },
+        close: () => writer.close(),
+        abort: (reason) => writer.abort(reason),
+      });
+      return { readable: inner.readable, writable };
+    };
+    const registration = runAcpProvider({
+      id: "cancel-race-test",
+      label: "Cancel Race Test",
+      connector,
+      acpOptions: {
+        deferTurnOnRunningTools: {
+          keepsTurnOpen(toolCall) {
+            return toolCall.name !== "schedule";
+          },
+        },
+      },
+    });
+    const connection = await registration.connect({
+      versions: [1],
+      capabilities: ["prompt.message", "prompt.steer"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send(openInput());
+      await waitForEvent(events, (event) => event.type === "session.ready");
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "sleep-1",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "Wait on timer" }] },
+        },
+      });
+      await waitForEvent(events, (event) => event.type === "session.usage");
+
+      await connection.send({
+        type: "session.prompt",
+        sessionId: "session-1",
+        prompt: {
+          clientMessageId: "steer-fail",
+          delivery: "steer",
+          input: { type: "message", content: [{ type: "text", text: "Wake up" }] },
+        },
+      });
+      await expect
+        .poll(() => events)
+        .toContainEqual(
+          expect.objectContaining({
+            type: "session.notice",
+            notice: expect.objectContaining({
+              id: "acp:steer-error:steer-fail",
+              severity: "error",
+              title: "Follow-up prompt failed",
+            }),
+          }),
+        );
+      await expect
+        .poll(() => events)
+        .toContainEqual({
+          type: "session.turn",
+          sessionId: "session-1",
+          turnId: "acp:sleep-1",
+          state: "completed",
+        });
+      expect(promptCount).toBe(1);
+    } finally {
+      await connection.close();
+    }
+  });
 });

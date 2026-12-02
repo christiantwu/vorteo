@@ -177,6 +177,10 @@ export interface AcpTransformer {
     stopReason?: string;
     assistantText: string;
     toolCallCount: number;
+    /** Text emitted by the final prompt request in the turn (equals `assistantText` unless steered). */
+    lastPromptAssistantText?: string;
+    /** Tool calls started during the final prompt request in the turn (equals `toolCallCount` unless steered). */
+    lastPromptToolCallCount?: number;
     error?: ProviderError;
     now: () => number;
   }): { state: "failed"; error: ProviderError } | null | undefined;

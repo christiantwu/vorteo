@@ -139,7 +139,15 @@ const antigravity: AcpTransformer = {
     }
     return "pass";
   },
-  turnOutcome({ state, assistantText, toolCallCount, error, now }) {
+  turnOutcome({
+    state,
+    assistantText,
+    toolCallCount,
+    lastPromptAssistantText,
+    lastPromptToolCallCount,
+    error,
+    now,
+  }) {
     const trimmedAssistant = assistantText.trim();
     if (state === "failed" && error?.message) {
       const classified = classifyAntigravityQuotaMessage(error.message, now());
@@ -158,9 +166,11 @@ const antigravity: AcpTransformer = {
         },
       };
     }
-    if (state === "completed" && toolCallCount === 0) {
-      if (!isSingleParagraphQuotaRefusal(trimmedAssistant)) return null;
-      const classified = classifyAntigravityQuotaMessage(trimmedAssistant, now());
+    const responseText = (lastPromptAssistantText ?? assistantText).trim();
+    const responseToolCallCount = lastPromptToolCallCount ?? toolCallCount;
+    if (state === "completed" && responseToolCallCount === 0) {
+      if (!isSingleParagraphQuotaRefusal(responseText)) return null;
+      const classified = classifyAntigravityQuotaMessage(responseText, now());
       if (!classified) return null;
       return {
         state: "failed",
@@ -169,7 +179,7 @@ const antigravity: AcpTransformer = {
           code: "quota_exhausted",
           usageLimit: {
             ...(classified.resetsAt ? { resetsAt: classified.resetsAt } : {}),
-            unproductive: true,
+            unproductive: toolCallCount === 0,
           },
         },
       };
@@ -292,16 +302,14 @@ export function createAntigravityProvider(usage?: AntigravityUsage): ProviderReg
       // COMPAT(antigravityAcpV1DeferredTurn): added in v0.18.0, remove once Antigravity CLI supports ACP v2 state_update.
       deferTurnOnRunningTools: {
         keepsTurnOpen(toolCall) {
+          // agy leaves scheduled timers and recurring crons in progress after registering them.
+          // Treating any schedule call as non-turn-keeping prevents sleeping timers from making
+          // a thread look active for hours or blocking restart drains, even before input arrives.
+          if (toolCall.name === "schedule") return false;
           const input = toolCall.input;
           if (typeof input !== "object" || input === null || Array.isArray(input)) return true;
           if (input.IsDaemon === true) return false;
-
-          // agy leaves recurring schedules in progress after registering them.
-          const recurringSchedule =
-            toolCall.name === "schedule" &&
-            typeof input.CronExpression === "string" &&
-            input.CronExpression.trim().length > 0;
-          return !recurringSchedule;
+          return true;
         },
       },
       autoAcceptMode: {

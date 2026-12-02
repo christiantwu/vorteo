@@ -16500,6 +16500,35 @@ test("maintenance interruption preserves restart goal continuation and waits for
   }
 });
 
+test("beginRestartDrain records a timeline warning when steerActiveTurn returns unavailable", async () => {
+  const fixture = await createControlledInterruptFixture({
+    name: "restart-drain-unavailable-steer",
+    agentId: randomUUID(),
+    turnId: "turn-unavailable-steer",
+    interrupt: async () => {},
+  });
+  Object.defineProperty(fixture.session, "steerActiveTurn", {
+    value: async () => ({ status: "unavailable" as const }),
+  });
+  try {
+    await fixture.startForegroundRun();
+    const id = randomUUID();
+    fixture.manager.beginRestartDrain(id);
+    await expect.poll(() => fixture.manager.getRestartImpact().pendingStarts).toBe(0);
+    const items = fixture.manager.getTimeline(fixture.agentId);
+    expect(items).toContainEqual(
+      expect.objectContaining({
+        type: "notification",
+        level: "warning",
+        message:
+          "The provider could not receive the restart warning. Its current turn will finish normally before restart.",
+      }),
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("maintenance interruption deadline does not synthesize settlement or replay provider cancellation", async () => {
   let interrupts = 0;
   const fixture = await createControlledInterruptFixture({
