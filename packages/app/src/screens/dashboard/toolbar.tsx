@@ -49,8 +49,8 @@ function selectedDisplay<T>(options: readonly SelectFieldOption<T>[], value: T) 
 }
 
 /**
- * Project, environment and range dropdowns with the metric search last. Desktop places them at
- * the right of the page header; compact places them in a fixed row under the title.
+ * Project, environment and range dropdowns with the metric search last. A wide page places them
+ * at the right of the page header; otherwise they wrap in a fixed row under the title.
  */
 export function DashboardToolbar({
   compact,
@@ -66,7 +66,7 @@ export function DashboardToolbar({
   changeQuery,
 }: {
   compact: boolean;
-  /** Each environment as "serverId\tlabel" on its own line, so the options stay stable. */
+  /** JSON array of [serverId, label] pairs, a stable value that preserves any label text. */
   environments: string;
   environmentId: string | null;
   chooseEnvironment: (id: string | null) => void;
@@ -91,10 +91,11 @@ export function DashboardToolbar({
   const environmentOptions = useMemo<SelectFieldOption<string | null>[]>(
     () => [
       { id: "all", value: null, label: "All environments" },
-      ...(environments ? environments.split("\n") : []).map((line) => {
-        const [id = "", label = ""] = line.split("\t");
-        return { id: "environment:" + id, value: id, label };
-      }),
+      ...(JSON.parse(environments) as [string, string][]).map(([id, label]) => ({
+        id: "environment:" + id,
+        value: id,
+        label,
+      })),
     ],
     [environments],
   );
