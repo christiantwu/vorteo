@@ -1883,10 +1883,65 @@ export const DashboardGetRequestSchema = z.object({
   requestId: z.string(),
 });
 
+const newsletterCount = z.number().int().nonnegative();
+const newsletterCounts = z.record(z.string(), newsletterCount);
+const newsletterCampaignKey = z.object({ provider: z.string(), id: z.string() });
+const newsletterCampaign = newsletterCampaignKey.extend({
+  name: z.string(),
+  status: z.string(),
+  statsUnavailable: z.boolean().optional(),
+  sentAt: z.string().datetime().optional(),
+  observedAt: z.string().datetime(),
+  stats: z.object({
+    sent: newsletterCount.optional(),
+    delivered: newsletterCount.optional(),
+    hardBounces: newsletterCount.optional(),
+    softBounces: newsletterCount.optional(),
+    uniqueClicks: newsletterCount.optional(),
+    totalClicks: newsletterCount.optional(),
+    unsubscribes: newsletterCount.optional(),
+    complaints: newsletterCount.optional(),
+    uniqueOpens: newsletterCount.optional(),
+  }),
+});
+export type DashboardNewsletterCampaign = z.infer<typeof newsletterCampaign>;
+
+const newsletterAudience = z.object({
+  provider: z.string(),
+  listId: z.string(),
+  observedAt: z.string().datetime(),
+  eligible: newsletterCount,
+  interests: newsletterCounts,
+  sources: newsletterCounts,
+});
+export type DashboardNewsletterAudience = z.infer<typeof newsletterAudience>;
+
+const newsletterGrowthDay = z.object({
+  provider: z.string(),
+  listId: z.string(),
+  day: z.string(),
+  eligible: newsletterCount.optional(),
+  newSubscribers: newsletterCount.optional(),
+  byInterest: newsletterCounts.optional(),
+  basis: z.string().optional(),
+  firstObservedAdditions: newsletterCount.optional(),
+  firstObservedByInterest: newsletterCounts.optional(),
+});
+export type DashboardNewsletterGrowthDay = z.infer<typeof newsletterGrowthDay>;
+export const DashboardNewsletterSchema = z.object({
+  observedAt: z.string().datetime().optional(),
+  campaigns: z.array(newsletterCampaign),
+  defaultCampaign: newsletterCampaignKey.optional(),
+  audience: newsletterAudience.optional(),
+  growth: z.array(newsletterGrowthDay),
+});
+export type DashboardNewsletter = z.infer<typeof DashboardNewsletterSchema>;
+
 export const DashboardSampleSchema = z.object({
   at: z.string().datetime(),
   values: z.record(z.string(), z.number()),
   unavailable: z.array(z.string()),
+  newsletter: DashboardNewsletterSchema.optional(),
 });
 export type DashboardSample = z.infer<typeof DashboardSampleSchema>;
 
@@ -1898,6 +1953,27 @@ export const DashboardGetResponseSchema = z.object({
     error: z.string().nullable(),
   }),
 });
+
+export const DASHBOARD_SCOPE_MAX_HOURS = 90 * 24;
+export const DashboardScopeSchema = z.object({
+  kind: z.enum(["workspace", "thread"]),
+  id: z.string().min(1).max(256),
+});
+export type DashboardScope = z.infer<typeof DashboardScopeSchema>;
+
+export const DashboardGetScopedRequestSchema = z.object({
+  type: z.literal("dashboard.get_scoped_metrics.request"),
+  requestId: z.string(),
+  scope: DashboardScopeSchema,
+  hours: z.number().int().min(1).max(DASHBOARD_SCOPE_MAX_HOURS).optional(),
+});
+export type DashboardGetScopedRequest = z.infer<typeof DashboardGetScopedRequestSchema>;
+
+export const DashboardGetScopedResponseSchema = z.object({
+  type: z.literal("dashboard.get_scoped_metrics.response"),
+  payload: DashboardGetResponseSchema.shape.payload,
+});
+export type DashboardGetScopedResponse = z.infer<typeof DashboardGetScopedResponseSchema>;
 
 export const DaemonGetStatusRequestSchema = z.object({
   type: z.literal("daemon.get_status.request"),
@@ -4025,6 +4101,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   SendAgentMessageRequestSchema,
   WaitForFinishRequestSchema,
   DashboardGetRequestSchema,
+  DashboardGetScopedRequestSchema,
   DaemonGetStatusRequestSchema,
   DaemonGetPairingOfferRequestSchema,
   AccessServicePrincipalsListRequestSchema,
@@ -4497,6 +4574,8 @@ export const ServerInfoStatusPayloadSchema = z
         forgeSearch: z.boolean().optional(),
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         dashboardMetrics: z.boolean().optional(),
+        // COMPAT(dashboardScopedMetrics): clients gate the separate scoped request on this flag.
+        dashboardScopedMetrics: z.boolean().optional(),
         daemonStatusRpc: z.boolean().optional(),
         // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
         daemonConfigReload: z.boolean().optional(),
@@ -8359,6 +8438,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   SendAgentMessageResponseMessageSchema,
   SetVoiceModeResponseMessageSchema,
   DashboardGetResponseSchema,
+  DashboardGetScopedResponseSchema,
   DaemonGetStatusResponseSchema,
   DaemonGetPairingOfferResponseSchema,
   AccessServicePrincipalsListResponseSchema,

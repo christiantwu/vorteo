@@ -1,4 +1,5 @@
 import { SidebarStateStore } from "./sidebar-state/store.js";
+import { dashboardScopedHistoryAvailable } from "./dashboard-scope-history.js";
 import { bootstrapReviewFeatures } from "./execution-installation/coordinator-bootstrap-session.js";
 import { serializeLegacyChecklistMessage } from "./agent/task-checklist/compatibility.js";
 import { QueueAttachmentStore } from "./message-queue/attachments.js";
@@ -2468,6 +2469,7 @@ export class VoiceAssistantWebSocketServer {
         forgeSearch: true,
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         dashboardMetrics: true,
+        dashboardScopedMetrics: dashboardScopedHistoryAvailable,
         ...(this.advertiseDaemonStatusRpc ? { daemonStatusRpc: true } : {}),
         // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.
         daemonConfigReload: true,

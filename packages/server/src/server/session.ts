@@ -1,4 +1,7 @@
 import { readDashboardHistory } from "./dashboard-history.js";
+import { readDashboardScopeHistory } from "./dashboard-scope-history.js";
+import type { DashboardGetScopedRequest, DashboardSample } from "@getpaseo/protocol/messages";
+import { readNewsletterReport } from "./dashboard-newsletter-store.js";
 import { randomBytes } from "node:crypto";
 import { normalizeGitOptions } from "./worktree-session.js";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
@@ -3036,6 +3039,8 @@ export class Session {
   ): Promise<void> | undefined {
     if (msg.type === "dashboard.get_metrics.request")
       return this.readDashboardMetrics(msg.requestId);
+    if (msg.type === "dashboard.get_scoped_metrics.request")
+      return this.readDashboardScopedMetrics(msg);
     return (
       this.dispatchTerminalMessage(msg, source) ??
       this.dispatchScheduleMessage(msg) ??
@@ -10137,6 +10142,15 @@ export class Session {
   private async readDashboardMetrics(requestId: string): Promise<void> {
     try {
       const samples = await readDashboardHistory(this.paseoHome);
+      const latest = samples.at(-1);
+      if (latest) {
+        // Send the durable portfolio once, without multiplying it by the hourly sample count.
+        try {
+          latest.newsletter = await readNewsletterReport(this.paseoHome);
+        } catch {
+          latest.unavailable.push("Saved newsletter report could not be read.");
+        }
+      }
       this.emit({
         type: "dashboard.get_metrics.response",
         payload: { requestId, samples, error: null },
@@ -10147,6 +10161,26 @@ export class Session {
         payload: { requestId, samples: [], error: "Dashboard history could not be read." },
       });
     }
+  }
+
+  private async readDashboardScopedMetrics({
+    requestId,
+    scope,
+    hours,
+  }: DashboardGetScopedRequest): Promise<void> {
+    const signal = this.delivery.requestSignal;
+    let samples: DashboardSample[] = [];
+    let error: string | null = null;
+    try {
+      samples = await readDashboardScopeHistory({ home: this.paseoHome, scope, hours, signal });
+    } catch {
+      error = "Scoped dashboard history could not be read.";
+    }
+    if (signal.aborted) return;
+    this.emit({
+      type: "dashboard.get_scoped_metrics.response",
+      payload: { requestId, samples, error },
+    });
   }
 
   private async handleFetchAgent(agentIdOrIdentifier: string, requestId: string): Promise<void> {
