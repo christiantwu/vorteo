@@ -6,6 +6,7 @@ import { DASHBOARD_SCOPE_MAX_HOURS, type DashboardSample } from "@getpaseo/proto
 import { PageLayout } from "@/components/page-layout";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
 import { Button } from "@/components/ui/button";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import {
   getHostRuntimeStore,
   useHosts,
@@ -365,25 +366,45 @@ function Dashboard() {
   const [query, setQuery] = useState("");
   const selected = environments.find(({ serverId }) => serverId === environmentId);
   const projectNames = useDashboardProjectNames(environments, Boolean(newsletterSource));
+  const compact = useIsCompactFormFactor();
+  const environmentNames = environments
+    .map(({ serverId, label }) => serverId + "\t" + label)
+    .join("\n");
+  const selectedId = selected?.serverId ?? null;
+  // The filters stay fixed while the dashboard scrolls: in the header on desktop, under it on compact.
+  const toolbar = useMemo(
+    () =>
+      environmentNames ? (
+        <DashboardToolbar
+          compact={compact}
+          environments={environmentNames}
+          environmentId={selectedId}
+          chooseEnvironment={setEnvironmentId}
+          projects={projectNames}
+          project={project}
+          chooseProject={setProject}
+          range={range}
+          chooseRange={setRange}
+          query={query}
+          changeQuery={setQuery}
+        />
+      ) : null,
+    [compact, environmentNames, selectedId, projectNames, project, range, query],
+  );
   const filters = useMemo(() => ({ range, project, setProject, query }), [range, project, query]);
   return (
-    <PageLayout title="Dashboard" wide headerTitle onBack={leaveDashboard}>
+    <PageLayout
+      title="Dashboard"
+      wide
+      headerTitle
+      onBack={leaveDashboard}
+      actions={compact ? undefined : toolbar}
+      fixedHeader={compact ? toolbar : undefined}
+    >
       {environments.length === 0 ? (
         <Text style={styles.label}>Connect an environment to view its dashboard.</Text>
       ) : (
         <View style={styles.page}>
-          <DashboardToolbar
-            environments={environments}
-            environmentId={selected?.serverId ?? null}
-            chooseEnvironment={setEnvironmentId}
-            projects={projectNames}
-            project={project}
-            chooseProject={setProject}
-            range={range}
-            chooseRange={setRange}
-            query={query}
-            changeQuery={setQuery}
-          />
           <DashboardAttention environments={environments} />
           {selected ? (
             <EnvironmentDetails key={selected.serverId} environment={selected} filters={filters} />
