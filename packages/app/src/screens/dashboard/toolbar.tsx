@@ -1,12 +1,9 @@
-import { useCallback, useMemo } from "react";
-import { Text, View } from "react-native";
+import { useMemo } from "react";
+import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import type { DashboardSample } from "@getpaseo/protocol/messages";
-import { PressHighlight } from "@/components/ui/press-highlight";
 import { SearchField } from "@/components/ui/search-field";
-import { SegmentedControl } from "@/components/ui/segmented-control";
 import { SelectField, type SelectFieldOption } from "@/components/ui/select-field";
-import { isWeb } from "@/constants/platform";
 import {
   DASHBOARD_RANGE_LABELS,
   DASHBOARD_RANGES,
@@ -16,10 +13,8 @@ import {
 } from "./projects";
 import type { DashboardEnvironment } from "./use-dashboard";
 
-const SELECTED = { selected: true };
-const PRESSED_WEB = { "aria-pressed": true };
-const UNPRESSED_WEB = { "aria-pressed": false };
-const RANGE_OPTIONS = DASHBOARD_RANGES.map((value) => ({
+const RANGE_OPTIONS: SelectFieldOption<DashboardRange>[] = DASHBOARD_RANGES.map((value) => ({
+  id: "range:" + value,
   value,
   label: DASHBOARD_RANGE_LABELS[value],
 }));
@@ -49,37 +44,16 @@ export function useDashboardProjectNames(
     .join("\n");
 }
 
-function webPressedState(selected: boolean) {
-  if (!isWeb) return undefined;
-  return selected ? PRESSED_WEB : UNPRESSED_WEB;
+function selectedDisplay<T>(options: readonly SelectFieldOption<T>[], value: T) {
+  return options.find((option) => option.value === value) ?? null;
 }
 
-function EnvironmentFilter({
-  value,
-  label,
-  selected,
-  choose,
-}: {
-  value: string | null;
-  label: string;
-  selected: boolean;
-  choose: (value: string | null) => void;
-}) {
-  const onPress = useCallback(() => choose(value), [choose, value]);
-  return (
-    <PressHighlight
-      accessibilityRole="button"
-      accessibilityState={selected ? SELECTED : undefined}
-      {...webPressedState(selected)}
-      style={selected ? styles.chipSelected : styles.chip}
-      onPress={onPress}
-    >
-      <Text style={selected ? styles.chipTextSelected : styles.chipText}>{label}</Text>
-    </PressHighlight>
-  );
-}
-
+/**
+ * Project, environment and range dropdowns with the metric search last. A wide page places them
+ * at the right of the page header; otherwise they wrap in a fixed row under the title.
+ */
 export function DashboardToolbar({
+  compact,
   environments,
   environmentId,
   chooseEnvironment,
@@ -91,7 +65,9 @@ export function DashboardToolbar({
   query,
   changeQuery,
 }: {
-  environments: readonly DashboardEnvironment[];
+  compact: boolean;
+  /** JSON array of [serverId, label] pairs, a stable value that preserves any label text. */
+  environments: string;
   environmentId: string | null;
   chooseEnvironment: (id: string | null) => void;
   projects: string;
@@ -112,46 +88,59 @@ export function DashboardToolbar({
     ],
     [projects],
   );
-  const selectedProject = projectOptions.find(({ value }) => value === project) ?? null;
+  const environmentOptions = useMemo<SelectFieldOption<string | null>[]>(
+    () => [
+      { id: "all", value: null, label: "All environments" },
+      ...(JSON.parse(environments) as [string, string][]).map(([id, label]) => ({
+        id: "environment:" + id,
+        value: id,
+        label,
+      })),
+    ],
+    [environments],
+  );
   return (
-    <View style={styles.toolbar}>
-      <View style={styles.project}>
+    <View style={compact ? styles.compact : styles.header}>
+      <View style={styles.select}>
         <SelectField
           toolbar
           field={false}
           label="Project"
           value={project}
-          selectedDisplay={selectedProject}
+          selectedDisplay={selectedDisplay(projectOptions, project)}
           options={projectOptions}
           onChange={chooseProject}
           placeholder="All projects"
           emptyText="No projects"
         />
       </View>
-      <View style={styles.group} accessibilityLabel="Dashboard environment">
-        <EnvironmentFilter
-          value={null}
-          label="All environments"
-          selected={environmentId === null}
-          choose={chooseEnvironment}
+      <View style={styles.select}>
+        <SelectField
+          toolbar
+          field={false}
+          label="Dashboard environment"
+          value={environmentId}
+          selectedDisplay={selectedDisplay(environmentOptions, environmentId)}
+          options={environmentOptions}
+          onChange={chooseEnvironment}
+          placeholder="All environments"
+          emptyText="No environments"
         />
-        {environments.map(({ serverId, label }) => (
-          <EnvironmentFilter
-            key={serverId}
-            value={serverId}
-            label={label}
-            selected={environmentId === serverId}
-            choose={chooseEnvironment}
-          />
-        ))}
       </View>
-      <SegmentedControl
-        accessibilityLabel="Dashboard time range"
-        options={RANGE_OPTIONS}
-        value={range}
-        onValueChange={chooseRange}
-      />
-      <View style={styles.search}>
+      <View style={styles.range}>
+        <SelectField
+          toolbar
+          field={false}
+          label="Dashboard time range"
+          value={range}
+          selectedDisplay={selectedDisplay(RANGE_OPTIONS, range)}
+          options={RANGE_OPTIONS}
+          onChange={chooseRange}
+          placeholder="24 h"
+          emptyText="No ranges"
+        />
+      </View>
+      <View style={compact ? styles.compactSearch : styles.search}>
         <SearchField
           value={query}
           onChangeText={changeQuery}
@@ -164,35 +153,15 @@ export function DashboardToolbar({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  toolbar: {
+  header: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
+  compact: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     gap: theme.spacing[2],
-    paddingVertical: theme.spacing[3],
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.border,
   },
-  project: { minWidth: 160, maxWidth: "100%" },
-  group: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[1] },
-  chip: {
-    minHeight: 44,
-    justifyContent: "center",
-    paddingHorizontal: theme.spacing[3],
-    borderRadius: theme.borderRadius.lg,
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-  },
-  chipSelected: {
-    minHeight: 44,
-    justifyContent: "center",
-    paddingHorizontal: theme.spacing[3],
-    borderRadius: theme.borderRadius.lg,
-    borderWidth: 1,
-    borderColor: theme.colors.borderAccent,
-    backgroundColor: theme.colors.surface2,
-  },
-  chipText: { color: theme.colors.foregroundMuted },
-  chipTextSelected: { color: theme.colors.foreground },
-  search: { flexGrow: 1, flexBasis: 180, minWidth: 0 },
+  select: { minWidth: 0, maxWidth: 200 },
+  range: { minWidth: 0, maxWidth: 110 },
+  search: { width: 220 },
+  compactSearch: { flexGrow: 1, flexBasis: "100%", minWidth: 0 },
 }));

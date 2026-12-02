@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Text, View } from "react-native";
+import { Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { router } from "expo-router";
 import { DASHBOARD_SCOPE_MAX_HOURS, type DashboardSample } from "@getpaseo/protocol/messages";
 import { PageLayout } from "@/components/page-layout";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
 import { Button } from "@/components/ui/button";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import {
   getHostRuntimeStore,
   useHosts,
@@ -47,6 +48,12 @@ import {
 } from "@/screens/dashboard/dashboard-metrics";
 import { DashboardAttention } from "@/screens/dashboard/attention";
 import { DashboardToolbar, useDashboardProjectNames } from "@/screens/dashboard/toolbar";
+
+/**
+ * Content width needed to hold the title and the four filters (up to about 760 px) on one header
+ * row. Narrower pages show the filters in a fixed row under the title.
+ */
+const HEADER_FILTERS_MIN_WIDTH = 960;
 
 /** Filters shared by every dashboard view. */
 type ViewFilters = Pick<DashboardMetricsProps, "range" | "project" | "setProject" | "query">;
@@ -365,25 +372,53 @@ function Dashboard() {
   const [query, setQuery] = useState("");
   const selected = environments.find(({ serverId }) => serverId === environmentId);
   const projectNames = useDashboardProjectNames(environments, Boolean(newsletterSource));
+  const compact = useIsCompactFormFactor();
+  // The header holds the filters beside the title only when the page, not the window, is wide
+  // enough; an open sidebar or long labels otherwise push them into the fixed row below.
+  const [pageWidth, setPageWidth] = useState(0);
+  const measurePage = useCallback(
+    (event: LayoutChangeEvent) => setPageWidth(event.nativeEvent.layout.width),
+    [],
+  );
+  const inHeader = !compact && pageWidth >= HEADER_FILTERS_MIN_WIDTH;
+  // JSON keeps labels with tabs or newlines intact while giving the toolbar a stable value.
+  const environmentNames = JSON.stringify(
+    environments.map(({ serverId, label }) => [serverId, label]),
+  );
+  const selectedId = selected?.serverId ?? null;
+  const toolbar = useMemo(
+    () =>
+      environmentNames !== "[]" ? (
+        <DashboardToolbar
+          compact={!inHeader}
+          environments={environmentNames}
+          environmentId={selectedId}
+          chooseEnvironment={setEnvironmentId}
+          projects={projectNames}
+          project={project}
+          chooseProject={setProject}
+          range={range}
+          chooseRange={setRange}
+          query={query}
+          changeQuery={setQuery}
+        />
+      ) : null,
+    [inHeader, environmentNames, selectedId, projectNames, project, range, query],
+  );
   const filters = useMemo(() => ({ range, project, setProject, query }), [range, project, query]);
   return (
-    <PageLayout title="Dashboard" wide headerTitle onBack={leaveDashboard}>
+    <PageLayout
+      title="Dashboard"
+      wide
+      headerTitle
+      onBack={leaveDashboard}
+      actions={inHeader ? toolbar : undefined}
+      fixedHeader={inHeader ? undefined : toolbar}
+    >
       {environments.length === 0 ? (
         <Text style={styles.label}>Connect an environment to view its dashboard.</Text>
       ) : (
-        <View style={styles.page}>
-          <DashboardToolbar
-            environments={environments}
-            environmentId={selected?.serverId ?? null}
-            chooseEnvironment={setEnvironmentId}
-            projects={projectNames}
-            project={project}
-            chooseProject={setProject}
-            range={range}
-            chooseRange={setRange}
-            query={query}
-            changeQuery={setQuery}
-          />
+        <View style={styles.page} onLayout={measurePage}>
           <DashboardAttention environments={environments} />
           {selected ? (
             <EnvironmentDetails key={selected.serverId} environment={selected} filters={filters} />
