@@ -472,11 +472,12 @@ it("revokes managed Host peers when a Dev mount or a changed credential compromi
 
 it("verifies artifact directory custody on an adopted paired Host+Dev installation", async () => {
   const root = await mkdtemp(join(await realpath(tmpdir()), "ng-adopted-"));
+  const guestBase = await mkdtemp(join(await realpath(tmpdir()), "ng-adopted-guest-"));
   const runtime = join(root, "current");
   const paseoHome = join(root, "state", "host");
   const engine = join(root, "engine");
   const artifact = join(paseoHome, "artifacts", "Syn3h-stable");
-  const devMount = join(root, "guest-mount");
+  const devMount = join(guestBase, "guest-mount");
   await Promise.all(
     [runtime, paseoHome, engine, artifact, devMount].map((dir) =>
       mkdir(dir, { mode: 0o700, recursive: true }),
@@ -539,21 +540,51 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     { Type: "bind", Source: devMount, Destination: "/workspace" },
     {
       Type: "volume",
+      Name: "adopted-tailscale",
       Source: "/var/lib/docker/volumes/adopted-tailscale/_data",
       Destination: "/var/lib/tailscale",
     },
   ];
-  let privileged = false;
+  let volumeOptions: Record<string, string> | null = null;
+  let privileged: boolean | undefined = false;
+  let networkMode: string | undefined = "adopted_default";
+  let startedAt = "2026-12-02T12:00:00Z";
+  let mutateOnSecondRead = false;
+  let inspectCalls = 0;
+  let extraRunningRow: Record<string, unknown> | null = null;
   const fake = createServer((request, response) => {
+    if (request.url === `/containers/${devId}/json`) {
+      inspectCalls += 1;
+      if (mutateOnSecondRead && inspectCalls % 2 === 0) {
+        startedAt = "2026-12-02T12:01:00Z";
+      }
+    }
     const devRow = {
       Id: devId,
-      State: { Status: "running" },
-      HostConfig: { Privileged: privileged, NetworkMode: "adopted_default" },
+      State: { Status: "running", StartedAt: startedAt },
+      HostConfig: {
+        ...(privileged !== undefined ? { Privileged: privileged } : {}),
+        ...(networkMode !== undefined ? { NetworkMode: networkMode } : {}),
+      },
       Mounts: mounts,
     };
+    const rows = [
+      { Id: devId, State: "running", Mounts: mounts },
+      ...(extraRunningRow ? [extraRunningRow] : []),
+    ];
     const paths = new Map<string, unknown>([
       [`/containers/${devId}/json`, devRow],
-      ["/containers/json?all=1", [{ Id: devId, Mounts: mounts }]],
+      ["/containers/json?all=1", rows],
+      [
+        "/volumes/adopted-tailscale",
+        {
+          Name: "adopted-tailscale",
+          Driver: "local",
+          Scope: "local",
+          Mountpoint: "/var/lib/docker/volumes/adopted-tailscale/_data",
+          Options: volumeOptions,
+        },
+      ],
     ]);
     const value = request.method === "GET" ? paths.get(request.url ?? "") : undefined;
     response.statusCode = value ? 200 : 404;
@@ -573,14 +604,46 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     expect(await delivery!(artifact)).toBe(true);
     expect(await delivery!(paseoHome)).toBe(true);
 
+    // Bind-backed named volume must deny custody.
+    volumeOptions = { type: "none", o: "bind", device: artifact };
+    expect(await delivery!(artifact)).toBe(false);
+    volumeOptions = null;
+
     // Direct bind mount or Docker Desktop /host_mnt overlap must deny custody.
     mounts = [{ Type: "bind", Source: artifact, Destination: "/leaked" }];
     expect(await delivery!(artifact)).toBe(false);
     mounts = [{ Type: "bind", Source: `/host_mnt${artifact}`, Destination: "/leaked" }];
     expect(await delivery!(artifact)).toBe(false);
 
-    // Privileged Dev container or Docker socket exposure must deny custody.
+    // Physical alias exposing a protected config file or runtime must deny custody.
+    const alias = join(guestBase, "alias-runtime");
+    await symlink(runtime, alias);
+    mounts = [{ Type: "bind", Source: alias, Destination: "/leaked-runtime" }];
+    expect(await delivery!(artifact)).toBe(false);
+
+    // Unresolved bind mount on another running container must fail closed.
     mounts = [{ Type: "bind", Source: devMount, Destination: "/workspace" }];
+    extraRunningRow = {
+      Id: gateId,
+      State: "running",
+      Mounts: [{ Type: "bind", Source: join(guestBase, "missing-bind"), Destination: "/missing" }],
+    };
+    expect(await delivery!(artifact)).toBe(false);
+    extraRunningRow = null;
+
+    // Container topology mutation between observations must fail closed.
+    inspectCalls = 0;
+    mutateOnSecondRead = true;
+    expect(await delivery!(artifact)).toBe(false);
+    mutateOnSecondRead = false;
+
+    // Missing security fields, privileged Dev container, or Docker socket exposure must deny custody.
+    privileged = undefined;
+    expect(await delivery!(artifact)).toBe(false);
+    privileged = false;
+    networkMode = undefined;
+    expect(await delivery!(artifact)).toBe(false);
+    networkMode = "adopted_default";
     privileged = true;
     expect(await delivery!(artifact)).toBe(false);
     privileged = false;
@@ -592,6 +655,9 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
   } finally {
     fake.closeAllConnections();
     await new Promise<void>((resolve) => fake.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    await Promise.all([
+      rm(root, { recursive: true, force: true }),
+      rm(guestBase, { recursive: true, force: true }),
+    ]);
   }
 }, 20_000);

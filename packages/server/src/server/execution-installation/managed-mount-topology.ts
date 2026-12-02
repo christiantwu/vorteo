@@ -419,24 +419,36 @@ export async function verifyManagedMountTopology(input: ManagedMountTopologyInpu
 
 const adoptedContainerMount = z.object({
   Type: identifier,
+  Name: z.string().optional(),
   Source: z.string().optional(),
   Destination: z.string().optional(),
 });
 const adoptedContainerDetail = z.object({
   Id: containerId,
-  State: z.object({ Status: z.string() }),
+  State: z.object({
+    Status: z.string().min(1),
+    StartedAt: z.string().min(1),
+  }),
   HostConfig: z.object({
-    Privileged: z.boolean().optional(),
-    NetworkMode: z.string().optional(),
+    Privileged: z.boolean(),
+    NetworkMode: z.string().min(1),
   }),
   Mounts: z.array(adoptedContainerMount),
 });
 const adoptedContainerList = z.array(
   z.object({
     Id: containerId,
+    State: z.string().min(1),
     Mounts: z.array(adoptedContainerMount),
   }),
 );
+const adoptedVolumeDetail = z.object({
+  Name: identifier,
+  Driver: identifier,
+  Scope: identifier,
+  Mountpoint: nativePath,
+  Options: z.record(z.string(), z.string()).nullable().optional(),
+});
 const adoptedCoordinatorRecord = coordinatorRecord.extend({
   container: z.object({
     factoryGate: z.object({
@@ -538,22 +550,49 @@ async function readAdoptedNativeScope(input: AdoptedContainerArtifactCustodyInpu
   };
 }
 
+async function verifyAdoptedNamedVolume(
+  socketPath: string,
+  entry: z.infer<typeof adoptedContainerMount>,
+  signal: AbortSignal,
+  guestRoots: Set<string>,
+  physicalGuestPaths: Set<string>,
+): Promise<boolean> {
+  if (!entry.Name || !entry.Source?.startsWith("/var/lib/docker/volumes/")) return false;
+  const detail = adoptedVolumeDetail.parse(
+    await engineJson(socketPath, `/volumes/${encodeURIComponent(entry.Name)}`, signal),
+  );
+  const hasOptions =
+    detail.Options !== null &&
+    detail.Options !== undefined &&
+    Object.keys(detail.Options).length > 0;
+  if (
+    detail.Name !== entry.Name ||
+    detail.Driver !== "local" ||
+    detail.Scope !== "local" ||
+    detail.Mountpoint !== entry.Source ||
+    !detail.Mountpoint.startsWith("/var/lib/docker/volumes/") ||
+    hasOptions
+  )
+    return false;
+  const onHost = await resolveExistingHostPath(detail.Mountpoint);
+  if (onHost) {
+    guestRoots.add(onHost);
+    physicalGuestPaths.add(onHost);
+  }
+  return true;
+}
+
 async function addAdoptedMountEntry(
+  socketPath: string,
   entry: z.infer<typeof adoptedContainerMount>,
   requireExistingBind: boolean,
+  signal: AbortSignal,
   guestRoots: Set<string>,
   physicalGuestPaths: Set<string>,
 ): Promise<boolean> {
   if (entry.Type === "tmpfs") return true;
-  if (entry.Type === "volume") {
-    if (!entry.Source?.startsWith("/var/lib/docker/volumes/")) return false;
-    const onHost = await resolveExistingHostPath(entry.Source);
-    if (onHost) {
-      guestRoots.add(onHost);
-      physicalGuestPaths.add(onHost);
-    }
-    return true;
-  }
+  if (entry.Type === "volume")
+    return verifyAdoptedNamedVolume(socketPath, entry, signal, guestRoots, physicalGuestPaths);
   if (entry.Type !== "bind") return false;
   const source = nativePath.parse(entry.Source);
   guestRoots.add(source);
@@ -567,19 +606,33 @@ async function addAdoptedMountEntry(
 }
 
 async function collectAdoptedGuestMounts(
+  socketPath: string,
   pinned: z.infer<typeof adoptedContainerDetail>,
   rows: z.infer<typeof adoptedContainerList>,
   pinnedId: string,
+  signal: AbortSignal,
 ) {
   const guestRoots = new Set<string>();
   const physicalGuestPaths = new Set<string>();
   const groups = [
     { mounts: pinned.Mounts, requireExistingBind: true },
-    ...rows.map((row) => ({ mounts: row.Mounts, requireExistingBind: row.Id === pinnedId })),
+    ...rows.map((row) => ({
+      mounts: row.Mounts,
+      requireExistingBind: row.Id === pinnedId || row.State === "running",
+    })),
   ];
   for (const { mounts, requireExistingBind } of groups) {
     for (const entry of mounts) {
-      if (!(await addAdoptedMountEntry(entry, requireExistingBind, guestRoots, physicalGuestPaths)))
+      if (
+        !(await addAdoptedMountEntry(
+          socketPath,
+          entry,
+          requireExistingBind,
+          signal,
+          guestRoots,
+          physicalGuestPaths,
+        ))
+      )
         return null;
     }
   }
@@ -596,21 +649,41 @@ async function observeAdoptedContainers(socketPath: string, pinnedId: string) {
       adoptedContainerList.parse(value),
     ),
   ]);
+  const runningExposesSocket = rows.some(
+    (row) => row.State === "running" && exposesEngineSocket(row.Mounts, socketPath),
+  );
   const valid =
     pinned.Id === pinnedId &&
     pinned.State.Status === "running" &&
-    pinned.HostConfig.Privileged !== true &&
+    pinned.HostConfig.Privileged === false &&
     pinned.HostConfig.NetworkMode !== "host" &&
+    !pinned.HostConfig.NetworkMode.startsWith("container:") &&
     !exposesEngineSocket(pinned.Mounts, socketPath) &&
-    rows.some(({ Id }) => Id === pinnedId);
-  return valid ? { pinned, rows } : null;
+    !runningExposesSocket &&
+    rows.some(({ Id, State }) => Id === pinnedId && State === "running");
+  return valid ? { pinned, rows, signal } : null;
+}
+
+function adoptedObservationSignature(observed: {
+  pinned: z.infer<typeof adoptedContainerDetail>;
+  rows: z.infer<typeof adoptedContainerList>;
+}) {
+  return {
+    pinned: {
+      id: observed.pinned.Id,
+      startedAt: observed.pinned.State.StartedAt,
+      mounts: observed.pinned.Mounts,
+    },
+    rows: [...observed.rows].sort((a, b) => a.Id.localeCompare(b.Id)),
+  };
 }
 
 async function verifyAdoptedPhysicalIsolation(
-  protectedDirectories: readonly string[],
+  protectedResources: readonly string[],
   physicalGuestPaths: ReadonlySet<string>,
 ): Promise<boolean> {
-  const protectedTrees = await Promise.all(protectedDirectories.map(physicalAncestry));
+  const uniqueProtected = [...new Set(protectedResources)];
+  const protectedTrees = await Promise.all(uniqueProtected.map(physicalAncestry));
   for (const guestPath of physicalGuestPaths) {
     const guest = await physicalAncestry(guestPath);
     if (
@@ -646,22 +719,34 @@ export async function verifyAdoptedContainerArtifactCustody(
     const observed = await observeAdoptedContainers(input.socket, input.containerId);
     if (!observed) return false;
     const collected = await collectAdoptedGuestMounts(
+      input.socket,
       observed.pinned,
       observed.rows,
       input.containerId,
+      observed.signal,
     );
     if (!collected) return false;
     const { roots, physicalGuestPaths } = collected;
+    const allProtected = [
+      scope.root,
+      scope.home,
+      ...scope.files,
+      input.socket,
+      ...input.protectedPaths,
+      ...(input.physicalProtectedDirectories ?? []),
+    ];
     if ([scope.root, scope.home].some((path) => roots.some((guest) => within(path, guest))))
       return false;
     if (!(await pathsArePrivate([...scope.files, input.socket, ...input.protectedPaths], roots)))
       return false;
+    if (!(await verifyAdoptedPhysicalIsolation(allProtected, physicalGuestPaths))) return false;
+    const reobserved = await observeAdoptedContainers(input.socket, input.containerId);
     if (
-      input.physicalProtectedDirectories?.length &&
-      !(await verifyAdoptedPhysicalIsolation(
-        input.physicalProtectedDirectories,
-        physicalGuestPaths,
-      ))
+      !reobserved ||
+      !isDeepStrictEqual(
+        adoptedObservationSignature(observed),
+        adoptedObservationSignature(reobserved),
+      )
     )
       return false;
     const retained = await lstat(input.socket, { bigint: true });
