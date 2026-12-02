@@ -1,8 +1,10 @@
-import { isDeepStrictEqual } from "node:util";
-import { lstat, realpath } from "node:fs/promises";
+import { randomBytes, randomInt } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, realpath, unlink } from "node:fs/promises";
 import { get, request as httpRequest } from "node:http";
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { ExecutionInstallationSchema } from "@getpaseo/protocol/execution-installation";
 import { writePrivateFileAtomicSync } from "../private-files.js";
@@ -771,6 +773,196 @@ function extractTarRegularFileUtf8(archive: Buffer): string {
     .trim();
 }
 
+async function waitUntilMatch(
+  check: () => Promise<boolean>,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (signal.aborted) return false;
+    try {
+      if (await check()) return true;
+    } catch {
+      // Retry until timeout while the engine or VM filesystem cache converges.
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(150, remaining)));
+  }
+}
+
+async function waitForArchiveMtimeSync(
+  socketPath: string,
+  targetContainerId: string,
+  destination: string,
+  hostPath: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  return waitUntilMatch(
+    async () => {
+      const hostStat = await lstat(hostPath, { bigint: true });
+      const live = await engineArchiveStat(socketPath, targetContainerId, destination, signal);
+      return parseIsoNanoseconds(live.mtime) === hostStat.mtimeNs;
+    },
+    timeoutMs,
+    signal,
+  );
+}
+
+async function proveActiveDirectoryBind(
+  socketPath: string,
+  targetContainerId: string,
+  startedAtNs: bigint,
+  destination: string,
+  hostPath: string,
+  signal: AbortSignal,
+  probeTimeoutMs: number,
+): Promise<string | null> {
+  const before = await lstat(hostPath, { bigint: true });
+  if (before.isSymbolicLink() || !before.isDirectory() || before.birthtimeNs > startedAtNs)
+    return null;
+  const probeName = `.vorteo-custody-probe-${randomBytes(12).toString("hex")}`;
+  const nonce = randomBytes(32).toString("hex");
+  const probeHost = join(hostPath, probeName);
+  const probeDest = destination === "/" ? `/${probeName}` : `${destination}/${probeName}`;
+  let matched = false;
+  try {
+    const handle = await open(
+      probeHost,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW,
+      0o600,
+    );
+    try {
+      await handle.writeFile(nonce, "utf8");
+    } finally {
+      await handle.close();
+    }
+    const mid = await lstat(hostPath, { bigint: true });
+    if (mid.dev !== before.dev || mid.ino !== before.ino || mid.birthtimeNs !== before.birthtimeNs)
+      return null;
+    matched = await waitUntilMatch(
+      async () => {
+        const archive = await engineArchiveBytes(socketPath, targetContainerId, probeDest, signal);
+        return extractTarRegularFileUtf8(archive) === nonce;
+      },
+      probeTimeoutMs,
+      signal,
+    );
+  } finally {
+    await unlink(probeHost).catch(() => undefined);
+  }
+  if (!matched) return null;
+  await waitForArchiveMtimeSync(
+    socketPath,
+    targetContainerId,
+    destination,
+    hostPath,
+    probeTimeoutMs,
+    signal,
+  );
+  const after = await lstat(hostPath, { bigint: true });
+  const unchanged =
+    after.dev === before.dev &&
+    after.ino === before.ino &&
+    after.birthtimeNs === before.birthtimeNs;
+  return unchanged ? `${before.dev}:${before.ino}` : null;
+}
+
+async function proveActiveFileBind(
+  socketPath: string,
+  targetContainerId: string,
+  startedAtNs: bigint,
+  destination: string,
+  hostPath: string,
+  signal: AbortSignal,
+  probeTimeoutMs: number,
+): Promise<string | null> {
+  const before = await lstat(hostPath, { bigint: true });
+  if (before.isSymbolicLink() || !before.isFile() || before.birthtimeNs > startedAtNs) return null;
+  const handle = await open(hostPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  const atimeSec = Number(before.atimeNs) / 1e9;
+  const origMtimeSec = Number((before.mtimeNs + 999n) / 1_000n) / 1e6;
+  let matched = false;
+  try {
+    const fdStat = await handle.stat({ bigint: true });
+    if (!fdStat.isFile() || fdStat.dev !== before.dev || fdStat.ino !== before.ino) return null;
+    const baseSec = Number(before.mtimeNs / 1_000_000_000n);
+    const probeSec = baseSec + 11 + randomInt(87);
+    const expectedNs = BigInt(probeSec) * 1_000_000_000n;
+    await handle.utimes(atimeSec, probeSec);
+    matched = await waitUntilMatch(
+      async () => {
+        const live = await engineArchiveStat(socketPath, targetContainerId, destination, signal);
+        const liveIsDir = (live.mode & 0x80000000) !== 0;
+        return (
+          live.linkTarget === "" &&
+          !liveIsDir &&
+          BigInt(live.size) === before.size &&
+          parseIsoNanoseconds(live.mtime) === expectedNs
+        );
+      },
+      probeTimeoutMs,
+      signal,
+    );
+  } finally {
+    await handle.utimes(atimeSec, origMtimeSec).catch(() => undefined);
+    await handle.close();
+  }
+  if (!matched) return null;
+  await waitForArchiveMtimeSync(
+    socketPath,
+    targetContainerId,
+    destination,
+    hostPath,
+    probeTimeoutMs,
+    signal,
+  );
+  const after = await lstat(hostPath, { bigint: true });
+  const unchanged =
+    after.dev === before.dev &&
+    after.ino === before.ino &&
+    after.birthtimeNs === before.birthtimeNs;
+  return unchanged ? `${before.dev}:${before.ino}` : null;
+}
+
+async function proveActiveBindIdentity(
+  socketPath: string,
+  targetContainerId: string,
+  startedAtNs: bigint,
+  destination: string,
+  hostPath: string,
+  signal: AbortSignal,
+  probeTimeoutMs: number,
+): Promise<string | null> {
+  const info = await lstat(hostPath, { bigint: true });
+  if (info.isSymbolicLink() || info.birthtimeNs > startedAtNs) return null;
+  if (info.isDirectory()) {
+    return proveActiveDirectoryBind(
+      socketPath,
+      targetContainerId,
+      startedAtNs,
+      destination,
+      hostPath,
+      signal,
+      probeTimeoutMs,
+    );
+  }
+  if (info.isFile()) {
+    return proveActiveFileBind(
+      socketPath,
+      targetContainerId,
+      startedAtNs,
+      destination,
+      hostPath,
+      signal,
+      probeTimeoutMs,
+    );
+  }
+  return null;
+}
+
 async function verifyActiveBindIdentity(
   socketPath: string,
   targetContainerId: string,
@@ -802,10 +994,47 @@ async function verifyActiveBindIdentity(
   return stable ? `${before.dev}:${before.ino}` : null;
 }
 
+function resolveActiveBindIdentity(
+  socketPath: string,
+  activeBinding: {
+    containerId: string;
+    startedAtNs: bigint;
+    proveLive: boolean;
+    probeTimeoutMs: number;
+  },
+  destination: string,
+  resolvedHost: string,
+  signal: AbortSignal,
+): Promise<string | null> {
+  return activeBinding.proveLive
+    ? proveActiveBindIdentity(
+        socketPath,
+        activeBinding.containerId,
+        activeBinding.startedAtNs,
+        destination,
+        resolvedHost,
+        signal,
+        activeBinding.probeTimeoutMs,
+      )
+    : verifyActiveBindIdentity(
+        socketPath,
+        activeBinding.containerId,
+        activeBinding.startedAtNs,
+        destination,
+        resolvedHost,
+        signal,
+      );
+}
+
 async function addAdoptedMountEntry(
   socketPath: string,
   entry: z.infer<typeof adoptedContainerMount>,
-  activeBinding: { containerId: string; startedAtNs: bigint } | null,
+  activeBinding: {
+    containerId: string;
+    startedAtNs: bigint;
+    proveLive: boolean;
+    probeTimeoutMs: number;
+  } | null,
   signal: AbortSignal,
   guestRoots: Set<string>,
   physicalGuestPaths: Set<string>,
@@ -857,10 +1086,9 @@ async function addAdoptedMountEntry(
   }
   const resolvedHost = directHost ?? strippedHost;
   if (!resolvedHost || !entry.Destination?.startsWith("/")) return null;
-  const identity = await verifyActiveBindIdentity(
+  const identity = await resolveActiveBindIdentity(
     socketPath,
-    activeBinding.containerId,
-    activeBinding.startedAtNs,
+    activeBinding,
     entry.Destination,
     resolvedHost,
     signal,
@@ -880,18 +1108,30 @@ async function collectAdoptedGuestMounts(
   activeDetails: ReadonlyMap<string, z.infer<typeof adoptedContainerDetail>>,
   rows: z.infer<typeof adoptedContainerList>,
   signal: AbortSignal,
+  options: { proveLive: boolean; probeTimeoutMs?: number },
 ) {
   const guestRoots = new Set<string>();
   const physicalGuestPaths = new Set<string>();
   const activeContainers: Array<z.infer<typeof adoptedStoredContainer>> = [];
+  const probeTimeoutMs = options.probeTimeoutMs ?? 3_000;
   for (const row of rows) {
     const detail = activeDetails.get(row.Id);
     const mounts = detail?.Mounts ?? row.Mounts;
-    let activeBinding: { containerId: string; startedAtNs: bigint } | null = null;
+    let activeBinding: {
+      containerId: string;
+      startedAtNs: bigint;
+      proveLive: boolean;
+      probeTimeoutMs: number;
+    } | null = null;
     if (isActiveContainerState(row.State)) {
       const startedAtNs = detail ? parseIsoNanoseconds(detail.State.StartedAt) : null;
       if (!detail || startedAtNs === null) return null;
-      activeBinding = { containerId: row.Id, startedAtNs };
+      activeBinding = {
+        containerId: row.Id,
+        startedAtNs,
+        proveLive: options.proveLive,
+        probeTimeoutMs,
+      };
     }
     const storedMounts: Array<z.infer<typeof adoptedStoredMount>> = [];
     for (const entry of mounts) {
@@ -919,8 +1159,8 @@ async function collectAdoptedGuestMounts(
   return { roots: [...guestRoots], physicalGuestPaths, activeContainers };
 }
 
-async function observeAdoptedContainers(socketPath: string, pinnedId: string) {
-  const signal = AbortSignal.timeout(15_000);
+async function observeAdoptedContainers(socketPath: string, pinnedId: string, timeoutMs = 15_000) {
+  const signal = AbortSignal.timeout(timeoutMs);
   const [info, pinned, rows] = await Promise.all([
     engineJson(socketPath, "/info", signal).then((value) => engineIdentity.parse(value)),
     engineJson(socketPath, `/containers/${encodeURIComponent(pinnedId)}/json`, signal).then(
@@ -1035,6 +1275,7 @@ export async function publishAdoptedMountTopology(input: {
   socket: string;
   containerId: string;
   devServerIdPath?: string;
+  probeTimeoutMs?: number;
 }): Promise<z.infer<typeof adoptedTopologySchema>> {
   const uid = process.getuid?.();
   if (uid === undefined || process.env.PASEO_NETWORK_MODE)
@@ -1049,13 +1290,14 @@ export async function publishAdoptedMountTopology(input: {
     throw new Error("The managed installation root is not private.");
   const socket = await lstat(input.socket, { bigint: true });
   if (!socket.isSocket()) throw new Error("The pinned Docker engine socket is unavailable.");
-  const observed = await observeAdoptedContainers(input.socket, input.containerId);
+  const observed = await observeAdoptedContainers(input.socket, input.containerId, 60_000);
   if (!observed) throw new Error("The adopted Dev container failed security observation.");
   const collected = await collectAdoptedGuestMounts(
     input.socket,
     observed.activeDetails,
     observed.rows,
     observed.signal,
+    { proveLive: true, probeTimeoutMs: input.probeTimeoutMs },
   );
   if (!collected) throw new Error("Active container mounts could not be verified.");
   const devIdPath = input.devServerIdPath ?? "/home/paseo/.paseo/server-id";
@@ -1134,6 +1376,7 @@ export async function verifyAdoptedContainerArtifactCustody(
       observed.activeDetails,
       observed.rows,
       observed.signal,
+      { proveLive: false },
     );
     if (!collected || !isDeepStrictEqual(collected.activeContainers, scope.stored.containers))
       return false;

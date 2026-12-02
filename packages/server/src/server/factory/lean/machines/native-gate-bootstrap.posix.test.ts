@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -490,11 +491,13 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
   const engine = join(root, "engine");
   const artifact = join(paseoHome, "artifacts", "Syn3h-stable");
   const devMount = join(guestBase, "guest-mount");
+  const devConfigFile = join(guestBase, "dev-config");
   await Promise.all(
     [runtime, paseoHome, engine, artifact, devMount].map((dir) =>
       mkdir(dir, { mode: 0o700, recursive: true }),
     ),
   );
+  await writeFile(devConfigFile, "vorteo-adopted\n", { mode: 0o600 });
   const socket = join(engine, "docker.sock");
   const clientConfigFile = join(root, "host-agent.json");
   const serverId = "srv_adopted_host";
@@ -550,6 +553,7 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
   ]);
   let mounts: Array<Record<string, unknown>> = [
     { Type: "bind", Source: devMount, Destination: "/workspace" },
+    { Type: "bind", Source: devConfigFile, Destination: "/etc/dev-config" },
     {
       Type: "volume",
       Name: "adopted-tailscale",
@@ -557,6 +561,8 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
       Destination: "/var/lib/tailscale",
     },
   ];
+  let liveDirRoot = devMount;
+  let liveFilePath = devConfigFile;
   let volumeOptions: Record<string, string> | null = null;
   let privileged: boolean | undefined = false;
   let networkMode: string | undefined = "adopted_default";
@@ -574,42 +580,67 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     state: string;
     mounts: Array<Record<string, unknown>>;
   } | null = null;
-  const devMountStat = await lstat(devMount, { bigint: true });
-  const devMountArchiveStat = {
-    size: Number(devMountStat.size),
-    mode: 0x800001c0,
-    mtime: `${new Date(Number(devMountStat.mtimeNs / 1_000_000n)).toISOString().slice(0, 19)}.${String(devMountStat.mtimeNs % 1_000_000_000n).padStart(9, "0")}Z`,
-    linkTarget: "",
+  const makeTar = (name: string, content: Buffer) => {
+    const header = Buffer.alloc(512, 0);
+    header.write(name, 0, "utf8");
+    header.write(content.length.toString(8).padStart(11, "0"), 124, "utf8");
+    const pad = (512 - (content.length % 512)) % 512;
+    return Buffer.concat([header, content, Buffer.alloc(pad)]);
   };
-  const tarHeader = Buffer.alloc(512, 0);
-  const devIdContent = Buffer.from(`${devServerId}\n`, "utf8");
-  tarHeader.write("server-id", 0, "utf8");
-  tarHeader.write(devIdContent.length.toString(8).padStart(11, "0"), 124, "utf8");
-  const devIdTar = Buffer.concat([
-    tarHeader,
-    devIdContent,
-    Buffer.alloc(512 - devIdContent.length),
-  ]);
-  const fake = createServer((request, response) => {
-    if (request.method === "HEAD" && request.url?.startsWith(`/containers/${devId}/archive?`)) {
-      const payload = archiveStatOverride ?? devMountArchiveStat;
-      response.statusCode = 200;
-      response.setHeader(
-        "x-docker-container-path-stat",
-        Buffer.from(JSON.stringify(payload)).toString("base64"),
-      );
-      response.end();
-      return;
+  const archiveStatFor = async (targetPath: string) => {
+    const info = await lstat(targetPath, { bigint: true });
+    return {
+      size: Number(info.size),
+      mode: info.isDirectory() ? 0x800001c0 : 0o600,
+      mtime: `${new Date(Number(info.mtimeNs / 1_000_000n)).toISOString().slice(0, 19)}.${String(info.mtimeNs % 1_000_000_000n).padStart(9, "0")}Z`,
+      linkTarget: "",
+    };
+  };
+  const devIdTar = makeTar("server-id", Buffer.from(`${devServerId}\n`, "utf8"));
+  const resolveArchiveHead = async (requested: string) => {
+    if (requested === "/workspace") {
+      return archiveStatOverride ?? (await archiveStatFor(liveDirRoot));
     }
-    if (
-      request.method === "GET" &&
-      request.url === `/containers/${devId}/archive?path=%2Fhome%2Fpaseo%2F.paseo%2Fserver-id`
-    ) {
-      response.statusCode = 200;
-      response.end(devIdTar);
-      return;
+    if (requested === "/etc/dev-config") {
+      return await archiveStatFor(liveFilePath);
     }
-    if (request.url === `/containers/${devId}/json`) {
+    return null;
+  };
+  const resolveArchiveGet = async (requested: string): Promise<Buffer | null> => {
+    if (requested === "/home/paseo/.paseo/server-id") return devIdTar;
+    if (!requested.startsWith("/workspace/")) return null;
+    const rel = requested.slice("/workspace/".length);
+    try {
+      const body = await readFile(join(liveDirRoot, rel));
+      return makeTar(basename(rel), body);
+    } catch {
+      return null;
+    }
+  };
+  const fake = createServer(async (request, response) => {
+    const reqUrl = request.url ?? "";
+    if (reqUrl.startsWith(`/containers/${devId}/archive?`)) {
+      const requested = new URL(reqUrl, "http://docker").searchParams.get("path") ?? "";
+      if (request.method === "HEAD") {
+        const payload = await resolveArchiveHead(requested).catch(() => null);
+        response.statusCode = payload ? 200 : 404;
+        if (payload) {
+          response.setHeader(
+            "x-docker-container-path-stat",
+            Buffer.from(JSON.stringify(payload)).toString("base64"),
+          );
+        }
+        response.end();
+        return;
+      }
+      if (request.method === "GET") {
+        const archive = await resolveArchiveGet(requested);
+        response.statusCode = archive ? 200 : 404;
+        response.end(archive ?? undefined);
+        return;
+      }
+    }
+    if (reqUrl === `/containers/${devId}/json`) {
       inspectCalls += 1;
       if (mutateOnSecondRead && inspectCalls % 2 === 0) {
         startedAt = new Date(Date.now() + 120_000).toISOString();
@@ -656,7 +687,7 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
         },
       ],
     ]);
-    const value = request.method === "GET" ? paths.get(request.url ?? "") : undefined;
+    const value = request.method === "GET" ? paths.get(reqUrl) : undefined;
     response.statusCode = value ? 200 : 404;
     response.end(JSON.stringify(value ?? null));
   }).listen(socket);
@@ -675,12 +706,28 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     // Missing trusted adopted-mount-topology.json must deny custody.
     expect(await delivery!(artifact)).toBe(false);
 
+    // Bind source born after container start must be rejected during initial publication.
+    const origStartedAt = startedAt;
+    startedAt = "2020-01-01T00:00:00Z";
+    await expect(
+      publishAdoptedMountTopology({
+        clientConfigFile,
+        paseoHome,
+        serverId,
+        socket,
+        containerId: devId,
+        probeTimeoutMs: 120,
+      }),
+    ).rejects.toThrow("Active container mounts could not be verified.");
+    startedAt = origStartedAt;
+
     await publishAdoptedMountTopology({
       clientConfigFile,
       paseoHome,
       serverId,
       socket,
       containerId: devId,
+      probeTimeoutMs: 500,
     });
     expect(await delivery!(artifact)).toBe(true);
     expect(await delivery!(paseoHome)).toBe(true);
@@ -703,41 +750,57 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     mounts = [{ Type: "bind", Source: alias, Destination: "/leaked-runtime" }];
     expect(await delivery!(artifact)).toBe(false);
 
-    // Restore ordinary bind mounts and confirm baseline passes before testing archive/birth checks.
+    // Restore ordinary bind mounts and confirm baseline passes before testing archive/decoy checks.
     mounts = baselineMounts;
     expect(await delivery!(artifact)).toBe(true);
 
     // Replaced bind source whose live container mount stat differs must deny custody.
-    archiveStatOverride = { ...devMountArchiveStat, size: devMountArchiveStat.size + 64 };
+    const currentDirArchive = await archiveStatFor(liveDirRoot);
+    archiveStatOverride = { ...currentDirArchive, size: currentDirArchive.size + 64 };
     expect(await delivery!(artifact)).toBe(false);
     archiveStatOverride = null;
     expect(await delivery!(artifact)).toBe(true);
 
-    // Bind source born after container start must deny custody.
-    const origStartedAt = startedAt;
-    startedAt = "2020-01-01T00:00:00Z";
+    // Replaced bind directory whose live mount still references the old inode must fail both runtime verification and republication.
+    const staleDir = join(guestBase, "stale-guest-mount");
+    await rename(devMount, staleDir);
+    liveDirRoot = staleDir;
+    await mkdir(devMount, { mode: 0o700 });
     expect(await delivery!(artifact)).toBe(false);
-    startedAt = origStartedAt;
+    await expect(
+      publishAdoptedMountTopology({
+        clientConfigFile,
+        paseoHome,
+        serverId,
+        socket,
+        containerId: devId,
+        probeTimeoutMs: 120,
+      }),
+    ).rejects.toThrow("Active container mounts could not be verified.");
+    await rm(devMount, { recursive: true, force: true });
+    await rename(staleDir, devMount);
+    liveDirRoot = devMount;
     expect(await delivery!(artifact)).toBe(true);
 
-    // Replaced bind directory with a different inode (even with matching archive stat) must deny custody.
-    await rm(devMount, { recursive: true, force: true });
-    await mkdir(devMount, { mode: 0o700 });
-    const refreshedStat = await lstat(devMount, { bigint: true });
-    archiveStatOverride = {
-      size: Number(refreshedStat.size),
-      mode: 0x800001c0,
-      mtime: `${new Date(Number(refreshedStat.mtimeNs / 1_000_000n)).toISOString().slice(0, 19)}.${String(refreshedStat.mtimeNs % 1_000_000_000n).padStart(9, "0")}Z`,
-      linkTarget: "",
-    };
+    // Replaced regular-file bind whose live mount still references the old inode must fail both runtime verification and republication.
+    const staleFile = join(guestBase, "stale-dev-config");
+    await rename(devConfigFile, staleFile);
+    liveFilePath = staleFile;
+    await writeFile(devConfigFile, "vorteo-adopted\n", { mode: 0o600 });
     expect(await delivery!(artifact)).toBe(false);
-    await publishAdoptedMountTopology({
-      clientConfigFile,
-      paseoHome,
-      serverId,
-      socket,
-      containerId: devId,
-    });
+    await expect(
+      publishAdoptedMountTopology({
+        clientConfigFile,
+        paseoHome,
+        serverId,
+        socket,
+        containerId: devId,
+        probeTimeoutMs: 120,
+      }),
+    ).rejects.toThrow("Active container mounts could not be verified.");
+    await rm(devConfigFile, { force: true });
+    await rename(staleFile, devConfigFile);
+    liveFilePath = devConfigFile;
     expect(await delivery!(artifact)).toBe(true);
 
     // Unresolved bind mount on another running or paused container must fail closed.
