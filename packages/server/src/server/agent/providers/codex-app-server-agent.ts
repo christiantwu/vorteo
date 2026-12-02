@@ -3680,6 +3680,8 @@ export class CodexAppServerAgentSession implements AgentSession {
   private warnedIncompleteEditToolCallIds = new Set<string>();
   private latestUsage: AgentUsage | undefined;
   private latestPlanResult: { callId: string; text: string; turnId: string | null } | null = null;
+  private activeTurnHadToolCall = false;
+  private activeTurnHadAssistantMessage = false;
   private readonly userMessageTurnIndexes = new Map<string, number>();
   private readonly userMessageTurnIds: string[] = [];
   private readonly userMessageProviderTurnIds = new Map<string, string>();
@@ -6465,6 +6467,15 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private emitEvent(event: AgentStreamEvent): void {
+    if (event.type === "turn_started") {
+      this.activeTurnHadToolCall = false;
+      this.activeTurnHadAssistantMessage = false;
+    } else if (event.type === "timeline") {
+      if (event.item.type === "tool_call") this.activeTurnHadToolCall = true;
+      else if (event.item.type === "assistant_message" && event.item.text.trim().length > 0) {
+        this.activeTurnHadAssistantMessage = true;
+      }
+    }
     if (
       event.type === "turn_failed" &&
       (isCodexRefreshRejection(event.error) || isCodexRefreshRejection(event.diagnostic))
@@ -7403,7 +7414,14 @@ export class CodexAppServerAgentSession implements AgentSession {
         type: "turn_failed",
         provider: CODEX_PROVIDER,
         error: parsed.errorMessage ?? "Codex turn failed",
-        ...(parsed.errorInfo === "usageLimitExceeded" ? { code: "quota_exhausted" } : {}),
+        ...(parsed.errorInfo === "usageLimitExceeded"
+          ? {
+              code: "quota_exhausted",
+              usageLimit: {
+                unproductive: !this.activeTurnHadToolCall && !this.activeTurnHadAssistantMessage,
+              },
+            }
+          : {}),
       });
     } else if (parsed.status === "interrupted") {
       this.dismissInterruptedAsyncQuestions();
@@ -7433,6 +7451,8 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private resetTurnTrackingState(): void {
     this.latestPlanResult = null;
+    this.activeTurnHadToolCall = false;
+    this.activeTurnHadAssistantMessage = false;
     this.emittedItemStartedIds.clear();
     this.emittedItemCompletedIds.clear();
     this.emittedProviderSubagentUserMessageKeys.clear();

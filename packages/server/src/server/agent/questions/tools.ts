@@ -6,7 +6,6 @@ import {
   type PaseoToolDefinition,
   type PaseoToolResult,
 } from "../tools/types.js";
-import { QUESTION_GUIDANCE } from "./model.js";
 
 const ReadQuestionsSchema = z.object({}).strict();
 const UpdateQuestionsSchema = z.object({ mutation: QuestionMutationSchema }).strict();
@@ -130,8 +129,7 @@ export function createQuestionTools(
       name: "update_questions",
       title: "Ask or revise a question for the owner",
       description:
-        "Ask the owner a blocking question, revise an open question, or withdraw one that no longer needs them. Questions appear in the Open questions card and sidebar. ask requires a fresh UUID id, question, why and recommendedDefault; blocks lists this thread's checklist task IDs. update changes fields of an open question. withdraw closes it without an answer. You cannot answer questions. " +
-        QUESTION_GUIDANCE,
+        "Ask the owner a blocking question, revise an open question, or withdraw one. ask requires fresh UUID id, question, why, and recommendedDefault; optional blocks (checklist task IDs), input (confirm/choice/multi/text; pass recommendedOptionIds for non-text), and defaultAppliesAfter (ISO UTC >=15m ahead; null on update clears). Continue independent work while waiting; never answer your own question.",
       inputSchema: UpdateQuestionsToolSchema,
       handler: async (input) => {
         if (!callerAgentId?.trim()) {

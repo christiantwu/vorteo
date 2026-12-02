@@ -20,6 +20,7 @@ import {
   convertClaudeHistoryEntry,
   normalizeClaudeAskUserQuestionRequestInput,
   normalizeClaudeAskUserQuestionUpdatedInput,
+  resolveClaudeBinary,
   resolveClaudeCodeVersion,
   toClaudeSdkMcpConfig,
 } from "./agent.js";
@@ -4430,7 +4431,11 @@ describe("ClaudeAgentSession context window usage", () => {
         type: "turn_failed",
         code: "quota_exhausted",
         error: "You've hit your session limit · resets 11am (America/Los_Angeles)",
-        usageLimit: { resetsAt: new Date(1_792_000_000_000).toISOString(), window: "five_hour" },
+        usageLimit: {
+          resetsAt: new Date(1_792_000_000_000).toISOString(),
+          window: "five_hour",
+          unproductive: true,
+        },
       }),
     );
   });
@@ -4451,7 +4456,11 @@ describe("ClaudeAgentSession context window usage", () => {
     );
 
     expect(events).toContainEqual(
-      expect.objectContaining({ type: "turn_failed", code: "quota_exhausted", usageLimit: {} }),
+      expect.objectContaining({
+        type: "turn_failed",
+        code: "quota_exhausted",
+        usageLimit: { unproductive: true },
+      }),
     );
   });
 
@@ -5132,3 +5141,31 @@ test("compaction parsing keeps later valid records after a corrupt row", () => {
     ["retained", "  Preserved summary\n"],
   ]);
 });
+
+test.runIf(process.platform !== "win32")(
+  "provider env.PATH overrides the daemon PATH when resolving claude and its version",
+  async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "claude-path-env-")));
+    const daemonDir = path.join(root, "daemon-bin");
+    const providerDir = path.join(root, "provider-bin");
+    await fs.mkdir(daemonDir, { recursive: true });
+    await fs.mkdir(providerDir, { recursive: true });
+    const daemonClaude = path.join(daemonDir, "claude");
+    const providerClaude = path.join(providerDir, "claude");
+    await fs.writeFile(daemonClaude, "#!/bin/sh\necho '2.1.280 (Claude Code)'\n", { mode: 0o755 });
+    await fs.writeFile(providerClaude, "#!/bin/sh\necho '2.1.321 (Claude Code)'\n", {
+      mode: 0o755,
+    });
+    const previousPath = process.env.PATH;
+    process.env.PATH = daemonDir;
+    try {
+      const runtimeSettings = { env: { PATH: providerDir } };
+      await expect(resolveClaudeBinary(runtimeSettings)).resolves.toBe(providerClaude);
+      await expect(resolveClaudeCodeVersion(runtimeSettings)).resolves.toBe("2.1.321");
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  },
+);

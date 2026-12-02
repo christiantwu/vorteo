@@ -35,9 +35,21 @@ const RecordSchema = z.object({
     z.object({ messageId: IdSchema, attemptId: IdSchema, turnId: z.string().nullable() }),
   ),
   submissions: z.array(
-    QueueAcceptedMessageSchema.extend({ restoreMissing: z.boolean().optional() }),
+    QueueAcceptedMessageSchema.extend({
+      restoreMissing: z.boolean().optional(),
+      clientMessageId: z.string().optional(),
+    }),
   ),
   providerMessageIds: z.array(z.object({ messageId: IdSchema, providerMessageId: z.string() })),
+  dispatchClientMessageIds: z
+    .array(
+      z.object({
+        messageId: IdSchema,
+        clientMessageId: z.string(),
+        retryCount: z.number().int().nonnegative(),
+      }),
+    )
+    .optional(),
 });
 const OutcomeSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("accepted"), turnId: z.string().nullable() }),
@@ -432,7 +444,15 @@ export class MessageQueueStore {
         const nativeId = record.providerMessageIds.find(
           (entry) => entry.messageId === item.id,
         )?.providerMessageId;
-        const acceptance = classifyQueueAcceptance(item, nativeId, history);
+        const expectedClientMessageId = record.dispatchClientMessageIds?.find(
+          (entry) => entry.messageId === item.id,
+        )?.clientMessageId;
+        const acceptance = classifyQueueAcceptance(
+          item,
+          nativeId,
+          history,
+          expectedClientMessageId,
+        );
         if (acceptance.kind !== "accepted") {
           const startedAt = Date.parse(item.delivery.startedAt);
           if (
@@ -458,7 +478,13 @@ export class MessageQueueStore {
           attemptId: item.delivery.attemptId,
           turnId: evidence.turnId,
         });
-        record.submissions.push({ item, ...evidence });
+        record.submissions.push({
+          item,
+          ...evidence,
+          ...(expectedClientMessageId && expectedClientMessageId !== item.id
+            ? { clientMessageId: expectedClientMessageId }
+            : {}),
+        });
         accepted.push(item);
       }
       const changed = accepted.length > 0 || unconfirmed;
@@ -473,6 +499,71 @@ export class MessageQueueStore {
     });
   }
 
+  dispatchClientMessageId(agentId: string, messageId: string): Promise<string> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      return (
+        record.dispatchClientMessageIds?.find((entry) => entry.messageId === messageId)
+          ?.clientMessageId ?? messageId
+      );
+    });
+  }
+
+  /**
+   * Returns a freshly-accepted prompt back to the head of the queue when the provider
+   * immediately stops at `quota_exhausted` without making progress, allocating a fresh
+   * retry clientMessageId so subsequent reconciliation never collides with the rejected attempt.
+   */
+  requeueQuotaRejected(input: {
+    agentId: string;
+    messageId: string;
+    attemptId: string;
+  }): Promise<QueueSnapshot | null> {
+    return this.serial(input.agentId, async () => {
+      const record = await this.load(input.agentId);
+      const acceptedIndex = record.accepted.findIndex(
+        (receipt) => receipt.messageId === input.messageId && receipt.attemptId === input.attemptId,
+      );
+      if (acceptedIndex < 0) return null;
+      const submissionIndex = record.submissions.findIndex(
+        (entry) => entry.item.id === input.messageId,
+      );
+      if (submissionIndex < 0) return null;
+      const submission = record.submissions[submissionIndex];
+      const restItems = record.snapshot.items.filter(
+        (candidate) => candidate.id !== submission.item.id,
+      );
+      if (restItems.length >= 100) return null;
+      record.submissions.splice(submissionIndex, 1);
+      record.accepted.splice(acceptedIndex, 1);
+      record.providerMessageIds = record.providerMessageIds.filter(
+        (entry) => entry.messageId !== input.messageId,
+      );
+      const entries = (record.dispatchClientMessageIds ??= []);
+      const existingDispatch = entries.find((entry) => entry.messageId === input.messageId);
+      const nextRetryCount = (existingDispatch?.retryCount ?? 0) + 1;
+      const nextClientMessageId = `${input.messageId}:retry:${nextRetryCount}`;
+      if (existingDispatch) {
+        existingDispatch.retryCount = nextRetryCount;
+        existingDispatch.clientMessageId = nextClientMessageId;
+      } else {
+        entries.push({
+          messageId: input.messageId,
+          clientMessageId: nextClientMessageId,
+          retryCount: nextRetryCount,
+        });
+      }
+      const restored: QueueItem = { ...submission.item };
+      delete restored.sendNow;
+      restored.delivery = { status: "queued" };
+      restored.revision = submission.item.revision + 1;
+      record.snapshot.items = [restored, ...restItems];
+      record.snapshot.revision += 1;
+      await this.commit(record);
+      return record.snapshot;
+    });
+  }
+
   recordProviderMessageId(input: {
     agentId: string;
     messageId: string;
@@ -480,18 +571,19 @@ export class MessageQueueStore {
   }): Promise<void> {
     return this.serial(input.agentId, async () => {
       const record = await this.load(input.agentId);
-      if (!record.messageIds.includes(input.messageId)) return;
-      const existing = record.providerMessageIds.find(
-        (entry) => entry.messageId === input.messageId,
-      );
+      const resolvedId =
+        record.dispatchClientMessageIds?.find((entry) => entry.clientMessageId === input.messageId)
+          ?.messageId ?? input.messageId;
+      if (!record.messageIds.includes(resolvedId)) return;
+      const existing = record.providerMessageIds.find((entry) => entry.messageId === resolvedId);
       if (existing?.providerMessageId === input.providerMessageId) return;
       if (existing) existing.providerMessageId = input.providerMessageId;
       else
         record.providerMessageIds.push({
-          messageId: input.messageId,
+          messageId: resolvedId,
           providerMessageId: input.providerMessageId,
         });
-      const submission = record.submissions.find((entry) => entry.item.id === input.messageId);
+      const submission = record.submissions.find((entry) => entry.item.id === resolvedId);
       if (submission) submission.providerMessageId = input.providerMessageId;
       await this.commit(record);
     });
@@ -534,11 +626,17 @@ export class MessageQueueStore {
         const providerMessageId = record.providerMessageIds.find(
           (entry) => entry.messageId === item.id,
         )?.providerMessageId;
+        const dispatchClientMessageId = record.dispatchClientMessageIds?.find(
+          (entry) => entry.messageId === item.id,
+        )?.clientMessageId;
         record.submissions.push({
           item,
           turnId: outcome.turnId,
           acceptedAt: new Date().toISOString(),
           ...(providerMessageId ? { providerMessageId } : {}),
+          ...(dispatchClientMessageId && dispatchClientMessageId !== item.id
+            ? { clientMessageId: dispatchClientMessageId }
+            : {}),
         });
         record.snapshot.items = record.snapshot.items.filter(
           (candidate) => candidate.id !== item.id,

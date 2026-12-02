@@ -55,6 +55,7 @@ import { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
 import { cancelAgentRunCommand } from "./lifecycle-command.js";
 
 import { QuotaReservePolling } from "./quota-reserve/polling.js";
+import { AccountQuotaGate } from "./usage-limit/account-quota-gate.js";
 
 import { ProviderUsageService } from "../../services/quota-fetcher/service.js";
 
@@ -3384,6 +3385,246 @@ test("resuming a held worker team releases the team pause before queueing the co
     expect(manager.getAgent(root.id)?.config.quotaPausedAt).toBeUndefined();
     expect(manager.getAgent(worker.id)?.config.quotaPausedAt).toBeUndefined();
     expect(() => manager.assertQuotaNotPaused(root.id)).not.toThrow();
+  } finally {
+    await manager.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("resumeAfterUsageLimit releases the hold and resets error lifecycle before waking existing queued items", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "paseo-usage-limit-order-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const sessions: SteeringTestSession[] = [];
+  class OrderClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      const session = new SteeringTestSession(config);
+      sessions.push(session);
+      return session;
+    }
+  }
+  const manager = new AgentManager({
+    clients: { codex: new OrderClient() },
+    registry: storage,
+    logger,
+  });
+  let observedAtQueueWake: { lifecycle?: string; releasedAt?: string } | null = null;
+  let pausedDuringQueue = false;
+  manager.setMessageQueueControl({
+    queueRestartContinuation: async () => {},
+    wake() {},
+    pause: async () => {},
+    acceptedHistory: async () => [],
+    reconcileHistory: async () => {},
+    recordProviderMessageId: async () => {},
+    suppressHistoryRestoration: async () => {},
+    read: async () => ({ paused: false, items: [] }) as never,
+    queueUsageLimitContinuation: async (agentId) => {
+      const live = manager.getAgent(agentId);
+      observedAtQueueWake = {
+        lifecycle: live?.lifecycle,
+        releasedAt: live?.config.usageLimitHold?.releasedAt,
+      };
+      return pausedDuringQueue ? ("paused" as const) : ("existing" as const);
+    },
+  });
+  try {
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    sessions[0].pushEvent({
+      type: "turn_failed",
+      provider: "codex",
+      code: "quota_exhausted",
+      error: "Quota reached",
+      usageLimit: { resetsAt: "2026-10-22T18:00:00.000Z" },
+    });
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("error"));
+
+    pausedDuringQueue = true;
+    expect(
+      await manager.resumeAfterUsageLimit(agent.id, { manual: false, text: "Continue." }),
+    ).toBe(false);
+    expect(manager.getAgent(agent.id)?.lifecycle).toBe("error");
+    expect(manager.getAgent(agent.id)?.config.usageLimitHold?.releasedAt).toBeUndefined();
+
+    pausedDuringQueue = false;
+    const released = await manager.resumeAfterUsageLimit(agent.id, {
+      manual: false,
+      text: "Continue.",
+    });
+    expect(observedAtQueueWake).toEqual({
+      lifecycle: "idle",
+      releasedAt: expect.any(String),
+    });
+    expect(released).toMatchObject({ attempts: 1, releasedAt: observedAtQueueWake?.releasedAt });
+    expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+  } finally {
+    await manager.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("admitQueuedMessageQuota blocks automatic queue dispatch during 0% telemetry and allows explicit sendNow override", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "paseo-quota-gate-override-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const sessions: SteeringTestSession[] = [];
+  class GateClient extends TestAgentClient {
+    override async createSession(config: AgentSessionConfig): Promise<AgentSession> {
+      const session = new SteeringTestSession(config);
+      sessions.push(session);
+      return session;
+    }
+  }
+  const manager = new AgentManager({
+    clients: { antigravity: new GateClient() },
+    registry: storage,
+    logger,
+  });
+  const woken: string[] = [];
+  manager.setMessageQueueControl({
+    queueRestartContinuation: async () => {},
+    wake(id) {
+      woken.push(id);
+    },
+    pause: async () => {},
+    acceptedHistory: async () => [],
+    reconcileHistory: async () => {},
+    recordProviderMessageId: async () => {},
+    suppressHistoryRestoration: async () => {},
+  });
+  let remainingPct = 0;
+  const gate = new AccountQuotaGate({
+    readCachedUsage: async () => ({
+      fetchedAt: new Date().toISOString(),
+      providers: [
+        {
+          providerId: "antigravity",
+          providerLabel: "Antigravity",
+          status: "available",
+          windows: [
+            {
+              id: "third-party",
+              label: "Claude / GPT",
+              remainingPct,
+              usedPct: 100 - remainingPct,
+              resetsAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+              antigravityModelGroup: "third_party",
+            },
+          ],
+          fetchedAt: new Date().toISOString(),
+        } as never,
+      ],
+    }),
+    readHeldThreads: (provider) => manager.readHeldThreadsForProvider(provider),
+    resolveProviderType: (provider) => manager.resolveProviderType(provider),
+    onQueueWake: (id) => manager.wakeMessageQueue(id),
+  });
+  manager.setAccountQuotaGate(gate);
+  try {
+    const agent = await manager.createAgent(
+      { provider: "antigravity", model: "claude-opus-4-6", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(false);
+
+    // Send now recovers from an error lifecycle and runs without touching admitQueuedMessageQuota.
+    sessions[0].pushEvent({
+      type: "turn_failed",
+      provider: "antigravity",
+      code: "quota_exhausted",
+      error: "Individual quota reached",
+      usageLimit: { unproductive: true },
+    });
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("error"));
+    const sendNowStream = await manager.startQueuedMessageNow(
+      agent.id,
+      "Override now",
+      {
+        id: "m-now",
+        revision: 0,
+        text: "Override now",
+        attachments: [],
+        createdAt: new Date().toISOString(),
+        delivery: {
+          status: "dispatching",
+          attemptId: "att-1",
+          startedAt: new Date().toISOString(),
+        },
+        sendNow: { expectedTurnId: null },
+      },
+      () => true,
+    );
+    expect(sendNowStream).not.toBeNull();
+    const drain = (async () => {
+      for await (const event of sendNowStream!) void event;
+    })();
+    await vi.waitFor(() => expect(sessions[0].startPrompts).toContain("Override now"));
+    sessions[0].pushEvent({
+      type: "turn_completed",
+      provider: "antigravity",
+      turnId: "active-turn-1",
+    });
+    await drain;
+
+    // Telemetry recovery rechecks the registered waiting agent and wakes its queue.
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(false);
+    remainingPct = 100;
+    await gate.recheckWaitingAgents();
+    expect(woken).toContain(agent.id);
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(true);
+
+    // An auto-resumable usageLimitHold holds queued messages until released, even when telemetry clears.
+    sessions[0].pushEvent({
+      type: "turn_failed",
+      provider: "antigravity",
+      code: "quota_exhausted",
+      error: "Individual quota reached",
+      usageLimit: { unproductive: true },
+    });
+    await vi.waitFor(() => expect(manager.getAgent(agent.id)?.lifecycle).toBe("error"));
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(false);
+
+    // Turning off auto-resume / opting out recovers the quota-caused error lifecycle once quota recovers.
+    await manager.updateUsageLimitHold(agent.id, (hold) =>
+      hold ? { ...hold, optOut: true } : undefined,
+    );
+    gate.clearLiveStop("antigravity", "claude-opus-4-6", { recordCompletion: true });
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(true);
+    expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+    expect(manager.getAgent(agent.id)?.config.usageLimitHold?.releasedAt).toBeDefined();
+
+    // Non-history turn_completed wakes peer waiting agents immediately.
+    woken.length = 0;
+    gate.registerWaitingAgent("peer-agent", "antigravity", "claude-sonnet-4-5");
+    const directStream = await manager.streamAgent(agent.id, "Direct check");
+    const drainDirect = (async () => {
+      for await (const event of directStream) void event;
+    })();
+    await vi.waitFor(() => expect(sessions[0].startPrompts).toContain("Direct check"));
+    sessions[0].pushEvent({
+      type: "turn_completed",
+      provider: "antigravity",
+      turnId: "active-turn-2",
+    });
+    await drainDirect;
+    await vi.waitFor(() => expect(woken).toContain("peer-agent"));
+
+    // Stale persisted usageLimitHold must not override a cleared live agent hold while persist catches up.
+    await manager.flush();
+    const storedRecord = await storage.get(agent.id);
+    expect(storedRecord).toBeDefined();
+    await storage.upsert({
+      ...storedRecord!,
+      config: {
+        ...storedRecord!.config,
+        usageLimitHold: { stoppedAt: new Date().toISOString(), attempts: 0 },
+      },
+    });
+    expect(await manager.admitQueuedMessageQuota(agent.id)).toBe(true);
+    expect(
+      await manager.resumeAfterUsageLimit(agent.id, { manual: false, text: "Continue." }),
+    ).toBeNull();
   } finally {
     await manager.flush();
     rmSync(workdir, { recursive: true, force: true });
@@ -17586,6 +17827,134 @@ test("periodic review scan honors the hourly cooldown and stops without creating
     await reviews.tick();
     expect((await storage.get(agent.id))?.lastBlockedReviewAt).toBe(claimedAt);
     expect(client.sessions).toHaveLength(1);
+  } finally {
+    queue.close();
+    if (agentId) await manager.closeAgent(agentId);
+    await manager.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("periodic review and condition wakes skip 0% telemetry without spending ladder or caps, and quota_exhausted preserves review ladder", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "blocked-review-quota-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const client = new SessionRecordingAgentClient();
+  let now = Date.now();
+  const manager = new AgentManager({
+    clients: { codex: client },
+    registry: storage,
+    logger,
+    now: () => now,
+  });
+  const queue = new MessageQueueService(
+    new MessageQueueStore(workdir),
+    new QueueAttachmentStore(workdir),
+  );
+  manager.setMessageQueueControl(queue);
+  let remainingPct = 0;
+  const gate = new AccountQuotaGate({
+    readCachedUsage: async () => ({
+      fetchedAt: new Date(now).toISOString(),
+      providers: [
+        {
+          providerId: "codex",
+          providerLabel: "Codex",
+          status: "available",
+          windows: [{ id: "5h", label: "5h", remainingPct, usedPct: 100 - remainingPct }],
+          fetchedAt: new Date(now).toISOString(),
+        } as never,
+      ],
+    }),
+    readHeldThreads: (provider) => manager.readHeldThreadsForProvider(provider),
+    resolveProviderType: (provider) => manager.resolveProviderType(provider),
+    now: () => now,
+  });
+  manager.setAccountQuotaGate(gate);
+  let agentId: string | undefined;
+  try {
+    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+    });
+    agentId = agent.id;
+    manager.setChecklistWakeConditionsReadiness(() => true);
+    await manager.mutateChecklist(agent.id, {
+      operation: "create",
+      id: "blocked",
+      text: "Check prerequisite",
+    });
+    await manager.mutateChecklist(agent.id, {
+      operation: "update",
+      id: "blocked",
+      status: "blocked",
+      wakeCondition: { kind: "deadline", at: new Date(now - 1_000).toISOString() },
+    });
+    await manager.flush();
+    const record = storage.getLoadedRecord(agent.id)!;
+    now =
+      Math.max(
+        Date.parse(record.createdAt),
+        Date.parse(record.lastActivityAt ?? record.createdAt),
+      ) + 300_001;
+
+    // 0% telemetry skips condition wake and periodic review without starting a session or spending ladder.
+    expect(
+      await manager.canPrepareChecklistConditionWake(
+        agent.id,
+        record.checklistWakeGenerations ?? [],
+        () => true,
+      ),
+    ).toBe(false);
+
+    let turns = 0;
+    client.sessions[0]!.startTurn = async () => {
+      turns += 1;
+      const turnId = `quota-turn-${turns}`;
+      setTimeout(() => {
+        client.sessions[0]!.pushEvent({ type: "turn_started", provider: "codex", turnId });
+        client.sessions[0]!.pushEvent({
+          type: "turn_failed",
+          provider: "codex",
+          turnId,
+          code: "quota_exhausted",
+          error: "Quota exhausted",
+        });
+      }, 0);
+      return { turnId };
+    };
+
+    const reviews = new BlockedTaskReviewService({
+      agentManager: manager,
+      agentStorage: storage,
+      logger,
+      enabled: () => true,
+      now: () => now,
+    });
+    await reviews.tick();
+    expect(turns).toBe(0);
+    expect((await storage.get(agent.id))?.blockedReviewCount).toBeUndefined();
+    expect((await storage.get(agent.id))?.lastBlockedReviewAt).toBeUndefined();
+
+    // When quota looks clear but a review hits live quota_exhausted, the ladder is not spent.
+    remainingPct = 100;
+    await manager.mutateChecklist(agent.id, {
+      operation: "update",
+      id: "blocked",
+      wakeCondition: null,
+    });
+    await manager.flush();
+    const refreshed = storage.getLoadedRecord(agent.id)!;
+    now = Math.max(
+      now,
+      Math.max(
+        Date.parse(refreshed.createdAt),
+        Date.parse(refreshed.lastActivityAt ?? refreshed.createdAt),
+      ) + 300_001,
+    );
+    expect(blockedReviewDue(refreshed, now)).toBe(true);
+    await reviews.tick();
+    expect((await storage.get(agent.id))?.blockedReviewCount).toBe(1);
+    expect(turns).toBe(1);
+    reviews.stop();
   } finally {
     queue.close();
     if (agentId) await manager.closeAgent(agentId);

@@ -1,6 +1,6 @@
 // Host installation primitives shared by the installer engine and the original
 // macOS Host extension (scripts/install-execution-host.mjs `install`).
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, privateWrite, run, shellQuote, writeJson } from "./primitives.mjs";
@@ -18,6 +18,23 @@ const SERVER_DIST = "packages/server/dist/server/server";
  * dependencies and the daemon web interface, each with a private log in `logDir`.
  */
 const DEPENDENCY_INSTALLER = "scripts/install-dependencies.mjs";
+
+/**
+ * Drops @anthropic-ai/claude-agent-sdk's unused per-platform Claude Code binaries (~220 MB each).
+ * Vorteo resolves `claude` from PATH and always supplies pathToClaudeCodeExecutable.
+ */
+export function pruneBundledClaudeSdkBinaries(release) {
+  for (const anthropicDir of [
+    path.join(release, "node_modules", "@anthropic-ai"),
+    path.join(release, "packages", "server", "node_modules", "@anthropic-ai"),
+  ]) {
+    if (!existsSync(anthropicDir)) continue;
+    for (const entry of readdirSync(anthropicDir)) {
+      if (entry.startsWith("claude-agent-sdk-"))
+        rmSync(path.join(anthropicDir, entry), { recursive: true, force: true });
+    }
+  }
+}
 
 export async function buildRelease({
   release,
@@ -58,7 +75,7 @@ export async function buildRelease({
       runCommand,
     );
   const steps = [
-    // Builds native addons and replaces the packaged Claude CLI's placeholder executable.
+    // Builds native addons such as node-pty.
     [["rebuild", "--foreground-scripts"], "dependency-rebuild.log"],
     [["run", "postinstall"], "dependency-patches.log"],
     [["run", "build:server"], "server-build.log"],
@@ -71,6 +88,7 @@ export async function buildRelease({
   };
   for (const [args, log] of steps)
     await build("npm", args, release, path.join(logDir, log), buildEnvironment, runCommand);
+  pruneBundledClaudeSdkBinaries(release);
   await build(
     "npm",
     ["run", "build:daemon-web-ui"],

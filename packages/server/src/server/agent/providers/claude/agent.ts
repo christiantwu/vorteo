@@ -14,12 +14,6 @@ import { ClaudeLoginSession } from "./login.js";
 import { CLAUDE_SIGN_IN_ENV, claudeSignInMode } from "./sign-in-mode.js";
 import { ClaudeResetCreditSession, noteClaudeCodeVersion } from "./reset-credits.js";
 import {
-  isPackagedClaudeCommand,
-  managedClaudeCli,
-  PACKAGED_CLAUDE_VERSION,
-  packagedClaudeCliManaged,
-} from "./packaged-cli.js";
-import {
   claudeKeychainAccount,
   claudeKeychainServiceForConfigDir,
   readClaudeAccountKeychainCredentials,
@@ -2150,10 +2144,7 @@ export class ClaudeAgentClient implements AgentClient {
   async openAccountLoginSession() {
     if (process.env.VORTEO_INSTALLATION_CLIENT_CONFIG)
       throw new Error("Connect Claude through the installation subscription controls.");
-    const launch = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: "claude",
-    });
+    const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
     const available = await checkProviderLaunchAvailable(launch);
     if (!available.resolvedPath)
       throw new Error("Install Claude Code on this host before signing in.");
@@ -2198,10 +2189,7 @@ export class ClaudeAgentClient implements AgentClient {
   }
 
   private async checkAvailability(signal: AbortSignal): Promise<boolean> {
-    const launch = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: "claude",
-    });
+    const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
     signal.throwIfAborted();
     const availability = await checkProviderLaunchAvailable(launch);
     // Executable resolution can still be running when shutdown starts.
@@ -2218,10 +2206,7 @@ export class ClaudeAgentClient implements AgentClient {
 
   async getDiagnostic(): Promise<{ diagnostic: string }> {
     try {
-      const launch = await resolveProviderLaunch({
-        commandConfig: this.runtimeSettings?.command,
-        defaultBinary: "claude",
-      });
+      const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
       const availability = await checkProviderLaunchAvailable(launch);
       const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
       const setupToken = await readClaudeSetupToken(env);
@@ -2292,11 +2277,21 @@ async function readClaudeAccessToken(configDir: string): Promise<string | null> 
   }
 }
 
-async function resolveClaudeBinary(runtimeSettings?: ProviderRuntimeSettings): Promise<string> {
-  const launch = await resolveProviderLaunch({
+async function resolveClaudeProviderLaunch(
+  runtimeSettings?: ProviderRuntimeSettings,
+): Promise<ResolvedProviderLaunch> {
+  return resolveProviderLaunch({
     commandConfig: runtimeSettings?.command,
     defaultBinary: "claude",
+    env: createProviderEnv({ runtimeSettings }),
+    includeFallbackDirs: runtimeSettings?.env?.PATH === undefined,
   });
+}
+
+export async function resolveClaudeBinary(
+  runtimeSettings?: ProviderRuntimeSettings,
+): Promise<string> {
+  const launch = await resolveClaudeProviderLaunch(runtimeSettings);
   const availability = await checkProviderLaunchAvailable(launch);
   if (availability.available) {
     return availability.resolvedPath ?? launch.command;
@@ -2318,7 +2313,6 @@ export async function claudeExecutableVersion(
   executable: string,
   runtimeSettings?: ProviderRuntimeSettings,
 ): Promise<string | null> {
-  if (isPackagedClaudeCommand(executable)) return PACKAGED_CLAUDE_VERSION;
   let file: string;
   try {
     const info = await promises.stat(executable);
@@ -2369,25 +2363,15 @@ async function assertClaudeModelRunsOn(
   );
 }
 
-export type ClaudeCliSelection =
-  | { source: "release"; executable: string; version: string }
-  | { source: "path"; executable: string | null; version: string | null }
-  | { source: "release-unavailable"; error: string };
+export interface ClaudeCliSelection {
+  source: "path";
+  executable: string | null;
+  version: string | null;
+}
 
-/**
- * Which Claude Code this process launches by default. A process that should use the release's
- * validated CLI and cannot reports the failure instead of quietly running whatever is on PATH.
- */
+/** Which Claude Code executable this process resolves from PATH by default. */
 export async function describeDefaultClaudeCli(): Promise<ClaudeCliSelection> {
-  if (packagedClaudeCliManaged()) {
-    try {
-      const executable = await managedClaudeCli();
-      if (executable) return { source: "release", executable, version: PACKAGED_CLAUDE_VERSION };
-    } catch (error) {
-      return { source: "release-unavailable", error: String(error) };
-    }
-  }
-  const launch = await resolveProviderLaunch({ defaultBinary: "claude" });
+  const launch = await resolveClaudeProviderLaunch();
   const { resolvedPath } = await checkProviderLaunchAvailable(launch);
   return {
     source: "path",
@@ -2401,10 +2385,7 @@ export async function resolveClaudeCodeVersion(
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const launch = await resolveProviderLaunch({
-    commandConfig: runtimeSettings?.command,
-    defaultBinary: "claude",
-  });
+  const launch = await resolveClaudeProviderLaunch(runtimeSettings);
   signal?.throwIfAborted();
   const availability = await checkProviderLaunchAvailable(launch);
   signal?.throwIfAborted();
@@ -2892,6 +2873,7 @@ class ClaudeAgentSession implements AgentSession {
   private mainTurnInFlight = false;
   private foregroundHasVisibleActivity = false;
   private activeTurnHasAssistantText = false;
+  private activeTurnToolCalls = 0;
   /** Set when Claude rejects this turn for a usage limit; consumed by the turn's result. */
   private activeTurnUsageLimit: (UsageLimitReport & { stopped?: boolean }) | null = null;
   /**
@@ -3073,6 +3055,7 @@ class ClaudeAgentSession implements AgentSession {
     this.activeForegroundTurnId = turnId;
     this.foregroundHasVisibleActivity = false;
     this.activeTurnHasAssistantText = false;
+    this.activeTurnToolCalls = 0;
     this.activeTurnUsageLimit = null;
     this.withheldErrorReply = [];
     this.contextUsage.beginTurn();
@@ -4728,6 +4711,9 @@ class ClaudeAgentSession implements AgentSession {
       usageLimit: {
         ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
         ...(limit.window ? { window: limit.window } : {}),
+        ...(this.activeTurnToolCalls === 0 && (limit.stopped || unproductive)
+          ? { unproductive: true }
+          : {}),
       },
     });
     return true;
@@ -4904,6 +4890,7 @@ class ClaudeAgentSession implements AgentSession {
     this.activeForegroundQuery = this.query;
     this.activeForegroundInput = this.input;
     this.activeTurnHasAssistantText = false;
+    this.activeTurnToolCalls = 0;
     this.activeTurnUsageLimit = null;
     this.contextUsage.beginTurn();
     this.notifySubscribers({ type: "turn_started", provider: "claude" });
@@ -5227,24 +5214,23 @@ class ClaudeAgentSession implements AgentSession {
       this.logger.debug("Suppressing stale Claude interrupt terminal result");
       return;
     }
-    if (
-      events.some((event) => event.type === "timeline" && event.item.type === "assistant_message")
-    ) {
-      this.activeTurnHasAssistantText = true;
-    }
-    if (
-      this.activeForegroundTurnId &&
-      events.some(
-        (event) =>
-          event.type === "timeline" ||
-          event.type === "permission_requested" ||
-          event.type === "permission_resolved",
-      )
-    ) {
-      this.foregroundHasVisibleActivity = true;
-    }
-
+    this.trackPumpTurnActivity(events);
     this.dispatchEvents(events);
+  }
+
+  private trackPumpTurnActivity(events: AgentStreamEvent[]): void {
+    for (const event of events) {
+      if (event.type === "timeline") {
+        if (event.item.type === "assistant_message") this.activeTurnHasAssistantText = true;
+        if (event.item.type === "tool_call") this.activeTurnToolCalls += 1;
+        if (this.activeForegroundTurnId) this.foregroundHasVisibleActivity = true;
+      } else if (
+        this.activeForegroundTurnId &&
+        (event.type === "permission_requested" || event.type === "permission_resolved")
+      ) {
+        this.foregroundHasVisibleActivity = true;
+      }
+    }
   }
 
   private async buildPumpedMessageEvents(

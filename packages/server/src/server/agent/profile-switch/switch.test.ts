@@ -2309,3 +2309,48 @@ test.each([false, true, null])(
     }
   },
 );
+
+test("profile switch clears usageLimitHold and wakes waiting queued messages on the new account", async () => {
+  const { workdir, storage, manager, codex, second, cleanup } = await fixture();
+  const wakes: string[] = [];
+  manager.setMessageQueueControl({
+    queueRestartContinuation: async () => {},
+    wake(id) {
+      wakes.push(id);
+    },
+    pause: async () => {},
+    acceptedHistory: async () => [],
+    reconcileHistory: async () => {},
+    recordProviderMessageId: async () => {},
+    suppressHistoryRestoration: async () => {},
+  });
+  try {
+    const agent = await manager.createAgent(
+      { provider: codex.provider, cwd: workdir, model: "model" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    await manager.updateUsageLimitHold(agent.id, () => ({
+      stoppedAt: "2026-11-30T09:00:00.000Z",
+      resetsAt: "2026-12-01T00:00:00.000Z",
+      attempts: 0,
+    }));
+    const result = await switchAgentProfileCommand(
+      switchDependencies(manager, storage),
+      {
+        agentId: agent.id,
+        provider: second.provider,
+        reason: "quota",
+        explanation: "Continue on an account with quota",
+      },
+      { includeResult: true },
+    );
+    expect(result).toMatchObject({ outcome: "switched" });
+    expect(manager.getAgent(agent.id)?.config.usageLimitHold).toBeUndefined();
+    expect((await storage.get(agent.id))?.config?.usageLimitHold).toBeUndefined();
+    expect(wakes).toContain(agent.id);
+    await manager.closeAgent(agent.id);
+  } finally {
+    cleanup();
+  }
+});

@@ -205,7 +205,11 @@ left in progress.
   Providers do not report cache writes in that line; read them from the session transcript.
 
 Each review uses the same retained thread and does not create a worker. Manual goal pauses,
-usage limits, queue and restart holds prevent these reviews. A review cannot replace a wake
+usage limits, account quota holds, queue and restart holds prevent these reviews. Blocked-work
+reviews check the account quota gate per account and model before claiming or starting a turn,
+returning the cap slot and skipping unchanged-review ladder spend when a started turn stops with
+`quota_exhausted`.
+A review cannot replace a wake
 source: an agent that waits on a build or job should start a watcher, and
 [hosted sessions](#runtime-residency) keep live background work alive.
 Confirmed blocked goals also enter this review path without a checklist item. A durable
@@ -222,7 +226,8 @@ closure or merge; `merged` requires a merge. A PR closed without merge makes a
 `merged` condition unavailable, restoring existing opt-in review eligibility. Readiness and capability advertisement
 follow the live monitor lifecycle. Only blocked items with an exact current unspent generation and live monitoring
 availability are excluded from timed reviews. The service uses shared admission without
-spending review slots. Monitoring itself uses no model; an admitted
+spending review slots, consulting the account quota gate before loading a runtime so
+held accounts leave the condition armed and unspent. Monitoring itself uses no model; an admitted
 wake resumes the existing full thread. Local Factory authority is captured only after queued
 operations settle. Another queued operation, service stop or parent-chain change invalidates
 that authority before wake reservation; refused claims remain unspent.

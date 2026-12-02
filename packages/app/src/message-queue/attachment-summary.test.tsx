@@ -568,3 +568,62 @@ it("offers to send an edit as a new message after its original was delivered", a
     useSessionStore.setState({ sessions: {} } as never);
   }
 });
+
+it("shows Waiting for quota in the queue header while usageLimitHold is active and keeps Paused priority", async () => {
+  useSessionStore.setState({
+    sessions: {
+      host: {
+        agentDetails: new Map(),
+        agents: new Map([
+          [
+            "agent",
+            {
+              usageLimitHold: { stoppedAt: "2026-11-30T09:00:00.000Z", attempts: 0 },
+            },
+          ],
+        ]),
+      },
+    },
+  } as never);
+  try {
+    state.paused = false;
+    await render();
+    expect(
+      container.querySelector('[data-testid="message-queue-header-status"]')?.textContent,
+    ).toBe("Waiting for quota");
+
+    state.paused = true;
+    await render();
+    expect(
+      container.querySelector('[data-testid="message-queue-header-status"]')?.textContent,
+    ).toBe("Paused");
+
+    state.paused = false;
+    useSessionStore.setState({
+      sessions: {
+        host: {
+          agentDetails: new Map(),
+          agents: new Map([
+            [
+              "agent",
+              {
+                usageLimitHold: {
+                  stoppedAt: "2026-11-30T09:00:00.000Z",
+                  releasedAt: "2026-11-30T10:00:00.000Z",
+                  attempts: 1,
+                },
+              },
+            ],
+          ]),
+        },
+      },
+    } as never);
+    await render();
+    expect(
+      container.querySelector('[data-testid="message-queue-header-status"]')?.textContent,
+    ).toBe("");
+  } finally {
+    state.paused = false;
+    useSessionStore.setState({ sessions: {} } as never);
+  }
+});
