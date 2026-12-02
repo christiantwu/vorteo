@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { lstat, realpath } from "node:fs/promises";
-import { get } from "node:http";
+import { get, request as httpRequest } from "node:http";
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -582,10 +582,97 @@ async function verifyAdoptedNamedVolume(
   return true;
 }
 
+const inactiveContainerStates = new Set(["created", "exited", "dead"]);
+const adoptedArchiveStat = z.object({
+  size: z.number().int().nonnegative(),
+  mode: z.number().int().nonnegative(),
+  mtime: z.string().min(1),
+  linkTarget: z.string(),
+});
+
+function isActiveContainerState(state: string): boolean {
+  return !inactiveContainerStates.has(state);
+}
+
+function parseIsoNanoseconds(iso: string): bigint | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/u.exec(iso);
+  if (!match) return null;
+  const wholeMs = Date.parse(`${match[1]}${match[3]}`);
+  if (!Number.isFinite(wholeMs)) return null;
+  const frac = (match[2] ?? "").padEnd(9, "0").slice(0, 9);
+  return BigInt(wholeMs) * 1_000_000n + BigInt(frac);
+}
+
+function engineArchiveStat(
+  socketPath: string,
+  targetContainerId: string,
+  destination: string,
+  signal: AbortSignal,
+): Promise<z.infer<typeof adoptedArchiveStat>> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        socketPath,
+        method: "HEAD",
+        path: `/containers/${encodeURIComponent(targetContainerId)}/archive?path=${encodeURIComponent(destination)}`,
+        signal,
+      },
+      (response) => {
+        response.resume();
+        try {
+          if (response.statusCode !== 200)
+            throw new Error("The local engine refused container path stat.");
+          const raw = response.headers["x-docker-container-path-stat"];
+          const header = Array.isArray(raw) ? raw[0] : raw;
+          if (!header) throw new Error("The local engine omitted container path stat.");
+          resolve(
+            adoptedArchiveStat.parse(JSON.parse(Buffer.from(header, "base64").toString("utf8"))),
+          );
+        } catch (error) {
+          reject(error);
+        }
+      },
+    );
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+async function verifyActiveBindIdentity(
+  socketPath: string,
+  targetContainerId: string,
+  startedAtNs: bigint,
+  destination: string,
+  hostPath: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const before = await lstat(hostPath, { bigint: true });
+  if (before.isSymbolicLink() || before.birthtimeNs > startedAtNs) return false;
+  const live = await engineArchiveStat(socketPath, targetContainerId, destination, signal);
+  const liveMtimeNs = parseIsoNanoseconds(live.mtime);
+  const liveIsDir = (live.mode & 0x80000000) !== 0;
+  if (
+    liveMtimeNs === null ||
+    live.linkTarget !== "" ||
+    liveIsDir !== before.isDirectory() ||
+    BigInt(live.size) !== before.size ||
+    liveMtimeNs !== before.mtimeNs
+  )
+    return false;
+  const after = await lstat(hostPath, { bigint: true });
+  return (
+    after.dev === before.dev &&
+    after.ino === before.ino &&
+    after.mtimeNs === before.mtimeNs &&
+    after.size === before.size &&
+    after.birthtimeNs === before.birthtimeNs
+  );
+}
+
 async function addAdoptedMountEntry(
   socketPath: string,
   entry: z.infer<typeof adoptedContainerMount>,
-  requireExistingBind: boolean,
+  activeBinding: { containerId: string; startedAtNs: bigint } | null,
   signal: AbortSignal,
   guestRoots: Set<string>,
   physicalGuestPaths: Set<string>,
@@ -602,32 +689,42 @@ async function addAdoptedMountEntry(
   const strippedHost = stripped ? await resolveExistingHostPath(stripped) : null;
   if (directHost) physicalGuestPaths.add(directHost);
   if (strippedHost) physicalGuestPaths.add(strippedHost);
-  return !requireExistingBind || Boolean(directHost || strippedHost);
+  if (!activeBinding) return true;
+  const resolvedHost = directHost ?? strippedHost;
+  if (!resolvedHost || !entry.Destination?.startsWith("/")) return false;
+  return verifyActiveBindIdentity(
+    socketPath,
+    activeBinding.containerId,
+    activeBinding.startedAtNs,
+    entry.Destination,
+    resolvedHost,
+    signal,
+  );
 }
 
 async function collectAdoptedGuestMounts(
   socketPath: string,
-  pinned: z.infer<typeof adoptedContainerDetail>,
+  activeDetails: ReadonlyMap<string, z.infer<typeof adoptedContainerDetail>>,
   rows: z.infer<typeof adoptedContainerList>,
-  pinnedId: string,
   signal: AbortSignal,
 ) {
   const guestRoots = new Set<string>();
   const physicalGuestPaths = new Set<string>();
-  const groups = [
-    { mounts: pinned.Mounts, requireExistingBind: true },
-    ...rows.map((row) => ({
-      mounts: row.Mounts,
-      requireExistingBind: row.Id === pinnedId || row.State === "running",
-    })),
-  ];
-  for (const { mounts, requireExistingBind } of groups) {
+  for (const row of rows) {
+    const detail = activeDetails.get(row.Id);
+    const mounts = detail?.Mounts ?? row.Mounts;
+    let activeBinding: { containerId: string; startedAtNs: bigint } | null = null;
+    if (isActiveContainerState(row.State)) {
+      const startedAtNs = detail ? parseIsoNanoseconds(detail.State.StartedAt) : null;
+      if (!detail || startedAtNs === null) return null;
+      activeBinding = { containerId: row.Id, startedAtNs };
+    }
     for (const entry of mounts) {
       if (
         !(await addAdoptedMountEntry(
           socketPath,
           entry,
-          requireExistingBind,
+          activeBinding,
           signal,
           guestRoots,
           physicalGuestPaths,
@@ -649,8 +746,24 @@ async function observeAdoptedContainers(socketPath: string, pinnedId: string) {
       adoptedContainerList.parse(value),
     ),
   ]);
-  const runningExposesSocket = rows.some(
-    (row) => row.State === "running" && exposesEngineSocket(row.Mounts, socketPath),
+  const activeDetails = new Map<string, z.infer<typeof adoptedContainerDetail>>([
+    [pinned.Id, pinned],
+  ]);
+  const otherActiveIds = rows
+    .filter((row) => row.Id !== pinnedId && isActiveContainerState(row.State))
+    .map(({ Id }) => Id);
+  const inspectedOthers = await Promise.all(
+    otherActiveIds.map((id) =>
+      engineJson(socketPath, `/containers/${encodeURIComponent(id)}/json`, signal).then((value) =>
+        adoptedContainerDetail.parse(value),
+      ),
+    ),
+  );
+  for (const detail of inspectedOthers) activeDetails.set(detail.Id, detail);
+  const activeExposesSocket = rows.some(
+    (row) =>
+      isActiveContainerState(row.State) &&
+      exposesEngineSocket(activeDetails.get(row.Id)?.Mounts ?? row.Mounts, socketPath),
   );
   const valid =
     pinned.Id === pinnedId &&
@@ -659,14 +772,15 @@ async function observeAdoptedContainers(socketPath: string, pinnedId: string) {
     pinned.HostConfig.NetworkMode !== "host" &&
     !pinned.HostConfig.NetworkMode.startsWith("container:") &&
     !exposesEngineSocket(pinned.Mounts, socketPath) &&
-    !runningExposesSocket &&
+    !activeExposesSocket &&
     rows.some(({ Id, State }) => Id === pinnedId && State === "running");
-  return valid ? { pinned, rows, signal } : null;
+  return valid ? { pinned, rows, activeDetails, signal } : null;
 }
 
 function adoptedObservationSignature(observed: {
   pinned: z.infer<typeof adoptedContainerDetail>;
   rows: z.infer<typeof adoptedContainerList>;
+  activeDetails: ReadonlyMap<string, z.infer<typeof adoptedContainerDetail>>;
 }) {
   return {
     pinned: {
@@ -674,6 +788,14 @@ function adoptedObservationSignature(observed: {
       startedAt: observed.pinned.State.StartedAt,
       mounts: observed.pinned.Mounts,
     },
+    active: [...observed.activeDetails.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, detail]) => ({
+        id,
+        status: detail.State.Status,
+        startedAt: detail.State.StartedAt,
+        mounts: detail.Mounts,
+      })),
     rows: [...observed.rows].sort((a, b) => a.Id.localeCompare(b.Id)),
   };
 }
@@ -720,9 +842,8 @@ export async function verifyAdoptedContainerArtifactCustody(
     if (!observed) return false;
     const collected = await collectAdoptedGuestMounts(
       input.socket,
-      observed.pinned,
+      observed.activeDetails,
       observed.rows,
-      input.containerId,
       observed.signal,
     );
     if (!collected) return false;

@@ -1,7 +1,16 @@
 import { execFileSync } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -548,15 +557,42 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
   let volumeOptions: Record<string, string> | null = null;
   let privileged: boolean | undefined = false;
   let networkMode: string | undefined = "adopted_default";
-  let startedAt = "2026-12-02T12:00:00Z";
+  let startedAt = new Date(Date.now() + 60_000).toISOString();
   let mutateOnSecondRead = false;
   let inspectCalls = 0;
-  let extraRunningRow: Record<string, unknown> | null = null;
+  let archiveStatOverride: {
+    size: number;
+    mode: number;
+    mtime: string;
+    linkTarget: string;
+  } | null = null;
+  let extraRow: {
+    id: string;
+    state: string;
+    mounts: Array<Record<string, unknown>>;
+  } | null = null;
+  const devMountStat = await lstat(devMount, { bigint: true });
+  const devMountArchiveStat = {
+    size: Number(devMountStat.size),
+    mode: 0x800001c0,
+    mtime: `${new Date(Number(devMountStat.mtimeNs / 1_000_000n)).toISOString().slice(0, 19)}.${String(devMountStat.mtimeNs % 1_000_000_000n).padStart(9, "0")}Z`,
+    linkTarget: "",
+  };
   const fake = createServer((request, response) => {
+    if (request.method === "HEAD" && request.url?.startsWith(`/containers/${devId}/archive?`)) {
+      const payload = archiveStatOverride ?? devMountArchiveStat;
+      response.statusCode = 200;
+      response.setHeader(
+        "x-docker-container-path-stat",
+        Buffer.from(JSON.stringify(payload)).toString("base64"),
+      );
+      response.end();
+      return;
+    }
     if (request.url === `/containers/${devId}/json`) {
       inspectCalls += 1;
       if (mutateOnSecondRead && inspectCalls % 2 === 0) {
-        startedAt = "2026-12-02T12:01:00Z";
+        startedAt = new Date(Date.now() + 120_000).toISOString();
       }
     }
     const devRow = {
@@ -570,10 +606,23 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     };
     const rows = [
       { Id: devId, State: "running", Mounts: mounts },
-      ...(extraRunningRow ? [extraRunningRow] : []),
+      ...(extraRow ? [{ Id: extraRow.id, State: extraRow.state, Mounts: extraRow.mounts }] : []),
     ];
     const paths = new Map<string, unknown>([
       [`/containers/${devId}/json`, devRow],
+      ...(extraRow
+        ? [
+            [
+              `/containers/${extraRow.id}/json`,
+              {
+                Id: extraRow.id,
+                State: { Status: extraRow.state, StartedAt: startedAt },
+                HostConfig: { Privileged: false, NetworkMode: "adopted_default" },
+                Mounts: extraRow.mounts,
+              },
+            ] as const,
+          ]
+        : []),
       ["/containers/json?all=1", rows],
       [
         "/volumes/adopted-tailscale",
@@ -621,15 +670,36 @@ it("verifies artifact directory custody on an adopted paired Host+Dev installati
     mounts = [{ Type: "bind", Source: alias, Destination: "/leaked-runtime" }];
     expect(await delivery!(artifact)).toBe(false);
 
-    // Unresolved bind mount on another running container must fail closed.
+    // Replaced bind source whose live container mount stat differs must deny custody.
+    archiveStatOverride = { ...devMountArchiveStat, size: devMountArchiveStat.size + 64 };
+    expect(await delivery!(artifact)).toBe(false);
+    archiveStatOverride = null;
+
+    // Bind source born after container start must deny custody.
+    const origStartedAt = startedAt;
+    startedAt = "2020-01-01T00:00:00Z";
+    expect(await delivery!(artifact)).toBe(false);
+    startedAt = origStartedAt;
+
+    // Unresolved bind mount on another running or paused container must fail closed.
     mounts = [{ Type: "bind", Source: devMount, Destination: "/workspace" }];
-    extraRunningRow = {
-      Id: gateId,
-      State: "running",
-      Mounts: [{ Type: "bind", Source: join(guestBase, "missing-bind"), Destination: "/missing" }],
+    for (const state of ["running", "paused"]) {
+      extraRow = {
+        id: gateId,
+        state,
+        mounts: [
+          { Type: "bind", Source: join(guestBase, "missing-bind"), Destination: "/missing" },
+        ],
+      };
+      expect(await delivery!(artifact)).toBe(false);
+    }
+    extraRow = {
+      id: gateId,
+      state: "paused",
+      mounts: [{ Type: "bind", Source: socket, Destination: "/var/run/docker.sock" }],
     };
     expect(await delivery!(artifact)).toBe(false);
-    extraRunningRow = null;
+    extraRow = null;
 
     // Container topology mutation between observations must fail closed.
     inspectCalls = 0;
