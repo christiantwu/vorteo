@@ -203,7 +203,7 @@ function Vitals({
 
 function Hero({
   project,
-  newsletterEligible,
+  portfolio,
   focused,
   dimmed,
   focus,
@@ -211,17 +211,17 @@ function Hero({
 }: {
   now: number;
   project: ProjectEntry;
-  newsletterEligible: number | undefined;
+  portfolio: { value: number | undefined } | undefined;
   focused: boolean;
   dimmed: boolean;
   focus: (name: string) => void;
 }) {
   const onPress = useCallback(() => focus(project.id), [focus, project.id]);
   const primary = project.metrics[0];
-  const portfolioPrimary = !primary && newsletterEligible !== undefined;
+  const portfolioValue = primary ? undefined : portfolio?.value;
   let value = "Unavailable";
   if (primary) value = currentValue(primary, now);
-  else if (portfolioPrimary) value = newsletterEligible.toLocaleString();
+  else if (portfolioValue !== undefined) value = portfolioValue.toLocaleString();
   return (
     <PressHighlight
       accessibilityRole="button"
@@ -238,7 +238,7 @@ function Hero({
       </Text>
       <Text style={styles.muted} numberOfLines={2}>
         {primary?.title ??
-          (portfolioPrimary ? "Eligible newsletter subscribers" : "Campaign status reported")}
+          (portfolio ? "Eligible newsletter subscribers" : "Campaign status reported")}
       </Text>
       {primary && <MetricTrend id={primary.key} window={primary.window} height={20} />}
     </PressHighlight>
@@ -298,12 +298,12 @@ function ProjectRow({
   toggle,
   children,
   now,
-  portfolioValue,
+  portfolio,
 }: {
   now: number;
   project: ProjectEntry;
   /** The hero's value for a project shown from newsletter portfolio data. */
-  portfolioValue?: number;
+  portfolio?: { value: number | undefined };
   open: boolean;
   toggle: (name: string) => void;
   children: ReactNode;
@@ -329,17 +329,19 @@ function ProjectRow({
           </Text>
           <Text style={styles.small}>
             {count > 0 && count + (count === 1 ? " metric" : " metrics")}
-            {count === 0 &&
-              (portfolioValue === undefined ? "Campaign status" : "Newsletter portfolio")}
+            {count === 0 && (portfolio ? "Newsletter portfolio" : "Campaign status")}
           </Text>
         </View>
         {primary && <Text style={styles.value}>{currentValue(primary, now)}</Text>}
-        {!primary && portfolioValue !== undefined && (
-          <Text style={styles.value}>{portfolioValue.toLocaleString()}</Text>
+        {!primary && portfolio && (
+          <Text style={portfolio.value === undefined ? styles.unavailable : styles.value}>
+            {portfolio.value === undefined ? "Unavailable" : portfolio.value.toLocaleString()}
+          </Text>
         )}
-        {primary && (
+        {/* An empty trend column keeps portfolio values aligned with the other rows. */}
+        {(primary || portfolio) && (
           <View style={styles.trend}>
-            <MetricTrend id={primary.key} window={primary.window} />
+            {primary && <MetricTrend id={primary.key} window={primary.window} />}
           </View>
         )}
       </PressHighlight>
@@ -430,6 +432,11 @@ export function DashboardMetrics({
     [allOpen, visible],
   );
   const eligible = newsletterSource?.portfolio.audience?.eligible;
+  // Portfolio presence is separate from its count: a portfolio without audience data is unavailable.
+  const portfolio = useMemo(
+    () => (newsletterSource ? { value: eligible } : undefined),
+    [newsletterSource, eligible],
+  );
   const intervalNote = entries.some(({ key }) => isDashboardIntervalMetric(key));
   return (
     <View style={styles.metrics}>
@@ -449,7 +456,7 @@ export function DashboardMetrics({
           <Hero
             key={entry.id}
             project={entry}
-            newsletterEligible={entry.id === NEWSLETTER_PROJECT ? eligible : undefined}
+            portfolio={entry.id === NEWSLETTER_PROJECT ? portfolio : undefined}
             focused={project === entry.id}
             dimmed={!visible.some(({ id }) => id === entry.id)}
             focus={focus}
@@ -475,7 +482,7 @@ export function DashboardMetrics({
             open={open.has(entry.id) || Boolean(needle)}
             toggle={toggle}
             now={now}
-            portfolioValue={entry.id === NEWSLETTER_PROJECT ? eligible : undefined}
+            portfolio={entry.id === NEWSLETTER_PROJECT ? portfolio : undefined}
           >
             {entry.metrics.map((metric, index) => (
               <MetricRow key={metric.id} metric={metric} primary={index === 0} now={now} />
