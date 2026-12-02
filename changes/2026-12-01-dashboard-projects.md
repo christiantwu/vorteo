@@ -1,6 +1,6 @@
 ### Improvements
 
-- The Dashboard groups every collected metric by project. One toolbar filters by project, environment, time range and metric name, and a single line collects sources that need attention.
+- The Dashboard groups every collected metric by project. One toolbar filters by project, environment, time range and metric name, and a single line collects sources that need attention. Searching "newsletter" finds the Terran Almanac portfolio.
 
 ### Fixes
 

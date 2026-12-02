@@ -298,9 +298,12 @@ function ProjectRow({
   toggle,
   children,
   now,
+  portfolioValue,
 }: {
   now: number;
   project: ProjectEntry;
+  /** The hero's value for a project shown from newsletter portfolio data. */
+  portfolioValue?: number;
   open: boolean;
   toggle: (name: string) => void;
   children: ReactNode;
@@ -325,10 +328,15 @@ function ProjectRow({
             {project.name}
           </Text>
           <Text style={styles.small}>
-            {count} metric{count === 1 ? "" : "s"}
+            {count > 0 && count + (count === 1 ? " metric" : " metrics")}
+            {count === 0 &&
+              (portfolioValue === undefined ? "Campaign status" : "Newsletter portfolio")}
           </Text>
         </View>
         {primary && <Text style={styles.value}>{currentValue(primary, now)}</Text>}
+        {!primary && portfolioValue !== undefined && (
+          <Text style={styles.value}>{portfolioValue.toLocaleString()}</Text>
+        )}
         {primary && (
           <View style={styles.trend}>
             <MetricTrend id={primary.key} window={primary.window} />
@@ -400,10 +408,11 @@ export function DashboardMetrics({
   );
   const needle = query.trim().toLowerCase();
   const matches = (text: string) => text.toLowerCase().includes(needle);
-  // The portfolio is searchable by its project name and campaign names.
+  // The portfolio is searchable by its project name, "newsletter" and campaign names.
   const newsletterMatches =
     !needle ||
     matches(NEWSLETTER_PROJECT) ||
+    matches("newsletter") ||
     Boolean(newsletterSource?.portfolio.campaigns.some(({ name }) => matches(name)));
   const visible = projects
     .filter(({ id }) => !project || id === project)
@@ -466,6 +475,7 @@ export function DashboardMetrics({
             open={open.has(entry.id) || Boolean(needle)}
             toggle={toggle}
             now={now}
+            portfolioValue={entry.id === NEWSLETTER_PROJECT ? eligible : undefined}
           >
             {entry.metrics.map((metric, index) => (
               <MetricRow key={metric.id} metric={metric} primary={index === 0} now={now} />
