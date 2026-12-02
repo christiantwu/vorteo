@@ -14,9 +14,11 @@ import {
   placeTicket,
   priorityArgument,
   readQueue,
+  recoverNativeHeavyJob,
   processIdentity,
   identityAlive,
   ticketPriority,
+  tryReserveHeavyJob,
 } from "./heavy-job.mjs";
 
 // Every child below inherits this environment; a caller's own queue settings must not leak in.
@@ -24,6 +26,214 @@ delete process.env.VORTEO_HEAVY_PRIORITY;
 delete process.env.VORTEO_HEAVY_AGE_MS;
 
 const temp = () => fs.mkdtempSync(path.join(os.tmpdir(), "heavy-job-"));
+
+test("native Factory reservation shares the heavy slot and releases it for ordinary jobs", async (t) => {
+  const dir = temp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const gateMarker = path.join(dir, "builds-gate");
+  const free = { pressureLevel: 1, freePercent: 50, swapoutBytesPerSecond: 0 };
+  const options = { dir, gateMarker, memory: async () => free };
+  const ordinary = acquireSlot(dir);
+  assert.ok(ordinary);
+  assert.equal(await tryReserveHeavyJob(options), null);
+  ordinary();
+  fs.writeFileSync(gateMarker, JSON.stringify({ pid: process.pid }));
+  assert.equal(await tryReserveHeavyJob(options), null);
+  fs.unlinkSync(gateMarker);
+  assert.equal(
+    await tryReserveHeavyJob({
+      ...options,
+      memory: async () => ({ ...free, freePercent: 8 }),
+    }),
+    null,
+  );
+  const reservations = await Promise.all([
+    tryReserveHeavyJob(options),
+    tryReserveHeavyJob(options),
+  ]);
+  const release = reservations.find(Boolean);
+  assert.ok(release);
+  assert.equal(reservations.filter(Boolean).length, 1);
+  assert.equal(acquireSlot(dir), null);
+  assert.equal(
+    readQueue(dir, { gateMarker }).some((ticket) => ticket.slotGuard),
+    true,
+  );
+  release();
+  release();
+  assert.deepEqual(readQueue(dir, { gateMarker }), []);
+  const after = acquireSlot(dir);
+  assert.ok(after);
+  after();
+});
+
+test("a lost native owner blocks ordinary jobs only after binding a container", async (t) => {
+  const dir = temp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const gateMarker = path.join(dir, "builds-gate");
+  const run = { engine: "fixture-engine", container: "a".repeat(64), name: "fixture-run" };
+  const script = `
+    import { tryReserveHeavyJob } from ${JSON.stringify(new URL("./heavy-job.mjs", import.meta.url).href)};
+    const [dir, gateMarker, rawRun] = process.argv.slice(1);
+    const lease = await tryReserveHeavyJob({
+      dir, gateMarker, memory: async () => ({ freePercent: 50 }),
+    });
+    if (!lease || (rawRun && !lease.bind(JSON.parse(rawRun)))) process.exit(2);
+    process.exit(0);
+  `;
+  function exitWithoutRelease(binding = "") {
+    const exited = spawnSync(process.execPath, [
+      "--input-type=module",
+      "--eval",
+      script,
+      dir,
+      gateMarker,
+      binding,
+    ]);
+    assert.equal(exited.status, 0, exited.stderr?.toString());
+  }
+  exitWithoutRelease();
+  const beforeCreation = acquireSlot(dir);
+  assert.ok(beforeCreation);
+  beforeCreation();
+
+  exitWithoutRelease(JSON.stringify(run));
+  assert.equal(acquireSlot(dir), null);
+  assert.equal(
+    readQueue(dir, { gateMarker }).some((ticket) => ticket.slotGuard && ticket.identity.group),
+    true,
+  );
+  await recoverNativeHeavyJob(async (saved) => {
+    assert.equal(saved.container, run.container);
+    assert.equal(saved.engine, run.engine);
+    return false;
+  }, dir);
+  assert.equal(acquireSlot(dir), null);
+  // Even the same bytes in a replacement inode need a fresh observation.
+  const marker = path.join(dir, ".factory-heavy-run");
+  await recoverNativeHeavyJob(async () => {
+    fs.copyFileSync(marker, marker + ".replacement");
+    fs.renameSync(marker + ".replacement", marker);
+    return true;
+  }, dir);
+  assert.equal(acquireSlot(dir), null);
+  const full = fs.readFileSync(marker);
+  const { guard } = JSON.parse(full);
+  fs.writeFileSync(marker + ".replacement", "{}");
+  fs.renameSync(marker + ".replacement", marker);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(identityAlive(guard), true, "a damaged marker cannot dismiss the existing guard");
+  fs.writeFileSync(marker + ".replacement", full);
+  fs.renameSync(marker + ".replacement", marker);
+  await recoverNativeHeavyJob(async () => true, dir);
+  assert.equal(identityAlive(guard), false);
+  const afterRecovery = acquireSlot(dir);
+  assert.ok(afterRecovery);
+  afterRecovery();
+});
+
+test("operator recovery confirms the observed record and requires an answering Docker engine", (t) => {
+  const dir = temp();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, ".factory-heavy-run");
+  const docker = path.join(dir, "fake-docker");
+  const mode = path.join(dir, "mode");
+  const socket = path.join(dir, "fake.sock");
+  fs.writeFileSync(
+    docker,
+    `#!/bin/sh
+if [ "$1" != --host ] || [ "$2" != 'unix://${socket}' ]; then exit 2; fi
+state="$(cat '${mode}')"
+if [ "$state" = unavailable ]; then exit 125; fi
+if [ "$3" = info ]; then
+  if [ "$state" = wrong ]; then echo successor; else echo original; fi
+elif [ "$3" = ps ] && [ "$4" = --all ]; then
+  if [ "$state" = present ]; then echo contained; fi
+else
+  exit 2
+fi
+`,
+    { mode: 0o700 },
+  );
+  const cli = (...args) =>
+    spawnSync(process.execPath, [path.resolve("scripts/heavy-job.mjs"), ...args], {
+      env: {
+        ...process.env,
+        VORTEO_HEAVY_QUEUE_DIR: dir,
+        VORTEO_BUILDS_GATE_MARKER: path.join(dir, "no-gate"),
+      },
+      encoding: "utf8",
+    });
+  const recover = (fingerprint, ...extra) =>
+    cli("recover", "--confirm", fingerprint, "--docker", docker, "--socket", socket, ...extra);
+  const fingerprint = () => {
+    const result = cli("status");
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.match(/recover --confirm ([a-f0-9]{64})/u)?.[1];
+  };
+  const holder = processIdentity(process.pid);
+  const run = {
+    owner: holder,
+    guard: holder,
+    container: "a".repeat(64),
+    engine: "original",
+    token: "fixture",
+    boundAt: Date.now() - 60_000,
+  };
+  fs.writeFileSync(mode, "absent");
+  fs.writeFileSync(file, JSON.stringify(run));
+  const status = cli("status").stdout;
+  const recoveryGuide = /Recover a native Factory gate slot' in docs\/development\.md/u;
+  assert.match(status, recoveryGuide);
+  assert.match(
+    status,
+    new RegExp(
+      `owner pid ${holder.pid}, guard pid ${holder.pid}, container ${run.container}, age 6[0-9]s`,
+      "u",
+    ),
+  );
+  assert.equal(recover(fingerprint()).status, 1, "live daemon keeps ownership");
+  fs.writeFileSync(file, JSON.stringify({ ...run, abandoned: true, guard: null }));
+  const observed = fingerprint();
+  assert.ok(observed);
+  for (const failure of ["unavailable", "wrong", "present"]) {
+    fs.writeFileSync(mode, failure);
+    assert.equal(recover(observed).status, 1, failure);
+    assert.equal(fingerprint(), observed);
+  }
+  fs.writeFileSync(mode, "absent");
+  fs.copyFileSync(file, file + ".replacement");
+  fs.renameSync(file + ".replacement", file);
+  assert.equal(recover(observed).status, 1, "replacement needs its own confirmation");
+  assert.equal(recover(fingerprint()).status, 0);
+  assert.equal(fs.existsSync(file), false);
+
+  const ordinary = acquireSlot(dir);
+  assert.ok(ordinary);
+  fs.writeFileSync(file, "damaged");
+  assert.equal(recover(fingerprint(), "--engine", "original").status, 1);
+  const aged = new Date(Date.now() - 30_000);
+  fs.utimesSync(file, aged, aged);
+  assert.equal(recover(fingerprint(), "--engine", "original").status, 1, "live wrapper");
+  ordinary();
+  assert.equal(recover(fingerprint()).status, 1, "unknown engine must be supplied");
+  fs.writeFileSync(mode, "present");
+  assert.equal(
+    recover(fingerprint(), "--engine", "original").status,
+    1,
+    "Factory container exists",
+  );
+  fs.writeFileSync(mode, "absent");
+  assert.equal(recover(fingerprint(), "--engine", "original").status, 0);
+  assert.equal(fs.existsSync(file), false);
+
+  fs.mkdirSync(file);
+  const nonregular = cli("status");
+  assert.equal(nonregular.status, 0, nonregular.stderr);
+  assert.match(nonregular.stdout, recoveryGuide);
+  assert.doesNotMatch(nonregular.stdout, /recover --confirm/u);
+  assert.ok(fs.lstatSync(file).isDirectory());
+});
 
 test("the queue grants by priority then arrival, prunes exited holders and puts a live gate first", () => {
   const dir = temp();

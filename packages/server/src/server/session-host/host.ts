@@ -23,6 +23,7 @@ import {
   SESSION_HOST_PROTOCOL_VERSION,
   FACTORY_CODEX_HELLO_SUFFIX,
   FACTORY_CLOSE_HELLO_SUFFIX,
+  FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX,
   type FactoryOrphanClose,
   type FactoryManagedCodexBinding,
   SessionHostRequestSchema,
@@ -157,6 +158,8 @@ export interface SessionHostOptions {
   mcpToken: string;
   openSession: HostedSessionFactory;
   factoryManagedCodex?: true;
+  /** Set only when this Host uses provider code with private Acceptance handling. */
+  factoryPrivateAcceptance?: true;
   /** Records authentication, attach and detach outcomes. */
   audit?: SessionHostAuditSink;
   /** Reported to workers and the audit log. */
@@ -828,6 +831,15 @@ export async function startSessionHost(options: SessionHostOptions): Promise<Ses
       factoryManagedCodex = requestedFactoryCodex && options.factoryManagedCodex === true;
       const requestedFactoryClose = release?.endsWith(FACTORY_CLOSE_HELLO_SUFFIX) === true;
       factoryOrphanClose = factoryManagedCodex && requestedFactoryClose;
+      const requestedPrivateAcceptance =
+        release?.endsWith(FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX) === true;
+      const factoryPrivateAcceptance =
+        factoryManagedCodex && requestedPrivateAcceptance && options.factoryPrivateAcceptance;
+      const factorySuffix = [
+        FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX,
+        FACTORY_CLOSE_HELLO_SUFFIX,
+        FACTORY_CODEX_HELLO_SUFFIX,
+      ].find((suffix) => release?.endsWith(suffix));
       phase = "ready";
       clearTimeout(helloTimer);
       reader.setMaxFrameBytes(limits.maxFrameBytes);
@@ -840,12 +852,8 @@ export async function startSessionHost(options: SessionHostOptions): Promise<Ses
           event: "hello_accepted",
           connectionId,
           clientPid: hello.data.client.pid,
-          clientRelease: requestedFactoryCodex
-            ? release?.slice(
-                0,
-                -(requestedFactoryClose ? FACTORY_CLOSE_HELLO_SUFFIX : FACTORY_CODEX_HELLO_SUFFIX)
-                  .length,
-              ) || undefined
+          clientRelease: factorySuffix
+            ? release?.slice(0, -factorySuffix.length) || undefined
             : release,
         });
       connection.send({
@@ -855,6 +863,7 @@ export async function startSessionHost(options: SessionHostOptions): Promise<Ses
         mcpToken: options.mcpToken,
         ...(factoryManagedCodex ? { factoryManagedCodex: true as const } : {}),
         ...(factoryOrphanClose ? { factoryOrphanClose: true as const } : {}),
+        ...(factoryPrivateAcceptance ? { factoryPrivateAcceptance } : {}),
       });
     }
 

@@ -3,6 +3,16 @@ import type { FactoryEvent, LeanStateStore, PushAlerts, Router, Watchdog } from 
 type Stall = Extract<FactoryEvent, { kind: "stall" }>;
 type DueDeadline = Awaited<ReturnType<Watchdog["due"]>>[number];
 
+export interface WatchdogTickOptions {
+  include?: (deadline: DueDeadline) => boolean;
+  /** Check the project heartbeat when a deadline filter is present. */
+  checkLoop?: boolean;
+  /** Record the stall locally without retrying, routing, pushing or marking it fired. */
+  alertOnly?: boolean;
+  /** Locally verified targets for alert-only ticks, keyed by the supplied deadline occurrence. */
+  describe?: (deadline: DueDeadline) => Pick<Stall, "issue" | "stage"> | null;
+}
+
 function alertBody(event: Stall): string {
   if (event.stage === "loop") return "Factory reconciliation stopped reporting progress.";
   if (event.stage === "escalation") return "A Factory question still needs your answer.";
@@ -46,13 +56,14 @@ export function createWatchdog(input: {
   now?: () => Date;
 }): Watchdog & {
   /** Invoke from a separate timer so a blocked reconcile pass cannot suppress alerts. */
-  tick(): Promise<void>;
+  tick(options?: WatchdogTickOptions): Promise<void>;
 } {
   const { state, projectId, actions } = input;
   const now = input.now ?? (() => new Date());
   const startedAt = now().toISOString();
   const loopKey = "watchdog:loop";
   let ticking: Promise<void> | undefined;
+  let tail = Promise.resolve();
   const watchdog: Watchdog = {
     async arm(key, deadline) {
       const at = deadline.toISOString();
@@ -79,8 +90,7 @@ export function createWatchdog(input: {
     },
   };
 
-  async function check() {
-    const at = now();
+  async function checkLoop(at: Date) {
     const ledger = await state.read(projectId);
     const beat = ledger.loopBeat ?? startedAt;
     const loop = ledger.deadlines[loopKey];
@@ -98,42 +108,40 @@ export function createWatchdog(input: {
         }
       });
     }
+  }
 
-    const due = await watchdog.due(at);
-    const results = await Promise.allSettled(due.map(processDeadline));
+  async function check(options: WatchdogTickOptions = {}) {
+    if (options.alertOnly && (!options.include || !options.describe)) return;
+    const at = now();
+    if (!options.alertOnly && (options.checkLoop ?? !options.include)) await checkLoop(at);
+    const due = (await watchdog.due(at)).filter(options.include ?? (() => true));
+    const results = await Promise.allSettled(
+      due.map((deadline) => processDeadline(deadline, options)),
+    );
     const failures = results.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
     );
     if (failures.length) throw new AggregateError(failures, "Factory watchdog actions failed.");
   }
 
-  async function alertOwner(event: Stall, occurrence: string): Promise<boolean> {
-    const alert = actions.alerts.alert({
-      title: "Factory needs attention",
-      body: alertBody(event),
-      dedupeKey: occurrence,
-      minIntervalMinutes: 720,
-    });
-    if (event.stage === "escalation") return (await alert) !== "unavailable";
-    const effects = await Promise.allSettled([
-      alert,
-      actions.degrade(event, occurrence),
-      actions.router.route(event),
-    ]);
-    for (const effect of effects) {
-      if (effect.status === "rejected") throw effect.reason;
-    }
-    return (await alert) !== "unavailable";
-  }
-
-  async function processDeadline({ key, since, secondBreach }: DueDeadline): Promise<void> {
+  async function processDeadline(due: DueDeadline, options: WatchdogTickOptions): Promise<void> {
+    const { key, since, secondBreach } = due;
     const current = await state.read(projectId);
     const entry = current.deadlines[key];
-    if (!entry || entry.since !== since || entry.firedAt !== null) return;
+    if (
+      !entry ||
+      entry.since !== since ||
+      entry.firedAt !== null ||
+      Date.parse(entry.deadline) > +now()
+    )
+      return;
     if (key === loopKey && (current.loopBeat ?? startedAt) !== since) return;
-    const target =
-      key === loopKey ? { issue: null, stage: "loop" as const } : await actions.describe(key);
+    let target: Pick<Stall, "issue" | "stage"> | null | undefined;
+    if (options.alertOnly) target = options.describe?.(due);
+    else if (key === loopKey) target = { issue: null, stage: "loop" };
+    else target = await actions.describe(key);
     if (!target) {
+      if (options.alertOnly) return;
       await state.mutate(projectId, (latest) => {
         if (latest.deadlines[key]?.since === since) delete latest.deadlines[key];
       });
@@ -147,11 +155,23 @@ export function createWatchdog(input: {
     };
     const occurrence = JSON.stringify([projectId, key, since]);
     const retry = !secondBreach && target.stage !== "escalation";
+    await actions.degrade(event, occurrence);
+    if (options.alertOnly) return;
+    const notification = actions.alerts.alert({
+      title: "Factory needs attention",
+      body: alertBody(event),
+      dedupeKey: occurrence,
+      minIntervalMinutes: 720,
+    });
+    let followUp: Promise<unknown> = Promise.resolve();
     if (retry) {
-      await actions.retry(key, occurrence);
-    } else if (!(await alertOwner(event, occurrence))) {
-      return;
+      followUp = actions.retry(key, occurrence);
+    } else if (target.stage !== "escalation") {
+      followUp = actions.router.route(event);
     }
+    const [push, effect] = await Promise.allSettled([notification, followUp]);
+    if (effect.status === "rejected") throw effect.reason;
+    if (!retry && push.status === "rejected") throw push.reason;
 
     await state.mutate(projectId, (latest) => {
       const deadline = latest.deadlines[key];
@@ -168,8 +188,12 @@ export function createWatchdog(input: {
 
   return {
     ...watchdog,
-    tick() {
-      ticking ??= check().finally(() => {
+    tick(options) {
+      if (!options && ticking) return ticking;
+      const next = tail.catch(() => {}).then(() => check(options));
+      tail = next;
+      if (options) return next;
+      ticking = next.finally(() => {
         ticking = undefined;
       });
       return ticking;

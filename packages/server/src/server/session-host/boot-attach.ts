@@ -1,4 +1,5 @@
 import type { Logger } from "pino";
+import { isPrivateAcceptanceWorkspace } from "../agent/private-acceptance-workspace.js";
 import type { AppliedSeqStore } from "./applied-store.js";
 import { SessionHostClientError, type HostedSession, type SessionHostClient } from "./client.js";
 import type { HostedSessionSummary } from "./protocol.js";
@@ -13,6 +14,8 @@ export interface StoredAgentLookup {
   get(agentId: string): Promise<{
     archivedAt?: string | null;
     provider?: string;
+    cwd?: string;
+    factoryPrivateAcceptance?: boolean;
     config?: { factoryCodexBoundary?: string } | null;
   } | null>;
 }
@@ -40,10 +43,12 @@ async function closeHosted(
   client: SessionHostClient,
   sessionId: string,
   factoryManagedCodex?: FactoryManagedCodexBinding,
+  requirePrivateAcceptance?: true,
 ): Promise<void> {
   const channel = await client.attach({
     sessionId,
     afterSeq: null,
+    requirePrivateAcceptance,
     ...(factoryManagedCodex ? { factoryManagedCodex } : {}),
   });
   await channel.call({ method: "close" });
@@ -99,11 +104,13 @@ async function attachRunning(
   sessionId: string,
   afterSeq: number,
   factoryManagedCodex?: FactoryManagedCodexBinding,
+  requirePrivateAcceptance?: true,
 ): Promise<{ channel: HostedSession; throughSeq: number; lossy: boolean }> {
   const attach = (seq: number | null) =>
     client.attach({
       sessionId,
       afterSeq: seq,
+      requirePrivateAcceptance,
       ...(factoryManagedCodex ? { factoryManagedCodex } : {}),
     });
   try {
@@ -115,6 +122,54 @@ async function attachRunning(
   }
   const channel = await attach(null);
   return { channel, throughSeq: channel.attach.lastSeq, lossy: true };
+}
+
+async function retainHostedDelivery(
+  routing: StartupRouting,
+  client: SessionHostClient,
+  summary: HostedSessionSummary,
+  binding: FactoryManagedCodexBinding,
+  priorHostId: string | undefined,
+  decision: "attach" | "retain",
+): Promise<void> {
+  if (
+    decision !== "attach" ||
+    (priorHostId !== undefined && priorHostId !== client.host.id) ||
+    !untouchedDeliverySession(summary)
+  )
+    return;
+  // A matching keyed session and full managed binding prove this Host still holds the open.
+  // The attach is read/attach only. There is no replay fallback for the first prompt.
+  const channel = await client.attach({
+    sessionId: summary.sessionId,
+    afterSeq: 0,
+    factoryManagedCodex: binding,
+  });
+  if (!untouchedDeliverySession(channel.attach)) {
+    channel.release();
+    return;
+  }
+  routing.adoptions.set(summary.sessionId, {
+    channel,
+    hostId: client.host.id,
+    factoryManagedCodex: binding,
+    throughSeq: 0,
+    lossy: false,
+    deliveryOnly: true,
+  });
+}
+
+function untouchedDeliverySession(
+  input: Pick<HostedSessionSummary, "lastSeq" | "snapshot" | "provider">,
+) {
+  if (input.provider !== "codex" || input.lastSeq !== 0) return false;
+  const snapshot = HostedSessionSnapshotSchema.safeParse(input.snapshot);
+  return Boolean(
+    snapshot.success &&
+    !snapshot.data.activeTurnId &&
+    !snapshot.data.persistence &&
+    !snapshot.data.pendingPermissions.length,
+  );
 }
 
 /**
@@ -129,7 +184,12 @@ export async function planHostedStartup(input: {
   routing: StartupRouting;
   agents: StoredAgentLookup;
   logger: Logger;
+  isPrivateAcceptance?(agentId: string): boolean;
   retainFactoryOrphan?(agentId: string, binding: FactoryManagedCodexBinding): Promise<boolean>;
+  retainHostedDelivery?(
+    agentId: string,
+    binding: FactoryManagedCodexBinding,
+  ): Promise<"retain" | "attach" | null>;
   /** Overrides for tests: checks run at once and the deadline for all of them. */
   checks?: { concurrency?: number; deadlineMs?: number };
 }): Promise<HostedStartupPlan> {
@@ -178,6 +238,37 @@ export async function planHostedStartup(input: {
     );
   }
 
+  async function maybeRetainDelivery(
+    summary: HostedSessionSummary,
+    binding: FactoryManagedCodexBinding | undefined,
+    priorHostId: string | undefined,
+    requirePrivateAcceptance?: true,
+  ): Promise<boolean> {
+    if (!binding || requirePrivateAcceptance) return false;
+    const decision = await input.retainHostedDelivery?.(summary.sessionId, binding);
+    if (!decision) return false;
+    await retainHostedDelivery(routing, connected, summary, binding, priorHostId, decision);
+    return true;
+  }
+
+  function privateAcceptanceRequirement(
+    agentId: string,
+    stored: Awaited<ReturnType<StoredAgentLookup["get"]>>,
+    snapshot: ReturnType<typeof HostedSessionSnapshotSchema.safeParse>,
+  ): true | undefined {
+    const hostedCwd = snapshot.success ? snapshot.data.persistence?.metadata?.cwd : undefined;
+    return input.isPrivateAcceptance?.(agentId) ||
+      stored?.factoryPrivateAcceptance ||
+      isPrivateAcceptanceWorkspace(stored?.cwd ?? "") ||
+      (typeof hostedCwd === "string" && isPrivateAcceptanceWorkspace(hostedCwd))
+      ? true
+      : undefined;
+  }
+
+  function privateConnection(required?: true) {
+    return required ? connected : undefined;
+  }
+
   async function decide(summary: (typeof summaries)[number]): Promise<Outcome> {
     const agentId = summary.sessionId;
     try {
@@ -189,12 +280,23 @@ export async function planHostedStartup(input: {
       );
       if (factoryManagedCodex === null) return null;
       const snapshot = HostedSessionSnapshotSchema.safeParse(summary.snapshot);
+      const requirePrivateAcceptance = privateAcceptanceRequirement(agentId, stored, snapshot);
       const running =
         !snapshot.success ||
         snapshot.data.activeTurnId !== null ||
         snapshot.data.pendingPermissions.length > 0;
       const record = records.get(agentId);
       if (await retainIdentifiedFactoryOrphan(agentId, stored, factoryManagedCodex)) return null;
+      // Delivery owns this attachment and its prompt. Ordinary startup must not start a provider.
+      if (
+        await maybeRetainDelivery(
+          summary,
+          factoryManagedCodex,
+          record?.hostId,
+          requirePrivateAcceptance,
+        )
+      )
+        return null;
       const afterSeq = record && record.hostId === connected.host.id ? record.lastAppliedSeq : 0;
       // A turn that finished while no worker was attached, as during a long Host update, left
       // events no worker applied: the end of its output. Closing it here would lose them, so such
@@ -202,11 +304,17 @@ export async function planHostedStartup(input: {
       // and idle as if the turn had ended under this worker.
       const unapplied = summary.lastSeq > afterSeq;
       if (!stored || stored.archivedAt) {
-        await closeHosted(connected, agentId, factoryManagedCodex);
+        await closeHosted(connected, agentId, factoryManagedCodex, requirePrivateAcceptance);
         await routing.applied.remove(agentId);
         return "closed";
       }
-      const attached = await attachRunning(connected, agentId, afterSeq, factoryManagedCodex);
+      const attached = await attachRunning(
+        connected,
+        agentId,
+        afterSeq,
+        factoryManagedCodex,
+        requirePrivateAcceptance,
+      );
       let outcome: Outcome = "adopted";
       // An idle session whose watcher is still alive is adopted without a prompt: the provider
       // survived this daemon restart, and its watcher will wake the agent.
@@ -226,6 +334,7 @@ export async function planHostedStartup(input: {
       routing.adoptions.set(agentId, {
         ...attached,
         hostId: connected.host.id,
+        privateAcceptanceConnection: privateConnection(requirePrivateAcceptance),
         ...(factoryManagedCodex ? { factoryManagedCodex } : {}),
       });
       return outcome;

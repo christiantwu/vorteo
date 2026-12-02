@@ -550,6 +550,20 @@ function accountClientOperations(inner: AgentClient) {
   };
 }
 
+function nativeSessionOperations(inner: AgentClient) {
+  const archive = inner.archiveNativeSession?.bind(inner);
+  const unarchive = inner.unarchiveNativeSession?.bind(inner);
+  return {
+    assertPublicHistory: inner.assertPublicHistory?.bind(inner),
+    archiveNativeSession: archive
+      ? async (handle: AgentPersistenceHandle) => archive({ ...handle, provider: inner.provider })
+      : undefined,
+    unarchiveNativeSession: unarchive
+      ? async (handle: AgentPersistenceHandle) => unarchive({ ...handle, provider: inner.provider })
+      : undefined,
+  };
+}
+
 function wrapClientProvider(
   provider: AgentProvider,
   inner: AgentClient,
@@ -561,8 +575,6 @@ function wrapClientProvider(
   const listImportableSessions = inner.listImportableSessions?.bind(inner);
   const importSession = inner.importSession?.bind(inner);
   const listFeatures = inner.listFeatures?.bind(inner);
-  const archiveNativeSession = inner.archiveNativeSession?.bind(inner);
-  const unarchiveNativeSession = inner.unarchiveNativeSession?.bind(inner);
   const configuredModelIds = [...profileModels, ...additionalModels].map((model) => model.id);
 
   return {
@@ -584,6 +596,15 @@ function wrapClientProvider(
           { ...options, configuredModelIds },
         ),
       ),
+    attachFactoryDeliverySession: inner.attachFactoryDeliverySession
+      ? async (config, launchContext) => {
+          const session = await inner.attachFactoryDeliverySession!(
+            { ...config, provider: inner.provider },
+            launchContext,
+          );
+          return session ? wrapSessionProvider(provider, session) : null;
+        }
+      : undefined,
     resumeSession: async (handle, overrides, launchContext, options) =>
       wrapSessionProvider(
         provider,
@@ -684,12 +705,7 @@ function wrapClientProvider(
           };
         }
       : undefined,
-    archiveNativeSession: archiveNativeSession
-      ? async (handle) => await archiveNativeSession({ ...handle, provider: inner.provider })
-      : undefined,
-    unarchiveNativeSession: unarchiveNativeSession
-      ? async (handle) => await unarchiveNativeSession({ ...handle, provider: inner.provider })
-      : undefined,
+    ...nativeSessionOperations(inner),
     getCatalogCacheKey: inner.getCatalogCacheKey?.bind(inner),
     isAvailable: (signal, options) => inner.isAvailable(signal, options),
     getDiagnostic: inner.getDiagnostic?.bind(inner),

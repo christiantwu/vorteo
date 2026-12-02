@@ -211,8 +211,11 @@ export class InstallationPanelModel {
     if (this.initialized) return;
     this.initialized = true;
     this.publish({ busy: true });
+    const generation = this.accessGeneration;
     try {
-      const unlocked = await this.client.restoreSession();
+      const restored = await this.client.restoreSession();
+      // An expiry during the check wins over its stale answer.
+      const unlocked = restored && generation === this.accessGeneration;
       this.publish({
         unlocked,
         passwordFile: this.client.passwordFile,
@@ -221,18 +224,21 @@ export class InstallationPanelModel {
       });
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      this.fail(error, generation);
     } finally {
-      this.publish({ busy: false, initialized: true });
+      this.publish({ initialized: true, ...(this.isCurrent(generation) ? { busy: false } : {}) });
     }
   }
 
   async lock(): Promise<void> {
     if (this.state.busy) return;
+    let generation = this.accessGeneration;
     this.publish({ busy: true, error: null, notice: null });
     try {
       await this.client.lock();
-      this.accessGeneration++;
+      // An expiry, or an unlock after it, came first: do not lock that newer session.
+      if (!this.isCurrent(generation)) return;
+      generation = ++this.accessGeneration;
       this.publish({
         unlocked: false,
         lastUpdatedAt: null,
@@ -270,9 +276,9 @@ export class InstallationPanelModel {
         daemonAutomationError: null,
       });
     } catch (error) {
-      this.fail(error);
+      this.fail(error, generation);
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -296,11 +302,24 @@ export class InstallationPanelModel {
     this.publish({ password });
   }
 
+  /**
+   * A request outside this panel found the owner session expired. Lock here at once, without the
+   * network and even while another action is busy. Work still in flight from the old session
+   * cannot restore access: its completions check the access generation this bumps. Only a new
+   * unlock, which creates a new session, unlocks again.
+   */
+  expireSession(): void {
+    this.fail(
+      new OwnerAccessExpired("Owner access expired or was locked. Unlock controls to continue."),
+    );
+  }
+
   async unlock(): Promise<void> {
     if (this.state.busy) return;
     this.publish({ busy: true, error: null, notice: null });
     try {
       await this.client.unlock(this.state.password);
+      this.accessGeneration++;
       this.publish({ unlocked: true, password: "", visible: false });
       await this.refresh();
     } catch (error) {
@@ -457,7 +476,7 @@ export class InstallationPanelModel {
       });
       await this.refreshHealthDismissals();
     } catch (error) {
-      this.fail(error);
+      this.fail(error, generation);
     } finally {
       this.refreshing = false;
     }
@@ -481,14 +500,18 @@ export class InstallationPanelModel {
   async dismissHealthFailure(queue: HealthDismissalQueue, id: string): Promise<void> {
     if (this.state.busy || !this.client.dismissHealthFailure) return;
     this.publish({ busy: true, error: null, notice: null });
+    const generation = this.accessGeneration;
     try {
-      this.publish({ healthDismissals: await this.client.dismissHealthFailure(queue, id) });
+      const healthDismissals = await this.client.dismissHealthFailure(queue, id);
+      if (!this.isCurrent(generation)) return;
+      this.publish({ healthDismissals });
     } catch (error) {
+      if (!this.isCurrent(generation)) return;
       this.publish({
         error: failureMessage(error, "Could not dismiss this. Refresh and try again."),
       });
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -777,23 +800,26 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, helperError: null });
+    const generation = this.accessGeneration;
     try {
       const result =
         current.target === "preview-broker-deployment"
           ? await this.client.decideBrokerDeployment!(current, action)
           : await this.client.decideBroker!(current, action);
+      if (!this.isCurrent(generation)) return;
       this.publish({
         brokerJobs: this.state.brokerJobs.map((item) => (item.id === result.id ? result : item)),
       });
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      if (!this.isCurrent(generation)) return;
+      this.fail(error, generation);
       this.publish({
         error: null,
         helperError: failureMessage(error, "Broker decision unconfirmed. Refresh before retrying."),
       });
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
   async decideMonitor(job: PreviewMonitorJob, action: MonitorAction): Promise<void> {
@@ -815,14 +841,17 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, helperError: null });
+    const generation = this.accessGeneration;
     try {
       const result = await this.client.decideMonitor(current, action);
+      if (!this.isCurrent(generation)) return;
       this.publish({
         monitorJobs: this.state.monitorJobs.map((item) => (item.id === result.id ? result : item)),
       });
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      if (!this.isCurrent(generation)) return;
+      this.fail(error, generation);
       this.publish({
         error: null,
         helperError: failureMessage(
@@ -831,7 +860,7 @@ export class InstallationPanelModel {
         ),
       });
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
   dismissHelperError(): void {
@@ -852,17 +881,20 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, sessionHostError: null });
+    const generation = this.accessGeneration;
     try {
       const job = await this.client.requestSessionHost(
         operation,
         "Requested by the owner from Installation controls.",
       );
+      if (!this.isCurrent(generation)) return;
       this.publish({ sessionHost: { ...overview, jobs: [...overview.jobs, job] } });
       await this.refresh();
     } catch (error) {
+      if (!this.isCurrent(generation)) return;
       this.failSessionHost(error, "Session host request unconfirmed. Refresh before retrying.");
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -888,8 +920,10 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, sessionHostError: null });
+    const generation = this.accessGeneration;
     try {
       const result = await this.client.decideSessionHost(current, action);
+      if (!this.isCurrent(generation)) return;
       this.publish({
         sessionHost: {
           ...overview,
@@ -898,9 +932,10 @@ export class InstallationPanelModel {
       });
       await this.refresh();
     } catch (error) {
+      if (!this.isCurrent(generation)) return;
       this.failSessionHost(error, "Session host decision unconfirmed. Refresh before retrying.");
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -931,12 +966,15 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, error: null, instructionError: null, notice: null });
+    const generation = this.accessGeneration;
     try {
       const result = await this.client.decideInstructionRequest(current, decision);
+      if (!this.isCurrent(generation)) return;
       if (result.status === "stale")
         this.publish({ instructionError: result.detail ?? "Instructions changed first." });
       await this.refresh();
     } catch (error) {
+      if (!this.isCurrent(generation)) return;
       this.publish({
         instructionError: failureMessage(
           error,
@@ -944,7 +982,7 @@ export class InstallationPanelModel {
         ),
       });
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -964,14 +1002,17 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, error: null, helperError: null, notice: null });
+    const generation = this.accessGeneration;
     try {
       const result = await this.client.decideHelper(current, action);
+      if (!this.isCurrent(generation)) return;
       this.publish({
         helperJobs: this.state.helperJobs.map((item) => (item.id === result.id ? result : item)),
       });
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      if (!this.isCurrent(generation)) return;
+      this.fail(error, generation);
       this.publish({
         error: null,
         helperError: failureMessage(
@@ -980,7 +1021,7 @@ export class InstallationPanelModel {
         ).split(/\r\n|\r|\n/, 1)[0],
       });
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -1001,17 +1042,20 @@ export class InstallationPanelModel {
       return;
     }
     this.publish({ busy: true, error: null, notice: null });
+    const generation = this.accessGeneration;
     try {
       await this.client.prepareDevRepair(current);
+      if (!this.isCurrent(generation)) return;
       this.publish({
         notice:
           "Dev repair preparation started. Review the resulting source before installation; no restart is approved.",
       });
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      if (!this.isCurrent(generation)) return;
+      this.fail(error, generation);
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -1019,8 +1063,10 @@ export class InstallationPanelModel {
     this.markDecided(job.id);
     if (this.state.busy) return;
     this.publish({ busy: true, error: null, notice: null });
+    const generation = this.accessGeneration;
     try {
       await this.client.decide(job, decision);
+      if (!this.isCurrent(generation)) return;
       const notices = {
         approve: "Restart approved. Its progress is shown here.",
         "approve-when-idle":
@@ -1034,9 +1080,10 @@ export class InstallationPanelModel {
       this.publish({ notice });
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      if (!this.isCurrent(generation)) return;
+      this.fail(error, generation);
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
@@ -1044,21 +1091,34 @@ export class InstallationPanelModel {
     const snapshot = this.state.profileSharing;
     if (this.state.busy || !snapshot) return;
     this.publish({ busy: true, error: null, notice: null });
+    const generation = this.accessGeneration;
     try {
       await this.client.resolveProfileConflict({
         serverId,
         expectedRevision: snapshot.revision,
         choice,
       });
+      if (!this.isCurrent(generation)) return;
       await this.refresh();
     } catch (error) {
-      this.fail(error);
+      if (!this.isCurrent(generation)) return;
+      this.fail(error, generation);
     } finally {
-      this.publish({ busy: false });
+      if (this.isCurrent(generation)) this.publish({ busy: false });
     }
   }
 
-  private fail(error: unknown): void {
+  /** Whether work that began at `generation` still belongs to the current owner session. */
+  private isCurrent(generation: number): boolean {
+    return generation === this.accessGeneration;
+  }
+
+  /**
+   * Records a failure. Given the generation the work began in, a failure from an older session,
+   * such as an old request's 401 after a lock, expiry or new unlock, changes nothing.
+   */
+  private fail(error: unknown, generation?: number): void {
+    if (generation !== undefined && !this.isCurrent(generation)) return;
     if (error instanceof OwnerAccessExpired) {
       this.accessGeneration++;
       this.publish({

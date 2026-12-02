@@ -161,6 +161,8 @@ const STORED_AGENT_SCHEMA = z.object({
   // creation. Only recordForwardedGovernance sets it; every other write keeps the stored value.
   forwardedGovernance: ForwardedGovernanceSchema.optional(),
   factoryRunnerProjectId: z.string().min(1).optional(),
+  factoryPrivateAcceptance: z.literal(true).optional(),
+  factoryAcceptanceReply: z.string().max(65536).optional(),
   workerGovernance: WorkerGovernanceSchema.optional(),
   tasks: z.array(AgentTaskItemSchema).optional(),
   checklistWakeGenerations: z.array(ChecklistWakeGenerationSchema).optional(),
@@ -692,6 +694,7 @@ export class AgentStorage {
     agentId: string,
     projectId: string,
     initial?: { agent: ManagedAgent; title: string | null },
+    privateAcceptance?: true,
   ): Promise<void> {
     await this.load();
     if (!projectId || (initial && initial.agent.id !== agentId))
@@ -699,15 +702,37 @@ export class AgentStorage {
     await this.queueRecordMutation(
       agentId,
       (record) => {
-        if (record?.factoryRunnerProjectId === projectId) return null;
-        if (record?.factoryRunnerProjectId)
+        if (
+          record?.factoryRunnerProjectId === projectId &&
+          (!privateAcceptance || record.factoryPrivateAcceptance)
+        )
+          return null;
+        if (record?.factoryRunnerProjectId && record.factoryRunnerProjectId !== projectId)
           throw new Error("Factory runner project cannot change.");
         const current =
           record ?? (initial && toStoredAgentRecord(initial.agent, { title: initial.title }));
         if (!current) return null;
-        return { ...current, factoryRunnerProjectId: projectId };
+        return {
+          ...current,
+          factoryRunnerProjectId: projectId,
+          ...(privateAcceptance && { factoryPrivateAcceptance: true }),
+        };
       },
       { factoryRunnerWrite: true },
+    );
+  }
+
+  async recordFactoryAcceptanceReply(agentId: string, reply: string | undefined): Promise<void> {
+    await this.load();
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        if (!record?.factoryPrivateAcceptance || record.archivedAt)
+          throw new Error("Private Acceptance reply has no active sealed registration.");
+        if (record.factoryAcceptanceReply === reply) return null;
+        return { ...record, factoryAcceptanceReply: reply };
+      },
+      { factoryAcceptanceReplyWrite: true },
     );
   }
 
@@ -1536,6 +1561,7 @@ function preserveManagedChecklist(
 }
 
 interface RecordMutationOptions {
+  factoryAcceptanceReplyWrite?: boolean;
   goalReviewWrite?: boolean;
   checklistWrite?: boolean;
   checklistWakeWrite?: boolean;
@@ -1559,6 +1585,10 @@ function preserveLaunchProvenance({ record, existing, options }: OwnedRecordFiel
     record.forwardedGovernance = existing?.forwardedGovernance;
   if (!options.factoryRunnerWrite || existing?.factoryRunnerProjectId)
     record.factoryRunnerProjectId = existing?.factoryRunnerProjectId;
+  if (!options.factoryRunnerWrite || existing?.factoryPrivateAcceptance)
+    record.factoryPrivateAcceptance = existing?.factoryPrivateAcceptance;
+  if (!options.factoryAcceptanceReplyWrite)
+    record.factoryAcceptanceReply = existing?.factoryAcceptanceReply;
   if (!options.workerGovernanceWrite || existing?.workerGovernance)
     record.workerGovernance = existing?.workerGovernance;
 }

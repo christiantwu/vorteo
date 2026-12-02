@@ -218,12 +218,15 @@ export class ProjectFactoryStateStore {
   constructor(private readonly filePath: string) {}
 
   async read(): Promise<ProjectFactoryStateFile> {
+    return (await this.readExisting()) ?? { schemaVersion: 1, projects: {} };
+  }
+
+  async readExisting(): Promise<ProjectFactoryStateFile | null> {
     let raw: string;
     try {
       raw = await fs.readFile(this.filePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT")
-        return { schemaVersion: 1, projects: {} };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
     let parsed: unknown;

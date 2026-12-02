@@ -16,6 +16,7 @@ import type { CreateAgentCommandInput } from "../../agent/create-agent/create.js
 import type { ProviderUsage } from "@getpaseo/protocol/messages";
 import type { StoredSchedule } from "@getpaseo/protocol/schedule/types";
 import { SYSTEM_PROJECT_KIND } from "../../system-project/manifest.js";
+import { finishPausedMachineBuilder } from "../lean/runtime.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
@@ -686,6 +687,7 @@ test("Lean pause stops its runner before releasing its lease and recovers a lost
         state,
         workspaces,
         github: githubPort,
+        claimMode: async () => "legacy",
         canReleaseLeases,
         now: () => clock,
         runner: {
@@ -996,6 +998,104 @@ describe("enable", () => {
 });
 
 describe("pause, resume and disable", () => {
+  test.each([true, false])(
+    "Lean owner pause keeps intake fenced while checking saved work (%s)",
+    async (saved) => {
+      const installation = `srv_test/${PROJECT}`;
+      const generation = "3e310d32-7437-4c6a-81a4-c4930af201d6";
+      const revision = "a".repeat(40);
+      const head = "b".repeat(40);
+      const archive = vi.fn(async () => {});
+      const release = vi.fn(async () => {});
+      const record = vi.fn(async () => {});
+      const quiesce = vi.fn(async () => {});
+      const factory = service(undefined, {
+        lean: {
+          async start() {},
+          async validateRepositoryMode(repository) {
+            expect(repository).toBe(REPO);
+          },
+          async stop(projectId, reason) {
+            expect(projectId).toBe(PROJECT);
+            expect(reason).toBe("pause");
+            const assertPaused = async () => {
+              const persisted = await new ProjectFactoryStateStore(
+                projectFactoryStatePath(home),
+              ).read();
+              expect(persisted.projects[PROJECT]?.paused).toBe(true);
+            };
+            await finishPausedMachineBuilder({
+              issue: 7,
+              here: installation,
+              now: () => new Date(T0),
+              cleanup: { assertPaused, release, record },
+              async readClaim() {
+                return {
+                  revision,
+                  record: {
+                    version: 1,
+                    installation,
+                    generation,
+                    nonce: generation,
+                    expiresAt: +new Date(T0) / 1000 + 120,
+                    released: false,
+                    submission: null,
+                  },
+                };
+              },
+              async localBuilder() {
+                return {
+                  agentId: "builder",
+                  role: "lead",
+                  serverId: null,
+                  account: "claude",
+                  accountDefinition: "claude",
+                  providerType: "claude",
+                  openedAt: T0,
+                  attempt: 1,
+                  installation,
+                };
+              },
+              quiesce,
+              async savedHead() {
+                if (!saved) throw new Error("Unverified work.");
+                return head;
+              },
+              archive,
+            });
+          },
+        },
+      });
+      await factory.enable({ projectId: PROJECT, repository: REPO, mode: "lean" });
+
+      expect(await factory.invoke("factory.project.pause", { projectId: PROJECT })).toMatchObject({
+        state: "paused",
+      });
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          issue: 7,
+          claimGeneration: generation,
+          result: expect.objectContaining({
+            kind: saved ? "released" : "blocked",
+          }),
+        }),
+      );
+      expect(quiesce).toHaveBeenCalledOnce();
+      if (saved) {
+        expect(archive).toHaveBeenCalledOnce();
+        expect(release).toHaveBeenCalledWith({
+          issue: 7,
+          claimRevision: revision,
+          claimGeneration: generation,
+          savedHead: head,
+        });
+      } else {
+        expect(archive).not.toHaveBeenCalled();
+        expect(release).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   test("pause stops heartbeats, resume restarts them, disable releases the workspaces", async () => {
     const factory = service();
     await enable(factory);
@@ -3651,4 +3751,65 @@ describe("intake trust on a public repository", () => {
     expect(ours!.untrusted).toBeUndefined();
     expect(theirs!.untrusted).toContain("no factory:ready label from a trusted account");
   });
+});
+
+test("setup enable requires a current approval and preserves saved assignments on retry", async () => {
+  const state = new ProjectFactoryStateStore(projectFactoryStatePath(home));
+  const assignment = {
+    source: "file" as const,
+    triage: "host/triage",
+    releases: null,
+    detail: null,
+    readAt: T0,
+  };
+  const workers = {
+    planning: true,
+    plannerProfileId: "planner-profile",
+    workerProfileId: "worker-profile",
+    reviewerProfileId: "reviewer-profile",
+  };
+  await state.mutate((file) => {
+    file.projects[PROJECT] = {
+      enabled: false,
+      paused: false,
+      mode: "lean",
+      repository: REPO,
+      roles: {},
+      workers,
+      assignment,
+    };
+  });
+  const approvedPolicy = { branch: "main", commit: "a".repeat(40) };
+  const start = vi.fn(async () => {});
+  const validateSetupActivation = vi.fn<NonNullable<LeanModePort["validateSetupActivation"]>>(
+    async ({ approvedPolicy: approval }) => {
+      if (!approval || approval.commit !== approvedPolicy.commit)
+        throw new Error("Policy approval changed");
+    },
+  );
+  const validateRepositoryMode = vi.fn(async () => {});
+  const factory = service(undefined, {
+    lean: { start, stop: async () => {}, validateRepositoryMode, validateSetupActivation },
+  });
+  const request = { projectId: PROJECT, repository: REPO, mode: "lean" };
+  await expect(factory.invoke("factory.project.enable", request)).rejects.toThrow(
+    "Policy approval changed",
+  );
+  expect((await state.read()).projects[PROJECT]).toMatchObject({
+    enabled: false,
+    workers,
+    assignment,
+  });
+  expect(start).not.toHaveBeenCalled();
+
+  await expect(
+    factory.invoke("factory.project.enable", { ...request, approvedPolicy }),
+  ).resolves.toMatchObject({ state: "on" });
+  expect((await state.read()).projects[PROJECT]).toMatchObject({
+    enabled: true,
+    workers,
+    assignment,
+  });
+  expect(start).toHaveBeenCalledExactlyOnceWith(PROJECT);
+  expect(validateRepositoryMode).not.toHaveBeenCalled();
 });

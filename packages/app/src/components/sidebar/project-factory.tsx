@@ -9,6 +9,7 @@ import { getHostRuntimeStore } from "@/runtime/host-runtime";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { ActionFooter } from "@/components/ui/action-footer";
 import { Button } from "@/components/ui/button";
+import { LeanSetupPolicy, type ApprovedSetupPolicy } from "./lean-setup-policy";
 
 export type { ProjectFactoryState } from "./factory-state";
 import type { ProjectFactoryState } from "./factory-state";
@@ -21,6 +22,7 @@ export {
 } from "./project-factory-model";
 import { validFactoryRepository, factoryRepositoryFromRemote } from "./project-factory-model";
 interface Request {
+  serverId: string;
   action: "enable" | "disable";
   repository: string;
   invoke: (method: string, input: unknown) => Promise<unknown>;
@@ -33,6 +35,7 @@ interface Request {
    * (owner-writes.ts), and absent keeps the project's mode, or crew for a new one.
    */
   mode?: "lean";
+  policySetup?: boolean;
   /** The project's display name, shown in the Lean confirmation; the path's last part if absent. */
   projectName?: string;
   /**
@@ -70,8 +73,18 @@ export async function openFactoryDialog(
   }
   if (open !== latestOpen) return;
   const projectName = request.projectName ?? request.projectPath.split(/[\\/]/).findLast(Boolean);
+  const client = getHostRuntimeStore().getClient(request.serverId);
+  const policySetup =
+    request.mode === "lean" &&
+    client?.getLastServerInfoMessage?.()?.features?.factoryLeanSetup === true;
   useFactoryDialog.setState({
-    request: { ...request, repository, openId: open, ...(projectName ? { projectName } : {}) },
+    request: {
+      ...request,
+      repository,
+      policySetup,
+      openId: open,
+      ...(projectName ? { projectName } : {}),
+    },
   });
 }
 /** Closes the dialog only if this open still owns it; a later open is left alone. */
@@ -87,6 +100,9 @@ function FactoryDialog({ request }: { request: Request }) {
   const compact = useIsCompactFormFactor();
   const { t } = useTranslation();
   const [repository, setRepository] = useState(request.repository);
+  const [approvedPolicy, setApprovedPolicy] = useState<ApprovedSetupPolicy | null>(null);
+  const policyBlocked =
+    request.policySetup && approvedPolicy?.repository.toLowerCase() !== repository.toLowerCase();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // State lags within one render batch; the ref stops a second press sending a second request.
@@ -95,7 +111,11 @@ function FactoryDialog({ request }: { request: Request }) {
     if (!pending) closeIfOwned(request.openId);
   }, [pending, request.openId]);
   const submit = useCallback(async () => {
-    if (submitting.current || (request.action === "enable" && !validFactoryRepository(repository)))
+    if (
+      submitting.current ||
+      policyBlocked ||
+      (request.action === "enable" && !validFactoryRepository(repository))
+    )
       return;
     submitting.current = true;
     setPending(true);
@@ -105,6 +125,9 @@ function FactoryDialog({ request }: { request: Request }) {
         projectId: request.projectId,
         ...(request.action === "enable" ? { repository } : {}),
         ...(request.action === "enable" && request.mode === "lean" ? { mode: "lean" } : {}),
+        ...(request.policySetup && approvedPolicy
+          ? { approvedPolicy: { branch: approvedPolicy.branch, commit: approvedPolicy.commit } }
+          : {}),
         ...(request.action === "enable" && request.adoptForeman
           ? { adopt: { "factory-intake": request.adoptForeman } }
           : {}),
@@ -116,7 +139,7 @@ function FactoryDialog({ request }: { request: Request }) {
       submitting.current = false;
       setPending(false);
     }
-  }, [request, repository, t]);
+  }, [approvedPolicy, policyBlocked, request, repository, t]);
   const onSubmit = useCallback(() => void submit(), [submit]);
   const adopting = request.action === "enable" && !!request.adoptForeman;
   const lean = request.action === "enable" && request.mode === "lean";
@@ -131,13 +154,17 @@ function FactoryDialog({ request }: { request: Request }) {
         </Button>
         <Button
           onPress={onSubmit}
-          disabled={pending || (request.action === "enable" && !validFactoryRepository(repository))}
+          disabled={
+            pending ||
+            policyBlocked ||
+            (request.action === "enable" && !validFactoryRepository(repository))
+          }
         >
           {confirmLabel}
         </Button>
       </ActionFooter>
     ),
-    [close, pending, t, onSubmit, request.action, repository, confirmLabel],
+    [close, pending, policyBlocked, t, onSubmit, request.action, repository, confirmLabel],
   );
   return (
     <AdaptiveModalSheet visible onClose={close} header={header} footer={footer}>
@@ -163,6 +190,14 @@ function FactoryDialog({ request }: { request: Request }) {
             <Text style={textStyles.text} testID="factory-lean-project">
               {t("projectFactory.leanProject", { project: request.projectName })}
             </Text>
+          ) : null}
+          {request.policySetup ? (
+            <LeanSetupPolicy
+              serverId={request.serverId}
+              projectId={request.projectId}
+              invoke={request.invoke}
+              onReady={setApprovedPolicy}
+            />
           ) : null}
           {lean ? (
             <Text style={textStyles.text} testID="factory-lean-where">

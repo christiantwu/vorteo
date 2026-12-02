@@ -85,6 +85,7 @@ async function fixture(approvedPaths: string[], policy: () => string[]) {
     `#!${process.execPath}
 const { spawnSync } = require("node:child_process");
 const args = process.argv.slice(2);
+if (process.env.GH_TOKEN !== (args.includes("push") ? "fixture-viewer" : undefined)) process.exit(97);
 if (args.some((arg) => arg.includes("://") && arg !== ${JSON.stringify(remoteUrl)})) process.exit(99);
 const mapped = args.map((arg) => arg === ${JSON.stringify(remoteUrl)} ? ${JSON.stringify(remote)} : arg);
 const result = spawnSync("/usr/bin/git", ["-c", "protocol.file.allow=always", ...mapped], { stdio: "inherit" });
@@ -93,6 +94,7 @@ process.exit(result.status ?? 98);
     { mode: 0o700 },
   );
   vi.stubEnv("PATH", `${root}:/usr/bin:/bin`);
+  vi.stubEnv("GH_TOKEN", undefined);
   const state = createLeanStateStore(root);
   await state.mutate("rehearsal", (ledger) => {
     const at = now().toISOString();
@@ -121,6 +123,7 @@ process.exit(result.status ?? 98);
     };
   });
   const posted: unknown[] = [];
+  const authorizeGitPush = vi.fn(async () => "fixture-viewer");
   const github: FactoryGitHub = {
     async rest(method, route, body) {
       if (method === "GET" && route === `repos/${repository}/git/ref/heads/${branch}`) {
@@ -188,6 +191,7 @@ process.exit(result.status ?? 98);
       privateRoot: join(root, "private"),
       state,
       github,
+      authorizeGitPush,
       now,
       async allowWrites() {
         return true;
@@ -204,11 +208,11 @@ process.exit(result.status ?? 98);
     })),
   });
   await ingress.register(scope);
-  return { ingress, remote, workspace, base, head, posted };
+  return { ingress, remote, workspace, base, head, posted, authorizeGitPush };
 }
 
 it("uses daemon metadata even when a legacy Builder sends free text through the upload and PR ingress", async () => {
-  const { ingress, remote, workspace, base, head, posted } = await fixture(
+  const { ingress, remote, workspace, base, head, posted, authorizeGitPush } = await fixture(
     ["sample.txt"],
     () => [],
   );
@@ -228,6 +232,7 @@ it("uses daemon metadata even when a legacy Builder sends free text through the 
       "approved synthetic source edit",
     );
     expect(await ingress.invoke(agentId, builderGitMethods.publish, upload)).toEqual(result);
+    expect(authorizeGitPush).toHaveBeenCalledTimes(1);
     await ingress.invoke(agentId, builderGitMethods.openPullRequest, {
       issue: 1,
       expectedHead: publishedHead,

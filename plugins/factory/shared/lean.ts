@@ -20,6 +20,7 @@ export const InstallationSchema = z
   .string()
   .regex(/^[^/\s]+\/[^/\s]+$/, "Use <serverId>/<projectId>.");
 const sha = z.string().regex(/^[0-9a-f]{40}$/, "Use a full commit SHA.");
+const ownerAnswerBinding = z.string().regex(/^[0-9a-f]{64}$/);
 const iso = z.string().min(1);
 
 export const FACTORY_MODES = ["crew", "lean"] as const;
@@ -142,7 +143,7 @@ export const ReleaseRecipeV1Schema = z
       .string()
       .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/u)
       .optional(),
-    /** Owner-attested production commit used until the daemon has a verified delivery receipt. */
+    /** Repository scheduling hint for the production commit used until the daemon has a verified delivery receipt. */
     baselineCommit: z
       .string()
       .regex(/^[a-f0-9]{40}$/u)
@@ -191,6 +192,8 @@ export const ReleaseRecipeV1Schema = z
       rollback: z.looseObject({
         /** redeploy an earlier build; forward-release a new version with an earlier tree; none. */
         kind: z.enum(["redeploy", "forward-release", "none"]),
+        /** Value bound to VORTEO_RELEASE_TARGET for an owner-selected rollback. */
+        target: z.enum(["version", "artifact", "release-number"]).optional(),
         where: releaseLocation,
         run: z.string().min(1).optional(),
       }),
@@ -444,6 +447,11 @@ export const FactoryLeanStatusSchema = z.object({
       question: z.string(),
       openedAt: iso,
       blocksIssues: z.array(z.number().int()),
+      // COMPAT(factoryLeanOwnerAnswerRevision): older daemons omit choice details.
+      why: z.string().optional(),
+      options: z.array(z.string()).optional(),
+      recommended: z.string().optional(),
+      answerBinding: ownerAnswerBinding.optional(),
     }),
   ),
   /** Plain reasons the Factory is degraded, from the watchdog; empty when healthy. */
@@ -498,13 +506,36 @@ export const FactoryLeanViewSchema = z.object({
       approvalUrl: z.string().nullable(),
       failureKind: z.string().nullable().optional(),
       failureReason: z.string().nullable().optional(),
+      // COMPAT(factoryLeanDeliveryResolve): older daemons omit owner action eligibility.
+      resolve: z
+        .object({
+          rerun: z.boolean(),
+          verifyOnly: z.boolean(),
+          abandon: z.boolean(),
+        })
+        .optional(),
+      // COMPAT(factoryLeanDeliveryRunnerRecovery): older daemons omit owner custody detail.
+      runnerRecovery: z
+        .object({ commit: sha, stage: z.enum(["creation", "first-turn"]) })
+        .optional(),
     })
     .nullable()
     .optional(),
   deliveryQueue: z.array(deliveryQueueLine).optional(),
   // COMPAT(factoryLeanReadiness): staged on 26.11.2700. After 2027-05-28, retire omission
   // handling once the daemon floor reports project readiness. Keep accepting absent wire fields.
-  readiness: z.object({ ownerActions: z.boolean(), deliveryActions: z.boolean() }).optional(),
+  readiness: z
+    .object({
+      ownerActions: z.boolean(),
+      deliveryActions: z.boolean(),
+      // COMPAT(factoryLeanOwnerAnswerRevision): absent on daemons without the atomic answer guard.
+      ownerAnswerRevision: z.boolean().optional(),
+      // COMPAT(factoryLeanPrivateFollowUps): older daemons do not advertise the owner-only read.
+      ownerPrivateFollowUps: z.literal(true).optional(),
+      // COMPAT(factoryLeanRecipeGrant): older Hosts omit owner recipe approval support.
+      ownerRecipeGrant: z.literal(true).optional(),
+    })
+    .optional(),
   production: FactoryReleaseEventSchema.nullable(),
   betas: z.array(FactoryReleaseEventSchema),
   earlier: z.array(FactoryReleaseEventSchema),
@@ -616,15 +647,22 @@ export const factoryLeanEscalate = defineRpc({
   output: z.union([z.object({ escalationId: z.string() }), refusal]),
 });
 
-/** The conversational Foreman applying the owner's answer to an escalation or an intent question. */
+/** The installation owner answers an escalation or an intent question. */
 export const factoryLeanAnswer = defineRpc({
   name: "factory.lean.answer",
   input: z.strictObject({
     projectId,
     escalationId: z.string().min(1),
     decision: z.string().min(1),
+    // COMPAT(factoryLeanOwnerAnswerRevision): old clients can still answer without a revision.
+    expectedRevision: z.number().int().nonnegative().optional(),
+    expectedAnswerBinding: ownerAnswerBinding.optional(),
   }),
-  output: z.union([z.object({ applied: z.boolean() }), refusal]),
+  output: z.union([
+    z.object({ applied: z.boolean() }),
+    refusal.extend({ code: z.literal("stale_revision"), revision: z.number().int() }),
+    refusal,
+  ]),
 });
 
 /** Acceptance of one exact commit by the Foreman role. Refused for any commit but the head. */
@@ -677,6 +715,24 @@ export const factoryLeanRulesList = defineRpc({
   input: projectInput,
   output: z.object({ rules: z.array(FactoryLeanRuleSchema) }),
 });
+/** This method is available only through the verified installation owner bridge. */
+export const factoryLeanPrivateFollowUps = defineRpc({
+  name: "factory.lean.private-follow-ups.list",
+  input: z.strictObject({ projectId, before: z.string().uuid().optional() }),
+  output: z.object({
+    findings: z
+      .array(
+        z.object({
+          id: z.string().uuid(),
+          issue: z.number().int().positive(),
+          sha,
+          text: z.string().min(1).max(500),
+        }),
+      )
+      .max(25),
+    nextBefore: z.string().uuid().nullable(),
+  }),
+});
 export const factoryLeanRulesAdd = defineRpc({
   name: "factory.lean.rules.add",
   input: z.strictObject({
@@ -719,6 +775,49 @@ export const factoryLeanDeliveryReport = defineRpc({
   output: z.object({ accepted: z.boolean(), reason: z.string().nullable() }),
 });
 
+const deliveryRecipeDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+export const DeliveryRecipeBindingSchema = z.strictObject({
+  repositoryId: z.string().regex(/^[1-9][0-9]*$/u),
+  repository: z.string().min(1).max(256),
+  branch: z.string().min(1).max(1024),
+  revision: sha,
+  recipeDigest: deliveryRecipeDigest,
+  primary: InstallationSchema,
+  checkoutDigest: deliveryRecipeDigest,
+});
+export const DeliveryRecipeGrantSchema = DeliveryRecipeBindingSchema.extend({
+  id: z.uuid(),
+  approvedAt: z.iso.datetime(),
+});
+export type DeliveryRecipeGrant = z.infer<typeof DeliveryRecipeGrantSchema>;
+
+const recipeGrantRefusal = z.strictObject({ refused: z.string().min(1) });
+const deliveryRecipePreview = z.strictObject({
+  binding: DeliveryRecipeBindingSchema,
+  recipe: ReleaseRecipeV1Schema,
+  rawRecipe: z.record(z.string(), z.json()).optional(),
+  files: z.array(z.strictObject({ path: z.string().min(1), mode: z.string(), sha })),
+  expectedGrantId: z.uuid().nullable(),
+});
+
+/** Verified installation owner ingress only. It is absent from the ordinary plugin RPC list. */
+export const factoryLeanDeliveryRecipeInspect = defineRpc({
+  name: "factory.lean.delivery.recipe.inspect",
+  input: z.strictObject({ projectId }),
+  output: z.union([z.strictObject({ preview: deliveryRecipePreview }), recipeGrantRefusal]),
+});
+
+/** Verified installation owner ingress only. It is absent from the ordinary plugin RPC list. */
+export const factoryLeanDeliveryRecipeApprove = defineRpc({
+  name: "factory.lean.delivery.recipe.approve",
+  input: z.strictObject({
+    projectId,
+    binding: DeliveryRecipeBindingSchema,
+    expectedGrantId: z.uuid().nullable(),
+  }),
+  output: z.union([z.strictObject({ grant: DeliveryRecipeGrantSchema }), recipeGrantRefusal]),
+});
+
 /** Verified installation owner ingress only. It is absent from the ordinary plugin RPC list. */
 export const factoryLeanDeliveryResolve = defineRpc({
   name: "factory.lean.delivery.resolve",
@@ -747,6 +846,8 @@ export const factoryLeanReleasesList = defineRpc({
   input: projectInput,
   output: z.object({
     production: FactoryReleaseEventSchema.nullable(),
+    // COMPAT(factoryLeanProductionBetaAt): older release lists omit production build provenance.
+    productionBetaAt: iso.nullable().optional(),
     events: z.array(FactoryReleaseEventSchema),
     recipe: z.object({ valid: z.boolean(), error: z.string().nullable() }),
   }),
@@ -787,6 +888,11 @@ export const factoryLeanConfigRead = defineRpc({
   name: "factory.lean.config.read",
   input: projectInput,
   output: z.object({
+    // Older editor backends can omit the verified repository identity.
+    repository: z.string().optional(),
+    defaultBranch: z.string().optional(),
+    proposalMode: z.enum(["app", "github"]).optional(),
+    activationBlock: z.string().nullable().optional(),
     file: z.string().nullable(),
     commit: z.string().nullable(),
     effective: FactoryEffectiveConfigSchema,
@@ -806,8 +912,22 @@ export const factoryLeanConfigRead = defineRpc({
  */
 export const factoryLeanConfigPropose = defineRpc({
   name: "factory.lean.config.propose",
-  input: z.strictObject({ projectId, baseCommit: sha, content: z.string().min(1) }),
-  output: z.union([z.object({ pullRequest: z.number().int(), url: z.string() }), refusal]),
+  input: z.strictObject({
+    projectId,
+    baseCommit: sha,
+    content: z.string().min(1),
+    // Setup sends the repository it reviewed so a changed checkout remote cannot redirect it.
+    repository: z.string().optional(),
+    defaultBranch: z.string().optional(),
+  }),
+  output: z.union([
+    refusal.extend({
+      repository: z.string().optional(),
+      pullRequest: z.number().int().positive().optional(),
+      url: z.string().optional(),
+    }),
+    z.object({ pullRequest: z.number().int(), url: z.string() }),
+  ]),
 });
 
 export const factoryLeanView = defineRpc({
@@ -855,9 +975,11 @@ export const FACTORY_LEAN_RPCS = [
   factoryLeanLocalSet,
 ] as const;
 
-/** Writes only the owner's app may make; the daemon refuses and logs them from other clients. */
+/** Methods reserved for the installation owner app. */
 export const FACTORY_LEAN_OWNER_ONLY = [
   factoryLeanDeliveryResolve.name,
+  factoryLeanDeliveryRecipeInspect.name,
+  factoryLeanDeliveryRecipeApprove.name,
   factoryLeanReleasesHold.name,
   factoryLeanReleasesRelease.name,
   factoryLeanRulesRemove.name,

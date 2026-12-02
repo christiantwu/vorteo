@@ -193,6 +193,12 @@ interface DockerGateBoundaryOptions {
   uid: number;
   gid: number;
   timeoutMs?: number;
+  /** Native topology and installed executor custody, refreshed before every engine effect. */
+  authorizeEffect?: () => Promise<boolean>;
+  trackContainer?: {
+    bind(container: string, name: string): Promise<boolean>;
+    clear(container: string): Promise<boolean>;
+  };
 }
 
 interface DockerState {
@@ -224,6 +230,9 @@ export function createDockerGateBoundary(
   }
 
   async function docker(args: string[], timeoutMs = probeTimeout): Promise<string> {
+    if (options.authorizeEffect && !(await options.authorizeEffect())) {
+      throw new Error("The native Factory gate executor is no longer authorized.");
+    }
     const { stdout } = await exec(dockerBinary, ["--host", `unix://${socket}`, ...args], {
       env: { PATH: "/usr/bin:/bin", LANG: "C" },
       timeout: timeoutMs,
@@ -259,8 +268,12 @@ export function createDockerGateBoundary(
     async run({ cwd, argv, authorizeLaunch }) {
       if (cwd !== resolve(cwd) || /[,\r\n]/u.test(cwd) || argv.length === 0) return null;
       const name = `vorteo-factory-gate-${randomUUID()}`;
-      try {
-        await docker([
+      let tracked: string | null = null;
+      let createAttempted = false;
+      async function runContainer() {
+        if (options.authorizeEffect && !(await authorizeLaunch())) return null;
+        createAttempted = true;
+        const created = await docker([
           "create",
           "--name",
           name,
@@ -293,11 +306,24 @@ export function createDockerGateBoundary(
           "LANG=C",
           ...argv,
         ]);
+        if (options.trackContainer) {
+          const identity = created.trim();
+          if (!(await options.trackContainer.bind(identity, name))) return null;
+          tracked = identity;
+        }
         if (!(await authorizeLaunch())) return null;
-        const stdout = await attachedOutput(name);
+        const container = tracked ?? name;
+        const stdout = await attachedOutput(container);
         if (stdout === null) return null;
         const state = JSON.parse(
-          await docker(["inspect", "--type", "container", "--format", "{{json .State}}", name]),
+          await docker([
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{json .State}}",
+            container,
+          ]),
         ) as DockerState;
         if (
           state.Status !== "exited" ||
@@ -308,11 +334,13 @@ export function createDockerGateBoundary(
         )
           return null;
         return { exitCode: state.ExitCode, stdout };
-      } catch {
-        return null;
-      } finally {
-        await docker(["rm", "--force", "--volumes", name]).catch(() => undefined);
       }
+      const result = await runContainer().catch(() => null);
+      if (createAttempted) {
+        await docker(["rm", "--force", "--volumes", tracked ?? name]).catch(() => undefined);
+      }
+      if (tracked && !(await options.trackContainer?.clear(tracked))) return null;
+      return result;
     },
   };
 }

@@ -205,6 +205,13 @@ test("container inventory binds digest to the installation and bound container",
       .boundDigest;
   const inventoryDigest = await read(dev, sibling);
   expect(inventoryDigest).toMatch(/^[a-f0-9]{64}$/);
+  const observedAfterRestart = {
+    ...dev,
+    State: { ...dev.State, StartedAt: "2026-11-29T12:00:00Z" },
+    Config: { ...dev.Config, Labels: { "com.docker.compose.service": "paseo" } },
+    HostConfig: { ...dev.HostConfig, Privileged: false, CapDrop: ["ALL"], Binds: [] },
+  };
+  expect(await read(observedAfterRestart, sibling)).toBe(inventoryDigest);
   expect(await read(dev, { ...sibling, ...attachment })).toBe(inventoryDigest);
   const replacementId = "d".repeat(64);
   expect(

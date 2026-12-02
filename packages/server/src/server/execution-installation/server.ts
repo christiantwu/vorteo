@@ -2485,7 +2485,13 @@ export function createInstallationServer(
       return;
     }
     const expiresAt = sessions.expiresAt(sessionToken(req), sessionOrigin(req));
-    res.json({ authenticated: expiresAt !== null, expiresAt });
+    res.json({
+      authenticated: expiresAt !== null,
+      expiresAt,
+      // Opt in because existing interfaces strictly parse the original session response.
+      ...(req.body?.factoryLeanAnswerBinding === true && { factoryLeanAnswerBinding: true }),
+      ...(req.body?.factoryLeanRecipeGrant === true && { factoryLeanRecipeGrant: true }),
+    });
   });
   app.use("/api/installation/owner", (req, res, next) => {
     void (async () => {

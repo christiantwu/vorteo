@@ -5,12 +5,18 @@ import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { PageLayout } from "@/components/page-layout";
 import { Button } from "@/components/ui/button";
+import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import { useProjectFactory } from "@/components/sidebar/factory-instructions";
+import type { ProjectFactoryState } from "@/components/sidebar/factory-state";
 import { useDirectoryDemand } from "@/hooks/use-directory-demand";
 import { PLUGIN_SURFACE_MESSAGES } from "@/plugins/surface-contribution";
+import { useHostFeature } from "@/runtime/host-features";
 import { useFactoryPlugin } from "./availability";
+import { useIsLeanFactory, useLeanConfig } from "./lean/lean-factory-queries";
+import { LeanReadError } from "./lean/lean-overview";
 import { FactoryModelsAndRoles } from "./overview-controls";
 import { useProjectNames } from "./overview-sources";
+import type { FactoryInvoke } from "./queue";
 
 /**
  * One live Factory's settings: where its home is, the models for each issue stage and where
@@ -21,7 +27,7 @@ export function FactorySettings({ serverId, projectId }: { serverId: string; pro
   const { t } = useTranslation();
   const focused = useIsFocused();
   useDirectoryDemand(focused ? serverId : null);
-  const { availability } = useFactoryPlugin(serverId);
+  const { plugin, availability } = useFactoryPlugin(serverId);
   const factory = useProjectFactory(serverId, projectId, focused);
   const name = useProjectNames()(serverId, projectId);
   const reload = useCallback(() => {
@@ -60,9 +66,70 @@ export function FactorySettings({ serverId, projectId }: { serverId: string; pro
         <Text style={styles.text}>{t("projectFactory.states.off")}</Text>
       ) : null}
       {state && state.state !== "off" ? (
-        <FactoryModelsAndRoles serverId={serverId} projectId={projectId} state={state} />
+        <FactorySettingsContent
+          serverId={serverId}
+          projectId={projectId}
+          invoke={plugin?.invoke}
+          active={focused}
+          state={state}
+        />
       ) : null}
     </PageLayout>
+  );
+}
+
+function FactorySettingsContent({
+  state,
+  ...scope
+}: Parameters<typeof LeanFactorySettings>[0] & {
+  state: ProjectFactoryState;
+}) {
+  const lean = useIsLeanFactory(scope.serverId, state.mode);
+  if (lean) return <LeanFactorySettings {...scope} />;
+  return (
+    <FactoryModelsAndRoles serverId={scope.serverId} projectId={scope.projectId} state={state} />
+  );
+}
+
+function LeanFactorySettings({
+  serverId,
+  projectId,
+  invoke,
+  active,
+}: {
+  serverId: string;
+  projectId: string;
+  invoke: FactoryInvoke | undefined;
+  active: boolean;
+}) {
+  const { t } = useTranslation();
+  const canRead = useHostFeature(serverId, "factoryLeanSetup");
+  const policy = useLeanConfig({ serverId, projectId, invoke, enabled: active && canRead });
+  return (
+    <SettingsSection title={t("projectFactory.lean.policy")}>
+      {policy.error ? (
+        <LeanReadError message={policy.error.message} retry={policy.refetch} />
+      ) : (
+        <SettingsCard>
+          <SettingsRow
+            label=".github/vorteo-factory.json"
+            hint={policy.data?.repository ?? t("projectFactory.lean.policyHint")}
+          />
+          {policy.data?.defaultBranch ? (
+            <SettingsRow
+              label={t("projectFactory.lean.defaultBranch")}
+              hint={policy.data.defaultBranch}
+            />
+          ) : null}
+          {policy.data?.activationBlock ? (
+            <SettingsRow label={policy.data.activationBlock} />
+          ) : null}
+          {policy.data?.effective.sectionErrors.map((error) => (
+            <SettingsRow key={error.path} label={error.path} hint={error.error} />
+          ))}
+        </SettingsCard>
+      )}
+    </SettingsSection>
   );
 }
 

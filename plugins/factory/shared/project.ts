@@ -308,6 +308,9 @@ export const factoryProjectEnable = defineRpc({
      * the unknown key. Absent keeps the project's mode, or crew for a new one.
      */
     mode: FactoryModeSchema.optional(),
+    approvedPolicy: z
+      .object({ branch: z.string().min(1), commit: z.string().regex(/^[a-f0-9]{40}$/u) })
+      .optional(),
   }),
   output: ProjectFactoryStateSchema,
 });

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { createDelegationEvidence, type DelegationGrant } from "./delegated-admission.js";
 import {
   closeSync,
@@ -25,6 +26,7 @@ import type { RestartJob, SourceUpdate } from "@getpaseo/protocol/execution-inst
 import { writePrivateFileAtomicSync } from "../private-files.js";
 import type { InstallationConfig } from "./config.js";
 import { connectInstallationDaemon } from "./daemon.js";
+import { publishInstalledMountTopology } from "./managed-mount-topology.js";
 import {
   launchHandoff,
   readCurrentLink,
@@ -73,6 +75,8 @@ import type { InstallationSourceUpdates } from "./source-updates.js";
 import { readInstallationType } from "./installation-type.js";
 
 const COORDINATOR_READY_TIMEOUT_MS = 120_000;
+const DEV_TOPOLOGY_TIMEOUT_MS = 30_000;
+const execFileAsync = promisify(execFile);
 const UPGRADE_REASON_PREFIX = "Release upgrade";
 const SOURCE_UPGRADE_REASON_PREFIX = "Source upgrade";
 /** Where source upgrades keep the fetched `main` in the source checkout. */
@@ -84,6 +88,59 @@ const SUPERVISOR_ENTRYPOINT = "packages/server/dist/scripts/supervisor-entrypoin
 const COMMIT = /^[a-f0-9]{40}$/;
 /** Where a release holds the coordinator entrypoint. */
 const COORDINATOR_DIRECTORY = "packages/server/dist/server/server/execution-installation";
+
+export function createDevTopologyDeadline(
+  assertCurrent: () => void,
+  timeoutMs = DEV_TOPOLOGY_TIMEOUT_MS,
+) {
+  const deadline = performance.now() + timeoutMs;
+  function beforePublish() {
+    if (performance.now() >= deadline)
+      throw new Error(`Dev mount topology observation exceeded ${timeoutMs / 1000} seconds.`);
+    assertCurrent();
+  }
+  async function observe(
+    binary: string,
+    args: string[],
+    options?: { timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
+  ) {
+    beforePublish();
+    const remaining = Math.max(1, Math.floor(deadline - performance.now()));
+    const timeout = Math.min(remaining, options?.timeout ?? remaining);
+    const { stdout } = await execFileAsync(binary, args, {
+      timeout,
+      killSignal: "SIGKILL",
+      maxBuffer: options?.maxBuffer ?? 32 * 1024 * 1024,
+      encoding: "buffer",
+      env: options?.env,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && "killed" in error && error.killed === true)
+        throw new Error("A Dev mount topology command timed out.", { cause: error });
+      throw error;
+    });
+    beforePublish();
+    return stdout;
+  }
+  return { beforePublish, observe };
+}
+
+function devIdFromArchive(archive: Buffer): string {
+  // Docker archives a single regular file under its basename. Refuse links and extra records.
+  const name = archive.toString("ascii", 0, 100).split("\0", 1)[0];
+  const size = archive.toString("ascii", 124, 136).split("\0", 1)[0].trim();
+  const type = archive[156];
+  if (name !== "server-id" || !/^[0-7]+$/u.test(size) || (type !== 0 && type !== 48))
+    throw new Error("The Dev server identity is not a regular file.");
+  const length = Number.parseInt(size, 8);
+  if (
+    length < 1 ||
+    length > 256 ||
+    archive.length < 1536 ||
+    archive.subarray(512 + length).some(Boolean)
+  )
+    throw new Error("The Dev server identity archive is invalid.");
+  return archive.toString("utf8", 512, 512 + length).trim();
+}
 
 export interface ReleaseUpgradeRuntime {
   upgrades: InstallationUpgrades | null;
@@ -488,6 +545,59 @@ export function createReleaseUpgradeRuntime(input: {
     } catch {
       return null;
     }
+  }
+
+  async function refreshDevMountTopology(assertCurrent: () => void) {
+    const { beforePublish, observe } = createDevTopologyDeadline(() => {
+      assertCurrent();
+      if (upgrades?.dispatching() || sourceUpgrades?.dispatching())
+        throw new Error("Another installation upgrade has started.");
+    });
+    beforePublish();
+    const name = devContainerName(config.deployment?.containerDirectory);
+    const docker = findDocker();
+    const host = config.public.environments.find((entry) => entry.kind === "host");
+    const dev = config.public.environments.find((entry) => entry.kind === "container");
+    const configuredHome = config.deployment?.containerHome;
+    const configuredState = config.containerSourceUpdates?.home;
+    if (!name || !docker || !host || !dev || !configuredHome || !("release" in startedRelease))
+      throw new Error("The installation has no complete managed Dev topology configuration.");
+    const home = realpathSync(configuredHome);
+    await publishInstalledMountTopology(
+      path.dirname(path.join(startedRelease.release, INSTALLER_ENGINE)),
+      {
+        root: realpathSync(path.dirname(configFile)),
+        docker,
+        binding: {
+          installationId: config.public.installationId,
+          hostServerId: host.serverId,
+          devServerId: dev.serverId,
+          containerName: name,
+        },
+        command: async (binary, args, options) =>
+          (await observe(binary, args, options)).toString().trim(),
+        beforePublish,
+        async readDevId(container, socket, mounts) {
+          const homes = mounts.filter(({ type, source }) => type === "bind" && source === home);
+          if (homes.length !== 1) throw new Error("Dev's configured home bind cannot be verified.");
+          const guestHome = homes[0].destination;
+          const guestState = configuredState ?? path.posix.join(guestHome, ".paseo");
+          const relativeState = path.posix.relative(guestHome, guestState);
+          if (path.posix.isAbsolute(relativeState) || relativeState.split("/").includes(".."))
+            throw new Error("Dev's configured state is outside its verified home bind.");
+          const file = path.posix.join(guestState, "server-id");
+          // A read-only archive avoids starting a guest process that could survive an aborted CLI.
+          const archive = await observe(
+            docker,
+            ["--host", `unix://${socket}`, "cp", `${container}:${file}`, "-"],
+            {
+              maxBuffer: 16 * 1024,
+            },
+          );
+          return devIdFromArchive(archive);
+        },
+      },
+    );
   }
 
   async function devReleaseCommand(
@@ -1070,6 +1180,8 @@ export function createReleaseUpgradeRuntime(input: {
         }
       }
     },
+    refreshDevTopology: refreshDevMountTopology,
+    logDevTopologyWarning: (detail) => logger.warn(detail),
   };
 
   const upgrades = blocker

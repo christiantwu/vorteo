@@ -17,6 +17,11 @@ import type {
 } from "../../agent/account-pool/worker-account.js";
 import type { RunnerAccountPolicy } from "./account-policy.js";
 export type { RunnerAccountPolicy } from "./account-policy.js";
+import {
+  recordedForeignAccountExclusions,
+  type ForeignReviewLaunchEvidence,
+  type ForeignReviewOpenEvidence,
+} from "./review-evidence.js";
 
 const UNKNOWN_RESET_MS = 60 * 60 * 1000;
 
@@ -75,8 +80,15 @@ export interface ReviewAccountSelection extends ReviewDecision {
 }
 
 export type ReviewBuilder = RunnerRef & { account: string; accountDefinition: string };
+interface ForeignReviewDecision extends Pick<
+  ForeignReviewLaunchEvidence,
+  "reviewerAccount" | "reviewerAccountDefinition" | "candidates"
+> {
+  binding: ForeignReviewOpenEvidence;
+}
 export type Choice = AccountChoice & {
   reviewDecision?: ReviewDecision;
+  foreignReviewDecision?: ForeignReviewDecision;
   candidates?: CandidateEvidence[];
   accountPolicy?: WorkerAccountPick;
 };
@@ -94,6 +106,10 @@ export interface LeanAccountTable extends AccountTable {
   chooseReviewer(
     input: Omit<ChooseInput, "role">,
     builder: ReviewBuilder,
+  ): Promise<Choice | Parked>;
+  chooseForeignReviewer(
+    input: Omit<ChooseInput, "role">,
+    binding: ForeignReviewOpenEvidence,
   ): Promise<Choice | Parked>;
 }
 
@@ -123,11 +139,13 @@ export function createAccountTable(deps: LeanAccountDependencies): LeanAccountTa
   async function choose(
     input: ChooseInput,
     builder: ReviewBuilder | null,
+    foreign?: ForeignReviewOpenEvidence,
   ): Promise<Choice | Parked> {
     const { role, serverId, avoid } = input;
     const policy = await deps.roleAccounts(role);
     const { profileId, providerType } = policy;
     const park = (resetsAt: string | null): Parked => ({ parked: { providerType, resetsAt } });
+    verifyForeignProvider(foreign, providerType);
     const bound = isAccountBound(profileId);
     const boundAccount = profileId && bound ? deps.accounts.profileAccount(profileId) : null;
     if (bound && (serverId || !boundAccount)) return park(null);
@@ -160,7 +178,7 @@ export function createAccountTable(deps: LeanAccountDependencies): LeanAccountTa
     });
     applyAvoid(candidates, avoid);
     if (deps.accountPolicy) {
-      return deps.accountPolicy({
+      const choice = await deps.accountPolicy({
         projectId: deps.projectId,
         serverId,
         role,
@@ -172,6 +190,7 @@ export function createAccountTable(deps: LeanAccountDependencies): LeanAccountTa
         now: () => deps.now(),
         allowSame: deps.allowSameAccountReview,
       });
+      return bindForeignPolicyChoice(choice, foreign);
     }
     if (!usage) throw new Error("Factory account usage is unavailable.");
     const available = candidates.filter((candidate) => candidate.reason === null);
@@ -179,7 +198,7 @@ export function createAccountTable(deps: LeanAccountDependencies): LeanAccountTa
     const rank = rankAccounts(rankInput);
     const verdicts = new Map(rank.considered.map((entry) => [entry.provider, entry]));
     for (const candidate of available)
-      applyVerdict(candidate, verdicts.get(candidate.local), builder);
+      applyVerdict(candidate, verdicts.get(candidate.local), Boolean(builder || foreign));
 
     const ranked = available.filter((item) => item.reason === null);
     ranked.sort(
@@ -196,21 +215,15 @@ export function createAccountTable(deps: LeanAccountDependencies): LeanAccountTa
       !(await deps.allowSameAccountReview())
     )
       return park(null);
-    const choice: Choice = {
-      account: chosen.placed,
-      accountDefinition: chosen.definition,
-      providerType,
-      profileId,
-    };
-    if (builder && chosen.definition) {
-      choice.reviewDecision = reviewDecision(candidates, chosen, builder, chosen.definition);
-    }
-    return choice;
+    const choice = selectedChoice(candidates, chosen, policy, builder, foreign);
+    return choice ?? park(earliestReset(candidates, usage, nowMs));
   }
 
   return {
     choose: (input) => choose(input, null),
     chooseReviewer: (input, builder) => choose({ ...input, role: "reviewer" }, builder),
+    chooseForeignReviewer: (input, binding) =>
+      choose({ ...input, role: "reviewer" }, null, binding),
     async park(accountDefinition, providerType, until, reason) {
       const nowMs = deps.now().getTime();
       const resetMs = Date.parse(until ?? "");
@@ -229,13 +242,93 @@ export function createAccountTable(deps: LeanAccountDependencies): LeanAccountTa
   };
 }
 
+function verifyForeignProvider(foreign: ForeignReviewOpenEvidence | undefined, provider: string) {
+  if (foreign && foreign.policy.providerType !== provider)
+    throw new Error("The configured reviewer provider changed before foreign review.");
+}
+
+function bindForeignPolicyChoice(
+  choice: Choice | Parked,
+  foreign: ForeignReviewOpenEvidence | undefined,
+): Choice | Parked {
+  if ("parked" in choice || !foreign) return choice;
+  const decision = foreignReviewDecision(choice, choice.candidates ?? [], foreign);
+  return decision
+    ? { ...choice, foreignReviewDecision: decision }
+    : { parked: { providerType: foreign.policy.providerType, resetsAt: null } };
+}
+
+function selectedChoice(
+  candidates: Candidate[],
+  chosen: Candidate,
+  policy: RoleAccounts,
+  builder: ReviewBuilder | null,
+  foreign: ForeignReviewOpenEvidence | undefined,
+): Choice | null {
+  const choice: Choice = {
+    account: chosen.placed,
+    accountDefinition: chosen.definition,
+    providerType: policy.providerType,
+    profileId: policy.profileId,
+  };
+  if (builder && chosen.definition) {
+    choice.reviewDecision = reviewDecision(candidates, chosen, builder, chosen.definition);
+  }
+  if (foreign) {
+    const decision = foreignReviewDecision(
+      choice,
+      candidates.map((candidate) => ({
+        account: candidate.placed,
+        accountDefinition: candidate.definition,
+        reason: candidate === chosen ? "selected" : (candidate.reason ?? "lower-headroom"),
+      })),
+      foreign,
+    );
+    if (!decision) return null;
+    choice.foreignReviewDecision = decision;
+  }
+  return choice;
+}
+
+function foreignReviewDecision(
+  choice: AccountChoice,
+  candidates: readonly CandidateEvidence[],
+  binding: ForeignReviewOpenEvidence,
+): ForeignReviewDecision | null {
+  const selected = candidates.filter((candidate) => candidate.reason === "selected");
+  if (
+    !choice.account ||
+    !choice.accountDefinition ||
+    choice.providerType !== binding.policy.providerType ||
+    selected.length !== 1 ||
+    selected[0].account !== choice.account ||
+    selected[0].accountDefinition !== choice.accountDefinition
+  )
+    return null;
+  const decision: ForeignReviewDecision = {
+    binding,
+    reviewerAccount: choice.account,
+    reviewerAccountDefinition: choice.accountDefinition,
+    candidates: candidates.map(({ accountDefinition, reason }) => ({ accountDefinition, reason })),
+  };
+  const provider = binding.submission.builderProviderType;
+  const needsRecordedExclusions = !provider || provider === binding.policy.providerType;
+  if (
+    needsRecordedExclusions &&
+    (binding.policy.allowForeignSameProvider === false ||
+      !recordedForeignAccountExclusions(decision))
+  )
+    return null;
+  return decision;
+}
+
 function applyVerdict(
   candidate: Candidate,
   assessment: ReturnType<typeof rankAccounts>["considered"][number] | undefined,
-  builder: ReviewBuilder | null,
+  requiresDefinition: boolean,
 ): void {
   const verdict = assessment?.verdict;
-  if (!verdict || verdict === "unknown" || (builder && !candidate.definition)) {
+  if (!verdict || verdict === "unknown" || (requiresDefinition && !candidate.definition)) {
     candidate.reason = "unknown";
   } else if (verdict !== "qualifies") {
     candidate.reason = verdict;
