@@ -156,21 +156,45 @@ export async function recordLiveIssueComment(
   intent: IssueComment,
 ): Promise<Written> {
   const parsed = issueComment.parse(intent);
+  const receipt = JSON.stringify([ctx.repository, ctx.here, ctx.issue]);
+  const branch = projectFactoryClaimBranch(ctx.issue);
+  let expectedAttemptId: string | null = null;
+  let priorHadReceipt = false;
+  let priorReceipt: LeaseCommentIdentity | null | undefined;
+  if (parsed.kind === "lease" && parsed.previous === null) {
+    const before: CommentLedger = await ctx.state.read(ctx.projectId);
+    const claim = before.runtimeClaims?.[ctx.issue];
+    if (claim?.status === "held" && claim.branch === branch) {
+      expectedAttemptId = claim.attemptId;
+    }
+    priorHadReceipt = Object.hasOwn(before.rehearsalLeaseComments ?? {}, receipt);
+    priorReceipt = before.rehearsalLeaseComments?.[receipt];
+  }
   const result = await sendIssueComment(backend, ctx, parsed);
-  if (parsed.kind === "lease" && parsed.previous === null && result.response.status === 201) {
+  if (
+    parsed.kind === "lease" &&
+    parsed.previous === null &&
+    result.response.status === 201 &&
+    expectedAttemptId !== null &&
+    priorReceipt !== null
+  ) {
     const identity = parseCreatedLeaseIdentity(
       result.response.body,
       result.body,
       ctx.repository,
       ctx.issue,
     );
-    const receipt = JSON.stringify([ctx.repository, ctx.here, ctx.issue]);
     await ctx.state.mutate(ctx.projectId, (data: CommentLedger) => {
       const claim = data.runtimeClaims?.[ctx.issue];
+      const currentHasReceipt = Object.hasOwn(data.rehearsalLeaseComments ?? {}, receipt);
+      const currentReceipt = data.rehearsalLeaseComments?.[receipt];
       if (
         claim?.status !== "held" ||
-        claim.branch !== projectFactoryClaimBranch(ctx.issue) ||
-        data.rehearsalLeaseComments?.[receipt] === null
+        claim.branch !== branch ||
+        claim.attemptId !== expectedAttemptId ||
+        currentReceipt === null ||
+        currentHasReceipt !== priorHadReceipt ||
+        !isDeepStrictEqual(currentReceipt, priorReceipt)
       )
         return;
       (data.rehearsalLeaseComments ??= {})[receipt] = identity;

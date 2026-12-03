@@ -5,4 +5,4 @@
 
 ## Maintenance review
 
-Verified live lease comment recording, strict fallback resolution and refusal on untrusted/wrong-issue/ambiguous/null-sentinel cases in `packages/server/src/server/factory/lean/service.test.ts`, and end-to-end already-paused Lean drain `resume_all` recovery in `packages/server/src/server/factory/project/service.test.ts`.
+Verified live lease comment recording (including guarding against delayed POST responses overwriting a newer claim attempt or receipt), strict fallback resolution and refusal on untrusted/wrong-issue/ambiguous/null-sentinel cases in `packages/server/src/server/factory/lean/service.test.ts`, and end-to-end already-paused Lean drain `resume_all` recovery in `packages/server/src/server/factory/project/service.test.ts`.

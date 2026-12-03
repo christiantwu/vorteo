@@ -3162,6 +3162,88 @@ it("live lease comments record identity and paused cleanup resolves pre-existing
       nodeId: "IC_live_7001",
     });
     expect(commentBody).toContain("released=2026-12-02T23:59:09.000Z");
+
+    // 4. Delayed live POST response from an older claim attempt must not overwrite a newer attempt's receipt.
+    await seedHeldLease(undefined);
+    let markPostDispatched!: () => void;
+    const postDispatched = new Promise<void>((resolve) => {
+      markPostDispatched = resolve;
+    });
+    let releaseDeferredPost!: () => void;
+    const deferredPost = new Promise<void>((resolve) => {
+      releaseDeferredPost = resolve;
+    });
+    const delayedBackend = {
+      async rest(method: string, route: string, body?: unknown) {
+        if (method === "POST" && route === `repos/${repository}/issues/${issue}/comments`) {
+          markPostDispatched();
+          await deferredPost;
+          return {
+            status: 201,
+            body: {
+              id: 7001,
+              node_id: "IC_stale_7001",
+              issue_url: issueUrl,
+              user: actor,
+              body: (body as { body: string }).body,
+            },
+          };
+        }
+        return backend.rest(method, route, body);
+      },
+    };
+    const delayedClient = projectGitHub(delayedBackend, repository, async () => "live", {
+      issue,
+      readClaim: async () => held,
+      comments: {
+        here,
+        projectId,
+        state,
+        now: () => at,
+        leaseTtlMs: 60_000,
+        sameAccountAllowed: () => false,
+      },
+    });
+    const pendingCreate = delayedClient.writeIssueComment!({
+      kind: "lease",
+      issue,
+      previous: null,
+      release: false,
+    });
+    await postDispatched;
+    await state.mutate(
+      projectId,
+      (
+        ledger: LaunchLedger & {
+          runtimeClaims?: Record<string, ClaimState>;
+          rehearsalLeaseComments?: Record<
+            string,
+            { id: number; nodeId: string; issueUrl: string; authorId: number } | null
+          >;
+        },
+      ) => {
+        ledger.runtimeClaims = {
+          [issue]: { ...held, attemptId: "attempt-live-157-newer" },
+        };
+        ledger.rehearsalLeaseComments = {
+          [receipt]: {
+            id: 7099,
+            nodeId: "IC_newer_7099",
+            issueUrl,
+            authorId: actor.id,
+          },
+        };
+      },
+    );
+    releaseDeferredPost();
+    await pendingCreate;
+    const preserved = (await state.read(projectId)) as LaunchLedger & {
+      rehearsalLeaseComments?: Record<string, { id: number; nodeId: string } | null>;
+    };
+    expect(preserved.rehearsalLeaseComments?.[receipt]).toMatchObject({
+      id: 7099,
+      nodeId: "IC_newer_7099",
+    });
   } finally {
     await rm(home, { recursive: true, force: true });
   }
