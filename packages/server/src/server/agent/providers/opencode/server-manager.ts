@@ -316,6 +316,9 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
 
     lane.newServerPromise = Promise.resolve()
       .then(async () => {
+        if (lane === this.catalogLane) {
+          await this.rotateCurrentServer(this.sessionLane, { ignoreStartupFailure: true });
+        }
         await this.rotateCurrentServer(lane);
         const server = await this.startServer(undefined, { decorateBridge: lane.decorateBridge });
         if (!server.retired) {
@@ -364,7 +367,10 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     return result;
   }
 
-  private async rotateCurrentServer(lane = this.sessionLane): Promise<void> {
+  private async rotateCurrentServer(
+    lane = this.sessionLane,
+    options = { ignoreStartupFailure: false },
+  ): Promise<void> {
     const existing = lane.currentServer;
     if (existing) {
       existing.retired = true;
@@ -374,7 +380,17 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
       await this.cleanupRetiredServers(lane);
     }
     if (lane.startPromise) {
-      const pending = await lane.startPromise;
+      let pending: OpenCodeServerGeneration;
+      try {
+        pending = await lane.startPromise;
+      } catch (error) {
+        // A failed session launch must not block a catalog refresh. Cleanup
+        // failures still retain custody and must prevent further acquisition.
+        if (!options.ignoreStartupFailure || error instanceof OpenCodeCleanupUnverifiedError) {
+          throw error;
+        }
+        return;
+      }
       pending.retired = true;
       lane.retiredServers.add(pending);
       lane.currentServer = null;

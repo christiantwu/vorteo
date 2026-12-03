@@ -83,6 +83,54 @@ describe("OpenCodeServerManager generations", () => {
     expect(await runtime.managedProcesses.list()).toEqual([]);
   });
 
+  test("forced catalog refresh retires sessions without eagerly starting a replacement", async () => {
+    const { manager, runtime } = createTestManager([4031, 4032, 4033], {
+      decorateServerEnv: (env) => ({ ...env, PASEO_BRIDGE: "enabled" }),
+    });
+    const session = await manager.acquireCurrent();
+    const catalog = await manager.acquireCatalog({ force: true });
+    expect(runtime.launchedPorts).toEqual([4031, 4032]);
+    expect(runtime.terminatedPorts).toEqual([]);
+    expect(catalog.environment.PASEO_BRIDGE).toBeUndefined();
+
+    const nextSession = await manager.acquireCurrent();
+    expect(nextSession.server.port).toBe(4033);
+    expect(nextSession.environment.PASEO_BRIDGE).toBe("enabled");
+    expect(runtime.terminatedPorts).toEqual([]);
+    await session.release();
+    expect(runtime.terminatedPorts).toEqual([4031]);
+    await catalog.release();
+    await nextSession.release();
+    expect(runtime.terminatedPorts).toEqual([4031, 4032, 4033]);
+  });
+
+  test("forced catalog refresh survives a pending session launch failure", async () => {
+    let rejectLaunch!: (error: Error) => void;
+    const pendingLaunch = new Promise<{ command: string; args: string[] }>((_resolve, reject) => {
+      rejectLaunch = reject;
+    });
+    let launches = 0;
+    const { manager, runtime } = createTestManager([4021, 4022], {
+      decorateServerEnv: (env) => env,
+      resolveCommandPrefix: () => {
+        launches += 1;
+        return launches === 1 ? pendingLaunch : Promise.resolve({ command: "opencode", args: [] });
+      },
+    });
+    const session = manager.acquireCurrent();
+    const sessionFailure = expect(session).rejects.toThrow("session launch failed");
+    await runtime.settle();
+    const catalog = manager.acquireCatalog({ force: true });
+    await runtime.settle();
+    rejectLaunch(new Error("session launch failed"));
+    await sessionFailure;
+    const acquisition = await catalog;
+    expect(acquisition.server.port).toBe(4022);
+    expect(runtime.launchedPorts).toEqual([4022]);
+    await acquisition.release();
+    expect(runtime.terminatedPorts).toEqual([4022]);
+  });
+
   test("catalog acquisition without decoration shares and rotates the session lane", async () => {
     const { manager, runtime } = createTestManager([4061, 4062]);
     const first = await manager.acquireCurrent();
@@ -565,6 +613,7 @@ function createTestManager(
     baseEnv?: Record<string, string>;
     opencodeHomeDir?: string;
     logger?: Logger;
+    resolveCommandPrefix?: OpenCodeCommandPrefixResolver;
     runtimeSettings?: OpenCodeServerManagerOptions["runtimeSettings"];
     decorateServerEnv?: OpenCodeServerManagerOptions["decorateServerEnv"];
   } = {},
@@ -584,7 +633,7 @@ function createTestManager(
       decorateServerEnv: options.decorateServerEnv,
       managedProcesses: runtime.managedProcesses,
       portAllocator: runtime.allocatePort,
-      resolveCommandPrefix: runtime.resolveCommandPrefix,
+      resolveCommandPrefix: options.resolveCommandPrefix ?? runtime.resolveCommandPrefix,
       ...(opencodeHomeDir ? { resolveHomeDir: () => opencodeHomeDir } : {}),
       spawnServerProcess: runtime.spawnServerProcess,
       terminateProcess: runtime.terminateProcess,
