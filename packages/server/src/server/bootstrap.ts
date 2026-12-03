@@ -1375,11 +1375,17 @@ export async function createPaseoDaemon(
   const { connector: sessionHostConnector, routing: sessionHostRouting } =
     createDurableSessionsRouting({ paseoHome: config.paseoHome, logger, release: daemonVersion });
   const factoryHome = createFactoryHomeClient(process.env.VORTEO_INSTALLATION_CLIENT_CONFIG);
+  const codexRouting = factoryAccountRouting(
+    factoryHome,
+    daemonConfigStore,
+    config.paseoHome,
+    serverId,
+  );
   const agentProviderRuntime = await createAgentProviderRuntime({
     paseoHome: config.paseoHome,
     logger,
     snapshotManager: {
-      ...factoryAccountRouting(factoryHome, daemonConfigStore, config.paseoHome, serverId),
+      ...codexRouting,
       sessionHost: sessionHostRouting,
       refreshTimeoutMs: config.providerCatalogRefreshTimeoutMs,
       runtimeSettings: config.agentProviderSettings,
@@ -2377,6 +2383,10 @@ export async function createPaseoDaemon(
     }),
     builderPublication,
     managedBuilderPublication: managedBuilderPublication.forProject,
+    async managedBuilderAccount(provider) {
+      const account = await codexRouting.resolveFactoryManagedCodexAccount?.(provider);
+      return account?.accountKey ?? null;
+    },
     paseoHome: config.paseoHome,
     serverId,
     logger,

@@ -123,6 +123,7 @@ export function createLeanView(input: {
   details?: LeanViewDetails | null;
   deliverySnapshot?: LeanDeliverySnapshot | null;
   shadow?: readonly FactoryShadowObservation[];
+  localRunnerLimit?: number;
 }): FactoryLeanView {
   const { status, ledger, details, readiness, deliverySnapshot, shadow } = input;
   const run =
@@ -136,6 +137,9 @@ export function createLeanView(input: {
   const deliveryLock = describeDeliveryLock(ledger.delivery.lock, status.installation);
   return FactoryLeanViewSchema.parse({
     readiness,
+    ...(input.localRunnerLimit !== undefined && {
+      localRunnerLimit: input.localRunnerLimit,
+    }),
     shadow,
     pendingBeta: describePendingBeta(deliverySnapshot?.pendingBeta),
     delivery,

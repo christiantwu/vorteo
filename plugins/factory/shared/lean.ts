@@ -539,6 +539,8 @@ export const FactoryLeanViewSchema = z.object({
   production: FactoryReleaseEventSchema.nullable(),
   betas: z.array(FactoryReleaseEventSchema),
   earlier: z.array(FactoryReleaseEventSchema),
+  // Hosts with an owner-verified local capacity setter report their effective limit.
+  localRunnerLimit: z.number().int().min(0).max(32).optional(),
   inFlight: z.array(issueLine),
   machines: z.array(FactoryPresenceSchema),
   previews: z.array(
