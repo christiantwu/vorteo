@@ -1631,4 +1631,220 @@ describe("createLeanTriage", () => {
     expect(comments[1]!.body).toContain('"status":"verified"');
     expect(await triage.verifyDispatchSafety(90)).toBe(true);
   });
+
+  it("honors an owner edit and explicit manual relabel that precedes Host B's first recovery pass after a pending crash", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T14:10:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+
+    const summary = makeSummary(96);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Original spec before Host A crash";
+    let nextCommentId = 960;
+    let crashAfterLabel = true;
+    const removed: number[] = [];
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(96, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const makeGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async () => summary,
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        summary.labels.push("factory:ready");
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: nextIso(1000),
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+        if (crashAfterLabel) {
+          crashAfterLabel = false;
+          throw new Error("Simulated Host A crash right after addReadyLabel");
+        }
+      },
+      removeReadyLabel: async (n) => {
+        removed.push(n);
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        comments.push({
+          id,
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: nextIso(1000),
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async (commentId) => {
+        const idx = comments.findIndex((c) => c.id === commentId);
+        if (idx >= 0) comments.splice(idx, 1);
+      },
+    });
+
+    // Host A posts pending and applies factory:ready (LabeledEvent #1), then crashes before finalizing.
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_reverse_relabel",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(96) },
+    });
+    expect(await hostA.tick()).toBeNull();
+    expect(comments[0]!.body).toContain('"status":"pending"');
+
+    // BEFORE Host B ever runs recovery, the owner edits #96 AND explicitly removes and reapplies factory:ready (LabeledEvent #2).
+    body = "Owner-edited spec with manual relabel BEFORE Host B first tick";
+    edits.push({ editedAt: nextIso(30_000), editor: "AubreyF" });
+    timelineNodes.push({
+      __typename: "LabeledEvent",
+      createdAt: nextIso(30_000),
+      actor: { login: "AubreyF" },
+      label: { name: "factory:ready" },
+    });
+
+    // Empty Host B MUST honor the owner's distinct later manual relabel and MUST NOT strip factory:ready on its first pass!
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_reverse_relabel",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(96) },
+    });
+    expect(await hostB.verifyDispatchSafety(96)).toBe(true);
+    await hostB.tick(true);
+    expect(removed).toEqual([]);
+    expect(summary.labels).toContain("factory:ready");
+  });
+
+  it("fences existing-label recovery against authority loss and never reuses another revision's operationId", async () => {
+    const home = await makeTempHome();
+    let authorized = true;
+    const posted: string[] = [];
+    const questions = makeQuestionHarness();
+    const summary = makeSummary(97);
+    const otherRevisionFacts = makeFacts(97, { authorLogin: "outsider", body: "Other revision B" });
+    const targetFacts = makeFacts(97, {
+      authorLogin: "outsider",
+      body: "Target revision A",
+      comments: {
+        totalCount: 1,
+        nodes: [
+          {
+            author: { login: "AubreyF" },
+            body: formatTriageApprovalComment({
+              version: 1,
+              operationId: "op-other-revision-b",
+              fingerprint: issueTriageFingerprint(otherRevisionFacts),
+              provenance: "owner",
+              status: "verified",
+              approvedAt: "2026-12-03T12:00:00Z",
+              labelEventAt: "2026-12-03T12:00:00Z",
+            }),
+            createdAt: "2026-12-03T12:00:00Z",
+            editor: null,
+          },
+        ],
+      },
+    });
+    let loseAuthorityDuringRecoveryTrustRead = false;
+
+    const triage = createLeanTriage({
+      paseoHome: home,
+      projectId: "prj_recovery_fence",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T14:20:00Z"),
+      readAuthority: async () => (authorized ? { epoch: 1, policy: { enabled: true } } : null),
+      verifyAuthority: async () => authorized,
+      github: {
+        listOpenIssues: async () => [summary],
+        readIssueSummary: async () => summary,
+        readIssueFacts: async () => targetFacts,
+        readTrustedAccounts: async () => {
+          if (loseAuthorityDuringRecoveryTrustRead) {
+            loseAuthorityDuringRecoveryTrustRead = false;
+            authorized = false;
+          }
+          return TRUSTED;
+        },
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {
+          summary.labels.push("factory:ready");
+        },
+        removeReadyLabel: async () => {},
+        postApprovalComment: async (_issue, text) => {
+          posted.push(text);
+          return { id: 971 };
+        },
+        deleteApprovalComment: async () => {},
+      },
+      ownerThread: async () => "lead-97",
+      questions,
+      evaluator: {
+        evaluate: async () => JSON.stringify({ summary: "Third party 97", reason: "Needs owner." }),
+      },
+    });
+
+    // Pass 1 asks owner for #97.
+    await triage.tick();
+    const q = (await questions.readQuestions("lead-97"))[0]!;
+    questions.answerQuestion("lead-97", q.id, ["yes"]);
+
+    // Label already exists (triggers recoverExistingReadyApproval), and authority drops mid-recovery -> MUST NOT post verified marker!
+    summary.labels.push("factory:ready");
+    loseAuthorityDuringRecoveryTrustRead = true;
+    await triage.tick(true);
+    expect(posted).toEqual([]);
+
+    // Restore authority and retry recovery -> MUST mint a brand-new operationId instead of reusing op-other-revision-b!
+    authorized = true;
+    const recoveredPass = await triage.tick(true);
+    expect(recoveredPass?.reconciledApprovals).toEqual([97]);
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toContain('"status":"verified"');
+    expect(posted[0]).not.toContain("op-other-revision-b");
+  });
 });
