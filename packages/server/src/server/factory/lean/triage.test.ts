@@ -2297,6 +2297,77 @@ describe("createLeanTriage", () => {
     expect(removed).toEqual([]);
     expect(summary.labels).toContain("factory:ready");
     expect(passB?.askedOwner).toEqual([101]);
+
+    // Same guarantee when starting from a rolled-back marker with equal edit and label timestamps!
+    const homeC = await makeTempHome();
+    const summaryRollback = makeSummary(104, ["factory:ready"]);
+    const base104 = makeFacts(104, { authorLogin: "AubreyF", body: "Rolled-back base 104" });
+    const equalAfterRollback = makeFacts(104, {
+      authorLogin: "AubreyF",
+      body: "Owner edited and relabeled in same second after rollback",
+      edits: [{ editedAt: "2026-12-03T12:01:00Z", editor: "AubreyF" }],
+      timelineItems: {
+        nodes: [
+          {
+            __typename: "LabeledEvent",
+            createdAt: "2026-12-03T12:01:00Z",
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          },
+        ],
+      },
+      comments: {
+        totalCount: 1,
+        nodes: [
+          {
+            author: { login: "AubreyF" },
+            body: formatTriageApprovalComment({
+              version: 1,
+              operationId: "op-rolled-back-104",
+              fingerprint: issueTriageFingerprint(base104),
+              provenance: "auto",
+              status: "rolled-back",
+              approvedAt: "2026-12-03T12:00:00Z",
+            }),
+            createdAt: "2026-12-03T12:00:00Z",
+            editor: null,
+          },
+        ],
+      },
+    });
+    const removed104: number[] = [];
+    const questionsC = makeQuestionHarness();
+    const hostC = createLeanTriage({
+      paseoHome: homeC,
+      projectId: "prj_equal_second_rollback",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:02:00Z"),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: {
+        listOpenIssues: async () => [summaryRollback],
+        readIssueSummary: async () => summaryRollback,
+        readIssueFacts: async () => equalAfterRollback,
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {},
+        removeReadyLabel: async (n) => {
+          removed104.push(n);
+          summaryRollback.labels = summaryRollback.labels.filter((l) => l !== "factory:ready");
+        },
+        postApprovalComment: async () => ({ id: 1040 }),
+        deleteApprovalComment: async () => {},
+      },
+      ownerThread: async () => "lead-c",
+      questions: questionsC,
+      evaluator: { evaluate: async () => readyJson(104) },
+    });
+    expect(await hostC.verifyDispatchSafety(104)).toBe(false);
+    const passC = await hostC.tick(true);
+    expect(removed104).toEqual([]);
+    expect(summaryRollback.labels).toContain("factory:ready");
+    expect(passC?.askedOwner).toEqual([104]);
   });
 
   it("never deletes an independently added maintainer label when an ordinary triage question is declined, and retries fenced declines without consuming them", async () => {
@@ -2342,6 +2413,7 @@ describe("createLeanTriage", () => {
       },
     });
     let loseAuthorityDuringDeclineLeaseCheck = false;
+    let issue103TemporarilyLeased = false;
 
     const triage = createLeanTriage({
       paseoHome: home,
@@ -2355,13 +2427,13 @@ describe("createLeanTriage", () => {
         readIssueSummary: async (n) => (n === 102 ? summary102 : summary103),
         readIssueFacts: async (n) => (n === 102 ? facts102 : edited103),
         readTrustedAccounts: async () => TRUSTED,
-        leasedIssues: async () => new Set(),
+        leasedIssues: async () => (issue103TemporarilyLeased ? new Set([103]) : new Set()),
         isIssueLeased: async (n) => {
           if (n === 103 && loseAuthorityDuringDeclineLeaseCheck) {
             loseAuthorityDuringDeclineLeaseCheck = false;
             authorized = false;
           }
-          return false;
+          return n === 103 && issue103TemporarilyLeased;
         },
         addReadyLabel: async () => {},
         removeReadyLabel: async (n) => {
@@ -2393,8 +2465,16 @@ describe("createLeanTriage", () => {
     expect(removed).toEqual([]);
     expect(summary103.labels).toContain("factory:ready");
 
-    // Restore authority -> next pass retries the unprocessed decline and removes #103's preserved label!
+    // Restore authority while #103 holds a temporary lease -> MUST defer decline without consuming it!
     authorized = true;
+    issue103TemporarilyLeased = true;
+    const leasedPass = await triage.tick(true);
+    expect(leasedPass?.reconciledDeclined).toEqual([]);
+    expect(removed).toEqual([]);
+    expect(summary103.labels).toContain("factory:ready");
+
+    // Lease clears -> next pass retries the unprocessed decline and removes #103's preserved label without re-asking!
+    issue103TemporarilyLeased = false;
     const retryPass = await triage.tick(true);
     expect(retryPass?.reconciledDeclined).toEqual([103]);
     expect(removed).toEqual([103]);

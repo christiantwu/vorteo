@@ -1112,12 +1112,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
   async function removeDeclinedPreservedLabel(
     item: PendingQuestionItem,
     epoch: number,
-  ): Promise<"done" | "fenced"> {
+  ): Promise<"done" | "retry" | "fenced"> {
     const preserved = item.preservedLabel;
     if (!preserved) return "done";
     return serializeMutation(async () => {
       if (!(await isActivePrimary(epoch))) return "fenced";
-      if (await options.github.isIssueLeased(item.issue)) return "done";
+      if (await options.github.isIssueLeased(item.issue)) return "retry";
       const freshSummary = await options.github.readIssueSummary(item.issue);
       if (!freshSummary || freshSummary.state !== "open" || !hasReadyLabel(freshSummary.labels)) {
         return "done";
@@ -1162,7 +1162,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
     const { pending, item, approved, excludes, epoch, at, summary } = input;
     if (!approved) {
       const cleanup = await removeDeclinedPreservedLabel(item, epoch);
-      if (cleanup === "fenced") return "fenced";
+      if (cleanup !== "done") return "fenced";
       summary.reconciledDeclined.push(item.issue);
       await store.update((data) => {
         data.decisions[String(item.issue)] = {
@@ -1685,7 +1685,8 @@ export function createLeanTriage(options: LeanTriageOptions) {
       if (verifiedReapproved) return { outcome: "admit", clearLocalRecord: Boolean(localEntry) };
       return {
         outcome: "refuse",
-        stale: true,
+        stale: !ambiguousPendingOrder,
+        needsConfirmation: ambiguousPendingOrder,
         reason: `Issue #${issue} had a rolled-back triage approval; refusing dispatch until re-approved.`,
       };
     }
