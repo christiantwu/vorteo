@@ -534,6 +534,15 @@ describe("OpenCodeAgentClient adapter smoke tests", () => {
       coldOverride: true,
       budget: 120_000,
     },
+    ...["missing", "partial", "missing-plugin", "missing-dependency"].map((lockState) => ({
+      name: `${lockState} lockfile`,
+      bridge: true,
+      decorated: true,
+      warm: true,
+      override: false,
+      lockState,
+      budget: 120_000,
+    })),
     {
       name: "undecorated bridge",
       bridge: true,
@@ -581,6 +590,32 @@ describe("OpenCodeAgentClient adapter smoke tests", () => {
           path.join(installed, "package.json"),
           JSON.stringify({ name: "@opencode-ai/plugin", version: "1.19.6" }),
         );
+        const manifest = {
+          dependencies: { runtime: "1" },
+          devDependencies: { development: "1" },
+          peerDependencies: { peer: "1" },
+          optionalDependencies: { optional: "1" },
+        };
+        writeFileSync(path.join(directory, "package.json"), JSON.stringify(manifest));
+        if (scenario.lockState !== "missing") {
+          const lockRoot = {
+            ...manifest,
+            dependencies: {
+              ...manifest.dependencies,
+              ...(scenario.lockState === "missing-plugin"
+                ? {}
+                : { "@opencode-ai/plugin": "1.19.6" }),
+            },
+            peerDependencies:
+              scenario.lockState === "missing-dependency" ? {} : manifest.peerDependencies,
+          };
+          writeFileSync(
+            path.join(directory, "package-lock.json"),
+            scenario.lockState === "partial"
+              ? '{"packages":'
+              : JSON.stringify({ packages: { "": lockRoot } }),
+          );
+        }
       }
     }
     class EnvironmentHarness extends TestOpenCodeHarness {

@@ -1,4 +1,4 @@
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
@@ -6,6 +6,23 @@ import { z } from "zod";
 const pluginConfigSchema = z.object({
   plugin: z.array(z.union([z.string(), z.tuple([z.string(), z.unknown()])])).optional(),
 });
+
+const objectSchema = z.record(z.string(), z.unknown());
+const dependencyGroups = [
+  "dependencies",
+  "devDependencies",
+  "peerDependencies",
+  "optionalDependencies",
+];
+
+function dependencyNames(manifest: unknown): string[] {
+  const parsed = objectSchema.safeParse(manifest);
+  if (!parsed.success) return [];
+  return dependencyGroups.flatMap((group) => {
+    const dependencies = objectSchema.safeParse(parsed.data[group]);
+    return dependencies.success ? Object.keys(dependencies.data) : [];
+  });
+}
 
 export async function hasColdOpenCodeBridge(environment: Record<string, string>): Promise<boolean> {
   let config: unknown;
@@ -32,17 +49,39 @@ export async function hasColdOpenCodeBridge(environment: Record<string, string>)
   const directories = [path.join(configHome, "opencode")];
   if (environment.OPENCODE_CONFIG_DIR) directories.push(environment.OPENCODE_CONFIG_DIR);
   for (const directory of directories) {
-    try {
-      await access(path.join(directory, "node_modules", "@opencode-ai", "plugin", "package.json"));
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        "code" in error &&
-        (error.code === "ENOENT" || error.code === "ENOTDIR")
-      )
-        return true;
-      throw error;
-    }
+    if (await isColdPluginDirectory(directory)) return true;
   }
   return false;
+}
+
+async function isColdPluginDirectory(directory: string): Promise<boolean> {
+  let lockfile: unknown;
+  try {
+    await access(path.join(directory, "node_modules", "@opencode-ai", "plugin", "package.json"));
+    lockfile = JSON.parse(await readFile(path.join(directory, "package-lock.json"), "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError) return true;
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    )
+      return true;
+    throw error;
+  }
+  const parsedLock = z.object({ packages: objectSchema }).safeParse(lockfile);
+  if (!parsedLock.success) return true;
+  const lockRoot = objectSchema.safeParse(parsedLock.data.packages[""]);
+  if (!lockRoot.success) return true;
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(await readFile(path.join(directory, "package.json"), "utf8"));
+  } catch {
+    // OpenCode treats an unreadable or invalid root manifest as empty.
+    manifest = {};
+  }
+  const locked = new Set(dependencyNames(lockRoot.data));
+  // Extracted plugin files can precede the lockfile write. Match OpenCode's
+  // dependency-name check before treating an interrupted install as warm.
+  return ["@opencode-ai/plugin", ...dependencyNames(manifest)].some((name) => !locked.has(name));
 }
