@@ -122,7 +122,7 @@ async function openSystemRestart(page: Page, environment: "Host" | "Dev") {
 async function openSystemDetails(page: Page, environment: "Host" | "Dev") {
   const pane = await openSystemPane(page);
   if (!(await pane.getByText(`${environment} details`, { exact: true }).isVisible()))
-    await pane.getByRole("button", { name: `${environment} Details`, exact: true }).click();
+    await pane.getByRole("button", { name: environment, exact: true }).click();
   return pane.getByTestId(
     `system-installation-details-${environment === "Host" ? "host" : "container-daemon"}`,
   );
@@ -964,7 +964,7 @@ test("owner connects two environments, prepares host drafts, and approves a veri
   await page.goto(`${origin}/settings/system`);
   await page
     .getByTestId("system-updates-row")
-    .getByRole("button", { name: "Details", exact: true })
+    .getByRole("button", { name: "Updates", exact: true })
     .click();
   await page.getByTestId("vorton-help-update").click();
   await expect(page).toHaveURL(new RegExp(`serverId=${daemons[1]!.serverId}`));
@@ -1086,7 +1086,7 @@ test("owner connects two environments, prepares host drafts, and approves a veri
   expect(await banner.count()).toBeLessThanOrEqual(1);
   await page.screenshot({ path: testInfo.outputPath("restart-queued-system.png"), fullPage: true });
   await page.reload();
-  await page.getByRole("button", { name: "Dev Details", exact: true }).click();
+  await page.getByRole("button", { name: "Dev", exact: true }).click();
   await expect(page.getByTestId(`restart-request-${job.id}`)).toContainText("Queued until idle");
   await activity.cancelAgent(blocker.id);
   await activity.close();
@@ -3123,7 +3123,7 @@ test("shared skill catalog reviews files and preserves drafts through expired ow
   await expect(page.getByTestId("shared-skill-save")).toBeEnabled();
   await page
     .getByTestId("shared-skill-file-run.sh")
-    .getByRole("button", { name: "Inspect file", exact: true })
+    .getByRole("button", { name: "run.sh", exact: true })
     .click();
   await expect(page.getByText("After: 14 bytes, executable", { exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath("shared-skill-review.png"), fullPage: true });
@@ -3228,7 +3228,7 @@ test("shared skill catalog reviews files and preserves drafts through expired ow
   await expect(page.getByTestId("shared-skill-package-review")).toBeVisible();
   await page
     .getByTestId("shared-skill-file-SKILL.md")
-    .getByRole("button", { name: "Inspect file", exact: true })
+    .getByRole("button", { name: "SKILL.md", exact: true })
     .click();
   await expect(
     page.getByText("Reviewed shared instructions", { exact: false }).last(),

@@ -4,7 +4,8 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SystemView } from "./system-view";
 import { deriveSystemEnvironment } from "./system-status-model";
-vi.mock("react-native", () => ({
+vi.mock("react-native", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-native")>()),
   useWindowDimensions: () => ({ width: 1280 }),
   ScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   StyleSheet: { create: (styles: unknown) => styles },
@@ -22,8 +23,18 @@ vi.mock("react-native", () => ({
       {children}
     </span>
   ),
-  Pressable: ({ children, onPress }: { children: ReactNode; onPress: () => void }) => (
-    <button type="button" onClick={onPress}>
+  Pressable: ({
+    children,
+    onPress,
+    accessibilityLabel,
+    testID,
+  }: {
+    children: ReactNode;
+    onPress: () => void;
+    accessibilityLabel?: string;
+    testID?: string;
+  }) => (
+    <button type="button" aria-label={accessibilityLabel} data-testid={testID} onClick={onPress}>
       {children}
     </button>
   ),

@@ -1198,11 +1198,17 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
     scope: installation,
   },
   {
+    id: "maintenance.updates.status",
+    pane: "system.overview",
+    label: "Installation status",
+    keywords: ["install progress", "installation steps"],
+    scope: installation,
+  },
+  {
     id: "maintenance.updates.vorteo",
     pane: "system.overview",
-    label: "Vorteo updates",
-    labelKey: "settings.about.vortonUpdates.title",
-    keywords: ["check for updates", "new commits", "host update task"],
+    label: "Interface version",
+    keywords: ["Vorteo updates", "check for updates", "new commits", "host update task"],
     scope: installation,
   },
   {

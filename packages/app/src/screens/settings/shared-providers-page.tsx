@@ -1,6 +1,7 @@
+import { DisclosureCaret, disclosureProps } from "@/components/settings/disclosure";
 import { DraggableList, type DraggableRenderItemInfo } from "@/components/draggable-list";
 import type { DraggableListDragHandleProps } from "@/components/draggable-list.types";
-import { ChevronRight, GripVertical } from "lucide-react-native";
+import { GripVertical } from "lucide-react-native";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import {
   groupInstallationProviders,
@@ -44,7 +45,7 @@ import { ProviderDetail } from "./provider-detail-page";
 import { providerRowAnchorId, useSettingsFocus } from "./settings-focus";
 
 const ThemedGrip = withUnistyles(GripVertical);
-const ThemedChevron = withUnistyles(ChevronRight);
+
 const gripColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
 /** "2 connections", or what is wrong when nothing is enabled. */
@@ -110,7 +111,6 @@ function ProviderFamilyCard({
     () => (isWeb ? ({ "aria-expanded": expanded } as const) : null),
     [expanded],
   );
-  const chevronStyle = useMemo(() => [expanded && styles.chevronExpanded], [expanded]);
   const titleStyle = useCallback(
     ({ pressed }: PressableStateCallbackType) => [
       styles.title,
@@ -160,9 +160,7 @@ function ProviderFamilyCard({
           accessibilityState={accessibilityState}
           testID={`provider-family-open-${family.id}`}
         >
-          <View style={chevronStyle}>
-            <ThemedChevron size={16} uniProps={gripColor} />
-          </View>
+          <DisclosureCaret expanded={expanded} />
           <View style={styles.content}>
             <View style={styles.name}>
               <Text style={settingsStyles.rowTitle}>{family.name}</Text>
@@ -188,8 +186,13 @@ function ProviderFamilyCard({
             />
           ) : null}
           {family.installed === false ? (
-            <Button variant="outline" size="sm" onPress={toggleExpanded}>
-              Show install command
+            <Button
+              variant="outline"
+              size="sm"
+              onPress={toggleExpanded}
+              {...disclosureProps(expanded)}
+            >
+              {expanded ? "Hide install command" : "Show install command"}
             </Button>
           ) : null}
         </View>
@@ -449,15 +452,12 @@ function ProviderCatalog({
             <Pressable
               onPress={toggleAvailable}
               accessibilityRole="button"
+              aria-expanded={showAvailable}
               accessibilityState={availableState}
               style={styles.heading}
               testID="shared-providers-available-toggle"
             >
-              <ThemedChevron
-                size={16}
-                uniProps={gripColor}
-                style={showAvailable ? styles.chevronExpanded : undefined}
-              />
+              <DisclosureCaret expanded={showAvailable} />
               <Text style={settingsStyles.rowTitle}>
                 Available to install (
                 {families.filter((family) => family.installed === false).length})
@@ -537,12 +537,14 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
   },
-  chevronExpanded: { transform: [{ rotate: "90deg" }] },
   trailing: { width: 160, alignItems: "flex-end" },
   skeleton: { height: 96, padding: theme.spacing[3], justifyContent: "center" },
   command: { gap: theme.spacing[2] },
   commandText: { fontFamily: "monospace", color: theme.colors.foreground },
   detail: {
+    marginLeft: theme.spacing[2],
+    borderLeftWidth: 2,
+    borderColor: theme.colors.border,
     borderTopWidth: 1,
     borderTopColor: theme.colors.border,
     padding: theme.spacing[3],

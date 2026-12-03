@@ -1,5 +1,6 @@
+import { DisclosureCaret } from "./disclosure";
 import { PasswordFileHint } from "@/execution-installation/panel";
-import { useCallback, useMemo, useEffect, useState, type ReactNode } from "react";
+import { useId, useCallback, useMemo, useEffect, useState, type ReactNode } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Lock } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -189,11 +190,12 @@ export function OwnerLockedGroup({ title, children }: OwnerLockedGroupProps) {
     setExpanded(false);
   }, [access.status]);
   const toggle = useCallback(() => setExpanded((value) => !value), []);
+  const previewId = useId();
   const checking = access.status === "checking";
   const disclosureState = useMemo(() => ({ expanded, disabled: checking }), [expanded, checking]);
   const webDisclosureProps = useMemo(
-    () => (isWeb ? ({ "aria-expanded": expanded } as const) : null),
-    [expanded],
+    () => (isWeb ? ({ "aria-expanded": expanded, "aria-controls": previewId } as const) : null),
+    [expanded, previewId],
   );
   if (access.status === "none" || access.status === "unlocked")
     return children({ disabled: false });
@@ -221,22 +223,25 @@ export function OwnerLockedGroup({ title, children }: OwnerLockedGroupProps) {
             <Text style={settingsStyles.rowHint}>
               {expanded ? "Hide settings" : "Peek at settings"}
             </Text>
+            <DisclosureCaret expanded={expanded} />
           </Pressable>
         </View>
-      </SettingsCard>
-      {!checking && expanded ? (
-        <View
-          {...peekWebProps}
-          testID="owner-locked-peek"
-          pointerEvents="none"
-          accessibilityElementsHidden
-          accessibilityState={disabledState}
-          importantForAccessibility="no-hide-descendants"
-          style={styles.disabled}
-        >
-          {children({ disabled: true })}
+        <View nativeID={previewId}>
+          {!checking && expanded ? (
+            <View
+              {...peekWebProps}
+              testID="owner-locked-peek"
+              pointerEvents="none"
+              accessibilityElementsHidden
+              accessibilityState={disabledState}
+              importantForAccessibility="no-hide-descendants"
+              style={styles.disabled}
+            >
+              {children({ disabled: true })}
+            </View>
+          ) : null}
         </View>
-      ) : null}
+      </SettingsCard>
       <OwnerUnlockDialog visible={open} onClose={closeDialog} />
     </View>
   );
@@ -264,8 +269,17 @@ const styles = StyleSheet.create((theme) => ({
   },
   lockedRow: { minHeight: 112 },
   disclosure: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
     paddingHorizontal: theme.spacing[4],
     paddingBottom: theme.spacing[3],
   },
-  disabled: { opacity: 0.45 },
+  disabled: {
+    marginLeft: theme.spacing[2],
+    borderLeftWidth: 2,
+    borderColor: theme.colors.border,
+    padding: theme.spacing[2],
+    opacity: 0.45,
+  },
 }));

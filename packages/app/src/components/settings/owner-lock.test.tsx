@@ -98,7 +98,11 @@ vi.mock(".", () => ({
     </div>
   ),
 }));
-vi.mock("lucide-react-native", () => ({ Lock: () => <span /> }));
+vi.mock("lucide-react-native", () => ({
+  Lock: () => <span />,
+  ChevronUp: () => null,
+  ChevronDown: () => null,
+}));
 afterEach(() => {
   cleanup();
   windowDimensions.fontScale = 1;
