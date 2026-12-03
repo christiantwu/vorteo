@@ -330,6 +330,7 @@ export interface LeanLedger {
       generation: string;
       workspaceId: string;
       headSha: string;
+      recoveryConfig?: string;
       account: string;
       branch: string;
     }

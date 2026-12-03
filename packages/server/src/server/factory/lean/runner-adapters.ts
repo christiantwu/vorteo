@@ -402,6 +402,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     const { input, choice } = launch;
     const { provider, policy, branch, binding, review, evidence, identity, workspace, assignment } =
       prepared;
+    await input.secondaryRecovery?.verify(workspace.workspaceId, identity.agentId);
     const initialPrompt = factoryPrompt(launch, {
       branch,
       evidence,
@@ -465,7 +466,9 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
               const { readGeneration, generation } = assignment;
               if ((await readGeneration(input.issue)) !== generation)
                 throw new IssueAuthorityError("The machine claim changed during Builder launch.");
+              await input.secondaryRecovery?.verify(workspace.workspaceId, agentId);
               const savedAssignment = {
+                ...(input.secondaryRecovery && { recoveryConfig: input.secondaryRecovery.config }),
                 issue: input.issue,
                 generation,
                 workspaceId: workspace.workspaceId,

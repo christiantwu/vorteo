@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createPersistedWorkspaceRecord } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
 import type { ClaimState } from "../project/state.js";
+import type { LaunchLedger } from "./runners.js";
 import { recoverPausedLean } from "./pause.js";
 import { makePrivatePlan } from "./private-plan.js";
 import { createLeanOperationGroup, createLeanRuntime, type LeanRuntimeOptions } from "./runtime.js";
@@ -113,6 +114,7 @@ interface FixtureOptions {
   failBranchReadAt?: number;
   startLoaded?: boolean;
   hostDispatchMode?: boolean;
+  secondaryRecovery?: { workHead: string; protectedAdvance: boolean; moveOnCreate?: boolean };
   onLoadAgent?: (ctx: {
     state: ReturnType<typeof createLeanStateStore>;
     setBranchHead: (sha: string) => void;
@@ -154,6 +156,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       }
     : rawState;
   const planScope = { projectId, repository, installation: here, issue, branch };
+  const primary = opts.secondaryRecovery ? "other-host/primary" : here;
   const hostGeneration = "72faabf5-f529-4127-847c-01801862edac";
   const hostConfigCommit = "a".repeat(40);
   const effectiveAttemptId = opts.hostDispatchMode
@@ -300,13 +303,15 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         } = runnerRecord;
         ledger.pendingRunnerLaunches = {
           [agentId]: {
-            runner: pendingRunner,
+            runner: opts.secondaryRecovery
+              ? { ...pendingRunner, account: "codex", accountDefinition: null }
+              : pendingRunner,
             issue,
             workspaceId,
             choice: {
               providerType: "codex",
-              account: "codex-account-1",
-              accountDefinition: "account/builder-1",
+              account: opts.secondaryRecovery ? "codex" : "codex-account-1",
+              accountDefinition: opts.secondaryRecovery ? null : "account/builder-1",
               profileId: null,
               expectedQuotaModel: null,
             },
@@ -460,7 +465,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           repository: {
             defaultBranchRef: {
               name: "main",
-              target: { oid: baseHead },
+              target: { oid: opts.secondaryRecovery ? hostConfigCommit : baseHead },
               branchProtectionRule: null,
             },
             mergeQueue: null,
@@ -541,7 +546,19 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         `repos/${repository}/commits/`,
         () => ({ status: 200, body: { check_runs: [], statuses: [] } }),
       ],
-      [`repos/${repository}/compare/`, () => ({ status: 200, body: { files: [] } })],
+      [
+        `repos/${repository}/compare/`,
+        () => ({
+          status: 200,
+          body: {
+            status: "ahead",
+            merge_base_commit: { sha: opts.secondaryRecovery?.workHead ?? baseHead },
+            files: opts.secondaryRecovery?.protectedAdvance
+              ? [{ filename: ".github/vorteo-factory.json" }]
+              : [],
+          },
+        }),
+      ],
       [
         `repos/${repository}/git/commits/`,
         () => ({ status: 200, body: { sha: baseHead, tree: { sha: "e".repeat(40) } } }),
@@ -629,9 +646,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   });
   const createAgent = vi.fn(
     async (cmd: { agentId: string; onCreated?: (info: { agentId: string }) => Promise<void> }) => {
-      if (!opts.failFirstRecordOpenWrite) {
+      if (!opts.failFirstRecordOpenWrite && !opts.secondaryRecovery) {
         throw new Error("Factory must not open a duplicate Builder during paused recovery.");
       }
+      if (opts.secondaryRecovery?.moveOnCreate) currentBranchHead = movedHead;
       trackedAgentId = cmd.agentId;
       loaded = true;
       storedStatus = "idle";
@@ -690,7 +708,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
 
   const agentStorage = {
     async get(id: string) {
-      if (id !== trackedAgentId) return null;
+      if (id !== trackedAgentId || (opts.secondaryRecovery && id === agentId)) return null;
       return {
         id: trackedAgentId,
         workspaceId,
@@ -708,6 +726,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     workspaceId,
     projectId,
     cwd: workspaceDir,
+    ...(opts.secondaryRecovery && {
+      mainRepoRoot: join(workspaceDir, ".git"),
+      worktreeRoot: workspaceDir,
+    }),
     kind: "worktree",
     branch,
     displayName: "builder-157",
@@ -729,7 +751,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     paseoHome: root,
     leaseTtlMs: 60 * 60_000,
     executionMode: async () => "live",
-    laneEpoch: async () => 1,
+    laneEpoch: async () => (opts.secondaryRecovery ? null : 1),
     fenceLane: async () => true,
     canClaim: async () => true,
     releaseRecipeFiles: async () => [],
@@ -740,8 +762,12 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           schema: "vorteo-factory",
           version: 1,
           mode: "lean",
-          order: [here],
-          runners: { placement: "host" },
+          order: [primary],
+          ...(opts.secondaryRecovery && { machines: { [here]: {}, [primary]: {} } }),
+          runners: {
+            placement: "host",
+            ...(opts.secondaryRecovery && { secondaryDispatch: "direct" as const }),
+          },
         },
         capacity: {
           runners: {
@@ -761,7 +787,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
             placement: "host" as const,
           }),
           hostDispatch: {
-            isPrimary: () => true,
+            isPrimary: () => primary === here,
             verifyWorkBase: async () => true,
             refs: {
               read: async () => ({
@@ -778,8 +804,8 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
                     expiresAt: Math.floor((currentNow.getTime() + 60 * 60_000) / 1000),
                     released: false,
                     submission: null,
-                    workBase: baseHead,
-                    publishedHead: currentBranchHead,
+                    workBase: opts.secondaryRecovery?.workHead ?? baseHead,
+                    publishedHead: opts.secondaryRecovery ? undefined : currentBranchHead,
                   },
                 }),
               }),
@@ -821,7 +847,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         destinationAccounts: async () => new Map<string, string>(),
       },
       accountDefinitions: async () => new Map([["codex-account-1", "account/builder-1"]]),
-      ...(opts.failFirstRecordOpenWrite
+      ...(opts.failFirstRecordOpenWrite || opts.secondaryRecovery
         ? {
             accountPolicy: async () => ({
               providerType: "codex",
@@ -925,6 +951,74 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
     vi.restoreAllMocks();
     await rm(root, { recursive: true, force: true });
   });
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["untouched", "dirty", "owner policy", "branch race"] as const)(
+    "recovers a restarted secondary's pending launch only with an untouched claim and workspace (%s)",
+    async (scenario) => {
+      const cwd = join(root, "builder-157");
+      await mkdir(cwd);
+      await initGitCheckout(cwd, branch);
+      await execute("git", ["remote", "add", "origin", `https://github.com/${repository}.git`], {
+        cwd,
+      });
+      const workHead = (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
+      if (scenario === "dirty") {
+        await writeFile(join(cwd, ".git", "info", "exclude"), "unsaved\n");
+        await writeFile(join(cwd, "unsaved"), "work");
+      }
+      resolveWorkspaceOverride = async () => ({
+        workspaceId,
+        reviewHead: null,
+        authorizedBuilderHead: workHead,
+      });
+      const fx = await createPauseResumeFixture(root, {
+        initialReleased: false,
+        startLoaded: false,
+        seedPendingLaunch: true,
+        omitSavedPlan: true,
+        overrideClaim: null,
+        hostDispatchMode: true,
+        branchHeadSha: workHead,
+        secondaryRecovery: {
+          workHead,
+          protectedAdvance: scenario === "owner policy",
+          moveOnCreate: scenario === "branch race",
+        },
+      });
+      const { runtime, group } = fx.startRuntime();
+      try {
+        await runtime.recover();
+        await runtime.reconcile();
+        const data = await fx.state.read(projectId);
+        if (scenario === "untouched") {
+          expect(fx.createAgent).toHaveBeenCalledOnce();
+          expect(data.hostBuilderAssignments?.[fx.trackedAgentId()]).toMatchObject({
+            headSha: workHead,
+            recoveryConfig: "a".repeat(40),
+            account: "codex-account-1",
+          });
+          expect(data.runners[fx.trackedAgentId()]?.role).toBe("lead");
+        } else if (scenario === "branch race") {
+          expect(fx.archiveAgent).toHaveBeenCalledOnce();
+          expect(data.hostBuilderAssignments).toBeUndefined();
+          expect(Object.keys(data.runners)).toHaveLength(0);
+        } else {
+          expect(
+            (await group.rpc.status()).issues.find((row) => row.issue === issue)?.waitingOn,
+          ).toMatch(scenario === "dirty" ? /changes/ : /owner policy/);
+          expect(fx.createAgent).not.toHaveBeenCalled();
+          expect((data as LaunchLedger).pendingRunnerLaunches?.[agentId]?.workspaceId).toBe(
+            workspaceId,
+          );
+        }
+        expect(fx.leaseMutations).toEqual([]);
+      } finally {
+        runtime.detach();
+      }
+    },
+  );
 
   it("recovers already-paused/released state, re-claims preserving attemptId, and consumes saved reply once", async () => {
     const fx = await createPauseResumeFixture(root, { initialReleased: true });

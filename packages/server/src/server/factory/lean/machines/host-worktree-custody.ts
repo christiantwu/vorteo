@@ -13,6 +13,7 @@ export async function inspectPausedWorktree(
   repositoryRoot: string,
   branch: string,
   repository?: string,
+  options?: { requireUntouched: true },
 ): Promise<string> {
   if ((await realpath(cwd)) !== cwd)
     throw new PausedBuilderRefusal("The Builder's worktree path changed.");
@@ -51,6 +52,7 @@ export async function inspectPausedWorktree(
       "status",
       "--porcelain=v1",
       "--untracked-files=all",
+      ...(options?.requireUntouched ? ["--ignored=matching"] : []),
       "--ignore-submodules=none",
     ]),
     git(["ls-files", "-v", "-z"]),
