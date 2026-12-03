@@ -687,9 +687,15 @@ export async function findCodexMicrosoftStoreBinary(): Promise<string | null> {
   return null;
 }
 
+const MACOS_CHATGPT_CODEX_BINARY =
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
 export async function findDefaultCodexBinary(): Promise<string | null> {
   const pathBinary = await findExecutable("codex");
   if (pathBinary) return pathBinary;
+  if (process.platform === "darwin" && (await probeExecutable(MACOS_CHATGPT_CODEX_BINARY))) {
+    return MACOS_CHATGPT_CODEX_BINARY;
+  }
   return await findCodexMicrosoftStoreBinary();
 }
 
@@ -3949,7 +3955,10 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private verifiedThreadRollback(userAgent: unknown): boolean {
     if (!this.config.factoryCodexBoundary) return codexServerHasThreadRollback(userAgent);
-    if (typeof userAgent !== "string" || !/\b0\.162\.1\b/u.test(userAgent))
+    const product = typeof userAgent === "string" ? userAgent.trim().split(/\s+/u)[0] : undefined;
+    const separator = product ? product.indexOf("/") : -1;
+    const version = separator > 0 ? product!.slice(separator + 1) : "";
+    if (version !== "0.162.1" && version !== "0.169.0-alpha.11.1")
       throw new Error("This Codex build has no verified Factory sandbox contract.");
     return false;
   }
