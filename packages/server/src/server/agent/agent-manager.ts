@@ -3159,31 +3159,15 @@ export class AgentManager {
     if ((agent.activeForegroundTurnId ?? agent.activeTurnId) !== turnId) return;
     // Steering never replaces or interrupts an actively working turn. Unsupported or busy
     // providers finish normally, and the timeline records when the warning could not be delivered.
-    let steerDelivered = false;
-    try {
-      const steerResult = await this.steerAgentRun(agentId, warning, {
-        clientMessageId: `restart-warning-${requestId}-${agentId}`,
-      });
-      steerDelivered = steerResult.status === "accepted";
-      if (!steerDelivered) {
-        this.logger.warn(
-          { agentId, provider: agent.provider, status: steerResult.status },
-          "Restart warning was not accepted by the provider; waiting for its current turn",
-        );
-      }
-    } catch (error) {
-      this.logger.warn(
-        { err: error, agentId },
-        "Restart warning could not reach the provider; waiting for its current turn",
-      );
-    }
+    const steerStatus = await this.sendInitialRestartSteer(agent, requestId, turnId, warning);
+    const sameTurn = (agent.activeForegroundTurnId ?? agent.activeTurnId) === turnId;
     if (
-      !steerDelivered &&
+      steerStatus !== "accepted" &&
       this.restartDrainId === requestId &&
       this.hasInFlightRun(agentId) &&
-      (agent.activeForegroundTurnId ?? agent.activeTurnId) === turnId
+      sameTurn
     ) {
-      if (turnId && agent.session.steerActiveTurn) {
+      if (steerStatus === "unavailable" && turnId && agent.session.steerActiveTurn) {
         this.restartDrainPendingSteer.set(agentId, {
           requestId,
           turnId,
@@ -3209,7 +3193,45 @@ export class AgentManager {
       );
   }
 
-  private clearPendingRestartSteer(agentId: string): void {
+  private async sendInitialRestartSteer(
+    agent: ActiveManagedAgent,
+    requestId: string,
+    turnId: string | null,
+    warning: string,
+  ): Promise<"accepted" | "unavailable" | "error"> {
+    const steerMessageId = `restart-warning-${requestId}-${agent.id}-${turnId ?? "active"}`;
+    try {
+      const steerResult = await this.steerAgentRun(agent.id, warning, {
+        clientMessageId: steerMessageId,
+      });
+      if (steerResult.status === "accepted") return "accepted";
+      this.logger.warn(
+        { agentId: agent.id, provider: agent.provider, status: steerResult.status },
+        "Restart warning was not accepted by the provider; waiting for its current turn",
+      );
+      return "unavailable";
+    } catch (error) {
+      // Do not schedule retries on thrown errors: the provider may have already accepted the
+      // steer before local timeline/queue recording failed.
+      this.logger.warn(
+        { err: error, agentId: agent.id },
+        "Restart warning could not reach the provider; waiting for its current turn",
+      );
+      return "error";
+    }
+  }
+
+  private clearPendingRestartSteer(
+    agentId: string,
+    expected?: {
+      requestId: string;
+      turnId: string;
+      warning: string;
+      lastAttemptAt: number;
+      inFlight: boolean;
+    },
+  ): void {
+    if (expected && this.restartDrainPendingSteer.get(agentId) !== expected) return;
     this.restartDrainPendingSteer.delete(agentId);
     if (this.restartDrainPendingSteer.size === 0) this.stopRestartSteerRetryTimer();
   }
@@ -3256,7 +3278,7 @@ export class AgentManager {
       !this.hasInFlightRun(agentId) ||
       currentTurnId !== pending.turnId
     ) {
-      this.clearPendingRestartSteer(agentId);
+      this.clearPendingRestartSteer(agentId, pending);
       return;
     }
     const now = Date.now();
@@ -3264,16 +3286,20 @@ export class AgentManager {
     pending.inFlight = true;
     pending.lastAttemptAt = now;
     try {
+      // Preserve one stable delivery ID per request, agent, and turn across initial and retry attempts.
       const steerResult = await this.steerAgentRun(agentId, pending.warning, {
-        clientMessageId: `restart-warning-${requestId}-${agentId}-retry-${now}`,
+        clientMessageId: `restart-warning-${requestId}-${agentId}-${pending.turnId}`,
       });
       if (steerResult.status !== "accepted") return;
-      this.clearPendingRestartSteer(agentId);
+      if (this.restartDrainPendingSteer.get(agentId) !== pending) return;
+      this.clearPendingRestartSteer(agentId, pending);
       await this.recordRestartSteerRetryDelivered(agent, requestId, pending.turnId);
     } catch (error) {
+      // Stop retrying on an ambiguous thrown failure so an accepted provider steer is never replayed.
+      this.clearPendingRestartSteer(agentId, pending);
       this.logger.debug(
         { err: error, agentId },
-        "Retry of restart warning was not yet accepted by provider",
+        "Retry of restart warning failed ambiguously; stopping retries for this turn",
       );
     } finally {
       pending.inFlight = false;

@@ -6,4 +6,4 @@
 
 ## Maintenance review
 
-Added pending restart-steer retry with cleanup in `AgentManager`, synchronous empty-text flush in `useAgentInputDraft` plus live editor snapshot fallback in `Composer`, fresh `activeTurnId` lookup in `useMessageQueue`, and unpaused `send_now` turn-transition handling in `QueueDeliveryWorker`/`AgentManager`, with focused tests for all three paths.
+Added pending restart-steer retry (retrying only explicit unavailable responses, preserving one stable delivery ID per drain/agent/turn, and identity-checking pending entry removal on cancellation/replacement) in `AgentManager`, synchronous empty-text flush in `useAgentInputDraft` plus live editor snapshot fallback in `Composer`, fresh `activeTurnId` lookup in `useMessageQueue`, and unpaused `send_now` turn-transition handling in `QueueDeliveryWorker`/`AgentManager`, with focused tests for all paths.
