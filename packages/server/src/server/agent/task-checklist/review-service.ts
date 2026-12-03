@@ -145,7 +145,10 @@ export class BlockedTaskReviewService {
     const attempted = this.attempts.get(record.id);
     const recentlyAttempted =
       attempted !== undefined && now - attempted < BLOCKED_REVIEW_DELAYS_MS[0]!;
-    return recentlyAttempted || !blockedReviewDue(record, now, this.options.monitorAvailable);
+    return (
+      (recentlyAttempted && !record.providerLimitReviewAt) ||
+      !blockedReviewDue(record, now, this.options.monitorAvailable)
+    );
   }
 
   /** Null when the read failed: every Factory role thread is then skipped for this scan. */
