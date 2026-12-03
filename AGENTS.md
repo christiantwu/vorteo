@@ -16,7 +16,7 @@ It keeps this Dev environment, its agents and files, and adds the Host that inst
 
 ## Before editing
 
-For implementation requests, check the installation type in Installation controls or its read-only installation status before choosing a checkout. On a Lab, follow the [Host live-edit workflow](#builds-coordinator) for interface work. For daemon or protocol changes on a Lab, use the [tracked Lab self-update](docs/live-dev-mode.md#fast-track-daemon-restarts).
+Check installation type before choosing a checkout. Use [live edits](#builds-coordinator) for Lab interfaces and [tracked Lab self-updates](docs/live-dev-mode.md#fast-track-daemon-restarts) for Lab runtimes.
 
 1. Fetch `origin`. If your checkout is behind `origin/main`, read the current rules with `git show origin/main:AGENTS.md`. Check the working tree and preserve unrelated changes.
 2. Read the relevant rules below and the owning docs. “The docs” means `docs/`, not the web. Use the [docs index](docs/README.md) for other subjects; do not load the whole catalog.
@@ -65,7 +65,7 @@ Release notes never contain AI-generated prefixes or authorship disclaimers. Thi
 
 ## Builds coordinator
 
-For a Host thread implementing an interface change on a Lab installation at Level 4, use the [live checkout workflow](docs/task-delivery.md#deliver-in-live-dev-mode) immediately. Claim the affected files and edit them in place, or promote a prepared local branch yourself. Coordinate overlapping files with their owners and respect an active snapshot lock. Other threads can work on unclaimed files as the live helper permits. Verify the change in the owner's live interface. Send the commit to Builds for GitHub integration separately.
+At Level 4 on a Lab, Host threads [claim and edit the live checkout or promote a local branch](docs/task-delivery.md#deliver-in-live-dev-mode) immediately. Coordinate overlapping files and respect snapshot locks. Verify the live interface. Builds handles GitHub integration separately.
 
 Vorteo :: Builds owns build and release validation, GitHub integration, static publication, installation lifecycle operations and installation recovery. It serializes writes to GitHub `main`, static web publication and installation lifecycle state, including coordinator maintenance and approval decisions within its recorded grant. Published source, served interface and installed daemon can differ; record and verify each separately.
 
@@ -110,7 +110,7 @@ Use `get_thread_goal` and `update_thread_goal` to revise your existing goal with
 
 ### Current Vorteo development preference
 
-When the owner asks to implement a change in Vorteo, treat it as [Level 4](#authorization-levels) and deliver it to this existing Vorteo instance so the owner can reload and review it here. Do not substitute a separate preview URL unless explicitly requested. This is the current rapid-development preference and may change as the project stabilizes. Validate the change and use [live dev](docs/task-delivery.md#deliver-in-live-dev-mode) or the guarded static publisher for interface-only updates; preserve the required tracked approval workflow for any daemon or installation restart. When the owner requests visual review, leave acceptance open until they review the installed change.
+Implementation defaults to [Level 4](#authorization-levels) on this installation. Provide a separate preview only on request. Keep visual acceptance open when the owner requests review.
 
 ### Live demo previews
 
@@ -118,8 +118,8 @@ Interactive UI previews default to a live development server with file watching 
 
 Use a sealed production build when checking production behavior or when the owner explicitly requests a fixed snapshot. Live previews do not replace production validation or authorize primary publication, daemon restarts, new workspaces or broader network access. Report any limitation that prevents live updates instead of silently serving a stale export.
 
-- At Level 3 or higher, deliver interface-only changes to the existing primary installation as each coherent, validated revision is ready, so the owner can reload while work continues. For Lab interface delivery use the live checkout workflow above. For static publication use the guarded web build and publisher in [instance continuity](docs/instance-continuity.md). Preserve the deployed source ancestry, verify the served receipt and assets, and report when reloading will show the change. Do not restart or hold agents for static interface publication. A preview-only request still stops at preview delivery.
-- Treat the project's primary checkout as read-only. Many threads start there, new workspaces branch from it, and an hourly job fast-forwards its `main` to `origin/main`. Edit in the separate Lab live checkout or a [task worktree](docs/task-delivery.md#start-in-a-task-worktree). Machine-local service settings belong in the untracked `paseo.local.json`, never in `paseo.json`.
+- Deliver authorized interface revisions as they pass validation. In Reliable mode, [publish static assets](docs/instance-continuity.md) without holding or restarting agents. Preserve deployed ancestry, verify receipt and assets, and report when to reload.
+- The primary checkout is read-only. Use the Lab live checkout or a [task worktree](docs/task-delivery.md#start-in-a-task-worktree). Put machine-local settings in untracked `paseo.local.json`.
 - Never restart the main daemon on port `6767` without explicit permission. It owns running agents. A timeout is not a reason to restart it.
 - Previews reuse the task workspace, service and HTTPS reservation. Never create a project or workspace solely to serve a preview or work around a broker rejection. Keep isolated code in its task worktree and follow the [preview workflow](docker/tailscale/AGENT-INSTRUCTIONS.md#preview-workspace-reuse).
 - Install and upgrade with the one-command installer in the [README](README.md#install). It adds the trusted native Host daemon described in [host and container execution](docs/execution-installation.md). It runs on the Host computer, never inside a container. Never infer authorization for that topology from an ordinary container task. Keep the native runtime, interface, state and credentials outside guest-writable mounts. Never mount Docker's socket or place host control credentials in the guest. Host Docker administration belongs to the operator.
@@ -187,10 +187,10 @@ Every test costs CI time on every push and maintenance on every change. This bud
 
 ## Finish the task
 
-- “Ship it” grants [Level 4](#authorization-levels). For a Lab interface edit, the Host thread delivers and verifies the change in the live checkout and sends the commit to [Builds](#builds-coordinator) for GitHub integration. For runtime changes, hand Builds the validated branch for tracked installation and integration. Do not push `main` or deploy yourself.
+- “Ship it” grants [Level 4](#authorization-levels). Follow the [Lab, static or runtime delivery route](#builds-coordinator).
 - Builds alone delivers to `main` through a pull request with `node scripts/publish-main.mjs`, tags releases, prepares Host updates with `scripts/prepare-host-delivery.mjs`, and records published source, served interface and installed daemon revisions separately. See [task delivery](docs/task-delivery.md).
-- Before reporting “shipped”, wait for Builds' report, then verify the remote branch directly and prove it contains the task commits. Report GitHub publication and deployment separately. A successful deployment, local commit, open PR or pushed feature branch alone does not complete shipping. If either required step is blocked, state what remains instead of claiming completion.
-- In this repository, a request to "push" grants [Level 3](#authorization-levels) and means hand the branch to Builds to integrate into `main`, unless the user explicitly names another destination. Never force-push `main`.
+- Before reporting “shipped”, verify the remote branch contains the task commits and confirm delivery to the running installation. Report each separately, including any blocker.
+- “Push” means [Level 3](#authorization-levels) through Builds unless the owner names another destination. Never force-push `main`.
 
 - Review the README when shipped user-facing behavior changes; update it when the overview or onboarding changes. Keep each Power Tools item to one short paragraph and put detailed behavior in [Vorteo customizations](docs/vorteo-customizations.md). Follow the [writing rules](docs/writing.md); preserve the author's animation and other demos.
 - Report what changed, validation results and remaining limitations. Link the README update or explain why the change does not affect it.

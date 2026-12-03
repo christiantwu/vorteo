@@ -4,7 +4,7 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
-- Clarified how Host threads deliver interface edits directly on a Lab installation.
+- Clarified how Host threads deliver interface edits directly on a Lab installation and kept the instructions within the startup budget.
 
 - After provider reconnection succeeds, Done is the primary action.
 
