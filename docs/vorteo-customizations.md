@@ -4065,7 +4065,7 @@ Windows runner recovery recognizes case variants inside the private checkout poo
 
 Lean Factory Builders can return approved file paths to the daemon for a commit, push and pull request scoped to their issue. The worker account picker preserves an extra ten percentage points above the floor when the Builder shares its provider with the Reviewer.
 
-Lean Factory Host projects can enroll secondary installations in the repository's machine roster for issue claims. The primary retains the project lanes and the private plan approval flow. A shared GitHub write authority is required for coordinated claims. Production Dev dispatch remains fenced.
+Lean Factory Host projects can enroll secondary installations in the repository's machine roster for issue claims. The primary retains the project lanes. With `runners.secondaryDispatch: "direct"`, ordinary ready issues can reach a Builder PR while the primary is offline. The Hosts exchange the recorded plan for independent review once both are reachable. A shared GitHub write authority is required for coordinated claims. Production Dev dispatch remains fenced.
 
 Signed gate receipts protect against forgery by Dev containers. Agents running as the Host user can read the machine signing key.
 

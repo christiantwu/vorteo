@@ -843,7 +843,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         if (!pinnedReviewerType(currentConfig)) {
           return "Set providers.reviewer in the owner configuration to a supported provider type or a trusted Host account.";
         }
-        if (roles(currentConfig)?.primary !== here && !privatePlanPrimary()) {
+        if (roles(currentConfig)?.primary !== here && !secondaryBuilderEnabled()) {
           return "This Host can claim issues. Builder dispatch requires an authenticated private plan channel to the primary Host.";
         }
       }
@@ -1043,13 +1043,20 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       return (
         usesHostDispatch &&
         roles(latest)?.canClaim === true &&
-        allowsIssueEffects(await executionMode())
+        allowsIssueEffects(await executionMode()) &&
+        (!roles(latest)?.directSecondary || Boolean(await resolveBuilderPublisher()))
       );
     }
 
     function projectPrivatePlanPeer() {
       if (usesHostDispatch && privatePlanReady && peer?.installation === here) return peer;
       return undefined;
+    }
+
+    function secondaryBuilderEnabled(): boolean {
+      return Boolean(
+        usesHostDispatch && (roles(currentConfig)?.directSecondary || privatePlanPrimary()),
+      );
     }
 
     function privatePlanPrimary(): string | null {
@@ -1177,7 +1184,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
           projectId,
           binding.privateAcceptance,
         );
-        if (privatePlanPrimary() && (await canClaim())) {
+        if ((await canClaim()) && secondaryBuilderEnabled()) {
           const currentBinding = localRunnerBinding(
             await state.read(projectId),
             input.agentId,

@@ -4,6 +4,7 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
+- Projects can allow an enrolled secondary Host to build trusted ready issues while the primary is offline. Sensitive plans still require approval, and the primary reviews the published changes.
 - After provider reconnection succeeds, Done is the primary action.
 
 ## 26.12.200 - 2026-12-02

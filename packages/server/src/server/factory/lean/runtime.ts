@@ -297,6 +297,8 @@ type PlanRecord = NonNullable<AdmissionFacts["plan"]>;
 type NonMergeAction = Exclude<DispatchAction, { kind: "merge" }>;
 type OpenEvidence = Extract<MergeEvidence, { kind: "open" }>;
 interface RuntimeGo {
+  direct?: boolean;
+  reviewPlanDelivered?: boolean;
   plan: PlanRecord;
   at: string;
   builderAgentId?: string;
@@ -323,6 +325,7 @@ interface BuilderAuthorization {
   posted: PlanRecord;
   head: string;
   peerBinding?: PrivatePlanBinding;
+  direct?: boolean;
 }
 
 interface PausedBuilderStop {
@@ -687,17 +690,13 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   const peerPlans = createPeerPlanStore(state, projectId, issue);
 
   async function secondaryPrimary(): Promise<string | null> {
-    const peer = options.privatePlanPeer;
-    if (
-      !options.hostDispatch ||
-      !peer ||
-      peer.installation !== here ||
-      !(await claimantAuthority())
-    )
-      return null;
+    if (!options.hostDispatch || !(await claimantAuthority())) return null;
     const { config } = await options.context();
     const { roles } = resolveMachineRoles(config, here);
-    if (!roles || roles.primary === here || !peer.hasPeer(roles.primary)) return null;
+    if (!roles?.canClaim || roles.primary === here) return null;
+    const peer = options.privatePlanPeer;
+    if (!roles.directSecondary && !(peer?.installation === here && peer.hasPeer(roles.primary)))
+      return null;
     return roles.primary;
   }
 
@@ -1500,8 +1499,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
             !(await verifyLease(facts))
           )
             return null;
-          const primary = await secondaryPrimary();
-          if (primary && !(await approvedByPrimary(primary, go.plan, false))) return null;
+          if (!(await publicationAuthority(go.plan))) return null;
           const [repo, protectedPaths] = await Promise.all([
             get(root, z.object({ default_branch: z.string() })),
             options.releaseRecipeFiles(),
@@ -1846,7 +1844,10 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     const { peerBinding: approved, posted, head } = authorization;
     return enqueueBoundPrivatePlan(
       approved,
-      () => currentPeerGoBinding(approved.primary, posted, head),
+      async () => {
+        if (authorization.direct && !(await directPlanEligible(posted))) return null;
+        return currentPeerGoBinding(approved.primary, posted, head);
+      },
       enqueue,
     );
   }
@@ -1931,15 +1932,48 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   async function canOpenBuilder(): Promise<boolean> {
     if (await holds("intake")) return true;
     const primary = await secondaryPrimary();
-    if (!primary || !options.privatePlanPeer || !publication) return false;
+    if (!primary || !publication) return false;
     const binding = await localPeerScope(primary);
     if (!binding || !(await exactPeerClaim(binding, false))) return false;
+    const { config } = await options.context();
+    if (resolveMachineRoles(config, here).roles?.directSecondary) return true;
+    if (!options.privatePlanPeer) return false;
     const answer = await options.privatePlanPeer.exchange(primary, { kind: "ready", binding });
     return (
       answer?.authenticatedPeer === primary &&
       answer.payload === true &&
       (await exactPeerClaim(binding, false))
     );
+  }
+
+  async function directPlanEligible(posted: PlanRecord, claimant = here): Promise<boolean> {
+    const { config } = await options.context();
+    const roles = resolveMachineRoles(config, claimant).roles;
+    if (!roles?.directSecondary || !roles.canClaim) return false;
+    const facts = await adapter.readFacts([issue]);
+    const entry = facts.issues.find((row) => row.number === issue);
+    return Boolean(
+      entry?.trust.trusted &&
+      entry.labels.includes("factory:ready") &&
+      !entry.labels.includes("factory:blocked") &&
+      !entry.labels.includes("factory:needs-plan-review") &&
+      !(await sensitive(posted.files)).length,
+    );
+  }
+
+  async function publicationAuthority(posted: PlanRecord): Promise<boolean> {
+    if (!options.hostDispatch || (await primaryAuthority())) return true;
+    const primary = await secondaryPrimary();
+    return Boolean(primary && (await secondaryAuthorization(primary, posted, false)));
+  }
+
+  async function secondaryAuthorization(primary: string, posted: PlanRecord, submit: boolean) {
+    if (await directPlanEligible(posted)) {
+      const proposal = await localPeerPlan(primary, posted);
+      return proposal ? { peerBinding: proposal.binding, direct: true } : null;
+    }
+    const peerBinding = await approvedByPrimary(primary, posted, submit);
+    return peerBinding ? { peerBinding } : null;
   }
 
   async function approvedByPrimary(
@@ -1975,7 +2009,11 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     )
       return null;
     const saved = await peerPlans.read();
-    if (!saved) return null;
+    if (
+      !saved ||
+      (saved.direct && !(await directPlanEligible(proposalRecord(saved.proposal), scope.claimant)))
+    )
+      return null;
     const expected = { ...scope, planRevision: saved.proposal.binding.planRevision };
     return samePrivatePlanBinding(saved.proposal.binding, expected) ? saved : null;
   }
@@ -2098,6 +2136,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       return receivePeerSendBack(message.decision);
     }
     if (!(await primaryAuthority())) return null;
+    if (message.kind === "review-plan") return receiveReviewPlan(peer, message);
     if (message.kind === "ready") {
       const scope = message.binding;
       return (
@@ -2122,6 +2161,34 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     return receivePrivateProposal(peer, message.proposal);
   }
 
+  async function receiveReviewPlan(
+    peer: string,
+    message: Extract<PrivatePlanMessage, { kind: "review-plan" }>,
+  ) {
+    const { proposal, head, pullNumber } = message;
+    const { binding } = proposal;
+    if (
+      binding.claimant !== peer ||
+      binding.primary !== here ||
+      !(await exactPeerClaim(binding, true, head)) ||
+      !(await directPlanEligible(proposalRecord(proposal), peer)) ||
+      protectedChanges(proposal.files, await options.releaseRecipeFiles()).length
+    )
+      return false;
+    const pull = issuePull(await adapter.readFacts([issue]));
+    if (
+      pull?.number !== pullNumber ||
+      pull.head !== head ||
+      !(await primaryAuthority()) ||
+      !(await exactPeerClaim(binding, true, head)) ||
+      activeIssueHold(await ledger(), issue, now())
+    )
+      return false;
+    if (await peerPlans.record(proposal, true)) wake();
+    const saved = await peerPlans.read();
+    return saved?.approved === true && isDeepStrictEqual(saved.proposal, proposal);
+  }
+
   async function receivePrivateProposal(peer: string, proposal: PrivatePlanProposal) {
     if (
       proposal.binding.claimant !== peer ||
@@ -2142,6 +2209,39 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       return null;
     if (await peerPlans.record(proposal)) wake();
     return null;
+  }
+
+  async function deliverDirectReviewPlan(facts: LeanGitHubFacts) {
+    const pull = issuePull(facts);
+    if (!pull) return;
+    const go = (await ledger()).runtimeGo?.[issue];
+    if (!go?.direct || go.reviewPlanDelivered) return;
+    const primary = await secondaryPrimary();
+    const peer = options.privatePlanPeer;
+    if (!primary) return;
+    privatePlanRecoveryWait =
+      "Pull request published. Waiting to deliver its plan to the primary Host for review.";
+    if (!peer?.hasPeer(primary)) return;
+    const proposal = await localPeerPlan(primary, go.plan);
+    if (!proposal || !(await exactPeerClaim(proposal.binding, true, pull.head))) return;
+    const answer = await peer
+      .exchange(primary, {
+        kind: "review-plan",
+        proposal,
+        head: pull.head,
+        pullNumber: pull.number,
+      })
+      .catch(() => null);
+    if (answer?.authenticatedPeer !== primary || answer.payload !== true) return;
+    privatePlanRecoveryWait = null;
+    await state.mutate(projectId, (data: RuntimeLedger) => {
+      const current = data.runtimeGo?.[issue];
+      if (
+        current?.claimGeneration === proposal.binding.generation &&
+        current.plan.revision === proposal.binding.planRevision
+      )
+        current.reviewPlanDelivered = true;
+    });
   }
 
   function proposalRecord(proposal: PrivatePlanProposal): PlanRecord {
@@ -2782,8 +2882,8 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   ): Promise<BuilderAuthorization | null> {
     const primary = await secondaryPrimary();
     if (primary) {
-      const peerBinding = await approvedByPrimary(primary, posted, true);
-      return peerBinding ? { posted, head, peerBinding } : null;
+      const grant = await secondaryAuthorization(primary, posted, true);
+      return grant ? { posted, head, ...grant } : null;
     }
     if (!(await primaryAuthority())) return null;
     const event = planEvent(posted);
@@ -2851,6 +2951,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       (data.runtimeGo ??= {})[issue] = {
         plan: posted,
         at: now().toISOString(),
+        ...(authorization.direct ? { direct: true } : {}),
         ...(claimGeneration ? { builderAgentId, claimGeneration } : {}),
       };
     });
@@ -2945,7 +3046,6 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       const { roles } = resolveMachineRoles(ctx.config, here);
       const lease = facts.leases.find((value) => value.issue === issue) ?? null;
       if (!allowsMachineAction(roles, action, lease)) return;
-      // The secondary has claim authority, but starting a Builder still requires a private plan handoff.
       if (
         action.kind === "open-runner" &&
         !ctx.lanesHeld.has("intake") &&
@@ -3784,6 +3884,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       await advanceSecurity(checked);
       if (await mergeRebasedHead(checked)) return;
     }
+    await deliverDirectReviewPlan(facts);
     await reconciler.reconcile();
     if (options.observeShadow && (await options.executionMode()) === "review-rehearsal") {
       await options.observeShadow(
