@@ -115,6 +115,15 @@ export interface LeanTriageOptions {
     removeReadyLabel(issue: number): Promise<void>;
     postApprovalComment(issue: number, body: string): Promise<{ id: number }>;
     deleteApprovalComment(commentId: number): Promise<void>;
+    /**
+     * Walks issue comments newest-page-first when `facts.comments` is truncated (>100 comments).
+     * Calls `visitor` with each page's nodes and stops early when `visitor` returns `true`.
+     * Returns `true` only when `visitor` found a match or full history was exhausted cleanly.
+     */
+    readCommentHistoryPages?(
+      issue: number,
+      visitor: (nodes: IssueFacts["comments"]["nodes"]) => Promise<boolean>,
+    ): Promise<boolean>;
   };
   ownerThread(): Promise<string | null>;
   questions: {
@@ -168,6 +177,8 @@ interface ApprovedFingerprintRecord {
   approvedAt: string;
   /** Latest trusted factory:ready LabeledEvent timestamp observed after Factory's POST, used to avoid mistaking Factory's own label for a later manual re-approval. */
   labelEventAt?: string | null;
+  /** Superseded pending approval marker comment awaiting verified-marker finalization and cleanup. */
+  pendingCommentId?: number | null;
   verified: boolean;
   provenance: "auto" | "owner";
 }
@@ -483,19 +494,19 @@ interface EffectiveApprovalRecord {
   provenance: "auto" | "owner";
 }
 
-async function readLatestTrustedApprovalMarker(
-  facts: IssueFacts,
+async function readLatestTrustedApprovalMarkerInNodes(
+  nodes: IssueFacts["comments"]["nodes"],
   trusted: TrustedAccounts,
 ): Promise<EffectiveApprovalRecord | null> {
-  let latest: EffectiveApprovalRecord | null = null;
-  for (const comment of facts.comments.nodes) {
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const comment = nodes[i]!;
     const isTrustedComment =
       (await trusted(comment.author?.login)) &&
       (!comment.editor || (await trusted(comment.editor.login)));
     if (!isTrustedComment) continue;
     const marker = parseTriageApprovalComment(comment.body);
     if (!marker) continue;
-    latest = {
+    return {
       fingerprint: marker.fingerprint,
       approvedAt: marker.approvedAt,
       labelEventAt: marker.labelEventAt ?? null,
@@ -504,7 +515,33 @@ async function readLatestTrustedApprovalMarker(
       provenance: marker.provenance,
     };
   }
-  return latest;
+  return null;
+}
+
+async function resolveSharedApprovalMarker(
+  issue: number,
+  facts: IssueFacts,
+  trusted: TrustedAccounts,
+  readCommentHistoryPages?: LeanTriageOptions["github"]["readCommentHistoryPages"],
+): Promise<{ marker: EffectiveApprovalRecord | null; historyVerified: boolean }> {
+  const inRecent = await readLatestTrustedApprovalMarkerInNodes(facts.comments.nodes, trusted);
+  if (inRecent) return { marker: inRecent, historyVerified: true };
+  if (facts.comments.totalCount <= facts.comments.nodes.length) {
+    return { marker: null, historyVerified: true };
+  }
+  if (!readCommentHistoryPages) {
+    return { marker: null, historyVerified: false };
+  }
+  let found: EffectiveApprovalRecord | null = null;
+  const complete = await readCommentHistoryPages(issue, async (nodes) => {
+    const match = await readLatestTrustedApprovalMarkerInNodes(nodes, trusted);
+    if (match) {
+      found = match;
+      return true;
+    }
+    return false;
+  });
+  return { marker: found, historyVerified: complete };
 }
 
 function selectAuthoritativeApproval(
@@ -601,7 +638,9 @@ export function createLeanTriage(options: LeanTriageOptions) {
     epoch: number;
     at: string;
     summary: TriagePassSummary;
-  }): Promise<"applied" | "recovered" | "changed" | "fenced" | "leased" | "untrusted"> {
+  }): Promise<
+    "applied" | "recovered" | "pending-finalization" | "changed" | "fenced" | "leased" | "untrusted"
+  > {
     return serializeMutation(() => applyLabelVerifiedSerialized(input));
   }
 
@@ -638,7 +677,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
     const recoveredAt = now().toISOString();
     const labelEventAt =
       recoveredLabelMs !== null ? new Date(recoveredLabelMs).toISOString() : recoveredAt;
-    const existingMarker = await readLatestTrustedApprovalMarker(beforeFacts, trustedForRecovery);
+    const { marker: existingMarker } = await resolveSharedApprovalMarker(
+      issue,
+      beforeFacts,
+      trustedForRecovery,
+      options.github.readCommentHistoryPages,
+    );
     if (
       !existingMarker ||
       existingMarker.fingerprint !== expectedFingerprint ||
@@ -661,6 +705,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
         fingerprint: expectedFingerprint,
         approvedAt: recoveredAt,
         labelEventAt,
+        pendingCommentId: null,
         verified: true,
         provenance,
       };
@@ -675,7 +720,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
     requireTrustedAuthorOnly: boolean;
     provenance: "auto" | "owner";
     summary: TriagePassSummary;
-  }): Promise<"applied" | "changed" | "untrusted"> {
+  }): Promise<"applied" | "pending-finalization" | "changed" | "untrusted"> {
     const {
       issue,
       url,
@@ -695,7 +740,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
     const verifiedAt = now().toISOString();
 
     if (afterFingerprint !== expectedFingerprint || !afterTrustOk) {
-      await options.github
+      const rolledBackPosted = await options.github
         .postApprovalComment(
           issue,
           formatTriageApprovalComment({
@@ -706,8 +751,11 @@ export function createLeanTriage(options: LeanTriageOptions) {
             approvedAt: verifiedAt,
           }),
         )
-        .then(() => options.github.deleteApprovalComment(approvalCommentId))
-        .catch(() => undefined);
+        .then(() => true)
+        .catch(() => false);
+      if (rolledBackPosted) {
+        await options.github.deleteApprovalComment(approvalCommentId).catch(() => undefined);
+      }
       await options.github.removeReadyLabel(issue);
       await store.update((data) => {
         delete data.approvedFingerprints[String(issue)];
@@ -724,8 +772,20 @@ export function createLeanTriage(options: LeanTriageOptions) {
     }
 
     const labelEventAt = afterLabelMs !== null ? new Date(afterLabelMs).toISOString() : verifiedAt;
-    await options.github
-      .postApprovalComment(
+    // Persist retryable finalization state BEFORE posting the verified marker; only mark verified
+    // once GitHub accepts the verified marker comment!
+    await store.update((data) => {
+      const current = data.approvedFingerprints[String(issue)];
+      if (current && current.fingerprint === expectedFingerprint) {
+        current.verified = false;
+        current.approvedAt = verifiedAt;
+        current.labelEventAt = labelEventAt;
+        current.pendingCommentId = approvalCommentId;
+      }
+    });
+
+    try {
+      await options.github.postApprovalComment(
         issue,
         formatTriageApprovalComment({
           version: 1,
@@ -735,17 +795,22 @@ export function createLeanTriage(options: LeanTriageOptions) {
           approvedAt: verifiedAt,
           labelEventAt,
         }),
-      )
-      .then(() => options.github.deleteApprovalComment(approvalCommentId))
-      .catch(() => undefined);
+      );
+    } catch {
+      return "pending-finalization";
+    }
+
     await store.update((data) => {
       const current = data.approvedFingerprints[String(issue)];
       if (current && current.fingerprint === expectedFingerprint) {
         current.verified = true;
         current.approvedAt = verifiedAt;
         current.labelEventAt = labelEventAt;
+        current.pendingCommentId = null;
       }
     });
+    // Best-effort cleanup of the superseded pending comment; handled strictly after verified POST.
+    await options.github.deleteApprovalComment(approvalCommentId).catch(() => undefined);
     return "applied";
   }
 
@@ -757,7 +822,9 @@ export function createLeanTriage(options: LeanTriageOptions) {
     epoch: number;
     at: string;
     summary: TriagePassSummary;
-  }): Promise<"applied" | "recovered" | "changed" | "fenced" | "leased" | "untrusted"> {
+  }): Promise<
+    "applied" | "recovered" | "pending-finalization" | "changed" | "fenced" | "leased" | "untrusted"
+  > {
     const { issue, expectedFingerprint, requireTrustedAuthorOnly, excludes, epoch, summary } =
       input;
     const provenance: "auto" | "owner" = requireTrustedAuthorOnly ? "auto" : "owner";
@@ -910,7 +977,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
       at,
       summary,
     });
-    if (outcome === "fenced") return "fenced";
+    if (outcome === "fenced" || outcome === "pending-finalization") return "fenced";
 
     if (outcome === "applied" || outcome === "recovered") {
       summary.reconciledApprovals.push(item.issue);
@@ -1274,6 +1341,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
     const stillHasOpenQuestion = await reconcilePendingQuestion(excludes, epoch, summary);
     if (!(await stillAuthorized(epoch))) return summary;
 
+    await reconcilePendingFinalizations(epoch, summary);
+    if (!(await stillAuthorized(epoch))) return summary;
+
+    await reconcileStaleReadyLabels(epoch);
+    if (!(await stillAuthorized(epoch))) return summary;
+
     const state = await store.read();
     if (!isScanDue(state, policy, force, hadPending && !stillHasOpenQuestion)) return summary;
 
@@ -1319,41 +1392,33 @@ export function createLeanTriage(options: LeanTriageOptions) {
     return summary;
   }
 
-  async function clearStaleApproval(issue: number): Promise<void> {
-    await options.github.removeReadyLabel(issue);
-    await store.update((data) => {
-      delete data.approvedFingerprints[String(issue)];
-      delete data.decisions[String(issue)];
-    });
-  }
+  type ApprovalEvaluation =
+    | { outcome: "admit"; clearLocalRecord: boolean }
+    | { outcome: "refuse"; reason: string; stale: boolean };
 
-  async function verifyTruncatedCommentSafety(
+  async function evaluateApprovalSnapshot(
     issue: number,
     facts: IssueFacts,
     trusted: TrustedAccounts,
-  ): Promise<void> {
-    if (facts.comments.totalCount <= facts.comments.nodes.length) return;
-    const manualReadyMs = await latestTrustedReadyLabelAt(facts, trusted);
-    const latestEditMs = latestContentMutationMs(facts);
-    if (manualReadyMs !== null && manualReadyMs > latestEditMs) return;
-    await clearStaleApproval(issue);
-    throw new Error(
-      `Issue #${issue} has truncated comment history and was edited after factory:ready; removed factory:ready for review.`,
-    );
-  }
-
-  async function verifyBriefSnapshot(
-    issue: number,
-    facts: IssueFacts,
-    trusted: TrustedAccounts,
-  ): Promise<void> {
+  ): Promise<ApprovalEvaluation> {
     const state = await store.read();
     const localEntry = state.approvedFingerprints[String(issue)];
-    const sharedMarker = await readLatestTrustedApprovalMarker(facts, trusted);
+    const { marker: sharedMarker, historyVerified } = await resolveSharedApprovalMarker(
+      issue,
+      facts,
+      trusted,
+      options.github.readCommentHistoryPages,
+    );
     const entry = selectAuthoritativeApproval(localEntry, sharedMarker);
     if (!entry) {
-      await verifyTruncatedCommentSafety(issue, facts, trusted);
-      return;
+      if (!historyVerified) {
+        return {
+          outcome: "refuse",
+          stale: false,
+          reason: `Issue #${issue} comment history could not be fully verified for triage approval markers; refusing dispatch.`,
+        };
+      }
+      return { outcome: "admit", clearLocalRecord: false };
     }
 
     const baselineMs = Date.parse(entry.labelEventAt ?? entry.approvedAt);
@@ -1366,51 +1431,184 @@ export function createLeanTriage(options: LeanTriageOptions) {
       manualReadyMs > latestEditMs;
 
     if (entry.rolledBack) {
-      if (manuallyReapproved) return;
-      await clearStaleApproval(issue);
-      throw new Error(
-        `Issue #${issue} had a rolled-back triage approval; removed factory:ready and returned it for review.`,
-      );
+      if (manuallyReapproved) return { outcome: "admit", clearLocalRecord: Boolean(localEntry) };
+      return {
+        outcome: "refuse",
+        stale: true,
+        reason: `Issue #${issue} had a rolled-back triage approval; refusing dispatch until re-approved.`,
+      };
     }
 
     const currentFingerprint = issueTriageFingerprint(facts);
     if (currentFingerprint === entry.fingerprint) {
-      if (!entry.verified) {
-        if (entry.provenance === "auto") {
-          const trust = await isTrustedAuthorOnly(facts, trusted);
-          if (!trust.trustedAuthorOnly) {
-            await clearStaleApproval(issue);
-            throw new Error(
-              `Triage auto-approval for #${issue} failed trust verification; removed factory:ready for owner review.`,
-            );
-          }
-        }
-        if (localEntry && localEntry.fingerprint === entry.fingerprint) {
-          await store.update((data) => {
-            const saved = data.approvedFingerprints[String(issue)];
-            if (saved && saved.fingerprint === entry.fingerprint) saved.verified = true;
-          });
+      if (!entry.verified && entry.provenance === "auto") {
+        const trust = await isTrustedAuthorOnly(facts, trusted);
+        if (!trust.trustedAuthorOnly) {
+          return {
+            outcome: "refuse",
+            stale: true,
+            reason: `Triage auto-approval for #${issue} failed trust verification; refusing dispatch.`,
+          };
         }
       }
-      return;
+      return { outcome: "admit", clearLocalRecord: false };
     }
 
     if (entry.verified && manuallyReapproved) {
-      if (localEntry) {
-        await store.update((data) => {
-          const saved = data.approvedFingerprints[String(issue)];
-          if (saved && saved.approvedAt === localEntry.approvedAt) {
-            delete data.approvedFingerprints[String(issue)];
-          }
-        });
-      }
-      return;
+      return { outcome: "admit", clearLocalRecord: Boolean(localEntry) };
     }
 
-    await clearStaleApproval(issue);
-    throw new Error(
-      `Issue #${issue} changed after triage approval; removed factory:ready and returned it for review.`,
-    );
+    return {
+      outcome: "refuse",
+      stale: true,
+      reason: `Issue #${issue} changed after triage approval; refusing dispatch until re-approved.`,
+    };
+  }
+
+  /**
+   * Read-only verification for dispatch and Builder brief construction. Never mutates GitHub
+   * labels, so a secondary or fenced Host can never strip a newer primary's label.
+   */
+  async function verifyBriefSnapshot(
+    issue: number,
+    facts: IssueFacts,
+    trusted: TrustedAccounts,
+  ): Promise<void> {
+    const evaluation = await evaluateApprovalSnapshot(issue, facts, trusted);
+    if (evaluation.outcome === "refuse") {
+      throw new Error(evaluation.reason);
+    }
+    if (evaluation.clearLocalRecord) {
+      await store.update((data) => {
+        delete data.approvedFingerprints[String(issue)];
+      });
+    }
+  }
+
+  async function retryPendingFinalizationForIssue(
+    issue: number,
+    entry: ApprovedFingerprintRecord,
+    epoch: number,
+    summary: TriagePassSummary,
+  ): Promise<void> {
+    await serializeMutation(async () => {
+      if (!(await stillAuthorized(epoch))) return;
+      const issueSummary = await options.github.readIssueSummary(issue);
+      if (!issueSummary || issueSummary.state !== "open" || !hasReadyLabel(issueSummary.labels)) {
+        return;
+      }
+      const [facts, trusted] = await Promise.all([
+        options.github.readIssueFacts(issue),
+        options.github.readTrustedAccounts(),
+      ]);
+      if (issueTriageFingerprint(facts) !== entry.fingerprint) return;
+      if (entry.provenance === "auto") {
+        const trust = await isTrustedAuthorOnly(facts, trusted);
+        if (!trust.trustedAuthorOnly) return;
+      }
+      if (!(await stillAuthorized(epoch))) return;
+      const { marker: latestMarker } = await resolveSharedApprovalMarker(
+        issue,
+        facts,
+        trusted,
+        options.github.readCommentHistoryPages,
+      );
+      const labelMs = await latestTrustedReadyLabelAt(facts, trusted);
+      const verifiedAt = now().toISOString();
+      const labelEventAt =
+        entry.labelEventAt ?? (labelMs !== null ? new Date(labelMs).toISOString() : verifiedAt);
+      if (
+        !latestMarker ||
+        latestMarker.fingerprint !== entry.fingerprint ||
+        !latestMarker.verified
+      ) {
+        try {
+          await options.github.postApprovalComment(
+            issue,
+            formatTriageApprovalComment({
+              version: 1,
+              fingerprint: entry.fingerprint,
+              provenance: entry.provenance,
+              status: "verified",
+              approvedAt: verifiedAt,
+              labelEventAt,
+            }),
+          );
+        } catch {
+          return;
+        }
+      }
+      await store.update((data) => {
+        const current = data.approvedFingerprints[String(issue)];
+        if (current && current.fingerprint === entry.fingerprint) {
+          current.verified = true;
+          current.approvedAt = verifiedAt;
+          current.labelEventAt = labelEventAt;
+          current.pendingCommentId = null;
+        }
+        data.decisions[String(issue)] = {
+          fingerprint: entry.fingerprint,
+          outcome: entry.provenance === "auto" ? "auto-ready" : "owner-approved",
+          at: verifiedAt,
+        };
+      });
+      if (entry.provenance === "auto") summary.autoReady.push(issue);
+      else summary.reconciledApprovals.push(issue);
+      if (entry.pendingCommentId) {
+        await options.github.deleteApprovalComment(entry.pendingCommentId).catch(() => undefined);
+      }
+    });
+  }
+
+  async function reconcilePendingFinalizations(
+    epoch: number,
+    summary: TriagePassSummary,
+  ): Promise<void> {
+    const state = await store.read();
+    for (const [key, entry] of Object.entries(state.approvedFingerprints)) {
+      if (entry.verified || !entry.pendingCommentId) continue;
+      if (!(await stillAuthorized(epoch))) return;
+      await retryPendingFinalizationForIssue(Number(key), entry, epoch, summary);
+    }
+  }
+
+  async function reconcileStaleReadyLabels(epoch: number): Promise<void> {
+    if (!(await stillAuthorized(epoch))) return;
+    const [openIssues, leased, trusted] = await Promise.all([
+      options.github.listOpenIssues(),
+      options.github.leasedIssues(),
+      options.github.readTrustedAccounts(),
+    ]);
+    for (const item of openIssues) {
+      if (!(await stillAuthorized(epoch))) return;
+      if (item.state !== "open" || item.pullRequest || leased.has(item.number)) continue;
+      if (!hasReadyLabel(item.labels)) continue;
+      const facts = await options.github.readIssueFacts(item.number);
+      const firstCheck = await evaluateApprovalSnapshot(item.number, facts, trusted);
+      if (firstCheck.outcome !== "refuse" || !firstCheck.stale) continue;
+
+      // Primary-fenced cleanup: recheck authority, lease, marker, and label event immediately before removal.
+      await serializeMutation(async () => {
+        if (!(await stillAuthorized(epoch))) return;
+        if (await options.github.isIssueLeased(item.number)) return;
+        const freshSummary = await options.github.readIssueSummary(item.number);
+        if (!freshSummary || freshSummary.state !== "open" || !hasReadyLabel(freshSummary.labels)) {
+          return;
+        }
+        const [freshFacts, freshTrusted] = await Promise.all([
+          options.github.readIssueFacts(item.number),
+          options.github.readTrustedAccounts(),
+        ]);
+        const recheck = await evaluateApprovalSnapshot(item.number, freshFacts, freshTrusted);
+        if (recheck.outcome !== "refuse" || !recheck.stale) return;
+        if (stopped || activeAbort?.signal.aborted || !(await stillAuthorized(epoch))) return;
+        await options.github.removeReadyLabel(item.number);
+        await store.update((data) => {
+          delete data.approvedFingerprints[String(item.number)];
+          delete data.decisions[String(item.number)];
+        });
+      });
+    }
   }
 
   return {

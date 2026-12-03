@@ -8,13 +8,41 @@ import {
   type WorkspaceRegistry,
 } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
+import type { IssueFacts } from "../project/trust.js";
 import { readIssueFacts, readTrustedAccounts } from "../project/trust.js";
 import { runnerStatusFromAgent } from "./runners.js";
 import type { LeanTriageOptions, TriageEvaluator, TriageIssueSummary } from "./triage.js";
 import type { AccountTable } from "./types.js";
 
 const MAX_LIST_PAGES = 3;
+const MAX_COMMENT_HISTORY_PAGES = 50;
 const TRIAGE_EVAL_TIMEOUT_MS = 180_000;
+
+const COMMENT_HISTORY_QUERY = `query($owner:String!,$name:String!,$number:Int!,$before:String) {
+  repository(owner:$owner,name:$name) {
+    issue(number:$number) {
+      comments(last:100,before:$before) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes { author { login } body createdAt editor { login } }
+      }
+    }
+  }
+}`;
+
+const commentHistoryPageSchema = z.object({
+  pageInfo: z.object({
+    hasPreviousPage: z.boolean(),
+    startCursor: z.string().nullable(),
+  }),
+  nodes: z.array(
+    z.object({
+      author: z.object({ login: z.string() }).nullable(),
+      body: z.string(),
+      createdAt: z.string(),
+      editor: z.object({ login: z.string() }).nullable(),
+    }),
+  ),
+});
 
 const githubIssueSchema = z.object({
   number: z.number().int().positive(),
@@ -165,6 +193,41 @@ export function createTriageGitHubAdapter(input: {
       throw new Error(
         `GitHub refused deleting superseded triage approval comment ${commentId} (${response.status}).`,
       );
+    },
+    async readCommentHistoryPages(issue, visitor) {
+      const [owner, name] = repository.split("/");
+      let before: string | null = null;
+      for (let page = 0; page < MAX_COMMENT_HISTORY_PAGES; page++) {
+        const response = await github.rest("POST", "graphql", {
+          query: COMMENT_HISTORY_QUERY,
+          variables: { owner, name, number: issue, before },
+        });
+        if (response.status !== 200) return false;
+        const envelope = z
+          .object({
+            data: z
+              .object({
+                repository: z
+                  .object({
+                    issue: z.object({ comments: commentHistoryPageSchema }).nullable(),
+                  })
+                  .nullable(),
+              })
+              .nullable()
+              .optional(),
+            errors: z.array(z.object({ message: z.string() })).optional(),
+          })
+          .safeParse(response.body);
+        if (!envelope.success || envelope.data.errors?.length) return false;
+        const pageData = envelope.data.data?.repository?.issue?.comments;
+        if (!pageData) return false;
+        const stop = await visitor(pageData.nodes as IssueFacts["comments"]["nodes"]);
+        if (stop) return true;
+        if (!pageData.pageInfo.hasPreviousPage) return true;
+        if (!pageData.pageInfo.startCursor) return false;
+        before = pageData.pageInfo.startCursor;
+      }
+      return false;
     },
   };
 }

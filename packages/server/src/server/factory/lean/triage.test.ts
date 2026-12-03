@@ -643,7 +643,7 @@ describe("createLeanTriage", () => {
     const postedBeforeFence = await questions.readQuestions("lead-thread");
     expect(postedBeforeFence).toHaveLength(1);
 
-    // 1. Trusted edit AFTER automated POST (with Factory's own LabeledEvent newer than pre-eval time, and NO intervening manual approval) -> MUST reject & clear label!
+    // 1. Trusted edit AFTER automated POST (with Factory's own LabeledEvent newer than pre-eval time, and NO intervening manual approval) -> MUST reject read-only (no label deletion during verification)!
     const trustedEditWithoutManualRelabel = makeFacts(60, {
       authorLogin: "AubreyF",
       body: "Edited by trusted account after automated POST without re-applying factory:ready!",
@@ -662,14 +662,15 @@ describe("createLeanTriage", () => {
     await expect(
       triage.verifyBriefSnapshot(60, trustedEditWithoutManualRelabel, TRUSTED),
     ).rejects.toThrow(/changed after triage approval/i);
+    expect(removed).toEqual([]);
+
+    // Primary-fenced triage pass removes the stale factory:ready label and clears the stale record.
+    factsByIssue.set(60, trustedEditWithoutManualRelabel);
+    await triage.tick(true);
     expect(removed).toEqual([60]);
-    expect(await triage.readApprovedFingerprint(60)).toBeNull();
+    expect(await triage.readApprovedFingerprint(60)).not.toBeNull();
 
     // 2. Manual re-approval strictly AFTER both Factory's label event and the edit supersedes the stale record cleanly.
-    summaries.get(60)!.labels = [];
-    factsByIssue.set(60, makeFacts(60, { authorLogin: "AubreyF", body: "Fresh trusted body" }));
-    await triage.tick(true);
-    expect(await triage.readApprovedFingerprint(60)).not.toBeNull();
     const manuallySuperseded = makeFacts(60, {
       authorLogin: "AubreyF",
       body: "Edited and manually re-approved by owner",
@@ -836,23 +837,305 @@ describe("createLeanTriage", () => {
       evaluator: { evaluate: async () => readyJson(70) },
     });
 
-    // Host B MUST refuse the edited issue on both dispatch and brief checks, ignoring Mallory's spoofed marker.
+    // Host B MUST refuse the edited issue read-only (never deleting labels without primary fence), ignoring Mallory's spoofed marker.
     await expect(hostB.verifyBriefSnapshot(70, currentFacts(), TRUSTED)).rejects.toThrow(
       /changed after triage approval/i,
     );
-    expect(removed).toEqual([70]);
-    expect(summary.labels).not.toContain("factory:ready");
-
-    // Put factory:ready back without a fresh label event after the edit: verifyDispatchSafety also rejects and clears it.
-    summary.labels.push("factory:ready");
     expect(await hostB.verifyDispatchSafety(70)).toBe(false);
-    expect(removed).toEqual([70, 70]);
-    expect(summary.labels).not.toContain("factory:ready");
+    expect(removed).toEqual([]);
+    expect(summary.labels).toContain("factory:ready");
 
-    // Once Host B triages and approves the NEW revision (or a trusted owner re-labels after the edit), Host B admits it!
+    // A fenced secondary Host calling tick() MUST NOT remove factory:ready either.
+    const fencedSecondary = createLeanTriage({
+      paseoHome: await makeTempHome(),
+      projectId: "prj_two_host",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => null,
+      verifyAuthority: async () => false,
+      github: makeSharedGitHub(),
+      ownerThread: async () => "lead-sec",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(70) },
+    });
+    expect(await fencedSecondary.verifyDispatchSafety(70)).toBe(false);
+    expect(await fencedSecondary.tick(true)).toBeNull();
+    expect(removed).toEqual([]);
+
+    // Once authorized primary Host B runs its fenced triage pass, it strips the stale label, re-triages revision 2, and admits it!
     const passB = await hostB.tick(true);
+    expect(removed).toEqual([70]);
     expect(passB?.autoReady).toEqual([70]);
     expect(await hostB.verifyDispatchSafety(70)).toBe(true);
     await expect(hostB.verifyBriefSnapshot(70, currentFacts(), TRUSTED)).resolves.toBeUndefined();
+  });
+
+  it("paginates full comment history across Hosts when a raced pending marker falls off the last 100 comments", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T13:00:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+
+    const summary = makeSummary(80);
+    const allComments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Original spec before Host A posted pending";
+    let nextCommentId = 800;
+    let simulateCrashAfterLabel = true;
+    let historyReadSucceeds = true;
+
+    const currentFacts = (): IssueFacts => {
+      const recent = allComments.slice(-100);
+      return makeFacts(80, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: allComments.length,
+          nodes: recent.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+    };
+
+    const makeGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async (n) => (n === 80 ? summary : null),
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        // Edit lands BEFORE the label POST, so the label timestamp is strictly newer than the unapproved edit!
+        body = "Unapproved edit racing between pending marker and label POST";
+        edits.push({ editedAt: nextIso(5000), editor: "AubreyF" });
+        summary.labels.push("factory:ready");
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: nextIso(5000),
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+        if (simulateCrashAfterLabel) {
+          simulateCrashAfterLabel = false;
+          throw new Error("Simulated Host A crash immediately after addReadyLabel");
+        }
+      },
+      removeReadyLabel: async () => {
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        allComments.push({
+          id,
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: nextIso(1000),
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async (commentId) => {
+        const idx = allComments.findIndex((c) => c.id === commentId);
+        if (idx >= 0) allComments.splice(idx, 1);
+      },
+      readCommentHistoryPages: async (_issue, visitor) => {
+        if (!historyReadSucceeds) return false;
+        // Walk newest 100-comment pages backward to oldest.
+        for (let end = allComments.length; end > 0; end -= 100) {
+          const start = Math.max(0, end - 100);
+          const page = allComments
+            .slice(start, end)
+            .map(({ author, body: text, createdAt, editor }) => ({
+              author,
+              body: text,
+              createdAt,
+              editor,
+            }));
+          if (await visitor(page)) return true;
+        }
+        return true;
+      },
+    });
+
+    // Host A posts pending, edit lands before label POST, and Host A crashes before post-POST verification!
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_paginated",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(80) },
+    });
+    expect(await hostA.tick()).toBeNull();
+    expect(summary.labels).toContain("factory:ready");
+    expect(allComments).toHaveLength(1);
+
+    // Push Host A's pending marker outside the last 100 comments with 105 chatter comments!
+    for (let i = 0; i < 105; i++) {
+      allComments.push({
+        id: ++nextCommentId,
+        author: { login: "outsider" },
+        body: `Chatter comment #${i}`,
+        createdAt: nextIso(100),
+        editor: null,
+      });
+    }
+    const truncatedFacts = currentFacts();
+    expect(truncatedFacts.comments.totalCount).toBe(106);
+    expect(truncatedFacts.comments.nodes).toHaveLength(100);
+
+    // Host B (brand-new empty homeB) MUST paginate back, find Host A's pending marker, and REFUSE dispatch!
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_paginated",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(80) },
+    });
+    await expect(hostB.verifyBriefSnapshot(80, truncatedFacts, TRUSTED)).rejects.toThrow(
+      /changed after triage approval/i,
+    );
+    expect(await hostB.verifyDispatchSafety(80)).toBe(false);
+
+    // If comment history pagination fails (cannot verify full history), Host B STILL refuses dispatch!
+    historyReadSucceeds = false;
+    await expect(hostB.verifyBriefSnapshot(80, truncatedFacts, TRUSTED)).rejects.toThrow(
+      /comment history could not be fully verified/i,
+    );
+    expect(await hostB.verifyDispatchSafety(80)).toBe(false);
+  });
+
+  it("retries failed verified-marker POST without marking approval verified prematurely and separates pending-comment cleanup", async () => {
+    const home = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T14:00:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+
+    const summary = makeSummary(90);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    let nextCommentId = 900;
+    let failNextVerifiedPost = true;
+    let failPendingDelete = true;
+    const deletedCommentIds: number[] = [];
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(90, {
+        authorLogin: "AubreyF",
+        body: "Trusted spec for retryable finalization",
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const triage = createLeanTriage({
+      paseoHome: home,
+      projectId: "prj_retry_finalize",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: {
+        listOpenIssues: async () => [summary],
+        readIssueSummary: async (n) => (n === 90 ? summary : null),
+        readIssueFacts: async () => currentFacts(),
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {
+          summary.labels.push("factory:ready");
+          timelineNodes.push({
+            __typename: "LabeledEvent",
+            createdAt: nextIso(1000),
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          });
+        },
+        removeReadyLabel: async () => {
+          summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+        },
+        postApprovalComment: async (_issue, text) => {
+          if (text.includes('"status":"verified"') && failNextVerifiedPost) {
+            failNextVerifiedPost = false;
+            throw new Error("Simulated transient GitHub 502 on verified marker POST");
+          }
+          const id = ++nextCommentId;
+          comments.push({
+            id,
+            author: { login: "AubreyF" },
+            body: text,
+            createdAt: nextIso(1000),
+            editor: null,
+          });
+          return { id };
+        },
+        deleteApprovalComment: async (commentId) => {
+          deletedCommentIds.push(commentId);
+          if (failPendingDelete) {
+            throw new Error("Simulated failure deleting superseded pending comment");
+          }
+          const idx = comments.findIndex((entry) => entry.id === commentId);
+          if (idx >= 0) comments.splice(idx, 1);
+        },
+      },
+      ownerThread: async () => "lead-90",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(90) },
+    });
+
+    // Pass 1: pending POST and label POST succeed, verified POST fails -> NOT reported as completed autoReady!
+    const pass1 = await triage.tick();
+    expect(pass1?.autoReady).toEqual([]);
+    expect(deletedCommentIds).toEqual([]);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain('"status":"pending"');
+
+    // Pass 2: retryable finalization posts verified marker and completes even when pending-comment deletion fails!
+    const pass2 = await triage.tick();
+    expect(pass2?.autoReady).toEqual([90]);
+    expect(deletedCommentIds).toEqual([901]);
+    expect(comments).toHaveLength(2);
+    expect(comments[1]!.body).toContain('"status":"verified"');
+    expect(await triage.verifyDispatchSafety(90)).toBe(true);
   });
 });
