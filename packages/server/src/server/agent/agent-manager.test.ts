@@ -16848,6 +16848,54 @@ test("beginRestartDrain records a timeline warning when steerActiveTurn returns 
   }
 });
 
+test("beginRestartDrain retries steering once a busy provider becomes steerable", async () => {
+  const fixture = await createControlledInterruptFixture({
+    name: "restart-drain-retry-steer",
+    agentId: randomUUID(),
+    turnId: "turn-retry-steer",
+    interrupt: async () => {},
+  });
+  let acceptSteer = false;
+  let steerAttempts = 0;
+  Object.defineProperty(fixture.session, "steerActiveTurn", {
+    value: async () => {
+      steerAttempts += 1;
+      return acceptSteer ? { status: "accepted" as const } : { status: "unavailable" as const };
+    },
+  });
+  try {
+    await fixture.startForegroundRun();
+    const id = randomUUID();
+    fixture.manager.beginRestartDrain(id);
+    await expect.poll(() => fixture.manager.getRestartImpact().pendingStarts).toBe(0);
+    expect(steerAttempts).toBe(1);
+
+    // Provider transitions into a steerable state (e.g. Antigravity entering deferred wait).
+    acceptSteer = true;
+    fixture.manager.beginRestartDrain(id);
+    await expect.poll(() => steerAttempts).toBe(2);
+    await expect
+      .poll(() =>
+        fixture.manager
+          .getTimeline(fixture.agentId)
+          .some(
+            (item) =>
+              item.type === "notification" &&
+              item.message ===
+                "Restart warning delivered to the provider. Waiting for its current turn to wrap up.",
+          ),
+      )
+      .toBe(true);
+
+    // Further polls do not re-steer once delivered.
+    fixture.manager.beginRestartDrain(id);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(steerAttempts).toBe(2);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("maintenance interruption deadline does not synthesize settlement or replay provider cancellation", async () => {
   let interrupts = 0;
   const fixture = await createControlledInterruptFixture({
