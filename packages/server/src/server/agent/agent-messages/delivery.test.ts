@@ -1,11 +1,13 @@
 import { expect, test } from "vitest";
 import { createAgentMessageDelivery, parseAgentMessages } from "./index.js";
+import { AGENT_MESSAGE_DEFER_LIMIT_MS, AGENT_MESSAGE_DEFER_RETRY_MS } from "./delivery.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
 
 function createClock() {
   let now = 0;
   const jobs = new Map<() => void, number>();
   return {
+    now: () => now,
     schedule(delayMs: number, callback: () => void) {
       jobs.set(callback, now + delayMs);
       return () => {
@@ -345,4 +347,169 @@ test("runtime safety sees queued messages until provider dispatch settles", asyn
   release();
   await delivery.close();
   expect(delivery.hasPending("parent")).toBe(false);
+});
+
+async function settle(): Promise<void> {
+  for (let index = 0; index < 20; index += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+// Regression: a coordinator whose provider cannot steer mid-turn (ACP Antigravity) had every
+// child message cancel its running turn, and its owner queue, which delivers only to an idle
+// thread, waited hours. Child messages now wait for the turn boundary and yield once to the owner.
+test("a busy coordinator drains a dozen owner messages under continuous child traffic without losing a turn", async () => {
+  const clock = createClock();
+  const owner = Array.from({ length: 12 }, (_, index) => `owner-${index}`);
+  const turns: string[] = [];
+  const childDeliveries: string[] = [];
+  let running = false;
+  let replaced = 0;
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      if (batch.deferWhenBusy && !batch.yieldedToOwner && !running && owner.length)
+        return "yield_to_owner";
+      if (running) {
+        if (batch.deferWhenBusy) return "deferred";
+        replaced += 1;
+      }
+      running = true;
+      turns.push("child");
+      childDeliveries.push(...batch.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  // The owner queue worker starts its head whenever it finds the thread idle.
+  const ownerQueueWakes = () => {
+    if (running || !owner.length) return;
+    running = true;
+    turns.push(owner.shift()!);
+  };
+  const sent: string[] = [];
+  for (let step = 0; step < 30; step += 1) {
+    const id = `child-${step}`;
+    sent.push(id);
+    delivery.enqueue({
+      recipientId: "coordinator",
+      messageId: id,
+      prompt: `Report ${step}`,
+      source: { kind: "agent-notification", agentId: `worker-${step % 5}`, event: "finished" },
+    });
+    clock.advance(2000);
+    await settle();
+    // The running turn ends. Child retries race the queue worker and get the first chance.
+    running = false;
+    delivery.retry("coordinator");
+    await settle();
+    ownerQueueWakes();
+    clock.advance(5000);
+    await settle();
+  }
+  running = false;
+  await delivery.close();
+
+  expect(owner).toEqual([]);
+  expect(replaced).toBe(0);
+  // Every child message arrives exactly once, in the order it was sent.
+  expect(childDeliveries).toEqual(sent);
+  // Owner and child turns alternate; neither side waits behind all of the other's work.
+  expect(turns.filter((turn) => turn.startsWith("owner"))).toHaveLength(12);
+  expect(turns.slice(0, 24).filter((turn) => turn.startsWith("owner"))).toHaveLength(12);
+});
+
+test("a deferred message stops waiting after the limit and is delivered the original way", async () => {
+  const clock = createClock();
+  const requests: Array<{ ids: string[]; deferWhenBusy: boolean }> = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      requests.push({ ids: [...batch.messageIds], deferWhenBusy: batch.deferWhenBusy });
+      // The recipient's turn never ends, so only the replacing fallback can deliver.
+      return batch.deferWhenBusy ? "deferred" : "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const receipt = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "report",
+    prompt: "Report",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  clock.advance(2000);
+  await settle();
+  for (let waited = 0; waited <= AGENT_MESSAGE_DEFER_LIMIT_MS; ) {
+    waited += AGENT_MESSAGE_DEFER_RETRY_MS;
+    clock.advance(AGENT_MESSAGE_DEFER_RETRY_MS);
+    await settle();
+  }
+  await expect(receipt.dispatched).resolves.toBe("turn_started");
+  expect(requests.at(-1)).toEqual({ ids: ["report"], deferWhenBusy: false });
+  expect(requests.filter((request) => !request.deferWhenBusy)).toHaveLength(1);
+  expect(delivery.hasPending("coordinator")).toBe(false);
+});
+
+test("shutdown delivers deferred messages once and in order, and refuses replayable ones", async () => {
+  const clock = createClock();
+  const requests: Array<{ ids: string[]; deferWhenBusy: boolean }> = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      requests.push({ ids: [...batch.messageIds], deferWhenBusy: batch.deferWhenBusy });
+      return batch.deferWhenBusy ? "deferred" : "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const first = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "first",
+    prompt: "First",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  clock.advance(2000);
+  await settle();
+  const second = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "second",
+    prompt: "Second",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  // A finish notification is replayed by its saved subscription after restart.
+  const replayable = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "finished",
+    prompt: "Worker finished",
+    source: { kind: "agent-notification", agentId: "worker", event: "finished" },
+    replayedAfterRestart: true,
+  });
+  clock.advance(2000);
+  await settle();
+  // A completion wait started now covers every message admitted so far, including deferred ones.
+  let waited = false;
+  void delivery
+    .waitForDispatch("coordinator", new AbortController().signal)
+    .catch(() => undefined)
+    .finally(() => {
+      waited = true;
+    });
+  await settle();
+  expect(waited).toBe(false);
+  await delivery.close();
+  await settle();
+  expect(waited).toBe(true);
+  await expect(first.dispatched).resolves.toBe("turn_started");
+  await expect(second.dispatched).resolves.toBe("turn_started");
+  await expect(replayable.dispatched).rejects.toThrow("replays it after restart");
+  expect(requests.filter((request) => !request.deferWhenBusy)).toEqual([
+    { ids: ["first", "second"], deferWhenBusy: false },
+  ]);
+  expect(delivery.hasPending("coordinator")).toBe(false);
 });

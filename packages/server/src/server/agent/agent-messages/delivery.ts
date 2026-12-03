@@ -14,6 +14,12 @@ interface Message {
   activeTurnBehavior?: "steer" | "interrupt";
   beforeDispatch?: () => void;
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
+  /**
+   * The sender persists this message and sends it again after a daemon restart, as finish
+   * subscriptions do. A deferred copy is then refused at shutdown instead of delivered, so the
+   * recipient neither gets it twice nor has its turn replaced while the daemon stops.
+   */
+  replayedAfterRestart?: boolean;
 }
 interface Receipt {
   status: "queued";
@@ -24,7 +30,31 @@ interface Admitted extends Message {
   receipt: Receipt;
   resolve(disposition: PromptDispatchDisposition): void;
   reject(error: unknown): void;
+  /** Admission order, so deferred messages rejoin later ones without reordering. */
+  sequence: number;
+  /** When delivery was first deferred. */
+  deferredSince?: number;
+  /** Set once this message has waited for one owner message at a turn boundary. */
+  yieldedToOwner?: boolean;
 }
+/**
+ * A deferred batch rechecks on this interval even without a turn-boundary wake, which lets it
+ * steer into a turn that has started waiting on background tools.
+ */
+export const AGENT_MESSAGE_DEFER_RETRY_MS = 30_000;
+/** A batch that yielded to the owner queue retries soon, in case that queue cannot start. */
+export const AGENT_MESSAGE_OWNER_YIELD_RETRY_MS = 5_000;
+/**
+ * Past this, a deferred message is delivered the original way, replacing the running turn, so
+ * a turn that never ends cannot hide messages from its agent indefinitely.
+ */
+export const AGENT_MESSAGE_DEFER_LIMIT_MS = 15 * 60_000;
+/**
+ * "deferred": the running turn could not take the batch and was left alone. "yield_to_owner":
+ * the recipient is at a turn boundary with owner messages waiting, which go first.
+ * Neither reached the provider, so the batch is redelivered later.
+ */
+export type AgentMessageDispatchResult = PromptDispatchDisposition | "deferred" | "yield_to_owner";
 interface DispatchRequest {
   recipientId: string;
   messageIds: readonly string[];
@@ -33,10 +63,14 @@ interface DispatchRequest {
   sessionMode?: string;
   clearPendingPermissions: boolean;
   unarchive: boolean;
+  /** Leave a running turn alone when it cannot take the batch; see AgentMessageDispatchResult. */
+  deferWhenBusy: boolean;
+  /** The batch already waited for one owner message, so it goes next (fair interleaving). */
+  yieldedToOwner: boolean;
   onDispatch(disposition: PromptDispatchDisposition): void;
 }
 interface Dependencies {
-  dispatch(request: DispatchRequest): Promise<PromptDispatchDisposition>;
+  dispatch(request: DispatchRequest): Promise<AgentMessageDispatchResult>;
   onError(error: unknown, request: DispatchRequest): void;
   /**
    * Throws when the recipient would certainly refuse an agent message now, such as a quota
@@ -50,6 +84,7 @@ interface Dependencies {
   isRefusal?(error: unknown): boolean;
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
+  now?: () => number;
 }
 export interface AgentMessageDelivery {
   enqueue(message: Message): Receipt;
@@ -59,6 +94,8 @@ export interface AgentMessageDelivery {
   close(): Promise<void>;
   /** Existing completion waits include agent messages admitted before the wait. */
   waitForDispatch(recipientId: string, signal: AbortSignal): Promise<void>;
+  /** The recipient reached a turn boundary or changed state: retry its deferred messages now. */
+  retry(recipientId: string): void;
 }
 
 /** Recipient-owned agent delivery. Human prompts never enter this module. */
@@ -69,12 +106,94 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       const timer = setTimeout(callback, delayMs);
       return () => clearTimeout(timer);
     });
-  const pending = new Map<string, { messages: Admitted[]; cancel(): void }>();
+  const now = dependencies.now ?? Date.now;
+  // deferred marks an entry holding only redelivery work, which a retry may flush at once.
+  const pending = new Map<string, { messages: Admitted[]; cancel(): void; deferred?: boolean }>();
   const dispatching = new Map<string, Promise<void>>();
+  // Receipts not yet settled, so completion waits cover messages handed back for redelivery.
+  const undelivered = new Map<string, Set<Promise<PromptDispatchDisposition>>>();
+  // Turn-boundary wakes that arrived while a dispatch was deciding; its deferral retries at once.
+  const wokenDuringDispatch = new Set<string>();
   let closed = false;
   let closing: Promise<void> | undefined;
+  let sequence = 0;
 
-  function dispatch(recipientId: string, messages: Admitted[]): void {
+  /** At shutdown a deferred, replayable message is refused; its sender delivers it after restart. */
+  function refuseReplayable(messages: Admitted[]): Admitted[] {
+    const kept: Admitted[] = [];
+    for (const message of messages) {
+      if (message.replayedAfterRestart && message.deferredSince !== undefined)
+        message.reject(
+          new Error("Agent message delivery closed; the sender replays it after restart"),
+        );
+      else kept.push(message);
+    }
+    return kept;
+  }
+
+  /** Return undelivered messages to the recipient's pending entry, keeping admission order. */
+  function defer(recipientId: string, messages: Admitted[], retryMs: number): void {
+    const entry = pending.get(recipientId);
+    if (entry) {
+      // Fresh messages already scheduled a flush; deliver both together and in order.
+      entry.messages = [...messages, ...entry.messages].sort((a, b) => a.sequence - b.sequence);
+      return;
+    }
+    if (closed) {
+      // Shutdown delivers everything else the original way; nothing waits past close.
+      const kept = refuseReplayable(messages);
+      if (kept.length) dispatch(recipientId, kept);
+      return;
+    }
+    const delay = wokenDuringDispatch.delete(recipientId) ? 0 : retryMs;
+    pending.set(recipientId, {
+      messages,
+      deferred: true,
+      cancel: schedule(delay, () => flush(recipientId)),
+    });
+  }
+
+  /**
+   * Earlier deferred steer messages join a later compatible steer batch so they never fall behind
+   * it. An explicit interrupt is not merged and may overtake deferred steers: the sender asked
+   * for the running turn to stop, which deferred messages were waiting not to do.
+   */
+  function absorbDeferred(recipientId: string, messages: Admitted[]): Admitted[] {
+    const entry = pending.get(recipientId);
+    if (!entry?.deferred || (messages[0]!.activeTurnBehavior ?? "steer") !== "steer")
+      return messages;
+    if (entry.messages.some((message) => (message.activeTurnBehavior ?? "steer") !== "steer"))
+      return messages;
+    const modes = new Set(
+      [...entry.messages, ...messages].flatMap((message) =>
+        message.sessionMode ? [message.sessionMode] : [],
+      ),
+    );
+    if (modes.size > 1) return messages;
+    pending.delete(recipientId);
+    entry.cancel();
+    return [...entry.messages, ...messages].sort((a, b) => a.sequence - b.sequence);
+  }
+
+  function dispatch(recipientId: string, admitted: Admitted[]): void {
+    const previous = dispatching.get(recipientId) ?? Promise.resolve();
+    const dispatched = previous
+      .catch(() => undefined)
+      .then(() => dispatchNow(recipientId, absorbDeferred(recipientId, admitted)));
+    dispatching.set(recipientId, dispatched);
+    void dispatched
+      .finally(() => {
+        if (dispatching.get(recipientId) === dispatched) dispatching.delete(recipientId);
+      })
+      .catch(() => undefined);
+  }
+
+  async function dispatchNow(recipientId: string, messages: Admitted[]): Promise<void> {
+    wokenDuringDispatch.delete(recipientId);
+    const startedAt = now();
+    const deferredSince = Math.min(
+      ...messages.map((message) => message.deferredSince ?? startedAt),
+    );
     const prompts = messages.map(
       (message) =>
         prepareAgentMessage(message.prompt, message.source, message.receipt.messageId).prompt,
@@ -95,6 +214,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       sessionMode: messages.find((message) => message.sessionMode)?.sessionMode,
       clearPendingPermissions: messages.some((message) => message.clearPendingPermissions),
       unarchive: messages.some((message) => message.unarchive !== false),
+      deferWhenBusy:
+        !closed &&
+        (messages[0]!.activeTurnBehavior ?? "steer") === "steer" &&
+        startedAt - deferredSince < AGENT_MESSAGE_DEFER_LIMIT_MS,
+      yieldedToOwner: messages.some((message) => message.yieldedToOwner),
       onDispatch: (disposition) => {
         handedOff = true;
         for (const message of messages) {
@@ -106,28 +230,30 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         }
       },
     };
-    const previous = dispatching.get(recipientId) ?? Promise.resolve();
-    const dispatched = previous
-      .catch(() => undefined)
-      .then(async () => {
-        try {
-          for (const message of messages) message.beforeDispatch?.();
-          const disposition = await dependencies.dispatch(request);
-          for (const message of messages) message.resolve(disposition);
-          return undefined;
-        } catch (error) {
-          for (const message of messages) message.reject(error);
-          dependencies.onError(error, request);
-          if (!handedOff) reportRefusal(request, messages, error);
-          throw error;
+    try {
+      for (const message of messages) message.beforeDispatch?.();
+      const disposition = await dependencies.dispatch(request);
+      if (disposition === "deferred" || disposition === "yield_to_owner") {
+        for (const message of messages) {
+          message.deferredSince ??= startedAt;
+          if (disposition === "yield_to_owner") message.yieldedToOwner = true;
         }
-      });
-    dispatching.set(recipientId, dispatched);
-    void dispatched
-      .finally(() => {
-        if (dispatching.get(recipientId) === dispatched) dispatching.delete(recipientId);
-      })
-      .catch(() => undefined);
+        defer(
+          recipientId,
+          messages,
+          disposition === "yield_to_owner"
+            ? AGENT_MESSAGE_OWNER_YIELD_RETRY_MS
+            : AGENT_MESSAGE_DEFER_RETRY_MS,
+        );
+        return;
+      }
+      for (const message of messages) message.resolve(disposition);
+    } catch (error) {
+      for (const message of messages) message.reject(error);
+      dependencies.onError(error, request);
+      if (!handedOff) reportRefusal(request, messages, error);
+      throw error;
+    }
   }
 
   /**
@@ -193,6 +319,17 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         reject = failed;
       });
       void dispatched.catch(() => undefined);
+      const waiting = undelivered.get(message.recipientId) ?? new Set();
+      waiting.add(dispatched);
+      undelivered.set(message.recipientId, waiting);
+      void dispatched
+        .catch(() => undefined)
+        .finally(() => {
+          waiting.delete(dispatched);
+          if (!waiting.size && undelivered.get(message.recipientId) === waiting)
+            undelivered.delete(message.recipientId);
+        });
+      sequence += 1;
       const receipt: Receipt = {
         status: "queued",
         messageId: message.messageId ?? randomUUID(),
@@ -200,15 +337,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       };
       const entry = pending.get(message.recipientId) ?? { messages: [], cancel: () => {} };
       entry.cancel();
-      entry.messages.push({ ...message, receipt, resolve, reject });
+      entry.deferred = false;
+      entry.messages.push({ ...message, receipt, resolve, reject, sequence });
       entry.cancel = schedule(2000, () => flush(message.recipientId));
       pending.set(message.recipientId, entry);
       return receipt;
     },
+    retry(recipientId) {
+      if (pending.get(recipientId)?.deferred) flush(recipientId);
+      else if (dispatching.has(recipientId)) wokenDuringDispatch.add(recipientId);
+    },
     async waitForDispatch(recipientId, signal) {
       signal.throwIfAborted();
-      const admitted =
-        pending.get(recipientId)?.messages.map((message) => message.receipt.dispatched) ?? [];
+      // Every receipt admitted before the wait, including batches deferred and handed back.
+      const admitted = [...(undelivered.get(recipientId) ?? [])];
       let aborted!: () => void;
       const cancellation = new Promise<never>((_resolve, reject) => {
         aborted = () => reject(new DOMException("Wait aborted", "AbortError"));
@@ -226,9 +368,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     close() {
       if (closing) return closing;
       closed = true;
+      for (const [recipientId, entry] of pending) {
+        entry.messages = refuseReplayable(entry.messages);
+        if (!entry.messages.length) {
+          entry.cancel();
+          pending.delete(recipientId);
+        }
+      }
       for (const recipientId of pending.keys()) flush(recipientId);
       // Each failure is reported and rejects its receipts; shutdown still drains other recipients.
-      closing = Promise.allSettled(dispatching.values()).then(() => undefined);
+      // A dispatch that deferred just before close redelivers at once, so wait for those too.
+      closing = (async () => {
+        while (dispatching.size || pending.size) {
+          for (const recipientId of pending.keys()) flush(recipientId);
+          await Promise.allSettled(dispatching.values());
+        }
+      })();
       return closing;
     },
   };
