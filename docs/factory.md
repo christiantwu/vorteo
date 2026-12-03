@@ -93,6 +93,24 @@ After the merge, choose Check merged policy. The confirm button stays off until 
 
 Lean Leads leave merging, labeling, installation and account changes to their owners. On Vorteo's own repository, integrating into `main`, publishing, installing and restarting stay with Vorteo :: Builds; see [task delivery](task-delivery.md).
 
+### Automated Lean triage
+
+Lean Factory still dispatches Builders only for issues carrying `factory:ready`. A repository can opt into automated triage on its primary Host by adding a `triage` section to `.github/vorteo-factory.json`:
+
+```json
+"triage": {
+  "enabled": true,
+  "intervalMinutes": 30,
+  "maxAutoReadyPerPass": 5,
+  "excludeLabels": ["needs-owner", "built-unshipped", "factory:blocked", "later"]
+}
+```
+
+On each scheduled pass, the live primary Host skips issues that already carry `factory:ready`, `factory:blocked`, an active claim branch, or any label in `excludeLabels`. For each remaining open issue, the daemon deterministically verifies full authorship and edit history before running a short-lived, zero-tool-effects evaluation session:
+
+- **Trusted-author issues only:** When the issue was authored and edited exclusively by trusted repository approvers and the evaluator confirms it has a clear goal, concrete scope, and actionable acceptance criteria, the daemon re-verifies the exact revision on GitHub and applies `factory:ready` (up to `maxAutoReadyPerPass`).
+- **Third-party contributors and ambiguous issues:** Any issue authored, body-edited, or retitled by an outside account is never auto-labeled, even if the evaluator returns ready. Instead, triage posts one Open Question on the project's Lead thread identifying the third-party contributor or open ambiguity and waits for explicit owner approval. When you answer, the daemon verifies the issue's content and edit history did not change after the question opened before applying `factory:ready`.
+
 ### Approve a Lean delivery recipe
 
 On the installation Host, open the project's Lean Releases screen and unlock owner controls. Inspect the delivery recipe before approving it. Check the repository, default branch, full commit SHA, commands, declared recipe files and digest. Include the scripts that implement the release steps in `releaseRecipeFiles` so their contents are covered by the approval.

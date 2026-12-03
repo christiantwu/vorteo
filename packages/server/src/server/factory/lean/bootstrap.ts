@@ -70,6 +70,9 @@ import {
 } from "./runtime.js";
 import { createSecurityRuntime, readExactReviewEvidence } from "./security-runtime.js";
 import { createLeanStateStore } from "./state.js";
+import { createActivityLog } from "./activity.js";
+import { createLeanTriage } from "./triage.js";
+import { createConfinedTriageEvaluator, createTriageGitHubAdapter } from "./triage-ports.js";
 import { createShadowObservationStore } from "./shadow-observations.js";
 import { localRunnerBinding } from "./runner-provenance.js";
 import { recoverPausedLean, settleLeanStop } from "./pause.js";
@@ -102,6 +105,14 @@ const gitSha = z.string().regex(/^[a-f0-9]{40}$/u);
 const configSchema = FactoryConfigV1Schema.extend({
   version: z.literal(1),
   builder: z.looseObject({ provider: z.string().min(1).optional() }).optional(),
+  triage: z
+    .looseObject({
+      enabled: z.boolean().optional(),
+      intervalMinutes: z.number().min(5).max(1440).optional(),
+      maxAutoReadyPerPass: z.number().int().min(1).max(20).optional(),
+      excludeLabels: z.array(z.string().min(1)).max(50).optional(),
+    })
+    .optional(),
   scratch: z.boolean().optional(),
   runners: z
     .looseObject({
@@ -1820,6 +1831,63 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     });
     const children = new Map<number, { runtime: Runtime; unsubscribe: () => void }>();
     const ownsPeer = peer?.installation === options.here;
+    let triageStopped = false;
+    const triageAccounts = createAccountTable({
+      projectId,
+      state,
+      accounts: options.runner.accounts,
+      roleAccounts: options.runner.roleAccounts,
+      accountDefinitions: options.runner.accountDefinitions,
+      accountPolicy: options.runner.accountPolicy,
+      now,
+    });
+    const triageActivity = createActivityLog(deps.paseoHome, projectId);
+    const triage = createLeanTriage({
+      paseoHome: deps.paseoHome,
+      projectId,
+      repository: options.repository,
+      now,
+      async readPolicy() {
+        return (await options.refreshAuthority())?.triage ?? null;
+      },
+      async canRun() {
+        if (triageStopped) return false;
+        const mode = await options.executionMode();
+        if (mode !== "live") return false;
+        return (await options.laneEpoch("intake")) !== null;
+      },
+      github: createTriageGitHubAdapter({
+        github: options.github,
+        repository: options.repository,
+        activeIssues: () => children.keys(),
+      }),
+      ownerThread: options.operations.ownerThread,
+      questions: options.operations.questions,
+      evaluator: createConfinedTriageEvaluator({
+        projectId,
+        installation: options.here,
+        accounts: triageAccounts,
+        projects: deps.workspace.projects,
+        workspaces: deps.workspace.workspaces,
+        agentManager: deps.runner.agentManager,
+        createAgent: deps.runner.createAgent,
+        allowHostCodexNoTools: Boolean(deps.managedBuilderPublication),
+        logger: deps.logger,
+        isStopped: () => triageStopped,
+      }),
+      async logActivity(entry) {
+        await triageActivity.append(entry);
+      },
+      onError(err) {
+        deps.logger.warn({ err, projectId }, "Lean Factory triage pass failed");
+      },
+    });
+    async function triggerTriage() {
+      const result = await triage.tick();
+      if (result && (result.autoReady.length > 0 || result.reconciledApprovals.length > 0)) {
+        wake();
+      }
+    }
     async function stopChildren(reason?: Parameters<LeanModePort["stop"]>[1]) {
       for (const [issue, child] of children) {
         if (!reason) child.runtime.detach();
@@ -1836,6 +1904,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       if (mode === "live") {
         delivery?.tick();
         if (config?.release?.checkout && !delivery) void attachDelivery();
+        if (config?.triage?.enabled) void triggerTriage();
       } else if (mode === "review-rehearsal" && config?.release) {
         await options.observeShadow?.(mode, [
           {
@@ -1945,9 +2014,12 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       },
       reconcile,
       async inspectDeadlines() {
-        await options.refreshAuthority();
+        const config = await options.refreshAuthority();
         const mode = await options.executionMode();
-        if (mode === "live") delivery?.tick();
+        if (mode === "live") {
+          delivery?.tick();
+          if (config?.triage?.enabled) void triggerTriage();
+        }
         if (allowsIssueEffects(mode)) await group.tickWatchdog();
       },
       subscribe(listener: () => void) {
@@ -1957,6 +2029,8 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         };
       },
       async stop(reason: Parameters<LeanModePort["stop"]>[1]) {
+        triageStopped = true;
+        triage.stop();
         deliveryControl.stop();
         if (deliveries.get(projectId) === deliveryControl) deliveries.delete(projectId);
         groups.delete(projectId);
