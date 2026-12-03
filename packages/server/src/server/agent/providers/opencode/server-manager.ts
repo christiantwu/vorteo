@@ -64,6 +64,7 @@ interface OpenCodeServerLane {
   currentServer: OpenCodeServerGeneration | null;
   startPromise: Promise<OpenCodeServerGeneration> | null;
   newServerPromise: Promise<OpenCodeServerGeneration> | null;
+  retirePromise: Promise<void> | null;
   retiredServers: Set<OpenCodeServerGeneration>;
   decorateBridge: boolean;
 }
@@ -112,6 +113,7 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     currentServer: null,
     startPromise: null,
     newServerPromise: null,
+    retirePromise: null,
     retiredServers: new Set(),
     decorateBridge: true,
   };
@@ -121,6 +123,7 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     currentServer: null,
     startPromise: null,
     newServerPromise: null,
+    retirePromise: null,
     retiredServers: new Set(),
     decorateBridge: false,
   };
@@ -310,93 +313,106 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
   }
 
   private async getNewServer(lane = this.sessionLane): Promise<OpenCodeServerGeneration> {
-    if (lane.newServerPromise) {
-      return lane.newServerPromise;
+    if (!lane.newServerPromise) {
+      lane.newServerPromise = Promise.resolve()
+        .then(async () => {
+          if (lane.retirePromise) await lane.retirePromise;
+          if (lane === this.catalogLane) {
+            await this.rotateCurrentServer(this.sessionLane, { ignoreStartupFailure: true });
+          }
+          await this.rotateCurrentServer(lane);
+          const server = await this.startServer(undefined, { decorateBridge: lane.decorateBridge });
+          if (!server.retired) {
+            lane.currentServer = server;
+          }
+          await server.ready;
+          return server;
+        })
+        .finally(() => {
+          lane.newServerPromise = null;
+        });
     }
+    const server = await lane.newServerPromise;
+    return !lane.retirePromise && this.isCurrentGeneration(lane, server)
+      ? server
+      : this.getCurrentServer(lane);
+  }
 
-    lane.newServerPromise = Promise.resolve()
-      .then(async () => {
-        if (lane === this.catalogLane) {
-          await this.rotateCurrentServer(this.sessionLane, { ignoreStartupFailure: true });
-        }
-        await this.rotateCurrentServer(lane);
-        const server = await this.startServer(undefined, { decorateBridge: lane.decorateBridge });
-        if (!server.retired) {
-          lane.currentServer = server;
-        }
-        await server.ready;
-        return server;
-      })
-      .finally(() => {
-        lane.newServerPromise = null;
-      });
-    return lane.newServerPromise;
+  private isCurrentGeneration(lane: OpenCodeServerLane, server: OpenCodeServerGeneration): boolean {
+    return lane.currentServer === server && !server.retired && this.isServerLive(server);
   }
 
   private async getCurrentServer(lane = this.sessionLane): Promise<OpenCodeServerGeneration> {
-    if (lane.newServerPromise) {
-      return lane.newServerPromise;
-    }
-
-    if (lane.startPromise) {
-      const server = await lane.startPromise;
-      await server.ready;
-      return server;
-    }
-
-    if (lane.currentServer && !lane.currentServer.process.killed) {
-      await lane.currentServer.ready;
-      return lane.currentServer;
-    }
-
-    lane.startPromise = this.startServer(undefined, { decorateBridge: lane.decorateBridge }).then(
-      (server) => {
-        if (!server.retired) {
-          lane.currentServer = server;
+    while (true) {
+      if (lane.retirePromise) await lane.retirePromise;
+      let server: OpenCodeServerGeneration;
+      if (lane.newServerPromise) {
+        server = await lane.newServerPromise;
+      } else if (lane.startPromise) {
+        server = await lane.startPromise;
+      } else {
+        const existing = lane.currentServer;
+        if (existing && this.isCurrentGeneration(lane, existing)) {
+          server = existing;
+        } else {
+          lane.startPromise = this.startServer(undefined, {
+            decorateBridge: lane.decorateBridge,
+          }).then((started) => {
+            if (!started.retired) lane.currentServer = started;
+            return started;
+          });
+          const currentStart = lane.startPromise;
+          server = await currentStart.finally(() => {
+            if (lane.startPromise === currentStart) lane.startPromise = null;
+          });
         }
-        return server;
-      },
-    );
-    const currentStart = lane.startPromise;
-    const result = await currentStart.finally(() => {
-      if (lane.startPromise === currentStart) {
-        lane.startPromise = null;
       }
-    });
-    await result.ready;
-    return result;
+      await server.ready;
+      // Retirement can run at any await above. Never hand out a cleared or
+      // retired generation after readiness; join the lane's next generation.
+      if (!lane.retirePromise && this.isCurrentGeneration(lane, server)) return server;
+    }
   }
 
   private async rotateCurrentServer(
     lane = this.sessionLane,
     options = { ignoreStartupFailure: false },
   ): Promise<void> {
-    const existing = lane.currentServer;
-    if (existing) {
-      existing.retired = true;
-      lane.retiredServers.add(existing);
-      lane.currentServer = null;
-      this.logger.info(generationLogContext(existing), "OpenCode server generation retired");
-      await this.cleanupRetiredServers(lane);
-    }
-    if (lane.startPromise) {
-      let pending: OpenCodeServerGeneration;
-      try {
-        pending = await lane.startPromise;
-      } catch (error) {
-        // A failed session launch must not block a catalog refresh. Cleanup
-        // failures still retain custody and must prevent further acquisition.
-        if (!options.ignoreStartupFailure || error instanceof OpenCodeCleanupUnverifiedError) {
-          throw error;
+    if (lane.retirePromise) return lane.retirePromise;
+    lane.retirePromise = Promise.resolve()
+      .then(async () => {
+        const existing = lane.currentServer;
+        if (existing) {
+          existing.retired = true;
+          lane.retiredServers.add(existing);
+          lane.currentServer = null;
+          this.logger.info(generationLogContext(existing), "OpenCode server generation retired");
+          await this.cleanupRetiredServers(lane);
         }
-        return;
-      }
-      pending.retired = true;
-      lane.retiredServers.add(pending);
-      lane.currentServer = null;
-      this.logger.info(generationLogContext(pending), "OpenCode server generation retired");
-      await this.cleanupRetiredServers(lane);
-    }
+        if (lane.startPromise) {
+          let pending: OpenCodeServerGeneration;
+          try {
+            pending = await lane.startPromise;
+          } catch (error) {
+            // A failed session launch must not block a catalog refresh. Cleanup
+            // failures still retain custody and must prevent further acquisition.
+            if (!options.ignoreStartupFailure || error instanceof OpenCodeCleanupUnverifiedError) {
+              throw error;
+            }
+            return undefined;
+          }
+          pending.retired = true;
+          lane.retiredServers.add(pending);
+          lane.currentServer = null;
+          this.logger.info(generationLogContext(pending), "OpenCode server generation retired");
+          await this.cleanupRetiredServers(lane);
+        }
+        return undefined;
+      })
+      .finally(() => {
+        lane.retirePromise = null;
+      });
+    return lane.retirePromise;
   }
 
   private async startServer(

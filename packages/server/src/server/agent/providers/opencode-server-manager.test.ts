@@ -104,6 +104,27 @@ describe("OpenCodeServerManager generations", () => {
     expect(runtime.terminatedPorts).toEqual([4031, 4032, 4033]);
   });
 
+  test("session acquisition overlapping forced catalog retirement gets a fresh decorated server", async () => {
+    const { manager, runtime } = createTestManager([4011, 4012, 4013], {
+      decorateServerEnv: (env) => ({ ...env, PASEO_BRIDGE: "enabled" }),
+    });
+    const session = await manager.acquireCurrent();
+    const catalogStart = manager.acquireCatalog({ force: true });
+    const sessionStart = manager.acquireCurrent();
+    const [catalog, nextSession] = await Promise.all([catalogStart, sessionStart]);
+    expect(nextSession.server.port).not.toBe(session.server.port);
+    expect(nextSession.server.port).not.toBe(catalog.server.port);
+    expect(nextSession.environment.PASEO_BRIDGE).toBe("enabled");
+    expect(catalog.environment.PASEO_BRIDGE).toBeUndefined();
+    expect(runtime.launchedPorts).toHaveLength(3);
+    expect(runtime.terminatedPorts).toEqual([]);
+    await session.release();
+    expect(runtime.terminatedPorts).toEqual([4011]);
+    await catalog.release();
+    await nextSession.release();
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+  });
+
   test("forced catalog refresh survives a pending session launch failure", async () => {
     let rejectLaunch!: (error: Error) => void;
     const pendingLaunch = new Promise<{ command: string; args: string[] }>((_resolve, reject) => {

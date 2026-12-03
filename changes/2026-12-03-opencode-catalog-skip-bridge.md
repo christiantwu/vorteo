@@ -4,4 +4,4 @@
 
 ## Maintenance review
 
-Reviewed OpenCode catalog refresh and server generation ownership. Catalog servers use a separate lane with the same coalescing, rotation, reference counting and cleanup as session servers, and cannot be reused for sessions. No provider credentials, session tools or user plugin settings change.
+Reviewed OpenCode catalog refresh and server generation ownership. Catalog servers use a separate lane with the same coalescing, rotation, reference counting and cleanup as session servers, and cannot be reused for sessions. No provider credentials, session tools or user plugin settings change. Concurrent session acquisition waits for retirement and rechecks generation readiness before returning a server.
