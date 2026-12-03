@@ -2,6 +2,10 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## Unreleased - 2026-12-03
+
+- After provider reconnection succeeds, Done is the primary action.
+
 ## 26.12.200 - 2026-12-02
 
 ### Factory updates
