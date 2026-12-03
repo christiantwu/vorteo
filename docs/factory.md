@@ -106,10 +106,10 @@ Lean Factory still dispatches Builders only for issues carrying `factory:ready`.
 }
 ```
 
-On each scheduled pass, the live primary Host skips issues that already carry `factory:ready`, `factory:blocked`, an active claim branch, or any label in `excludeLabels`. For each remaining open issue, the daemon deterministically verifies full authorship and edit history before running a short-lived, zero-tool-effects evaluation session:
+On each scheduled pass, the live primary Host skips issues that already carry `factory:ready`, `factory:blocked`, an active claim branch, or any label in `excludeLabels`, failing closed if claim status cannot be read. For each remaining open issue, the daemon deterministically verifies full authorship and edit history before running a short-lived, zero-tool-effects evaluation session isolated to that single issue:
 
-- **Trusted-author issues only:** When the issue was authored and edited exclusively by trusted repository approvers and the evaluator confirms it has a clear goal, concrete scope, and actionable acceptance criteria, the daemon re-verifies the exact revision on GitHub and applies `factory:ready` (up to `maxAutoReadyPerPass`).
-- **Third-party contributors and ambiguous issues:** Any issue authored, body-edited, or retitled by an outside account is never auto-labeled, even if the evaluator returns ready. Instead, triage posts one Open Question on the project's Lead thread identifying the third-party contributor or open ambiguity and waits for explicit owner approval. When you answer, the daemon verifies the issue's content and edit history did not change after the question opened before applying `factory:ready`.
+- **Trusted-author issues only:** When the issue was authored and edited exclusively by trusted repository approvers and its isolated evaluation confirms a clear goal, concrete scope, and actionable acceptance criteria, the daemon checks authority and claim state, verifies the exact revision before and after applying `factory:ready` (rolling the label back if an edit raced the write), and records the approved fingerprint for dispatch verification (up to `maxAutoReadyPerPass`).
+- **Third-party contributors and ambiguous issues:** Any issue authored, body-edited, or retitled by an outside account never enters auto-ready evaluation and can never be auto-labeled or skipped. Instead, triage runs a separate summary-only evaluation, persists a revision-pinned Open Question batch on the project's Lead thread, and waits for explicit owner approval. When you answer, the daemon verifies the issue's content, edit history, and claim status before and after applying `factory:ready`, rolling back on a concurrent revision change.
 
 ### Approve a Lean delivery recipe
 

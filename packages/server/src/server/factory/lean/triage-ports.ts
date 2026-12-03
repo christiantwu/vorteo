@@ -9,9 +9,9 @@ import {
 } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
 import { readIssueFacts, readTrustedAccounts } from "../project/trust.js";
-import type { AccountTable } from "./types.js";
 import { runnerStatusFromAgent } from "./runners.js";
 import type { LeanTriageOptions, TriageEvaluator, TriageIssueSummary } from "./triage.js";
+import type { AccountTable } from "./types.js";
 
 const MAX_LIST_PAGES = 3;
 const TRIAGE_EVAL_TIMEOUT_MS = 180_000;
@@ -94,16 +94,34 @@ export function createTriageGitHubAdapter(input: {
         "GET",
         `repos/${repository}/git/matching-refs/heads/factory/issue-`,
       );
-      if (response.status === 200) {
-        const refs = z.array(refItemSchema).safeParse(response.body);
-        if (refs.success) {
-          for (const entry of refs.data) {
-            const match = entry.ref.match(/^refs\/heads\/factory\/issue-(\d+)$/u);
-            if (match) leased.add(Number(match[1]));
-          }
-        }
+      if (response.status !== 200) {
+        throw new Error(
+          `GitHub returned ${response.status} while verifying active Factory claims for triage.`,
+        );
+      }
+      const refs = z.array(refItemSchema).safeParse(response.body);
+      if (!refs.success) {
+        throw new Error("GitHub returned unreadable Factory claim refs for triage.");
+      }
+      for (const entry of refs.data) {
+        const match = entry.ref.match(/^refs\/heads\/factory\/issue-(\d+)$/u);
+        if (match) leased.add(Number(match[1]));
       }
       return leased;
+    },
+    async isIssueLeased(issue) {
+      for (const active of activeIssues()) {
+        if (active === issue) return true;
+      }
+      const response = await github.rest(
+        "GET",
+        `repos/${repository}/git/ref/heads/factory/issue-${issue}`,
+      );
+      if (response.status === 404) return false;
+      if (response.status === 200) return true;
+      throw new Error(
+        `GitHub returned ${response.status} while checking claim branch for issue #${issue}.`,
+      );
     },
     async addReadyLabel(issue) {
       const response = await github.rest("POST", `repos/${repository}/issues/${issue}/labels`, {
@@ -112,6 +130,16 @@ export function createTriageGitHubAdapter(input: {
       if (response.status < 200 || response.status >= 300) {
         throw new Error(`GitHub refused factory:ready label on #${issue} (${response.status}).`);
       }
+    },
+    async removeReadyLabel(issue) {
+      const response = await github.rest(
+        "DELETE",
+        `repos/${repository}/issues/${issue}/labels/${encodeURIComponent("factory:ready")}`,
+      );
+      if (response.status === 404 || (response.status >= 200 && response.status < 300)) return;
+      throw new Error(
+        `GitHub refused removing factory:ready label on #${issue} (${response.status}).`,
+      );
     },
   };
 }
@@ -177,14 +205,19 @@ async function ensureTriageWorkspace(
 function subscribeTriageTurn(
   agentManager: Pick<AgentManager, "subscribe">,
   agentId: string,
-): { settled: Promise<"idle" | "error" | "removed" | "timeout">; unsubscribe: () => void } {
+  signal: AbortSignal,
+): {
+  settled: Promise<"idle" | "error" | "removed" | "timeout" | "aborted">;
+  unsubscribe: () => void;
+} {
   let unsubscribe = () => {};
-  let settle: ((outcome: "idle" | "error" | "removed" | "timeout") => void) | null = null;
-  const settled = new Promise<"idle" | "error" | "removed" | "timeout">((resolve) => {
+  let settle: ((outcome: "idle" | "error" | "removed" | "timeout" | "aborted") => void) | null =
+    null;
+  const settled = new Promise<"idle" | "error" | "removed" | "timeout" | "aborted">((resolve) => {
     settle = resolve;
   });
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const finish = (outcome: "idle" | "error" | "removed" | "timeout") => {
+  const finish = (outcome: "idle" | "error" | "removed" | "timeout" | "aborted") => {
     const resolve = settle;
     if (!resolve) return;
     settle = null;
@@ -192,8 +225,15 @@ function subscribeTriageTurn(
       clearTimeout(timer);
       timer = null;
     }
+    signal.removeEventListener("abort", onAbort);
     resolve(outcome);
   };
+  const onAbort = () => finish("aborted");
+  if (signal.aborted) {
+    finish("aborted");
+    return { settled, unsubscribe };
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
   timer = setTimeout(() => finish("timeout"), TRIAGE_EVAL_TIMEOUT_MS);
   unsubscribe = agentManager.subscribe(
     (event) => {
@@ -217,14 +257,37 @@ function subscribeTriageTurn(
         clearTimeout(timer);
         timer = null;
       }
+      signal.removeEventListener("abort", onAbort);
       unsubscribe();
     },
   };
 }
 
+async function isTriageAuthorized(
+  isStopped: () => boolean,
+  signal: AbortSignal,
+  verifyAuthority: () => Promise<boolean>,
+): Promise<boolean> {
+  if (isStopped() || signal.aborted) return false;
+  return await verifyAuthority();
+}
+
+function stripCodexSeparator(
+  providerType: string,
+  reply: string | null | undefined,
+): string | null {
+  if (!reply) return null;
+  const separator = "\n\n---\n\n";
+  if (providerType === "codex" && reply.startsWith(separator)) {
+    return reply.slice(separator.length);
+  }
+  return reply;
+}
+
 /**
  * Runs one short-lived, zero-tool-effects confined `foreman-op` session on the local Host to
- * qualify candidate issues, then archives it. Fails closed if no confined provider boundary exists.
+ * qualify or summarize one candidate issue, then archives it. Fails closed on missing boundary,
+ * cancellation, or authority loss.
  */
 export function createConfinedTriageEvaluator(input: {
   projectId: string;
@@ -253,8 +316,9 @@ export function createConfinedTriageEvaluator(input: {
   isStopped(): boolean;
 }): TriageEvaluator {
   return {
-    async evaluate({ systemPrompt, prompt }) {
-      if (input.isStopped()) return null;
+    async evaluate({ systemPrompt, prompt, signal, verifyAuthority }) {
+      const stillAuthorized = () => isTriageAuthorized(input.isStopped, signal, verifyAuthority);
+      if (!(await stillAuthorized())) return null;
       const choice = await input.accounts.choose({ role: "foreman-op", serverId: null, avoid: [] });
       if ("parked" in choice || !choice.account) return null;
 
@@ -271,14 +335,14 @@ export function createConfinedTriageEvaluator(input: {
       }
 
       const project = await input.projects.get(input.projectId);
-      if (!project || project.archivedAt !== null) return null;
+      if (!project || project.archivedAt !== null || !(await stillAuthorized())) return null;
       const workspace = await ensureTriageWorkspace(
         input.workspaces,
         input.projectId,
         project.rootPath,
       );
       const agentId = randomUUID();
-      const { settled, unsubscribe } = subscribeTriageTurn(input.agentManager, agentId);
+      const { settled, unsubscribe } = subscribeTriageTurn(input.agentManager, agentId, signal);
 
       try {
         await input.createAgent({
@@ -302,6 +366,9 @@ export function createConfinedTriageEvaluator(input: {
           firstAgentContext: { prompt },
           origin: "agent",
           async onCreated({ agentId: createdId }) {
+            if (!(await stillAuthorized())) {
+              throw new Error("Factory triage lost authority before starting evaluation.");
+            }
             const agent = input.agentManager.getAgent(createdId);
             const toolPolicy = input.agentManager.getPaseoToolPolicy(createdId);
             if (!verifyTriageBoundary(choice.providerType, agent, toolPolicy?.enabled)) {
@@ -313,14 +380,10 @@ export function createConfinedTriageEvaluator(input: {
         const live = input.agentManager.getAgent(agentId);
         const outcome =
           live && runnerStatusFromAgent(live).kind === "idle" ? "idle" : await settled;
-        if (outcome !== "idle" || input.isStopped()) return null;
+        if (outcome !== "idle" || !(await stillAuthorized())) return null;
 
         const reply = await input.agentManager.getLastAssistantMessage(agentId);
-        const separator = "\n\n---\n\n";
-        if (choice.providerType === "codex" && reply?.startsWith(separator)) {
-          return reply.slice(separator.length);
-        }
-        return reply ?? null;
+        return stripCodexSeparator(choice.providerType, reply);
       } finally {
         unsubscribe();
         await input.agentManager.cancelAgentRun(agentId).catch(() => {});

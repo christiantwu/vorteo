@@ -1832,6 +1832,14 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     const children = new Map<number, { runtime: Runtime; unsubscribe: () => void }>();
     const ownsPeer = peer?.installation === options.here;
     let triageStopped = false;
+    let triageEpoch = 0;
+    let triageActive = false;
+    function invalidateTriageEpoch() {
+      if (triageActive) {
+        triageActive = false;
+        triageEpoch += 1;
+      }
+    }
     const triageAccounts = createAccountTable({
       projectId,
       state,
@@ -1847,14 +1855,35 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       projectId,
       repository: options.repository,
       now,
-      async readPolicy() {
-        return (await options.refreshAuthority())?.triage ?? null;
-      },
-      async canRun() {
-        if (triageStopped) return false;
+      async readAuthority() {
+        if (triageStopped) return null;
+        const config = await options.refreshAuthority();
         const mode = await options.executionMode();
-        if (mode !== "live") return false;
-        return (await options.laneEpoch("intake")) !== null;
+        const lane = await options.laneEpoch("intake");
+        if (mode !== "live" || !config?.triage?.enabled || lane === null) {
+          invalidateTriageEpoch();
+          return null;
+        }
+        if (!triageActive) {
+          triageActive = true;
+          triageEpoch += 1;
+        }
+        return { epoch: triageEpoch, policy: config.triage };
+      },
+      async verifyAuthority(pinnedEpoch) {
+        if (triageStopped || !triageActive || pinnedEpoch !== triageEpoch) return false;
+        const config = await options.refreshAuthority();
+        const mode = await options.executionMode();
+        if (mode !== "live" || !config?.triage?.enabled) {
+          invalidateTriageEpoch();
+          return false;
+        }
+        const laneOk = await options.fenceLane("intake", 1);
+        if (!laneOk) {
+          invalidateTriageEpoch();
+          return false;
+        }
+        return !triageStopped && triageActive && pinnedEpoch === triageEpoch;
       },
       github: createTriageGitHubAdapter({
         github: options.github,
@@ -1918,41 +1947,15 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       }
     }
 
-    async function reconcile() {
-      if (options.pausedMachineCleanupForIssue && (await options.isOwnerPaused())) return;
-      const config = await options.refreshAuthority();
-      const refusal = placementRefusal(config);
-      if (refusal && refusal !== lastPlacementRefusal && config?.shadow !== "dry-run") {
-        deps.logger.warn({ projectId }, refusal);
-      }
-      lastPlacementRefusal = refusal;
-      const mode = await options.executionMode();
-      if (!allowsIssueEffects(mode)) {
-        if (options.pausedMachineCleanupForIssue && (await options.isOwnerPaused())) return;
-        await stopChildren();
-        if (mode === "dry-run") await discoverLeanIssues(options, mode);
-        return;
-      }
-      await observeOrAdvanceDelivery(mode, config);
-      const publisher = await options.resolveBuilderPublisher();
-      if (publisher !== attachedPublisher) {
-        await stopChildren();
-        attachedPublisher = publisher;
-      }
-      const { discovered, queueReady } = await discoverLeanIssues(options);
-      await group.syncCapacityWaits(queueReady);
-      await options
-        .cleanClosedClaims?.()
-        .catch((error) =>
-          deps.logger.warn(
-            { err: error, projectId },
-            "Factory could not finish cleaning closed issue claims",
-          ),
-        );
+    async function admitDiscoveredIssues(
+      discovered: readonly number[],
+      publisher: Options["builderPublication"],
+    ) {
       const slots = Math.max(1, (await state.read(projectId)).local.runners);
       for (const issue of discovered) {
         if (children.has(issue)) continue;
         if (children.size >= slots) break;
+        if (!(await triage.verifyDispatchSafety(issue))) continue;
         const runtime = createLeanRuntime(
           {
             ...options,
@@ -1982,6 +1985,41 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
           deps.logger.warn({ err: error, projectId, issue }, "Lean Factory issue recovery failed");
         }
       }
+    }
+
+    async function reconcile() {
+      if (options.pausedMachineCleanupForIssue && (await options.isOwnerPaused())) return;
+      const config = await options.refreshAuthority();
+      const refusal = placementRefusal(config);
+      if (refusal && refusal !== lastPlacementRefusal && config?.shadow !== "dry-run") {
+        deps.logger.warn({ projectId }, refusal);
+      }
+      lastPlacementRefusal = refusal;
+      const mode = await options.executionMode();
+      if (!allowsIssueEffects(mode)) {
+        invalidateTriageEpoch();
+        if (options.pausedMachineCleanupForIssue && (await options.isOwnerPaused())) return;
+        await stopChildren();
+        if (mode === "dry-run") await discoverLeanIssues(options, mode);
+        return;
+      }
+      await observeOrAdvanceDelivery(mode, config);
+      const publisher = await options.resolveBuilderPublisher();
+      if (publisher !== attachedPublisher) {
+        await stopChildren();
+        attachedPublisher = publisher;
+      }
+      const { discovered, queueReady } = await discoverLeanIssues(options);
+      await group.syncCapacityWaits(queueReady);
+      await options
+        .cleanClosedClaims?.()
+        .catch((error) =>
+          deps.logger.warn(
+            { err: error, projectId },
+            "Factory could not finish cleaning closed issue claims",
+          ),
+        );
+      await admitDiscoveredIssues(discovered, publisher);
       if (children.size === 0) {
         await group.noteIdlePoll();
         return;
@@ -2030,6 +2068,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       },
       async stop(reason: Parameters<LeanModePort["stop"]>[1]) {
         triageStopped = true;
+        invalidateTriageEpoch();
         triage.stop();
         deliveryControl.stop();
         if (deliveries.get(projectId) === deliveryControl) deliveries.delete(projectId);
