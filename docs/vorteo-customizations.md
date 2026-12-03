@@ -1,6 +1,6 @@
 # Vorteo customizations beyond Paseo
 
-Lab owner pages show their interface source after unlock, including pages opened before the owner session began. General settings reports the current document source. Signed-in Lab pages automatically return to the live interface at the same URL when ready.
+Lab owner pages show their interface source after unlock, including pages opened before the owner session began. General settings reports the current document source. Signed-in Lab pages automatically return to the live interface at the same URL when ready. The web bundle includes the browser status control even when the tab starts on the published interface.
 
 Maintenance review (2026-12-03): Reviewed workspace pane remount test deadlines against the cold bridge startup allowance and the sibling workspace suite. Only the suite deadline changes; all assertions, waits and test steps remain unchanged. Production timeouts are unchanged.
 
