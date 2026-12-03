@@ -1132,4 +1132,31 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       runtime.detach();
     }
   });
+
+  it("keeps ingress closed and the saved reply unread when a local branch advanced without a saved plan under an active lease", async () => {
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      startLoaded: false,
+      omitSavedPlan: true,
+      spyIngress: true,
+      branchHeadSha: movedHead,
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      await runtime.recover();
+      await runtime.reconcile();
+
+      expect(fx.loadAgent).not.toHaveBeenCalled();
+      expect(fx.ingressRegister).not.toHaveBeenCalled();
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+      expect(fx.pullPosts).toHaveLength(0);
+      expect(fx.createAgent).not.toHaveBeenCalled();
+      expect(fx.archiveAgent).not.toHaveBeenCalled();
+      const ledger = await fx.state.read(projectId);
+      expect(ledger.runners[agentId]?.closedAt).toBeNull();
+      expect(ledger.escalations.some((e) => e.blocksIssues.includes(issue))).toBe(true);
+    } finally {
+      runtime.detach();
+    }
+  });
 });
