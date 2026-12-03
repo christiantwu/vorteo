@@ -1586,19 +1586,31 @@ it("accepts a private plan only from the primary for this claim and fresh reques
   ).resolves.toBeNull();
 });
 
-it.each(["go", "receive", "disclose"] as const)(
-  "checks an issue hold at the final peer %s effect",
+const secondaryEffects = [
+  "go",
+  "receive",
+  "disclose",
+  "direct",
+  "needs-review",
+  "sensitive",
+  "review-plan",
+  "deliver-plan",
+] as const;
+it.each(secondaryEffects)(
+  "enforces the secondary Builder's dispatch and private handoff authority for %s",
   async (effect) => {
     const home = await mkdtemp(path.join(os.tmpdir(), "factory-peer-hold-"));
+    const direct = effect === "direct" || effect === "needs-review" || effect === "sensitive";
+    const building = direct || effect === "go";
     const issue = 7;
     const projectId = "project";
     const repository = "fixture/repository";
     const primary = "primary/project";
     const claimant = "secondary/project";
-    const here = effect === "disclose" ? primary : claimant;
+    const here = effect === "disclose" || effect === "review-plan" ? primary : claimant;
     const branch = "factory/issue-7";
     const base = "a".repeat(40);
-    const head = effect === "go" ? base : "b".repeat(40);
+    const head = building ? base : "b".repeat(40);
     const generation = "72faabf5-f529-4127-847c-01801862edac";
     const now = () => new Date(0);
     const at = now().toISOString();
@@ -1660,7 +1672,10 @@ it.each(["go", "receive", "disclose"] as const)(
         {
           number: issue,
           title: "Issue",
-          labels: ["factory:ready"],
+          labels:
+            effect === "needs-review"
+              ? ["factory:ready", "factory:needs-plan-review"]
+              : ["factory:ready"],
           trust: { trusted: true, reason: "fixture" },
           heavy: false,
           priority: false,
@@ -1671,22 +1686,21 @@ it.each(["go", "receive", "disclose"] as const)(
           sendBacks: [],
         },
       ],
-      pulls:
-        effect === "go"
-          ? []
-          : [
-              {
-                number: 9,
-                head,
-                branch,
-                sameRepo: true,
-                files: plan.record.files,
-                checks: "passing",
-                mergeable: true,
-                trustedThreadsOpen: 0,
-                labels: [],
-              },
-            ],
+      pulls: building
+        ? []
+        : [
+            {
+              number: 9,
+              head,
+              branch,
+              sameRepo: true,
+              files: plan.record.files,
+              checks: "passing",
+              mergeable: true,
+              trustedThreadsOpen: 0,
+              labels: [],
+            },
+          ],
       verdicts: [],
       acceptances: [],
       merged: [],
@@ -1775,6 +1789,7 @@ it.each(["go", "receive", "disclose"] as const)(
           runtimeGo?: Record<
             string,
             {
+              direct?: boolean;
               plan: typeof plan.record;
               at: string;
               builderAgentId: string;
@@ -1814,11 +1829,12 @@ it.each(["go", "receive", "disclose"] as const)(
           workspaceId: "workspace",
         };
         data.privatePlans = { [issue]: plan };
-        if (effect === "receive") {
+        if (effect === "receive" || effect === "deliver-plan") {
           data.runtimeGo = {
             [issue]: {
               plan: plan.record,
               at,
+              direct: effect === "deliver-plan",
               builderAgentId: "builder",
               claimGeneration: generation,
             },
@@ -1873,7 +1889,13 @@ it.each(["go", "receive", "disclose"] as const)(
               version: 1,
               mode: "lean",
               order: [primary],
-              runners: { placement: "host" },
+              runners: {
+                placement: "host",
+                ...(direct || effect === "review-plan" || effect === "deliver-plan"
+                  ? { secondaryDispatch: "direct" }
+                  : {}),
+              },
+              sensitivePaths: effect === "sensitive" ? ["src/**"] : [],
               machines: { [primary]: {}, [claimant]: {} },
             },
           };
@@ -1888,12 +1910,14 @@ it.each(["go", "receive", "disclose"] as const)(
             return { status: 200, body: { ref: "refs/heads/" + branch, object: { sha: head } } };
           },
         },
-        privatePlanPeer: {
-          installation: here,
-          exchange,
-          hasPeer: () => true,
-          listen: async () => async () => {},
-        },
+        privatePlanPeer: direct
+          ? undefined
+          : {
+              installation: here,
+              exchange,
+              hasPeer: () => true,
+              listen: async () => async () => {},
+            },
         hostDispatch: {
           isPrimary: () => here === primary,
           refs: {
@@ -1926,7 +1950,34 @@ it.each(["go", "receive", "disclose"] as const)(
       const bind = group.bind.bind(group);
       const bindIssue = vi.spyOn(group, "bind").mockImplementation(bind);
       runtime = createLeanRuntime(options, group);
-      if (effect === "go") await runtime.reconcile();
+      if (effect === "deliver-plan") {
+        exchange.mockRejectedValueOnce(new Error("Primary offline"));
+        exchange.mockResolvedValue({ authenticatedPeer: primary, payload: true });
+        await runtime.reconcile();
+        await runtime.reconcile();
+        await runtime.reconcile();
+        expect(exchange.mock.calls).toEqual(
+          Array(2).fill([primary, { kind: "review-plan", proposal, head, pullNumber: 9 }]),
+        );
+        return;
+      }
+      if (effect === "review-plan") {
+        const message = { kind: "review-plan" as const, proposal, head, pullNumber: 9 };
+        const store = createPeerPlanStore(state, projectId, issue);
+        expect(await runtime.receivePrivatePlan(claimant, { ...message, head: base })).toBe(false);
+        expect(await store.read()).toBeUndefined();
+        expect(await runtime.receivePrivatePlan(claimant, message)).toBe(true);
+        expect(await runtime.receivePrivatePlan(claimant, message)).toBe(true);
+        expect(await store.read()).toEqual({ proposal, approved: true, direct: true });
+        expect(enqueue).not.toHaveBeenCalled();
+        return;
+      }
+      if (building) await runtime.reconcile();
+      if (direct) {
+        expect(exchange).not.toHaveBeenCalled();
+        expect(enqueue).toHaveBeenCalledTimes(effect === "direct" ? 1 : 0);
+        return;
+      }
       if (effect === "receive") {
         await expect(
           runtime.receivePrivatePlan(primary, { kind: "send-back", decision }),
