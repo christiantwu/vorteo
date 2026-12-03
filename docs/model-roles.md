@@ -1,6 +1,6 @@
 # Model and role guidance
 
-This is a living record of how providers, models and reasoning levels have performed in particular roles. Read it before you choose a preset for a coordinator, builder or reviewer, or configure a role that Vorteo dispatches automatically, such as a Factory role, Builds or a scheduled operational agent. Add to it whenever you learn something new. The owner's explicit choice always wins over this guidance.
+This is a living record of how providers, models and reasoning levels have performed in particular roles. Read it before you choose a preset for a coordinator, builder or reviewer, or configure a role that Vorteo dispatches automatically, such as a Factory role, the build role or a scheduled operational agent. Add to it whenever you learn something new. The owner's explicit choice always wins over this guidance.
 
 Record findings, not rankings. A model that suits one role can be the wrong choice for another, and most entries rest on a few observations. Say what the evidence is and how far it reaches.
 
