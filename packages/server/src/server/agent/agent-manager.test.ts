@@ -18183,133 +18183,149 @@ test("periodic review scan honors the hourly cooldown and stops without creating
   }
 });
 
-test("periodic review and condition wakes skip 0% telemetry without spending ladder or caps, and quota_exhausted preserves review ladder", async () => {
-  const workdir = mkdtempSync(join(tmpdir(), "blocked-review-quota-"));
-  const storage = new AgentStorage(join(workdir, "agents"), logger);
-  const client = new SessionRecordingAgentClient();
-  let now = Date.now();
-  const manager = new AgentManager({
-    clients: { codex: client },
-    registry: storage,
-    logger,
-    now: () => now,
-  });
-  const queue = new MessageQueueService(
-    new MessageQueueStore(workdir),
-    new QueueAttachmentStore(workdir),
-  );
-  manager.setMessageQueueControl(queue);
-  let remainingPct = 0;
-  const gate = new AccountQuotaGate({
-    readCachedUsage: async () => ({
-      fetchedAt: new Date(now).toISOString(),
-      providers: [
-        {
-          providerId: "codex",
-          providerLabel: "Codex",
-          status: "available",
-          windows: [{ id: "5h", label: "5h", remainingPct, usedPct: 100 - remainingPct }],
-          fetchedAt: new Date(now).toISOString(),
-        } as never,
-      ],
-    }),
-    readHeldThreads: (provider) => manager.readHeldThreadsForProvider(provider),
-    resolveProviderType: (provider) => manager.resolveProviderType(provider),
-    now: () => now,
-  });
-  manager.setAccountQuotaGate(gate);
-  let agentId: string | undefined;
-  try {
-    const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
-      workspaceId: undefined,
-    });
-    agentId = agent.id;
-    manager.setChecklistWakeConditionsReadiness(() => true);
-    await manager.mutateChecklist(agent.id, {
-      operation: "create",
-      id: "blocked",
-      text: "Check prerequisite",
-    });
-    await manager.mutateChecklist(agent.id, {
-      operation: "update",
-      id: "blocked",
-      status: "blocked",
-      wakeCondition: { kind: "deadline", at: new Date(now - 1_000).toISOString() },
-    });
-    await manager.flush();
-    const record = storage.getLoadedRecord(agent.id)!;
-    now =
-      Math.max(
-        Date.parse(record.createdAt),
-        Date.parse(record.lastActivityAt ?? record.createdAt),
-      ) + 300_001;
-
-    // 0% telemetry skips condition wake and periodic review without starting a session or spending ladder.
-    expect(
-      await manager.canPrepareChecklistConditionWake(
-        agent.id,
-        record.checklistWakeGenerations ?? [],
-        () => true,
-      ),
-    ).toBe(false);
-
-    let turns = 0;
-    client.sessions[0]!.startTurn = async () => {
-      turns += 1;
-      const turnId = `quota-turn-${turns}`;
-      setTimeout(() => {
-        client.sessions[0]!.pushEvent({ type: "turn_started", provider: "codex", turnId });
-        client.sessions[0]!.pushEvent({
-          type: "turn_failed",
-          provider: "codex",
-          turnId,
-          code: "quota_exhausted",
-          error: "Quota exhausted",
-        });
-      }, 0);
-      return { turnId };
-    };
-
-    const reviews = new BlockedTaskReviewService({
-      agentManager: manager,
-      agentStorage: storage,
+test.each([
+  { code: "rate_limit_exceeded", error: "Request refused", delay: 60_000 },
+  { code: undefined, error: "HTTP 429 Too Many Requests. Retry-After: 120", delay: 120_000 },
+])(
+  "periodic review and condition wakes skip 0% telemetry and recover from $error on the first eligible tick",
+  async ({ code, error, delay }) => {
+    const workdir = mkdtempSync(join(tmpdir(), "blocked-review-quota-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new SessionRecordingAgentClient();
+    let now = Date.now();
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
       logger,
-      enabled: () => true,
       now: () => now,
     });
-    await reviews.tick();
-    expect(turns).toBe(0);
-    expect((await storage.get(agent.id))?.blockedReviewCount).toBeUndefined();
-    expect((await storage.get(agent.id))?.lastBlockedReviewAt).toBeUndefined();
-
-    // When quota looks clear but a review hits live quota_exhausted, the ladder is not spent.
-    remainingPct = 100;
-    await manager.mutateChecklist(agent.id, {
-      operation: "update",
-      id: "blocked",
-      wakeCondition: null,
-    });
-    await manager.flush();
-    const refreshed = storage.getLoadedRecord(agent.id)!;
-    now = Math.max(
-      now,
-      Math.max(
-        Date.parse(refreshed.createdAt),
-        Date.parse(refreshed.lastActivityAt ?? refreshed.createdAt),
-      ) + 300_001,
+    const queue = new MessageQueueService(
+      new MessageQueueStore(workdir),
+      new QueueAttachmentStore(workdir),
     );
-    expect(blockedReviewDue(refreshed, now)).toBe(true);
-    await reviews.tick();
-    expect((await storage.get(agent.id))?.blockedReviewCount).toBe(1);
-    expect(turns).toBe(1);
-    reviews.stop();
-  } finally {
-    queue.close();
-    if (agentId) await manager.closeAgent(agentId);
-    await manager.flush();
-    rmSync(workdir, { recursive: true, force: true });
-  }
-});
+    manager.setMessageQueueControl(queue);
+    let remainingPct = 0;
+    const gate = new AccountQuotaGate({
+      readCachedUsage: async () => ({
+        fetchedAt: new Date(now).toISOString(),
+        providers: [
+          {
+            providerId: "codex",
+            providerLabel: "Codex",
+            status: "available",
+            windows: [{ id: "5h", label: "5h", remainingPct, usedPct: 100 - remainingPct }],
+            fetchedAt: new Date(now).toISOString(),
+          } as never,
+        ],
+      }),
+      readHeldThreads: (provider) => manager.readHeldThreadsForProvider(provider),
+      resolveProviderType: (provider) => manager.resolveProviderType(provider),
+      now: () => now,
+    });
+    manager.setAccountQuotaGate(gate);
+    let agentId: string | undefined;
+    try {
+      const agent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+      });
+      agentId = agent.id;
+      manager.setChecklistWakeConditionsReadiness(() => true);
+      await manager.mutateChecklist(agent.id, {
+        operation: "create",
+        id: "blocked",
+        text: "Check prerequisite",
+      });
+      await manager.mutateChecklist(agent.id, {
+        operation: "update",
+        id: "blocked",
+        status: "blocked",
+        wakeCondition: { kind: "deadline", at: new Date(now - 1_000).toISOString() },
+      });
+      await manager.flush();
+      const record = storage.getLoadedRecord(agent.id)!;
+      now =
+        Math.max(
+          Date.parse(record.createdAt),
+          Date.parse(record.lastActivityAt ?? record.createdAt),
+        ) + 300_001;
+
+      // 0% telemetry skips condition wake and periodic review without starting a session or spending ladder.
+      expect(
+        await manager.canPrepareChecklistConditionWake(
+          agent.id,
+          record.checklistWakeGenerations ?? [],
+          () => true,
+        ),
+      ).toBe(false);
+
+      let turns = 0;
+      client.sessions[0]!.startTurn = async () => {
+        turns += 1;
+        const turnId = `quota-turn-${turns}`;
+        setTimeout(() => {
+          client.sessions[0]!.pushEvent({ type: "turn_started", provider: "codex", turnId });
+          client.sessions[0]!.pushEvent({
+            type: "turn_failed",
+            provider: "codex",
+            turnId,
+            code: turns === 1 ? code : "quota_exhausted",
+            error: turns === 1 ? error : "Quota exhausted",
+          });
+        }, 0);
+        return { turnId };
+      };
+
+      const reviews = new BlockedTaskReviewService({
+        agentManager: manager,
+        agentStorage: storage,
+        logger,
+        enabled: () => true,
+        now: () => now,
+      });
+      await reviews.tick();
+      expect(turns).toBe(0);
+      expect((await storage.get(agent.id))?.blockedReviewCount).toBeUndefined();
+      expect((await storage.get(agent.id))?.lastBlockedReviewAt).toBeUndefined();
+
+      // A capacity refusal leaves the thread idle and the next review slot available.
+      remainingPct = 100;
+      await manager.mutateChecklist(agent.id, {
+        operation: "update",
+        id: "blocked",
+        wakeCondition: null,
+      });
+      await manager.flush();
+      const refreshed = storage.getLoadedRecord(agent.id)!;
+      now = Math.max(
+        now,
+        Math.max(
+          Date.parse(refreshed.createdAt),
+          Date.parse(refreshed.lastActivityAt ?? refreshed.createdAt),
+        ) + 300_001,
+      );
+      expect(blockedReviewDue(refreshed, now)).toBe(true);
+      await reviews.tick();
+      expect((await storage.get(agent.id))?.blockedReviewCount).toBe(1);
+      expect(turns).toBe(1);
+      expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+      if (delay > 60_000) {
+        now += 60_000;
+        await reviews.tick();
+        expect(turns).toBe(1);
+      }
+      now += 60_000;
+      await reviews.tick();
+      expect(turns).toBe(2);
+      expect((await storage.get(agent.id))?.blockedReviewCount).toBe(2);
+      reviews.stop();
+    } finally {
+      queue.close();
+      if (agentId) await manager.closeAgent(agentId);
+      await manager.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("periodic review yields to a goal pause received during durable preparation", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "blocked-review-manager-"));
