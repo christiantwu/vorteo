@@ -21,7 +21,7 @@ import { signMachinePayload, verifyMachinePayload } from "./host-key.js";
 import { createPausedMachineCleanup } from "./paused-cleanup.js";
 import { retryPausedHostClaims } from "./paused-retry.js";
 import { resolveMachineRoles } from "./roles.js";
-import { verifyHostBuilderWorktreeCustody } from "./host-worktree-custody.js";
+import { verifiedHostBuilderPool } from "./host-worktree-custody.js";
 
 let root: string;
 beforeEach(async () => {
@@ -434,7 +434,7 @@ async function linkedHostWorktree() {
   git(["--git-dir", mainRepoRoot, "fetch", "--quiet", seed, `HEAD:refs/heads/${branch}`]);
   git(["--git-dir", mainRepoRoot, "worktree", "add", "--quiet", cwd, branch]);
   const workspaceId = `wks_${hash(`${projectId}/${key}`).slice(0, 16)}`;
-  const input: Parameters<typeof verifyHostBuilderWorktreeCustody>[0] = {
+  const input: Parameters<typeof verifiedHostBuilderPool>[0] = {
     host: { paseoHome: root, topology: "host-only", guestRoots: [] },
     projectId,
     installation: here,
@@ -464,33 +464,36 @@ async function linkedHostWorktree() {
 
 it("accepts the exact assigned Host linked worktree and fences overlapping or missing inventory", async () => {
   const { input, seed } = await linkedHostWorktree();
-  expect(await verifyHostBuilderWorktreeCustody(input)).toBe(true);
+  expect(await verifiedHostBuilderPool(input)).toEqual({
+    cwd: input.workspace.cwd,
+    repo: input.workspace.mainRepoRoot,
+  });
   const guestRoots = join(input.workspace.cwd, "shared");
   await mkdir(guestRoots);
   expect(
-    await verifyHostBuilderWorktreeCustody({
+    await verifiedHostBuilderPool({
       ...input,
       host: { ...input.host, topology: "paired", guestRoots: [guestRoots] },
     }),
-  ).toBe(false);
+  ).toBeNull();
   expect(
-    await verifyHostBuilderWorktreeCustody({
+    await verifiedHostBuilderPool({
       ...input,
       host: { ...input.host, topology: "paired", guestRoots: null },
     }),
-  ).toBe(false);
+  ).toBeNull();
   expect(
-    await verifyHostBuilderWorktreeCustody({
+    await verifiedHostBuilderPool({
       ...input,
       host: { ...input.host, topology: "paired", guestRoots: [seed] },
     }),
-  ).toBe(true);
+  ).toEqual({ cwd: input.workspace.cwd, repo: input.workspace.mainRepoRoot });
   expect(
-    await verifyHostBuilderWorktreeCustody({
+    await verifiedHostBuilderPool({
       ...input,
       session: { ...input.session, agentId: "unassigned" },
     }),
-  ).toBe(false);
+  ).toBeNull();
 });
 
 it.each(["dirty", "origin", "takeover", "unproven stop", "lost ledger write"] as const)(
@@ -500,6 +503,7 @@ it.each(["dirty", "origin", "takeover", "unproven stop", "lost ledger write"] as
     const { projectId, workspace, runner, host } = custody;
     const workspaceRecord = createPersistedWorkspaceRecord({
       ...workspace,
+      mainRepoRoot: workspace.cwd,
       kind: "worktree",
       displayName: "Builder",
       createdAt: now().toISOString(),

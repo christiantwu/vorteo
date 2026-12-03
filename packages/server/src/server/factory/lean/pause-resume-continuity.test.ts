@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, writeFile, realpath, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, writeFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -71,7 +71,9 @@ const actorId = 4242;
 const issue = 157;
 const branch = `factory/issue-${issue}`;
 const agentId = "1e721701-6996-5652-8eaf-e532e3ecffcf";
-const workspaceId = "wks_builder_157";
+const builderKey = `builder-${issue}`;
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+const workspaceId = `wks_${hash(`${projectId}/${builderKey}`).slice(0, 16)}`;
 const attemptId = "ef5d93b9-967a-4987-9ddf-58138fdcbaa8";
 const baseHead = "944fcff1ce426019e26f9c13a2f395491fff391e";
 const publishedHead = "c".repeat(40);
@@ -117,6 +119,8 @@ interface FixtureOptions {
   startLoaded?: boolean;
   hostDispatchMode?: boolean;
   secondaryRecovery?: {
+    cwd: string;
+    remote: string;
     workHead: string;
     target: string;
     crashAfterPush?: boolean;
@@ -136,7 +140,7 @@ let createdGroups: Array<{ drain(): Promise<void> }> = [];
 async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   let currentNow = new Date((opts.now ?? baseTime).getTime());
   const now = () => new Date(currentNow.getTime());
-  const workspaceDir = join(root, "builder-157");
+  const workspaceDir = opts.secondaryRecovery?.cwd ?? join(root, builderKey);
   const socketRoot = join(root, "sockets");
   const privateRoot = join(root, "private");
   await mkdir(workspaceDir, { recursive: true });
@@ -503,7 +507,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       }),
       [`repos/${repository}/git/ref/heads/main`]: () => ({
         status: 200,
-        body: { ref: "refs/heads/main", object: { sha: baseHead } },
+        body: {
+          ref: "refs/heads/main",
+          object: { sha: opts.secondaryRecovery?.target ?? baseHead },
+        },
       }),
       [`repos/${repository}/git/ref/heads/${branch}`]: () => {
         branchReadCalls += 1;
@@ -741,7 +748,8 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     projectId,
     cwd: workspaceDir,
     ...(opts.secondaryRecovery && {
-      mainRepoRoot: join(workspaceDir, ".git"),
+      mainRepoRoot: workspaceDir,
+      baseBranch: `refs/heads/${branch}`,
       worktreeRoot: workspaceDir,
     }),
     kind: "worktree",
@@ -753,6 +761,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   });
   const workspaces = {
     get: async (id: string) => (id === workspaceId ? workspace : null),
+    upsert: async (record: typeof workspace) => Object.assign(workspace, record),
   };
 
   const runtimeOptions = (): LeanRuntimeOptions => ({
@@ -802,7 +811,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           }),
           hostDispatch: {
             isPrimary: () => primary === here,
-            verifyWorkBase: async () => true,
+            verifyWorkBase: async (_issue: number, head: string) => head === hostConfigCommit,
             refs: {
               read: async () => ({
                 revision: claimRevision,
@@ -838,6 +847,12 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
                 if (revision !== claimRevision || work.expectedHead !== currentBranchHead)
                   return false;
                 expect(work.head).toBe(hostConfigCommit);
+                if (opts.secondaryRecovery)
+                  await execute(
+                    "git",
+                    ["update-ref", `refs/heads/${branch}`, work.head, work.expectedHead!],
+                    { cwd: opts.secondaryRecovery.remote },
+                  );
                 atomicUpdates++;
                 claimRevision = "1".repeat(40);
                 claimBody = body;
@@ -895,7 +910,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           }
         : {}),
     } as unknown as LeanRuntimeOptions["runner"],
-    workspace: { workspaces } as unknown as LeanRuntimeOptions["workspace"],
+    workspace: {
+      projects: { get: async () => ({ kind: "git", archivedAt: null }) },
+      workspaces,
+    } as unknown as LeanRuntimeOptions["workspace"],
     operations: {
       ownerThread: async () => "owner-thread",
       questions: { readQuestions: async () => [], mutateQuestions: async () => [] },
@@ -986,6 +1004,7 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
     createdGroups = [];
     for (const group of groups) await group.drain();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   });
 
@@ -995,26 +1014,27 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       "untouched",
       "dirty",
       "owner policy",
+      "swapped link",
+      "local commit",
+      "foreign repository",
       "branch race",
       "restart after push",
       "competing push",
     ] as const)(
     "recovers a pending secondary Builder across trunk release-recipe updates (%s)",
     async (scenario) => {
-      const cwd = join(root, "builder-157");
-      await mkdir(cwd);
-      await initGitCheckout(cwd, branch);
-      await execute("git", ["remote", "add", "origin", `https://github.com/${repository}.git`], {
-        cwd,
-      });
-      await mkdir(join(cwd, ".github"));
+      const remote = join(root, "upstream");
+      await mkdir(remote);
+      await initGitCheckout(remote, branch);
+      await mkdir(join(remote, ".github"));
       await writeFile(
-        join(cwd, ".github", "vorteo-factory.json"),
+        join(remote, ".github", "vorteo-factory.json"),
         JSON.stringify({ releaseRecipeFiles: recipeInputs }),
       );
-      for (const input of recipeInputs) await writeFile(join(cwd, input), "initial recipe input\n");
+      for (const input of recipeInputs)
+        await writeFile(join(remote, input), "initial recipe input\n");
       const commit = async (message: string) => {
-        await execute("git", ["add", "."], { cwd });
+        await execute("git", ["add", "."], { cwd: remote });
         await execute(
           "git",
           [
@@ -1026,28 +1046,84 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
             "-m",
             message,
           ],
-          { cwd },
+          { cwd: remote },
         );
       };
       await commit("Pin release recipe inputs");
-      const workHead = (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
-      await execute("git", ["switch", "-c", "main"], { cwd });
-      await mkdir(join(cwd, "release-notes"), { recursive: true });
+      const workHead = (await execute("git", ["rev-parse", "HEAD"], { cwd: remote })).stdout.trim();
+      await execute("git", ["switch", "-c", "main"], { cwd: remote });
+      await mkdir(join(remote, "release-notes"), { recursive: true });
       for (const name of ["package.json", "vite.config.ts", "release-notes/betas.tsv"]) {
-        await writeFile(join(cwd, name), "owner trunk change\n");
+        await writeFile(join(remote, name), "owner trunk change\n");
       }
       await commit("Update release inputs");
-      const target = (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
-      await execute("git", ["switch", branch], { cwd });
+      const target = (await execute("git", ["rev-parse", "HEAD"], { cwd: remote })).stdout.trim();
+      const pool = join(root, "factory", "lean", "runner-workspaces", hash(projectId));
+      const cwd = join(pool, builderKey);
+      const bare = join(pool, "repository.git");
+      await mkdir(pool, { recursive: true, mode: 0o700 });
+      await execute("git", ["init", "--bare", bare]);
+      await execute("git", [
+        "-C",
+        bare,
+        "fetch",
+        remote,
+        `refs/heads/${branch}:refs/heads/${branch}`,
+      ]);
+      await execute("git", ["-C", bare, "worktree", "add", cwd, branch]);
+      await execute("git", [
+        "-C",
+        bare,
+        "remote",
+        "add",
+        "origin",
+        `https://github.com/${repository}.git`,
+      ]);
+      // Exercise the normal resolver's fetch against a disposable upstream with a real Git transport.
+      await execute("git", ["-C", bare, "config", "remote.origin.vcs", "fixture"]);
+      await writeFile(
+        join(root, "git-remote-fixture"),
+        '#!/bin/sh\ncd "$FACTORY_TEST_REMOTE" || exit 1\nexec git remote-ext "$1" "git-upload-pack ."\n',
+        { mode: 0o700 },
+      );
+      vi.stubEnv("PATH", `${root}:${process.env.PATH}`);
+      vi.stubEnv("GIT_ALLOW_PROTOCOL", "fixture");
+      vi.stubEnv("FACTORY_TEST_REMOTE", remote);
       if (scenario === "dirty") {
-        await writeFile(join(cwd, ".git", "info", "exclude"), "unsaved\n");
+        await writeFile(join(bare, "info", "exclude"), "unsaved\n");
         await writeFile(join(cwd, "unsaved"), "work");
       }
-      resolveWorkspaceOverride = async () => ({
-        workspaceId,
-        reviewHead: null,
-        authorizedBuilderHead: (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim(),
-      });
+      if (scenario === "swapped link")
+        await writeFile(join(bare, "worktrees", builderKey, "gitdir"), join(remote, ".git") + "\n");
+      if (scenario === "local commit")
+        await execute(
+          "git",
+          [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Preserve prior Builder work",
+          ],
+          { cwd },
+        );
+      if (scenario === "foreign repository") {
+        const foreign = join(root, "foreign");
+        await execute("git", ["-C", remote, "worktree", "add", foreign, branch]);
+        await execute("git", [
+          "-C",
+          remote,
+          "remote",
+          "add",
+          "origin",
+          `https://github.com/${repository}.git`,
+        ]);
+        await copyFile(join(foreign, ".git"), join(cwd, ".git"));
+      }
+      const originalHead = (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
       const fx = await createPauseResumeFixture(root, {
         initialReleased: false,
         startLoaded: false,
@@ -1057,6 +1133,8 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
         hostDispatchMode: true,
         branchHeadSha: workHead,
         secondaryRecovery: {
+          cwd,
+          remote,
           workHead,
           target,
           crashAfterPush: scenario === "restart after push",
@@ -1107,7 +1185,19 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
         } else {
           expect(
             (await group.rpc.status()).issues.find((row) => row.issue === issue)?.waitingOn,
-          ).toMatch(scenario === "dirty" ? /changes/ : /owner policy/);
+          ).toMatch(
+            {
+              dirty: /changes/,
+              "owner policy": /owner policy/,
+              "swapped link": /Factory pool/,
+              "foreign repository": /Factory pool/,
+              "local commit": /original checkout/,
+            }[scenario],
+          );
+          expect(fx.atomicUpdates()).toBe(0);
+          expect((await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim()).toBe(
+            originalHead,
+          );
           expect(fx.createAgent).not.toHaveBeenCalled();
           expect((data as LaunchLedger).pendingRunnerLaunches?.[agentId]?.workspaceId).toBe(
             workspaceId,

@@ -22,7 +22,11 @@ import {
 } from "./private-plan.js";
 import { protectedChanges } from "./protected-paths.js";
 import { acceptanceEventId } from "./router.js";
-import { inspectPausedWorktree, PausedBuilderRefusal } from "./machines/host-worktree-custody.js";
+import {
+  inspectPausedWorktree,
+  PausedBuilderRefusal,
+  verifiedBuilderPool,
+} from "./machines/host-worktree-custody.js";
 import { createPrimaryGateRuntime, type PrimaryGateRuntimeOptions } from "./gate-runtime.js";
 import {
   disclosureReceipt,
@@ -2073,23 +2077,20 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
           "The pending launch belongs to another Builder workspace.",
         );
       const ws = await options.workspace.workspaces.get(workspaceId);
-      if (
-        ws?.projectId !== projectId ||
-        ws.kind !== "worktree" ||
-        ws.archivedAt !== null ||
-        ws.cwd !== ws.worktreeRoot ||
-        !ws.mainRepoRoot ||
-        ws.branch !== branch
-      )
+      const paths =
+        ws && ws.workspaceId === workspaceId
+          ? await verifiedBuilderPool(options.paseoHome, projectId, issue, ws)
+          : null;
+      if (!paths)
         throw new SecondaryRecoveryRefusal(
-          "The saved Builder workspace does not match the untouched claim.",
+          "The saved Builder workspace does not match its Factory pool and claim branch.",
         );
-      if (expectedPaths && (ws.cwd !== expectedPaths.cwd || ws.mainRepoRoot !== expectedPaths.repo))
+      if (expectedPaths && !isDeepStrictEqual(paths, expectedPaths))
         throw new SecondaryRecoveryRefusal("The saved Builder workspace location changed.");
-      const head = await inspectPausedWorktree(ws.cwd, ws.mainRepoRoot, branch, repository, {
+      const head = await inspectPausedWorktree(paths.cwd, paths.repo, branch, repository, {
         requireUntouched: true,
       });
-      return { head, cwd: ws.cwd, repo: ws.mainRepoRoot };
+      return { head, ...paths };
     }
     async function requireAuthority(generation: string, head: string, launchingId?: string) {
       const [facts, data] = await Promise.all([adapter.readFacts([issue]), ledger()]);
@@ -2116,10 +2117,17 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
           "The original claim, branch head, or owner policy changed.",
         );
     }
-    if (!saved) await requireAuthority(binding.generation, binding.head);
-    const workspaceId =
-      saved?.workspaceId ??
-      (await resolveWorkspace({ projectId, issue, role: "lead", brief: "" })).workspaceId;
+    async function resolveOriginalWorkspace() {
+      await requireAuthority(binding.generation, binding.head);
+      // The normal resolver can provision missing workspaces. An existing reservation
+      // must prove it still owns its original checkout before entering that path.
+      if (savedWorkspace) await checkWorkspace(savedWorkspace);
+      const initial = await resolveWorkspace({ projectId, issue, role: "lead", brief: "" });
+      if (initial.authorizedBuilderHead !== binding.head)
+        throw new SecondaryRecoveryRefusal("The authorized Builder branch moved before recovery.");
+      return initial.workspaceId;
+    }
+    const workspaceId = saved?.workspaceId ?? (await resolveOriginalWorkspace());
     const checkout = await checkWorkspace(workspaceId);
     expectedPaths = { cwd: checkout.cwd, repo: checkout.repo };
     const transition = saved ?? {
@@ -4365,9 +4373,9 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     archived?: true,
   ): Promise<string> {
     const workspace = await pausedWorkspace(runner, archived);
-    if (!workspace.mainRepoRoot)
-      throw new PausedBuilderRefusal("The Builder's repository identity is unavailable.");
-    const head = await inspectPausedWorktree(workspace.cwd, workspace.mainRepoRoot, branch);
+    const paths = await verifiedBuilderPool(options.paseoHome, projectId, issue, workspace);
+    if (!paths) throw new PausedBuilderRefusal("The Builder's repository identity is unavailable.");
+    const head = await inspectPausedWorktree(paths.cwd, paths.repo, branch, repository);
     const remote = await branchHead(branch);
     if (head === remote) return remote;
     const publications = Object.values((await ledger()).builderPublications ?? {});

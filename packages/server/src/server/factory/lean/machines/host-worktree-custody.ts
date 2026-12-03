@@ -178,61 +178,51 @@ async function verifyLinkedWorktree(
   );
 }
 
-function matchesAssignment(
-  input: HostBuilderWorktreeCustody,
-  expected: { workspaceId: string; cwd: string; repo: string },
-): boolean {
-  const { issue, installation, projectId, runner, session, workspace } = input;
-  return (
-    runner.installation === installation &&
-    runner.issue === issue &&
-    runner.role === "lead" &&
-    runner.serverId === null &&
-    Boolean(runner.agentId) &&
-    Boolean(runner.account) &&
-    session.agentId === runner.agentId &&
-    session.provider === runner.account &&
-    session.workspaceId === expected.workspaceId &&
-    workspace.workspaceId === expected.workspaceId &&
-    workspace.projectId === projectId &&
-    workspace.kind === "worktree" &&
-    workspace.archivedAt === null &&
-    workspace.branch === `factory/issue-${issue}` &&
-    workspace.cwd === expected.cwd &&
-    workspace.worktreeRoot === expected.cwd &&
-    workspace.mainRepoRoot === expected.repo
-  );
-}
-
-/** Verifies custody only. Quiescence, dirtiness and exact saved SHA remain runtime checks. */
-export async function verifyHostBuilderWorktreeCustody(
-  input: HostBuilderWorktreeCustody,
-): Promise<boolean> {
-  const { host, issue, projectId } = input;
-  const { paseoHome, topology, guestRoots } = host;
-  const uid = process.getuid?.();
+function builderPoolIdentity(paseoHome: string, projectId: string, issue: number) {
   if (
-    uid === undefined ||
     !isAbsolute(paseoHome) ||
     paseoHome === sep ||
     resolve(paseoHome) !== paseoHome ||
-    !guestRoots ||
-    (guestRoots.length === 0 && topology !== "host-only") ||
     !Number.isSafeInteger(issue) ||
     issue <= 0 ||
     !projectId
   )
-    return false;
+    return null;
   const key = `builder-${issue}`;
   const pool = join(paseoHome, "factory", "lean", "runner-workspaces", hash(projectId));
   const cwd = join(pool, key);
   const repo = join(pool, "repository.git");
   const workspaceId = `wks_${hash(`${projectId}/${key}`).slice(0, 16)}`;
-  if (!matchesAssignment(input, { workspaceId, cwd, repo })) return false;
+  return { pool, key, cwd, repo, workspaceId };
+}
+
+/** Registry discovery may describe the checkout itself as mainRepoRoot. Only the
+ * independently derived pool repository and its reciprocal Git links prove custody. */
+export async function verifiedBuilderPool(
+  paseoHome: string,
+  projectId: string,
+  issue: number,
+  workspace: HostBuilderWorktreeCustody["workspace"],
+  guestRoots: readonly string[] = [],
+) {
+  const identity = builderPoolIdentity(paseoHome, projectId, issue);
+  const uid = process.getuid?.();
+  if (!identity || uid === undefined) return null;
+  const { pool, key, cwd, repo, workspaceId } = identity;
+  if (
+    workspace.workspaceId !== workspaceId ||
+    workspace.projectId !== projectId ||
+    workspace.kind !== "worktree" ||
+    workspace.archivedAt !== null ||
+    workspace.branch !== `factory/issue-${issue}` ||
+    workspace.cwd !== cwd ||
+    workspace.worktreeRoot !== cwd ||
+    (workspace.mainRepoRoot !== repo && workspace.mainRepoRoot !== cwd)
+  )
+    return null;
   try {
-    if ((await realpath(paseoHome)) !== paseoHome) return false;
     for (const guest of guestRoots) {
-      if (!isAbsolute(guest)) return false;
+      if (!isAbsolute(guest)) return null;
       const physical = await realpath(guest);
       const roots = [resolve(guest), physical];
       if (
@@ -240,10 +230,34 @@ export async function verifyHostBuilderWorktreeCustody(
           [cwd, repo].some((path) => contains(root, path) || contains(path, root)),
         )
       )
-        return false;
+        return null;
     }
-    return await verifyLinkedWorktree(paseoHome, pool, cwd, repo, key, uid);
+    if (!(await verifyLinkedWorktree(paseoHome, pool, cwd, repo, key, uid))) return null;
+    if ((await evidenceGit(repo, ["rev-parse", "--is-bare-repository"])).trim() !== "true")
+      return null;
+    return { cwd, repo };
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Verifies custody only. Quiescence, dirtiness and exact saved SHA remain runtime checks. */
+export async function verifiedHostBuilderPool(input: HostBuilderWorktreeCustody) {
+  const { host, issue, projectId, installation, runner, session, workspace } = input;
+  const { paseoHome, topology, guestRoots } = host;
+  if (
+    !guestRoots ||
+    (guestRoots.length === 0 && topology !== "host-only") ||
+    runner.installation !== installation ||
+    runner.issue !== issue ||
+    runner.role !== "lead" ||
+    runner.serverId !== null ||
+    !runner.agentId ||
+    !runner.account ||
+    session.agentId !== runner.agentId ||
+    session.provider !== runner.account ||
+    session.workspaceId !== workspace.workspaceId
+  )
+    return null;
+  return verifiedBuilderPool(paseoHome, projectId, issue, workspace, guestRoots);
 }

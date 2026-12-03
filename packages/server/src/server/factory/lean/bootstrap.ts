@@ -86,7 +86,7 @@ import { retryPausedHostClaims } from "./machines/paused-retry.js";
 import { createDockerGateBoundary, createGateCommandRunner } from "./gate-command-runner.js";
 import { createMachineBatchRuntime } from "./machines/batch-runtime.js";
 import type { loadNativeHeavySlot } from "./machines/native-heavy-slot.js";
-import { verifyHostBuilderWorktreeCustody } from "./machines/host-worktree-custody.js";
+import { verifiedHostBuilderPool } from "./machines/host-worktree-custody.js";
 import { machineSigningKeyPath, verifyMachinePayload } from "./machines/host-key.js";
 import { privatePlanMessage, privatePlanMessageIssue } from "./machines/private-plan-handoff.js";
 import type { PrivatePlanPeer } from "./machines/private-plan-peer.js";
@@ -1342,23 +1342,25 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       ]);
       if (!session?.provider || session.workspaceId !== launch.workspaceId || !workspace)
         return false;
-      return verifyHostBuilderWorktreeCustody({
-        host: {
-          paseoHome: deps.paseoHome,
-          guestRoots,
-          topology: guestRoots.length === 0 ? "host-only" : "paired",
-        },
-        projectId,
-        installation: here,
-        issue,
-        runner: { ...runner, installation: here },
-        workspace,
-        session: {
-          agentId: runner.agentId,
-          provider: session.provider,
-          workspaceId: session.workspaceId,
-        },
-      });
+      return Boolean(
+        await verifiedHostBuilderPool({
+          host: {
+            paseoHome: deps.paseoHome,
+            guestRoots,
+            topology: guestRoots.length === 0 ? "host-only" : "paired",
+          },
+          projectId,
+          installation: here,
+          issue,
+          runner: { ...runner, installation: here },
+          workspace,
+          session: {
+            agentId: runner.agentId,
+            provider: session.provider,
+            workspaceId: session.workspaceId,
+          },
+        }),
+      );
     }
 
     function createPausedCleanupForIssue(issue: number) {
