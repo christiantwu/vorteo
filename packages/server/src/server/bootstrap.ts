@@ -209,6 +209,7 @@ import { daemonFactoryAccounts } from "./factory/project/account-choice.js";
 import {
   createHostedDeliveryRetention,
   initializeRunnerProvenance,
+  createBuilderExecutableResolver,
 } from "./factory/lean/runner-provenance.js";
 import { createFactoryOrphanRetention } from "./factory/lean/pause.js";
 import { createLeanBootstrap, type LeanBootstrapDependencies } from "./factory/lean/bootstrap.js";
@@ -1380,6 +1381,7 @@ export async function createPaseoDaemon(
     daemonConfigStore,
     config.paseoHome,
     serverId,
+    createBuilderExecutableResolver(config.paseoHome, serverId, workspaceRegistry),
   );
   const agentProviderRuntime = await createAgentProviderRuntime({
     paseoHome: config.paseoHome,
