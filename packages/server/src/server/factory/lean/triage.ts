@@ -177,6 +177,8 @@ interface ApprovedFingerprintRecord {
   approvedAt: string;
   /** Stable operation ID binding local state to the shared GitHub approval marker lifecycle. */
   operationId?: string | null;
+  /** Exact count of factory:ready LabeledEvents present in timelineItems before this pending operation. */
+  priorReadyLabelCount?: number | null;
   /** Latest trusted factory:ready LabeledEvent timestamp observed after Factory's POST, used to avoid mistaking Factory's own label for a later manual re-approval. */
   labelEventAt?: string | null;
   /** Superseded pending approval marker comment awaiting verified-marker finalization and cleanup. */
@@ -460,6 +462,7 @@ export const TriageApprovalMarkerSchema = z.strictObject({
   status: z.enum(["pending", "verified", "rolled-back"]),
   approvedAt: z.string().min(1),
   labelEventAt: z.string().min(1).optional(),
+  priorReadyLabelCount: z.number().int().nonnegative().optional(),
 });
 export type TriageApprovalMarker = z.infer<typeof TriageApprovalMarkerSchema>;
 
@@ -494,6 +497,7 @@ interface EffectiveApprovalRecord {
   approvedAt: string;
   commentCreatedAt: string | null;
   labelEventAt: string | null;
+  priorReadyLabelCount: number | null;
   verified: boolean;
   rolledBack: boolean;
   provenance: "auto" | "owner";
@@ -531,6 +535,7 @@ async function readLatestTrustedApprovalMarkerInNodes(
       approvedAt: marker.approvedAt,
       commentCreatedAt: comment.createdAt,
       labelEventAt: marker.labelEventAt ?? null,
+      priorReadyLabelCount: marker.priorReadyLabelCount ?? null,
       verified: marker.status === "verified",
       rolledBack: marker.status === "rolled-back",
       provenance: marker.provenance,
@@ -576,6 +581,7 @@ function selectAuthoritativeApproval(
         approvedAt: local.approvedAt,
         commentCreatedAt: null,
         labelEventAt: local.labelEventAt ?? null,
+        priorReadyLabelCount: local.priorReadyLabelCount ?? null,
         verified: local.verified,
         rolledBack: false,
         provenance: local.provenance,
@@ -623,14 +629,24 @@ export function createLeanTriage(options: LeanTriageOptions) {
     return latest;
   }
 
+  function readyLabelEvents(facts: IssueFacts) {
+    return facts.timelineItems.nodes.filter(
+      (
+        item,
+      ): item is Extract<
+        IssueFacts["timelineItems"]["nodes"][number],
+        { __typename: "LabeledEvent" }
+      > =>
+        item.__typename === "LabeledEvent" && item.label?.name?.toLowerCase() === "factory:ready",
+    );
+  }
+
   async function trustedReadyLabelTimestamps(
     facts: IssueFacts,
     trusted: TrustedAccounts,
   ): Promise<number[]> {
     const timestamps: number[] = [];
-    for (const item of facts.timelineItems.nodes) {
-      if (item.__typename !== "LabeledEvent") continue;
-      if (item.label?.name?.toLowerCase() !== "factory:ready") continue;
+    for (const item of readyLabelEvents(facts)) {
       if (!(await trusted(item.actor?.login ?? null))) continue;
       const ms = Date.parse(item.createdAt);
       if (Number.isFinite(ms)) timestamps.push(ms);
@@ -1004,12 +1020,17 @@ export function createLeanTriage(options: LeanTriageOptions) {
 
     const operationId = randomUUID();
     const writeAheadAt = now().toISOString();
+    const priorReadyLabelCount =
+      beforeFacts.timelineItems.nodes.length < 100
+        ? readyLabelEvents(beforeFacts).length
+        : undefined;
     await store.update((data) => {
       data.approvedFingerprints[String(issue)] = {
         operationId,
         fingerprint: expectedFingerprint,
         approvedAt: writeAheadAt,
         labelEventAt: null,
+        priorReadyLabelCount: priorReadyLabelCount ?? null,
         pendingCommentId: null,
         verified: false,
         provenance,
@@ -1035,6 +1056,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
         provenance,
         status: "pending",
         approvedAt: writeAheadAt,
+        ...(priorReadyLabelCount !== undefined ? { priorReadyLabelCount } : {}),
       }),
     );
 
@@ -1561,22 +1583,28 @@ export function createLeanTriage(options: LeanTriageOptions) {
       manualReadyMs > baselineMs &&
       manualReadyMs > latestEditMs;
 
-    // GitHub timestamps have whole-second precision while Host clocks carry milliseconds. Anchor
-    // pending event counting on GitHub's commentCreatedAt (or floored approvedAt) with `>=` so a
-    // same-second Factory label POST is included alongside a subsequent explicit owner relabel.
-    const pendingAnchorRaw = Date.parse(entry.commentCreatedAt ?? entry.approvedAt);
-    const pendingFloorMs = Number.isFinite(pendingAnchorRaw)
-      ? Math.floor(pendingAnchorRaw / 1000) * 1000
-      : Number.NaN;
-    const pendingEventsAtOrAfter = Number.isFinite(pendingFloorMs)
-      ? readyTimestamps.filter((ms) => ms >= pendingFloorMs)
-      : [];
-    const pendingReapproved =
+    // GitHub's timelineItems(first: 100) is append-only in creation order. Exclude the exact
+    // preexisting factory:ready LabeledEvents recorded before this pending operation so an earlier
+    // same-second label can never be counted alongside Factory's own raced label POST.
+    let pendingReapproved = false;
+    if (
       !entry.verified &&
       !entry.rolledBack &&
       facts.timelineItems.nodes.length < 100 &&
-      pendingEventsAtOrAfter.length >= 2 &&
-      pendingEventsAtOrAfter[pendingEventsAtOrAfter.length - 1]! > latestEditMs;
+      entry.priorReadyLabelCount !== null
+    ) {
+      const newEvents = readyLabelEvents(facts).slice(entry.priorReadyLabelCount);
+      const trustedNewTimestamps: number[] = [];
+      for (const item of newEvents) {
+        if (!(await trusted(item.actor?.login ?? null))) continue;
+        const ms = Date.parse(item.createdAt);
+        if (Number.isFinite(ms)) trustedNewTimestamps.push(ms);
+      }
+      trustedNewTimestamps.sort((a, b) => a - b);
+      pendingReapproved =
+        trustedNewTimestamps.length >= 2 &&
+        trustedNewTimestamps[trustedNewTimestamps.length - 1]! > latestEditMs;
+    }
     // If pending has a label strictly after the latest edit but ordering vs Factory's POST is
     // ambiguous (e.g. single post-edit label or truncated timeline), refuse dispatch fail-closed
     // while preserving the GitHub label so cleanup never strips a valid owner relabel.

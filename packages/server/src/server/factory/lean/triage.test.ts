@@ -2045,4 +2045,130 @@ describe("createLeanTriage", () => {
     expect(removed).toEqual([]);
     expect(summary.labels).toContain("factory:ready");
   });
+
+  it("refuses dispatch when an earlier same-second label preceded pending and Factory's raced POST is the only event after the edit", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    const summary = makeSummary(100);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    // Pre-existing trusted LabeledEvent in the SAME second (12:00:00Z), applied and removed BEFORE pending!
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [
+      {
+        __typename: "LabeledEvent",
+        createdAt: "2026-12-03T12:00:00Z",
+        actor: { login: "AubreyF" },
+        label: { name: "factory:ready" },
+      },
+    ];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Original spec before pending";
+    let nextCommentId = 1000;
+    let crashAfterLabel = true;
+    const removed: number[] = [];
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(100, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const makeGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async () => summary,
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        // Edit races BEFORE Factory's own label POST; Factory's POST is the ONLY label event after the edit!
+        body = "Unapproved edit racing between pending and Factory label POST";
+        edits.push({ editedAt: "2026-12-03T12:00:01Z", editor: "AubreyF" });
+        summary.labels.push("factory:ready");
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: "2026-12-03T12:00:02Z",
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+        if (crashAfterLabel) {
+          crashAfterLabel = false;
+          throw new Error("Simulated Host A crash immediately after raced label POST");
+        }
+      },
+      removeReadyLabel: async (n) => {
+        removed.push(n);
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        comments.push({
+          id,
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: "2026-12-03T12:00:00Z",
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async (commentId) => {
+        const idx = comments.findIndex((c) => c.id === commentId);
+        if (idx >= 0) comments.splice(idx, 1);
+      },
+    });
+
+    // Host A records priorReadyLabelCount=1 in pending (at 12:00:00.450Z), edit races at 12:00:01Z,
+    // Factory's label POST lands at 12:00:02Z, and Host A stops before verification!
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_prior_same_second",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:00:00.450Z"),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(100) },
+    });
+    expect(await hostA.tick()).toBeNull();
+    expect(comments[0]!.body).toContain('"priorReadyLabelCount":1');
+
+    // Fresh Host B excludes the pre-existing 12:00:00Z event, sees only 1 new event (12:00:02Z),
+    // refuses dispatch on BOTH checks, and preserves the ambiguous label instead of deleting it!
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_prior_same_second",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:01:00Z"),
+      readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(100) },
+    });
+    await expect(hostB.verifyBriefSnapshot(100, currentFacts(), TRUSTED)).rejects.toThrow(
+      /changed after triage approval/i,
+    );
+    expect(await hostB.verifyDispatchSafety(100)).toBe(false);
+    await hostB.tick(true);
+    expect(removed).toEqual([]);
+  });
 });
