@@ -4,6 +4,7 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
+- Show a project's Factory in the sidebar even before it has a workspace.
 - After a provider reconnects, Done is the primary action.
 
 ## 26.11.1200 - 2026-11-12
