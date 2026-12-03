@@ -126,7 +126,8 @@ export function useSettingsNavigation({
     [entries, settingId],
   );
   const routeAnchorId = focusAnchorId(view, routeTarget?.pane ?? null);
-  const routeFocus = routeTarget?.pane === "system.health";
+  const routeFocus =
+    routeEntry?.id === "maintenance.updates.status" || routeTarget?.pane === "system.health";
   const [request, setRequest] = useState<SettingsScrollRequest>(() =>
     scrollRequest(
       routeTarget?.section ?? "general",

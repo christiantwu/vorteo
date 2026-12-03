@@ -1,3 +1,8 @@
+import { Activity } from "lucide-react-native";
+import { useCallback, useMemo } from "react";
+import { useRouter } from "expo-router";
+import { Button } from "@/components/ui/button";
+import { requestSettingsJump } from "@/screens/settings/settings-jump";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import type { UpgradeStatus } from "@getpaseo/protocol/installation-upgrades";
@@ -37,8 +42,34 @@ export function useInstallationUpdate(): InstallationUpdateState | null {
 }
 
 /** An update question, a finished automatic update, or a compact progress line. */
-export function InstallationUpdateItem({ client, status, entry }: InstallationUpdateState) {
+export function InstallationUpdateItem({
+  client,
+  status,
+  entry,
+  onBeforeNavigate,
+}: InstallationUpdateState & { onBeforeNavigate?: () => void }) {
   const { upgrade } = entry;
+  const router = useRouter();
+  const showStatus = useCallback(() => {
+    onBeforeNavigate?.();
+    if (
+      !requestSettingsJump({
+        pane: "system.overview",
+        settingId: "maintenance.updates.status",
+        focus: true,
+      })
+    ) {
+      router.push("/settings/system?setting=maintenance.updates.status");
+    }
+  }, [router, onBeforeNavigate]);
+  const statusButton = useMemo(
+    () => (
+      <Button size="sm" variant="outline" leftIcon={Activity} onPress={showStatus}>
+        View status
+      </Button>
+    ),
+    [showStatus],
+  );
   const version = releaseVersionLabel(upgrade.release);
   return (
     <View
@@ -50,7 +81,12 @@ export function InstallationUpdateItem({ client, status, entry }: InstallationUp
           <Text style={styles.title}>{`Install Vorteo ${version}?`}</Text>
           <Text style={styles.meta}>{upgrade.release}</Text>
           <UpgradeReleaseNotes upgrade={upgrade} status={status} />
-          <UpgradeDecisionButtons client={client} upgrade={upgrade} status={status} />
+          <UpgradeDecisionButtons
+            statusButton={statusButton}
+            client={client}
+            upgrade={upgrade}
+            status={status}
+          />
         </>
       ) : null}
       {entry.kind === "notice" ? (
@@ -60,13 +96,21 @@ export function InstallationUpdateItem({ client, status, entry }: InstallationUp
               ? `Vorteo updated to ${version} automatically`
               : `Automatic update to ${version} failed: ${upgradeFailureDetail(upgrade)}`}
           </Text>
-          <UpgradeAcknowledgeButton client={client} upgrade={upgrade} />
+          <View style={styles.actions}>
+            {statusButton}
+            <UpgradeAcknowledgeButton client={client} upgrade={upgrade} />
+          </View>
         </>
       ) : null}
       {entry.kind === "progress" ? (
         <>
           <Text style={styles.muted}>{progressText(entry, version)}</Text>
-          <UpgradeDecisionButtons client={client} upgrade={upgrade} status={status} />
+          <UpgradeDecisionButtons
+            statusButton={statusButton}
+            client={client}
+            upgrade={upgrade}
+            status={status}
+          />
         </>
       ) : null}
     </View>
@@ -84,6 +128,12 @@ function progressText(entry: InstallationUpdateEntry, version: string): string {
 
 const styles = StyleSheet.create((theme) => ({
   item: { gap: theme.spacing[1.5], paddingVertical: theme.spacing[2] },
+  actions: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: theme.spacing[2],
+  },
   title: {
     color: theme.colors.foreground,
     fontSize: theme.fontSize.sm,
