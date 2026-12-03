@@ -2239,8 +2239,8 @@ function ProjectBlock({
   );
   const showTaskSummary = collapsed;
   const factoryHostIds = useMemo(
-    () => Array.from(new Set(project.workspaces.map((workspace) => workspace.serverId))),
-    [project.workspaces],
+    () => Array.from(new Set(project.hosts.map((host) => host.serverId))),
+    [project.hosts],
   );
   const supportsFactory = useHostFeatureMap(factoryHostIds, "factoryWorkspaceMembership");
   const factoryTargets = useMemo(
@@ -2599,32 +2599,6 @@ function ProjectBlock({
               testID={`sidebar-project-show-more-${project.viewKey}`}
             />
           ) : null}
-          {isSidebarSectionShown(focus, "factory")
-            ? factoryCards.map((card) => (
-                <FactorySection
-                  key={card.key}
-                  card={card}
-                  entries={workspaceEntriesByKey}
-                  projectName={null}
-                  level={childLevel}
-                  activeWorkspaceSelection={activeWorkspaceSelection}
-                  selectionEnabled={selectionEnabled}
-                  canPinWorkspace={supportsPinningByServerId.get(card.serverId) === true}
-                  onToggleWorkspacePin={onToggleWorkspacePin}
-                  onWorkspacePress={onWorkspacePress}
-                />
-              ))
-            : null}
-          <ProjectSection
-            projectKey={project.viewKey}
-            section="standing"
-            title="Standing"
-            items={groups.standing}
-            focus={focus}
-            level={sectionLevel}
-            itemLevel={sectionItemLevel}
-            renderList={renderStandingList}
-          />
         </>
       );
     } else if (rowModel.trailingAction.kind === "new_workspace") {
@@ -2676,7 +2650,35 @@ function ProjectBlock({
         </ProjectDropTarget>
       ) : null}
 
-      <SidebarDisclosureBody expanded={!collapsed}>{projectChildren}</SidebarDisclosureBody>
+      <SidebarDisclosureBody expanded={!collapsed}>
+        {projectChildren}
+        {isSidebarSectionShown(focus, "factory")
+          ? factoryCards.map((card) => (
+              <FactorySection
+                key={card.key}
+                card={card}
+                entries={workspaceEntriesByKey}
+                projectName={null}
+                level={childLevel}
+                activeWorkspaceSelection={activeWorkspaceSelection}
+                selectionEnabled={selectionEnabled}
+                canPinWorkspace={supportsPinningByServerId.get(card.serverId) === true}
+                onToggleWorkspacePin={onToggleWorkspacePin}
+                onWorkspacePress={onWorkspacePress}
+              />
+            ))
+          : null}
+        <ProjectSection
+          projectKey={project.viewKey}
+          section="standing"
+          title="Standing"
+          items={groups.standing}
+          focus={focus}
+          level={sectionLevel}
+          itemLevel={sectionItemLevel}
+          renderList={renderStandingList}
+        />
+      </SidebarDisclosureBody>
     </View>
   );
 }
@@ -3018,7 +3020,7 @@ function useProjectModeView(input: {
   const focusHostIds = useMemo(
     () =>
       Array.from(
-        new Set(projects.flatMap((project) => project.workspaces.map((entry) => entry.serverId))),
+        new Set(projects.flatMap((project) => project.hosts.map((host) => host.serverId))),
       ),
     [projects],
   );
@@ -3073,10 +3075,14 @@ function useProjectModeView(input: {
     () =>
       buildSidebarFocusWorld({
         folderState: folderState ?? EMPTY_SIDEBAR_FOLDER_STATE,
-        projects: projectGroups.map(({ project, groups }) => {
+        projects: projectGroups.map(({ project, groups, states }) => {
           const sections: SidebarFocusSection[] = [];
           if (groups.standing.length > 0) sections.push("standing");
-          if (groups.factory.length > 0) sections.push("factory");
+          if (
+            groups.factory.length > 0 ||
+            states.some((state) => state.state === "on" || state.state === "paused")
+          )
+            sections.push("factory");
           return {
             key: project.viewKey,
             name: project.projectName,
