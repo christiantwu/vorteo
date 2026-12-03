@@ -164,6 +164,8 @@ interface RememberedDecision {
 interface ApprovedFingerprintRecord {
   fingerprint: string;
   approvedAt: string;
+  /** Latest trusted factory:ready LabeledEvent timestamp observed after Factory's POST, used to avoid mistaking Factory's own label for a later manual re-approval. */
+  labelEventAt?: string | null;
   verified: boolean;
   provenance: "auto" | "owner";
 }
@@ -232,16 +234,7 @@ function createTriageStore(home: string, projectId: string) {
           delete data.decisions[key];
         }
       }
-      const approvedEntries = Object.entries(data.approvedFingerprints);
-      if (approvedEntries.length > MAX_REMEMBERED_ISSUES) {
-        approvedEntries.sort((a, b) => a[1].approvedAt.localeCompare(b[1].approvedAt));
-        for (const [key] of approvedEntries.slice(
-          0,
-          approvedEntries.length - MAX_REMEMBERED_ISSUES,
-        )) {
-          delete data.approvedFingerprints[key];
-        }
-      }
+      // Never prune approvedFingerprints by count: active open factory:ready approvals must stay protected until verified closed/unlabeled or reconciled.
       await mkdir(dir, { recursive: true, mode: 0o700 });
       const temporary = `${file}.${randomUUID()}.tmp`;
       await writeFile(temporary, JSON.stringify(data), { mode: 0o600, flag: "wx" });
@@ -456,6 +449,21 @@ export function createLeanTriage(options: LeanTriageOptions) {
     return next;
   }
 
+  function latestContentMutationMs(facts: IssueFacts): number {
+    let latest = Date.parse(facts.createdAt);
+    if (!Number.isFinite(latest)) latest = 0;
+    for (const edit of facts.userContentEdits.nodes) {
+      const ms = Date.parse(edit.editedAt);
+      if (Number.isFinite(ms) && ms > latest) latest = ms;
+    }
+    for (const item of facts.timelineItems.nodes) {
+      if (item.__typename !== "RenamedTitleEvent") continue;
+      const ms = Date.parse(item.createdAt);
+      if (Number.isFinite(ms) && ms > latest) latest = ms;
+    }
+    return latest;
+  }
+
   async function latestTrustedReadyLabelAt(
     facts: IssueFacts,
     trusted: TrustedAccounts,
@@ -514,6 +522,9 @@ export function createLeanTriage(options: LeanTriageOptions) {
     ) {
       return "changed";
     }
+    // Final authority and cancellation check AFTER all awaited reads, immediately before POST.
+    if (stopped || activeAbort?.signal.aborted || !(await stillAuthorized(epoch))) return "fenced";
+    if (stopped || activeAbort?.signal.aborted) return "fenced";
     return "ok";
   }
 
@@ -526,7 +537,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
     at: string;
     summary: TriagePassSummary;
   }): Promise<"applied" | "recovered" | "changed" | "fenced" | "leased" | "untrusted"> {
-    const { issue, expectedFingerprint, requireTrustedAuthorOnly, excludes, epoch, at, summary } =
+    const { issue, expectedFingerprint, requireTrustedAuthorOnly, excludes, epoch, summary } =
       input;
     const provenance: "auto" | "owner" = requireTrustedAuthorOnly ? "auto" : "owner";
     if (!(await stillAuthorized(epoch))) return "fenced";
@@ -548,10 +559,15 @@ export function createLeanTriage(options: LeanTriageOptions) {
 
     // Crash recovery: only accept an existing factory:ready label AFTER verifying exact fingerprint & provenance trust.
     if (hasReadyLabel(beforeSummary.labels)) {
+      const trustedForRecovery = await options.github.readTrustedAccounts();
+      const recoveredLabelMs = await latestTrustedReadyLabelAt(beforeFacts, trustedForRecovery);
+      const recoveredAt = now().toISOString();
       await store.update((data) => {
         data.approvedFingerprints[String(issue)] = {
           fingerprint: expectedFingerprint,
-          approvedAt: at,
+          approvedAt: recoveredAt,
+          labelEventAt:
+            recoveredLabelMs !== null ? new Date(recoveredLabelMs).toISOString() : recoveredAt,
           verified: true,
           provenance,
         };
@@ -562,10 +578,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
     if (!(await stillAuthorized(epoch))) return "fenced";
 
     // Write-ahead unverified fingerprint with provenance before mutating GitHub.
+    const writeAheadAt = now().toISOString();
     await store.update((data) => {
       data.approvedFingerprints[String(issue)] = {
         fingerprint: expectedFingerprint,
-        approvedAt: at,
+        approvedAt: writeAheadAt,
+        labelEventAt: null,
         verified: false,
         provenance,
       };
@@ -585,11 +603,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
     // Best-effort post-POST TOCTOU check: remove advisory label if a concurrent edit raced the POST.
     const afterFacts = await options.github.readIssueFacts(issue);
     const afterFingerprint = issueTriageFingerprint(afterFacts);
-    let afterTrustOk = true;
-    if (requireTrustedAuthorOnly) {
-      const afterTrusted = await options.github.readTrustedAccounts();
-      afterTrustOk = (await isTrustedAuthorOnly(afterFacts, afterTrusted)).trustedAuthorOnly;
-    }
+    const afterTrusted = await options.github.readTrustedAccounts();
+    const afterTrustOk = requireTrustedAuthorOnly
+      ? (await isTrustedAuthorOnly(afterFacts, afterTrusted)).trustedAuthorOnly
+      : true;
+    const afterLabelMs = await latestTrustedReadyLabelAt(afterFacts, afterTrusted);
+    const verifiedAt = now().toISOString();
 
     if (afterFingerprint !== expectedFingerprint || !afterTrustOk) {
       await options.github.removeReadyLabel(issue);
@@ -611,6 +630,9 @@ export function createLeanTriage(options: LeanTriageOptions) {
       const current = data.approvedFingerprints[String(issue)];
       if (current && current.fingerprint === expectedFingerprint) {
         current.verified = true;
+        current.approvedAt = verifiedAt;
+        current.labelEventAt =
+          afterLabelMs !== null ? new Date(afterLabelMs).toISOString() : verifiedAt;
       }
     });
 
@@ -1126,13 +1148,15 @@ export function createLeanTriage(options: LeanTriageOptions) {
       return;
     }
 
-    const approvedAtMs = Date.parse(entry.approvedAt);
+    const baselineMs = Date.parse(entry.labelEventAt ?? entry.approvedAt);
     const manualReadyMs = await latestTrustedReadyLabelAt(facts, trusted);
+    const latestEditMs = latestContentMutationMs(facts);
     if (
       entry.verified &&
       manualReadyMs !== null &&
-      Number.isFinite(approvedAtMs) &&
-      manualReadyMs > approvedAtMs
+      Number.isFinite(baselineMs) &&
+      manualReadyMs > baselineMs &&
+      manualReadyMs > latestEditMs
     ) {
       await store.update((data) => {
         const saved = data.approvedFingerprints[String(issue)];

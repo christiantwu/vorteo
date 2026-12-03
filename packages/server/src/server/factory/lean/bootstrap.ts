@@ -975,7 +975,23 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     function permitsCoordinatedHost(current: ProjectRecord, latest: Config): boolean {
       return Boolean(hasSharedBudget && nativeHost(current) && roles(latest)?.listsMachine(here));
     }
-    async function executionMode(): Promise<ExecutionMode> {
+    let intakeHeld = false;
+    let intakeGeneration = 0;
+    function noteIntakeAuthority(held: boolean): number | null {
+      if (!held) {
+        if (intakeHeld) {
+          intakeHeld = false;
+          intakeGeneration += 1;
+        }
+        return null;
+      }
+      if (!intakeHeld) {
+        intakeHeld = true;
+        intakeGeneration += 1;
+      }
+      return intakeGeneration;
+    }
+    async function resolveExecutionMode(): Promise<ExecutionMode> {
       const current = await projectRecord(projectId).catch((error: unknown) => {
         if (error instanceof InactiveProjectError) return null;
         throw error;
@@ -994,6 +1010,16 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       const needsPublisher = !scratchProvider && (!usesHostDispatch || primary === here);
       if (needsPublisher && !(await currentPublisher(current))) return "fenced";
       return currentConfig.shadow ?? "live";
+    }
+    async function executionMode(): Promise<ExecutionMode> {
+      const mode = await resolveExecutionMode();
+      if (
+        mode !== "live" ||
+        (usesCoordination && !holdsMachineLane(roles(currentConfig), "intake"))
+      ) {
+        noteIntakeAuthority(false);
+      }
+      return mode;
     }
     async function requireIssueEffects(): Promise<void> {
       if (!allowsIssueEffects(await executionMode())) {
@@ -1565,22 +1591,8 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       };
     }
 
-    let intakeHeld = false;
-    let intakeGeneration = 0;
     async function observeIntakeGeneration(): Promise<number | null> {
-      const held = await holds("intake");
-      if (!held) {
-        if (intakeHeld) {
-          intakeHeld = false;
-          intakeGeneration += 1;
-        }
-        return null;
-      }
-      if (!intakeHeld) {
-        intakeHeld = true;
-        intakeGeneration += 1;
-      }
-      return intakeGeneration;
+      return noteIntakeAuthority(await holds("intake"));
     }
 
     return {

@@ -630,18 +630,29 @@ describe("createLeanTriage", () => {
     const postedBeforeFence = await questions.readQuestions("lead-thread");
     expect(postedBeforeFence).toHaveLength(1);
 
-    // 1. Edit after admission and before Builder brief construction -> verifyBriefSnapshot rejects & clears label!
-    const driftedFacts = makeFacts(60, {
+    // 1. Trusted edit AFTER automated POST (with Factory's own LabeledEvent newer than pre-eval time, and NO intervening manual approval) -> MUST reject & clear label!
+    const trustedEditWithoutManualRelabel = makeFacts(60, {
       authorLogin: "AubreyF",
-      body: "Edited after admission before brief!",
+      body: "Edited by trusted account after automated POST without re-applying factory:ready!",
+      edits: [{ editedAt: "2026-12-03T12:02:00Z", editor: "AubreyF" }],
+      timelineItems: {
+        nodes: [
+          {
+            __typename: "LabeledEvent",
+            createdAt: "2026-12-03T12:00:05Z",
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          },
+        ],
+      },
     });
-    await expect(triage.verifyBriefSnapshot(60, driftedFacts, TRUSTED)).rejects.toThrow(
-      /changed after triage approval/i,
-    );
+    await expect(
+      triage.verifyBriefSnapshot(60, trustedEditWithoutManualRelabel, TRUSTED),
+    ).rejects.toThrow(/changed after triage approval/i);
     expect(removed).toEqual([60]);
     expect(await triage.readApprovedFingerprint(60)).toBeNull();
 
-    // 2. Manual re-approval after triage approval supersedes stale record cleanly.
+    // 2. Manual re-approval strictly AFTER both Factory's label event and the edit supersedes the stale record cleanly.
     summaries.get(60)!.labels = [];
     factsByIssue.set(60, makeFacts(60, { authorLogin: "AubreyF", body: "Fresh trusted body" }));
     await triage.tick(true);
@@ -649,6 +660,7 @@ describe("createLeanTriage", () => {
     const manuallySuperseded = makeFacts(60, {
       authorLogin: "AubreyF",
       body: "Edited and manually re-approved by owner",
+      edits: [{ editedAt: "2026-12-03T12:04:00Z", editor: "AubreyF" }],
       timelineItems: {
         nodes: [
           {
