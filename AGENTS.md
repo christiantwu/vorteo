@@ -29,6 +29,7 @@ It keeps this Dev environment, its agents and files, and adds the Host that inst
 | Installation or deployment     | [Install](README.md#install), [installation reference](docs/execution-installation.md), [instance continuity](docs/instance-continuity.md) |
 | Commit, publication or release | [Versioning](docs/release.md#vorteo-versions), [publication hygiene](docs/publication-hygiene.md)                                          |
 | Worktrees, delivery or archive | [Task delivery](docs/task-delivery.md)                                                                                                     |
+| Choosing a model for a role    | [Model and role guidance](docs/model-roles.md); add what you learn                                                                         |
 
 ## Authorization levels
 
