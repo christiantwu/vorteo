@@ -158,23 +158,40 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     });
   }
 
+  const isSteer = (message: Admitted) => (message.activeTurnBehavior ?? "steer") === "steer";
+
+  /** Split messages, in order, into batches whose send options agree. */
+  function groupInOrder(messages: Admitted[]): Admitted[][] {
+    const groups: Admitted[][] = [];
+    let group: Admitted[] = [];
+    let mode: string | undefined;
+    for (const message of messages) {
+      // Explicitly conflicting send options require separate, ordered dispatches.
+      if (
+        group.length &&
+        ((message.activeTurnBehavior ?? "steer") !== (group[0]!.activeTurnBehavior ?? "steer") ||
+          (mode && message.sessionMode && mode !== message.sessionMode))
+      ) {
+        groups.push(group);
+        group = [];
+        mode = undefined;
+      }
+      group.push(message);
+      mode ??= message.sessionMode;
+    }
+    if (group.length) groups.push(group);
+    return groups;
+  }
+
   /**
-   * Earlier deferred steer messages join a later compatible steer batch so they never fall behind
-   * it. An explicit interrupt is not merged and may overtake deferred steers: the sender asked
-   * for the running turn to stop, which deferred messages were waiting not to do.
+   * Earlier deferred steer messages join a later steer batch so they never fall behind it. An
+   * explicit interrupt is not merged and may overtake deferred steers: the sender asked for the
+   * running turn to stop, which deferred messages were waiting not to do.
    */
   function absorbDeferred(recipientId: string, messages: Admitted[]): Admitted[] {
     const entry = pending.get(recipientId);
-    if (!entry?.deferred || (messages[0]!.activeTurnBehavior ?? "steer") !== "steer")
+    if (!entry?.deferred || !isSteer(messages[0]!) || !entry.messages.every(isSteer))
       return messages;
-    if (entry.messages.some((message) => (message.activeTurnBehavior ?? "steer") !== "steer"))
-      return messages;
-    const modes = new Set(
-      [...entry.messages, ...messages].flatMap((message) =>
-        message.sessionMode ? [message.sessionMode] : [],
-      ),
-    );
-    if (modes.size > 1) return messages;
     pending.delete(recipientId);
     entry.cancel();
     return [...entry.messages, ...messages].sort((a, b) => a.sequence - b.sequence);
@@ -184,16 +201,37 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const previous = dispatching.get(recipientId) ?? Promise.resolve();
     const dispatched = previous
       .catch(() => undefined)
-      .then(() => dispatchNow(recipientId, absorbDeferred(recipientId, admitted)));
+      .then(async () => {
+        const groups = groupInOrder(absorbDeferred(recipientId, admitted));
+        let failure: unknown;
+        let held = false;
+        for (const group of groups) {
+          // Once a steer group waits, later steers wait behind it so none overtakes it.
+          if (held && isSteer(group[0]!)) {
+            defer(recipientId, group, AGENT_MESSAGE_DEFER_RETRY_MS);
+            continue;
+          }
+          try {
+            if (await dispatchNow(recipientId, group)) held = true;
+          } catch (error) {
+            failure ??= error;
+          }
+        }
+        if (failure) throw failure;
+        return undefined;
+      });
     dispatching.set(recipientId, dispatched);
     void dispatched
       .finally(() => {
-        if (dispatching.get(recipientId) === dispatched) dispatching.delete(recipientId);
+        if (dispatching.get(recipientId) !== dispatched) return;
+        dispatching.delete(recipientId);
+        wokenDuringDispatch.delete(recipientId);
       })
       .catch(() => undefined);
   }
 
-  async function dispatchNow(recipientId: string, messages: Admitted[]): Promise<void> {
+  /** Returns true when the batch was handed back to wait. */
+  async function dispatchNow(recipientId: string, messages: Admitted[]): Promise<boolean> {
     wokenDuringDispatch.delete(recipientId);
     const startedAt = now();
     const deferredSince = Math.min(
@@ -250,9 +288,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             ? AGENT_MESSAGE_OWNER_YIELD_RETRY_MS
             : AGENT_MESSAGE_DEFER_RETRY_MS,
         );
-        return;
+        return true;
       }
       for (const message of messages) message.resolve(disposition);
+      return false;
     } catch (error) {
       for (const message of messages) message.reject(error);
       dependencies.onError(error, request);
@@ -293,23 +332,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (!entry) return;
     pending.delete(recipientId);
     entry.cancel();
-    let group: Admitted[] = [];
-    let mode: string | undefined;
-    for (const message of entry.messages) {
-      // Explicitly conflicting send options require separate, ordered dispatches.
-      if (
-        group.length &&
-        ((message.activeTurnBehavior ?? "steer") !== (group[0]!.activeTurnBehavior ?? "steer") ||
-          (mode && message.sessionMode && mode !== message.sessionMode))
-      ) {
-        dispatch(recipientId, group);
-        group = [];
-        mode = undefined;
-      }
-      group.push(message);
-      mode ??= message.sessionMode;
-    }
-    if (group.length) dispatch(recipientId, group);
+    dispatch(recipientId, entry.messages);
   }
 
   const api: AgentMessageDelivery = {
@@ -340,12 +363,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         messageId: message.messageId ?? randomUUID(),
         dispatched,
       };
-      const entry = pending.get(message.recipientId) ?? { messages: [], cancel: () => {} };
-      entry.cancel();
-      entry.deferred = false;
-      entry.messages.push({ ...message, receipt, resolve, reject, sequence });
-      entry.cancel = schedule(2000, () => flush(message.recipientId));
-      pending.set(message.recipientId, entry);
+      const admitted: Admitted = { ...message, receipt, resolve, reject, sequence };
+      const entry = pending.get(message.recipientId);
+      if (entry?.deferred && isSteer(admitted)) {
+        // Join the waiting batch without resetting its retry: steady child traffic must not
+        // postpone a deferred message indefinitely. Turn-boundary wakes still flush it at once.
+        entry.messages.push(admitted);
+        return receipt;
+      }
+      const next = entry ?? { messages: [], cancel: () => {} };
+      next.cancel();
+      next.deferred = false;
+      next.messages.push(admitted);
+      next.cancel = schedule(2000, () => flush(message.recipientId));
+      pending.set(message.recipientId, next);
       return receipt;
     },
     refuseReplayable(reason) {

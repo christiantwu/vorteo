@@ -513,3 +513,53 @@ test("shutdown delivers deferred messages once and in order, and refuses replaya
   ]);
   expect(delivery.hasPending("coordinator")).toBe(false);
 });
+
+test("steady child traffic cannot postpone a deferred message's retry, and later steers never overtake it", async () => {
+  const clock = createClock();
+  const requests: string[][] = [];
+  let busy = true;
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      requests.push([...batch.messageIds]);
+      return busy && batch.deferWhenBusy ? "deferred" : "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  // A asks for one session mode; B, sent later, asks for another and must not go first.
+  const first = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "a",
+    prompt: "A",
+    source: { kind: "agent-message", agentId: "worker" },
+    sessionMode: "plan",
+  });
+  clock.advance(2000);
+  await settle();
+  // A child message every second for longer than the retry interval.
+  for (let second = 0; second < AGENT_MESSAGE_DEFER_RETRY_MS / 1000 + 5; second += 1) {
+    delivery.enqueue({
+      recipientId: "coordinator",
+      messageId: `tick-${second}`,
+      prompt: "Tick",
+      source: { kind: "agent-message", agentId: "worker" },
+      sessionMode: second === 0 ? "default" : undefined,
+    });
+    clock.advance(1000);
+    await settle();
+  }
+  // The deferred batch retried on its own timer despite the traffic.
+  expect(requests.filter((ids) => ids[0] === "a").length).toBeGreaterThan(1);
+  busy = false;
+  delivery.retry("coordinator");
+  await settle();
+  await expect(first.dispatched).resolves.toBe("turn_started");
+  const delivered = requests.slice(-2).flat();
+  expect(delivered[0]).toBe("a");
+  expect(delivered[1]).toBe("tick-0");
+  expect(delivery.hasPending("coordinator")).toBe(false);
+  await delivery.close();
+});
