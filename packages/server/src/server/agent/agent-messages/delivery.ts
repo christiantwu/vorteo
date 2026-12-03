@@ -47,11 +47,6 @@ export const AGENT_MESSAGE_DEFER_RETRY_MS = 30_000;
 /** A batch that yielded to the owner queue retries soon, in case that queue cannot start. */
 export const AGENT_MESSAGE_OWNER_YIELD_RETRY_MS = 5_000;
 /**
- * Past this, a deferred message is delivered the original way, replacing the running turn, so
- * a turn that never ends cannot hide messages from its agent indefinitely.
- */
-export const AGENT_MESSAGE_DEFER_LIMIT_MS = 15 * 60_000;
-/**
  * "deferred": the running turn could not take the batch and was left alone. "yield_to_owner":
  * the recipient is at a turn boundary with owner messages waiting, which go first.
  * Neither reached the provider, so the batch is redelivered later.
@@ -281,9 +276,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     messages: Admitted[],
   ): Promise<"delivered" | "deferred" | "yield_to_owner"> {
     const startedAt = now();
-    const deferredSince = Math.min(
-      ...messages.map((message) => message.deferredSince ?? startedAt),
-    );
     const prompts = messages.map(
       (message) =>
         prepareAgentMessage(message.prompt, message.source, message.receipt.messageId).prompt,
@@ -304,10 +296,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       sessionMode: messages.find((message) => message.sessionMode)?.sessionMode,
       clearPendingPermissions: messages.some((message) => message.clearPendingPermissions),
       unarchive: messages.some((message) => message.unarchive !== false),
-      deferWhenBusy:
-        !closed &&
-        isSteer(messages[0]!) &&
-        startedAt - deferredSince < AGENT_MESSAGE_DEFER_LIMIT_MS,
+      // A steer never replaces a running turn: it waits for the boundary however long the turn
+      // runs. A live 15-minute fallback replaced a coordinator's working turn and let a worker
+      // message jump ahead of queued owner messages. The owner can still stop a stuck turn.
+      deferWhenBusy: !closed && isSteer(messages[0]!),
       yieldedToOwner: messages.some((message) => message.yieldedToOwner),
       onDispatch: (disposition) => {
         handedOff = true;

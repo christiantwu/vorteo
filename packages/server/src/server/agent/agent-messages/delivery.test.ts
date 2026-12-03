@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { createAgentMessageDelivery, parseAgentMessages } from "./index.js";
-import { AGENT_MESSAGE_DEFER_LIMIT_MS, AGENT_MESSAGE_DEFER_RETRY_MS } from "./delivery.js";
+import { AGENT_MESSAGE_DEFER_RETRY_MS } from "./delivery.js";
 import type { AgentPromptInput } from "../agent-sdk-types.js";
 
 function createClock() {
@@ -420,16 +420,18 @@ test("a busy coordinator drains a dozen owner messages under continuous child tr
   expect(turns.slice(0, 24).filter((turn) => turn.startsWith("owner"))).toHaveLength(12);
 });
 
-test("a deferred message stops waiting after the limit and is delivered the original way", async () => {
+// Live, a 15-minute fallback replaced a coordinator's long working turn and put a worker message
+// ahead of queued owner messages. A deferred steer now waits for the turn boundary however long.
+test("a deferred message never replaces a long turn and goes at its boundary", async () => {
   const clock = createClock();
   const requests: Array<{ ids: string[]; deferWhenBusy: boolean }> = [];
+  let busy = true;
   const delivery = createAgentMessageDelivery({
     schedule: clock.schedule,
     now: clock.now,
     dispatch: async (batch) => {
       requests.push({ ids: [...batch.messageIds], deferWhenBusy: batch.deferWhenBusy });
-      // The recipient's turn never ends, so only the replacing fallback can deliver.
-      return batch.deferWhenBusy ? "deferred" : "turn_started";
+      return busy && batch.deferWhenBusy ? "deferred" : "turn_started";
     },
     onError: (error) => {
       throw error;
@@ -443,14 +445,17 @@ test("a deferred message stops waiting after the limit and is delivered the orig
   });
   clock.advance(2000);
   await settle();
-  for (let waited = 0; waited <= AGENT_MESSAGE_DEFER_LIMIT_MS; ) {
-    waited += AGENT_MESSAGE_DEFER_RETRY_MS;
+  // An hour of a running turn: every retry still defers, none replaces it.
+  for (let waited = 0; waited < 60 * 60_000; waited += AGENT_MESSAGE_DEFER_RETRY_MS) {
     clock.advance(AGENT_MESSAGE_DEFER_RETRY_MS);
     await settle();
   }
+  expect(requests.every((request) => request.deferWhenBusy)).toBe(true);
+  expect(delivery.hasPending("coordinator")).toBe(true);
+  busy = false;
+  delivery.retry("coordinator");
+  await settle();
   await expect(receipt.dispatched).resolves.toBe("turn_started");
-  expect(requests.at(-1)).toEqual({ ids: ["report"], deferWhenBusy: false });
-  expect(requests.filter((request) => !request.deferWhenBusy)).toHaveLength(1);
   expect(delivery.hasPending("coordinator")).toBe(false);
 });
 
