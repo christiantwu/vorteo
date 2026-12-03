@@ -1,0 +1,7 @@
+### Fixes
+
+- Fetch OpenCode model and agent catalogs without loading the Paseo session bridge plugin, avoiding plugin dependency installation during catalog refresh. Session servers retain the bridge and user OpenCode configuration remains intact.
+
+## Maintenance review
+
+Reviewed OpenCode catalog refresh and server generation ownership. Catalog servers use a separate lane with the same coalescing, rotation, reference counting and cleanup as session servers, and cannot be reused for sessions. No provider credentials, session tools or user plugin settings change.

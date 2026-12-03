@@ -22,6 +22,7 @@ import {
   type OpenCodeCommandPrefixResolver,
   type OpenCodePortAllocator,
   type OpenCodeServerProcessSpawner,
+  type OpenCodeServerManagerOptions,
 } from "./opencode/server-manager.js";
 
 afterEach(() => {
@@ -29,6 +30,115 @@ afterEach(() => {
 });
 
 describe("OpenCodeServerManager generations", () => {
+  test("catalog generations preserve user settings without exposing undecorated servers to sessions", async () => {
+    const config = JSON.stringify({ plugin: ["file:///user-plugin.mjs"], model: "user/model" });
+    const decorated: Record<string, string>[] = [];
+    const { manager, runtime } = createTestManager([4071, 4072, 4073, 4074], {
+      baseEnv: { HOME: "/isolated/home", BASE_SETTING: "base" },
+      runtimeSettings: { env: { OPENCODE_CONFIG_CONTENT: config, USER_SETTING: "user" } },
+      decorateServerEnv: (env) => {
+        decorated.push(env);
+        return { ...env, PASEO_BRIDGE: "enabled" };
+      },
+    });
+    const [first, shared] = await Promise.all([
+      manager.acquireCatalog({ force: false }),
+      manager.acquireCatalog({ force: false }),
+    ]);
+    expect(first.server).toEqual(shared.server);
+    expect(runtime.launchedPorts).toEqual([4071]);
+    expect(first.environment).toEqual({
+      HOME: "/isolated/home",
+      BASE_SETTING: "base",
+      OPENCODE_CONFIG_CONTENT: config,
+      USER_SETTING: "user",
+    });
+    expect(decorated).toEqual([]);
+    expect(manager.acquireExisting(first.server.url)).toBe(null);
+
+    const session = await manager.acquireCurrent();
+    expect(session.server.port).toBe(4072);
+    expect(session.environment.PASEO_BRIDGE).toBe("enabled");
+    expect(decorated).toEqual([{ OPENCODE_CONFIG_CONTENT: config }]);
+
+    const [rotated, sharedRotation] = await Promise.all([
+      manager.acquireCatalog({ force: true }),
+      manager.acquireCatalog({ force: true }),
+    ]);
+    expect(rotated.server.port).toBe(4073);
+    expect(sharedRotation.server).toEqual(rotated.server);
+    expect(manager.acquireExisting(first.server.url)).toBe(null);
+    expect(manager.acquireExisting(rotated.server.url)).toBe(null);
+    await first.release();
+    expect(runtime.terminatedPorts).toEqual([]);
+    await shared.release();
+    expect(runtime.terminatedPorts).toEqual([4071]);
+    await rotated.release();
+    await sharedRotation.release();
+    expect(runtime.terminatedPorts).toEqual([4071, 4073]);
+
+    await manager.acquireCatalog({ force: false });
+    await manager.shutdown();
+    expect(runtime.terminatedPorts).toEqual([4071, 4073, 4072, 4074]);
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+  });
+
+  test("catalog acquisition without decoration shares and rotates the session lane", async () => {
+    const { manager, runtime } = createTestManager([4061, 4062]);
+    const first = await manager.acquireCurrent();
+    const catalog = await manager.acquireCatalog({ force: false });
+    expect(catalog.server).toEqual(first.server);
+    const rotated = await manager.acquireCatalog({ force: true });
+    const session = await manager.acquireCurrent();
+    expect(session.server).toEqual(rotated.server);
+    expect(runtime.launchedPorts).toEqual([4061, 4062]);
+    await first.release();
+    await catalog.release();
+    await rotated.release();
+    await session.release();
+    expect(runtime.terminatedPorts).toEqual([4061, 4062]);
+  });
+
+  test("aborted catalog startup transfers no reference and remains reusable until cleanup", async () => {
+    const { manager, runtime } = createTestManager([4051], {
+      autoAnnounce: false,
+      decorateServerEnv: (env) => env,
+    });
+    const controller = new AbortController();
+    const starting = manager.acquireCatalog({ force: false, signal: controller.signal });
+    await runtime.settle();
+    controller.abort(new Error("catalog expired"));
+    await expect(starting).rejects.toThrow("catalog expired");
+    runtime.processForPort(4051).announceListening();
+    const next = await manager.acquireCatalog({ force: false });
+    expect(runtime.launchedPorts).toEqual([4051]);
+    await next.release();
+    expect(runtime.terminatedPorts).toEqual([4051]);
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+  });
+
+  test("catalog startup failure cleans its lane and allows a fresh generation", async () => {
+    vi.useFakeTimers();
+    const { manager, runtime } = createTestManager([4041, 4042], {
+      autoAnnounce: false,
+      decorateServerEnv: (env) => env,
+    });
+    const starting = manager.acquireCatalog({ force: false });
+    const failure = expect(starting).rejects.toThrow("OpenCode server startup timeout");
+    await runtime.settle();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await failure;
+    expect(runtime.terminatedPorts).toEqual([4041]);
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+    const retry = manager.acquireCatalog({ force: false });
+    await runtime.settle();
+    const shutdownFailure = expect(retry).rejects.toThrow("OpenCode server exited with code null");
+    await manager.shutdown();
+    await shutdownFailure;
+    expect(runtime.terminatedPorts).toEqual([4041, 4042]);
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+  });
+
   test("logs generation lifecycle transitions", async () => {
     const { logger, records } = createCapturingLogger();
     const { manager } = createTestManager([4081, 4082], { logger });
@@ -455,6 +565,8 @@ function createTestManager(
     baseEnv?: Record<string, string>;
     opencodeHomeDir?: string;
     logger?: Logger;
+    runtimeSettings?: OpenCodeServerManagerOptions["runtimeSettings"];
+    decorateServerEnv?: OpenCodeServerManagerOptions["decorateServerEnv"];
   } = {},
 ): {
   manager: OpenCodeServerManager;
@@ -468,6 +580,8 @@ function createTestManager(
     manager: new OpenCodeServerManager({
       logger: options.logger ?? createTestLogger(),
       baseEnv: options.baseEnv,
+      runtimeSettings: options.runtimeSettings,
+      decorateServerEnv: options.decorateServerEnv,
       managedProcesses: runtime.managedProcesses,
       portAllocator: runtime.allocatePort,
       resolveCommandPrefix: runtime.resolveCommandPrefix,
