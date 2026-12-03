@@ -1,5 +1,7 @@
 # Vorteo customizations beyond Paseo
 
+Maintenance review (2026-12-03): Host threads use the served Lab checkout for immediate interface edits. Builds handles subsequent GitHub integration and tracked lifecycle operations. The startup guide links to the detailed delivery rules.
+
 Maintenance review (2026-12-03): Reviewed workspace pane remount test deadlines against the cold bridge startup allowance and the sibling workspace suite. Only the suite deadline changes; all assertions, waits and test steps remain unchanged. Production timeouts are unchanged.
 
 Maintenance review (2026-12-03): Reviewed sidebar synchronization and the file search browser regression. The test waits for the existing pending-save indicator to disappear, with no arbitrary delay or changes to layout assertions or the document-wide layout shift threshold. Production behavior is unchanged.
