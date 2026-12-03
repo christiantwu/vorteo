@@ -50,7 +50,7 @@ interface WorkspaceBinding {
   authorizedBuilderHead?: string;
 }
 
-class IssueAuthorityError extends Error {}
+export class IssueAuthorityError extends Error {}
 
 export interface LocalRunnerDependencies extends LeanAccountDependencies {
   installation: string;
