@@ -2,7 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
-import { GlobalOpenQuestionsCard } from "./global-card";
+import { SidebarStatusRows } from "@/components/sidebar/status-rows";
 import { registerSettingsJump } from "@/screens/settings/settings-jump";
 
 const mocks = vi.hoisted(() => ({
@@ -20,7 +20,14 @@ vi.mock("@/hooks/use-archive-agent", () => ({
   selectPendingArchiveAgentIds: () => [],
   usePendingArchiveState: () => ({}),
 }));
-vi.mock("@/execution-installation/panel", () => ({ useInstallationOwnerClient: () => ({}) }));
+vi.mock("@/execution-installation/panel", () => ({
+  useInstallationOwnerClient: () => ({}),
+  InstallationRestartBanner: () => null,
+}));
+vi.mock("@/execution-installation/maintenance-status", () => ({
+  MaintenanceSidebarRow: () => null,
+}));
+vi.mock("@/sidebar-state/status", () => ({ SidebarSyncNotice: () => null }));
 vi.mock("@/utils/confirm-dialog", () => ({ confirmDialog: mocks.confirm }));
 vi.mock("@/execution-installation/use-installation-upgrades", () => ({
   useCoordinatorFollowActions: vi.fn(),
@@ -51,11 +58,12 @@ it("keeps a running install accessible with no questions and opens status indepe
   const jump = vi.fn();
   const unregister = registerSettingsJump(jump);
   try {
-    act(() => root.render(<GlobalOpenQuestionsCard />));
+    act(() => root.render(<SidebarStatusRows />));
     await expect
       .element(page.getByRole("button", { name: "Open questions" }))
       .not.toBeInTheDocument();
     const status = page.getByRole("button", { name: "View status" });
+    act(() => root.render(<SidebarStatusRows surface="phone-settings" />));
     await status.click();
     expect(jump).toHaveBeenCalledWith({
       pane: "system.overview",
