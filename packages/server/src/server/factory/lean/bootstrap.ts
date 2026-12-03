@@ -889,6 +889,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         })
         .catch((error: unknown) => {
           currentConfig = null;
+          noteIntakeAuthority(false, null);
           throw error;
         })
         .finally(() => {
@@ -977,49 +978,83 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     }
     let intakeHeld = false;
     let intakeGeneration = 0;
-    function noteIntakeAuthority(held: boolean): number | null {
-      if (!held) {
-        if (intakeHeld) {
+    let intakeAuthorityRevision: string | null = null;
+    function currentIntakeAuthorityRevision(
+      mode: ExecutionMode,
+      pauseId: string | null,
+    ): string | null {
+      if (
+        !allowsIssueEffects(mode) ||
+        !currentConfig ||
+        (usesCoordination && !holdsMachineLane(roles(currentConfig), "intake"))
+      ) {
+        return null;
+      }
+      return [
+        currentConfig.configCommit,
+        mode,
+        configuredPrimary(currentConfig) ?? "local",
+        pauseId ?? "",
+      ].join(":");
+    }
+    function noteIntakeAuthority(held: boolean, revision: string | null): number | null {
+      if (!held || !revision) {
+        if (intakeHeld || intakeAuthorityRevision !== null) {
           intakeHeld = false;
+          intakeAuthorityRevision = null;
           intakeGeneration += 1;
         }
         return null;
       }
-      if (!intakeHeld) {
+      if (!intakeHeld || intakeAuthorityRevision !== revision) {
         intakeHeld = true;
+        intakeAuthorityRevision = revision;
         intakeGeneration += 1;
       }
       return intakeGeneration;
     }
-    async function resolveExecutionMode(): Promise<ExecutionMode> {
+    async function resolveExecutionState(): Promise<{
+      mode: ExecutionMode;
+      pauseId: string | null;
+    }> {
       const current = await projectRecord(projectId).catch((error: unknown) => {
         if (error instanceof InactiveProjectError) return null;
         throw error;
       });
-      if (!current || current.repository !== repository || currentConfig?.mode !== "lean")
-        return "fenced";
-      const primary = configuredPrimary(currentConfig);
-      if (!matchesInitialAuthority(currentConfig, primary)) return "fenced";
-      if (currentConfig?.shadow === "dry-run") return "dry-run";
-      if (placementRefusal(currentConfig)) return "fenced";
-      if (usesHostDispatch && !permitsCoordinatedHost(current, currentConfig)) {
-        return "fenced";
+      if (!current || current.repository !== repository || currentConfig?.mode !== "lean") {
+        return { mode: "fenced", pauseId: null };
       }
-      if (Boolean(currentConfig.scratch) !== Boolean(scratchProvider)) return "fenced";
-      if (!primary && !scratchProvider) return "fenced";
+      const pauseId = current.leanPauseId ?? null;
+      const primary = configuredPrimary(currentConfig);
+      if (!matchesInitialAuthority(currentConfig, primary)) {
+        return { mode: "fenced", pauseId };
+      }
+      if (currentConfig?.shadow === "dry-run") return { mode: "dry-run", pauseId };
+      if (placementRefusal(currentConfig)) return { mode: "fenced", pauseId };
+      if (usesHostDispatch && !permitsCoordinatedHost(current, currentConfig)) {
+        return { mode: "fenced", pauseId };
+      }
+      if (Boolean(currentConfig.scratch) !== Boolean(scratchProvider)) {
+        return { mode: "fenced", pauseId };
+      }
+      if (!primary && !scratchProvider) return { mode: "fenced", pauseId };
       const needsPublisher = !scratchProvider && (!usesHostDispatch || primary === here);
-      if (needsPublisher && !(await currentPublisher(current))) return "fenced";
-      return currentConfig.shadow ?? "live";
+      if (needsPublisher && !(await currentPublisher(current))) {
+        return { mode: "fenced", pauseId };
+      }
+      return { mode: currentConfig.shadow ?? "live", pauseId };
+    }
+    async function observeExecutionMode(): Promise<{
+      mode: ExecutionMode;
+      intakeRevision: string | null;
+    }> {
+      const { mode, pauseId } = await resolveExecutionState();
+      const intakeRevision = currentIntakeAuthorityRevision(mode, pauseId);
+      noteIntakeAuthority(intakeRevision !== null, intakeRevision);
+      return { mode, intakeRevision };
     }
     async function executionMode(): Promise<ExecutionMode> {
-      const mode = await resolveExecutionMode();
-      if (
-        mode !== "live" ||
-        (usesCoordination && !holdsMachineLane(roles(currentConfig), "intake"))
-      ) {
-        noteIntakeAuthority(false);
-      }
-      return mode;
+      return (await observeExecutionMode()).mode;
     }
     async function requireIssueEffects(): Promise<void> {
       if (!allowsIssueEffects(await executionMode())) {
@@ -1592,7 +1627,9 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     }
 
     async function observeIntakeGeneration(): Promise<number | null> {
-      return noteIntakeAuthority(await holds("intake"));
+      await refreshAuthority();
+      const { intakeRevision } = await observeExecutionMode();
+      return noteIntakeAuthority(intakeRevision !== null, intakeRevision);
     }
 
     return {
