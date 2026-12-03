@@ -4,6 +4,8 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
+- Removed the recurring worktree setup notice. Optional setup commands remain in Project Settings.
+
 - Show a project's Factory in the sidebar even before it has a workspace.
 - After a provider reconnects, Done is the primary action.
 
