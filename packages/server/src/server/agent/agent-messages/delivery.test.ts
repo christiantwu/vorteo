@@ -563,3 +563,63 @@ test("steady child traffic cannot postpone a deferred message's retry, and later
   expect(delivery.hasPending("coordinator")).toBe(false);
   await delivery.close();
 });
+
+// Messages that arrive while an earlier steer attempt is still in flight must neither strand it
+// nor overtake it once it defers (independent review of the first fix).
+test("a steer that defers while later messages are pending keeps retrying and keeps its place", async () => {
+  const clock = createClock();
+  const delivered: string[] = [];
+  const attempts: string[][] = [];
+  let busy = true;
+  let gate: (() => void) | null = null;
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      attempts.push([...batch.messageIds]);
+      if (batch.messageIds[0] === "a" && attempts.length === 1)
+        await new Promise<void>((resolve) => (gate = resolve));
+      if (busy && batch.deferWhenBusy) return "deferred";
+      delivered.push(...batch.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const send = (id: string) =>
+    delivery.enqueue({
+      recipientId: "coordinator",
+      messageId: id,
+      prompt: id,
+      source: { kind: "agent-message", agentId: "worker" },
+    });
+  const a = send("a");
+  clock.advance(2000);
+  await settle();
+  expect(gate).not.toBeNull();
+  // B is flushed onto the dispatch chain behind A; C waits in a fresh batch.
+  send("b");
+  clock.advance(2000);
+  await settle();
+  send("c");
+  await settle();
+  gate!();
+  await settle();
+  // Steady traffic and turn-boundary wakes while the turn stays busy: A keeps being retried.
+  for (let second = 0; second < AGENT_MESSAGE_DEFER_RETRY_MS / 1000 + 5; second += 1) {
+    send(`tick-${second}`);
+    delivery.retry("coordinator");
+    clock.advance(1000);
+    await settle();
+  }
+  expect(attempts.filter((ids) => ids.includes("a")).length).toBeGreaterThan(2);
+  expect(delivered).toEqual([]);
+  busy = false;
+  delivery.retry("coordinator");
+  await settle();
+  await expect(a.dispatched).resolves.toBe("turn_started");
+  expect(delivered.slice(0, 3)).toEqual(["a", "b", "c"]);
+  await delivery.close();
+  expect(delivery.hasPending("coordinator")).toBe(false);
+});

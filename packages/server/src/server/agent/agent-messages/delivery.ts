@@ -112,8 +112,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       return () => clearTimeout(timer);
     });
   const now = dependencies.now ?? Date.now;
-  // deferred marks an entry holding only redelivery work, which a retry may flush at once.
-  const pending = new Map<string, { messages: Admitted[]; cancel(): void; deferred?: boolean }>();
+  const pending = new Map<string, { messages: Admitted[]; cancel(): void }>();
+  // A message that already waited for a turn boundary; wakes flush it and new traffic never
+  // postpones it. Tracked per message so merging with fresh messages cannot drop the state.
+  const waited = (message: Admitted) => message.deferredSince !== undefined;
+  const holdsWaited = (recipientId: string) =>
+    pending.get(recipientId)?.messages.some(waited) ?? false;
   const dispatching = new Map<string, Promise<void>>();
   // Receipts not yet settled, so completion waits cover messages handed back for redelivery.
   const undelivered = new Map<string, Set<Promise<PromptDispatchDisposition>>>();
@@ -140,8 +144,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   function defer(recipientId: string, messages: Admitted[], retryMs: number): void {
     const entry = pending.get(recipientId);
     if (entry) {
-      // Fresh messages already scheduled a flush; deliver both together and in order.
+      // Fresh messages already scheduled a flush; deliver both together and in order. The waited
+      // messages keep later steers from resetting that timer.
       entry.messages = [...messages, ...entry.messages].sort((a, b) => a.sequence - b.sequence);
+      if (wokenDuringDispatch.delete(recipientId)) flush(recipientId);
       return;
     }
     if (closed) {
@@ -153,7 +159,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const delay = wokenDuringDispatch.delete(recipientId) ? 0 : retryMs;
     pending.set(recipientId, {
       messages,
-      deferred: true,
       cancel: schedule(delay, () => flush(recipientId)),
     });
   }
@@ -190,11 +195,17 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
    */
   function absorbDeferred(recipientId: string, messages: Admitted[]): Admitted[] {
     const entry = pending.get(recipientId);
-    if (!entry?.deferred || !isSteer(messages[0]!) || !entry.messages.every(isSteer))
-      return messages;
-    pending.delete(recipientId);
-    entry.cancel();
-    return [...entry.messages, ...messages].sort((a, b) => a.sequence - b.sequence);
+    if (!entry || !isSteer(messages[0]!) || !entry.messages.some(waited)) return messages;
+    // Take every pending steer, waited or fresh, so none falls behind this batch. Interrupts
+    // stay pending on their own timer.
+    const steers = entry.messages.filter(isSteer);
+    const rest = entry.messages.filter((message) => !isSteer(message));
+    if (rest.length) entry.messages = rest;
+    else {
+      pending.delete(recipientId);
+      entry.cancel();
+    }
+    return [...steers, ...messages].sort((a, b) => a.sequence - b.sequence);
   }
 
   function dispatch(recipientId: string, admitted: Admitted[]): void {
@@ -365,7 +376,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       };
       const admitted: Admitted = { ...message, receipt, resolve, reject, sequence };
       const entry = pending.get(message.recipientId);
-      if (entry?.deferred && isSteer(admitted)) {
+      if (entry && isSteer(admitted) && entry.messages.some(waited)) {
         // Join the waiting batch without resetting its retry: steady child traffic must not
         // postpone a deferred message indefinitely. Turn-boundary wakes still flush it at once.
         entry.messages.push(admitted);
@@ -373,7 +384,6 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       }
       const next = entry ?? { messages: [], cancel: () => {} };
       next.cancel();
-      next.deferred = false;
       next.messages.push(admitted);
       next.cancel = schedule(2000, () => flush(message.recipientId));
       pending.set(message.recipientId, next);
@@ -389,7 +399,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       }
     },
     retry(recipientId) {
-      if (pending.get(recipientId)?.deferred) flush(recipientId);
+      if (holdsWaited(recipientId)) flush(recipientId);
       else if (dispatching.has(recipientId)) wokenDuringDispatch.add(recipientId);
     },
     async waitForDispatch(recipientId, signal) {
