@@ -1,3 +1,4 @@
+import { cleanupWaitDetail, hostReleaseCleanupDeleting } from "./host-release-retention.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -172,6 +173,8 @@ export interface UpgradePorts {
   devUnmanaged?: boolean;
   /** Null when the coordinator can replace itself; otherwise why it cannot. */
   coordinatorReplacement: string | null;
+  /** Whether a Host release cleanup runs in this coordinator; defaults to the real check. */
+  hostReleaseCleanupRunning?(): boolean;
   /** Installed Host source commit. */
   currentCommit(): string | null;
   /** The commit a release tag names on GitHub. */
@@ -234,6 +237,8 @@ export interface UpgradePorts {
   replaceDevImage(image: string): Promise<void>;
   /** Throws unless the coordinator reaches the recreated Dev daemon. */
   verifyDev(): Promise<void>;
+  refreshDevTopology?(assertCurrent: () => void): Promise<void>;
+  logDevTopologyWarning?(detail: string): void;
 }
 
 type StepResult =
@@ -285,6 +290,8 @@ function coordinatorSwapResult(
  * keep one instance with its own journal; neither starts while the other is approved or running.
  */
 abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
+  /** When each upgrade started waiting for a Host release cleanup, in this process. */
+  private readonly cleanupWaits = new Map<string, number>();
   protected records: UpgradeRecord[];
   private draining = false;
 
@@ -391,7 +398,13 @@ abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
       return project(
         this.save(record, { restart: "now", detail: "The owner chose to install now." }),
       );
-    if (decision === "acknowledge" && automatic(record) && !upgradeIsActive(record))
+    // The owner dismisses a finished automatic upgrade's notice, or any failed upgrade from
+    // System Health (#639). Agents never reach this route: release upgrades are owner-only.
+    if (
+      decision === "acknowledge" &&
+      (automatic(record) || record.status === "failed") &&
+      !upgradeIsActive(record)
+    )
       return project(this.save(record, { acknowledgedAt: now }));
     if (decision === "reject" && record.status === "pending")
       return project(this.save(record, { status: "rejected", detail: "Rejected by the owner." }));
@@ -422,11 +435,17 @@ abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
       record = this.save(record, { status: "running", detail: "Upgrade running." });
     const index = record.steps.findIndex((step) => !this.finished(step));
     if (index === -1) {
-      this.save(record, {
+      const finished = this.save(record, {
         status: "succeeded",
         detail: `Upgraded to ${upgradeTarget(record)}.`,
         private: { ...record.private, ...FORGET_DEV_BUILD },
       });
+      if (finished.steps.some((step) => step.name === "dev" && step.status === "succeeded")) {
+        setImmediate(() => {
+          // The update is already terminal, even if warning persistence or logging fails.
+          void this.observeDevTopology(finished).catch(() => undefined);
+        });
+      }
       return false;
     }
     const step = record.steps[index];
@@ -475,6 +494,36 @@ abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
 
   private finished(step: UpgradeStep): boolean {
     return step.status !== "pending" && step.status !== "running";
+  }
+
+  private async observeDevTopology(finished: UpgradeRecord): Promise<void> {
+    const observe = this.ports.refreshDevTopology;
+    if (!observe) return;
+    const current = () => this.records.at(-1)?.revision === finished.revision;
+    try {
+      await observe(() => {
+        if (!current()) throw new Error("A newer upgrade superseded the topology observation.");
+      });
+    } catch (error) {
+      const reason = message(error).split(/\r?\n/u, 1)[0].trim() || "Unknown error.";
+      const warning = `Verified Dev mount topology is unavailable: ${reason}`;
+      try {
+        if (!current()) return;
+        const steps = finished.steps.map((step) =>
+          step.name === "dev" ? { ...step, detail: `${step.detail} ${warning}` } : step,
+        );
+        this.save(finished, { detail: `${finished.detail} ${warning}`, steps });
+      } catch (persistError) {
+        this.records = this.records.map((record) =>
+          record.id === finished.id ? finished : record,
+        );
+        this.ports.logDevTopologyWarning?.(
+          `Could not persist the Dev topology warning: ${message(persistError).split(/\r?\n/u, 1)[0]}`,
+        );
+      } finally {
+        this.ports.logDevTopologyWarning?.(warning);
+      }
+    }
   }
 
   private stepsWith(record: UpgradeRecord, index: number, changes: Partial<UpgradeStep>) {
@@ -676,6 +725,16 @@ abstract class UpgradePipeline<Ports extends UpgradePorts = UpgradePorts> {
       const previous = this.ports.coordinatorRelease();
       if (previous === next && this.ports.runningRelease() === next)
         return { status: "succeeded", detail: "The coordinator already runs this release." };
+      // The Host step just started a cleanup; restarting now would cut it part way.
+      const wait = cleanupWaitDetail({
+        waits: this.cleanupWaits,
+        id: record.id,
+        now: this.ports.now().getTime(),
+        running: this.ports.hostReleaseCleanupRunning
+          ? this.ports.hostReleaseCleanupRunning()
+          : hostReleaseCleanupDeleting() !== null,
+      });
+      if (wait) return { status: "waiting", detail: wait };
       // Record the launch before it happens: the helper restarts this process.
       const launched = this.save(record, {
         private: {

@@ -748,7 +748,7 @@ export function WorkspaceDraftAgentTab({
     </InputArea>
   );
   return (
-    <WorkspaceDraftLayout fullscreen={isComposerFullscreen}>
+    <WorkspaceDraftLayout fullscreen={isComposerFullscreen} isSubmitting={isSubmitting}>
       {dockContent}
       {composer}
     </WorkspaceDraftLayout>
@@ -758,14 +758,18 @@ export function WorkspaceDraftAgentTab({
 function WorkspaceDraftLayout({
   children: [content, composer],
   fullscreen,
+  isSubmitting,
 }: {
   children: [ReactNode, ReactNode];
   fullscreen: boolean;
+  isSubmitting: boolean;
 }) {
   return (
     <FileDropZone style={styles.container}>
       {
-        <ComposerDock fullscreen={fullscreen}>
+        // Before the first message submits, there is no conversation stream above the draft
+        // setup, so let the inline profile picker and composer use the full viewport height.
+        <ComposerDock fullscreen={fullscreen} reserveConversationSpace={isSubmitting}>
           {content}
           {composer}
         </ComposerDock>
@@ -778,6 +782,7 @@ const animatedStaticStyles = RNStyleSheet.create({
   inputAreaWrapper: {
     width: "100%",
     flexShrink: 1,
+    minHeight: 0,
     // Content-sized inline; fills the dock's fullscreen slot.
     flexGrow: 1,
   },

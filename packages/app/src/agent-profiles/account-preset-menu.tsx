@@ -350,7 +350,13 @@ function CompactSelector({
   const ListScrollView = inline ? ScrollView : BottomSheetScrollView;
   return (
     <View style={[styles.compactBody, inline && styles.inlineCompactBody]}>
-      <View style={[settingsStyles.card, inline && styles.inlineColumn]}>
+      <View
+        style={[
+          settingsStyles.card,
+          inline && styles.inlineColumn,
+          navigation === "environment" && styles.compactExpandedCard,
+        ]}
+      >
         <SectionButton
           section="environment"
           label="Environment"
@@ -364,7 +370,13 @@ function CompactSelector({
         ) : null}
       </View>
 
-      <View style={[settingsStyles.card, inline && styles.inlineColumn]}>
+      <View
+        style={[
+          settingsStyles.card,
+          inline && styles.inlineColumn,
+          navigation === "account" && styles.compactExpandedCard,
+        ]}
+      >
         <SectionButton
           section="account"
           label="Account"
@@ -844,6 +856,9 @@ function WorkflowInstructions({
   definition: AgentProfile | undefined;
   definitions: readonly AgentProfile[];
 }) {
+  const workerIds =
+    definition?.workerProfileIds ??
+    (definition?.workerProfileId ? [definition.workerProfileId] : []);
   return (
     <>
       {definition?.instructions ? (
@@ -852,12 +867,13 @@ function WorkflowInstructions({
           <Text style={[styles.summary, styles.sectionContent]}>{definition.instructions}</Text>
         </>
       ) : null}
-      {definition?.workerProfileId ? (
+      {definition && workerIds.length ? (
         <>
           <Text style={styles.label}>Workers</Text>
           <Text style={[styles.summary, styles.sectionContent]}>
-            {definitions.find((profile) => profile.id === definition.workerProfileId)?.name ??
-              definition.workerProfileId}{" "}
+            {workerIds
+              .map((id) => definitions.find((profile) => profile.id === id)?.name ?? id)
+              .join(", ")}{" "}
             ·{" "}
             {definition.uncappedWorkers === true
               ? "Uncapped"
@@ -981,7 +997,8 @@ const styles = StyleSheet.create((theme) => ({
   },
   inlineCompactBody: { padding: 0, gap: theme.spacing[2] },
   compactBody: { flex: 1, minHeight: 0, padding: theme.spacing[3], gap: theme.spacing[2] },
-  compactList: { maxHeight: 220 },
+  compactExpandedCard: { flexShrink: 1, minHeight: 0 },
+  compactList: { maxHeight: 220, flexShrink: 1, minHeight: 0 },
   compactProfile: { flex: 1, minHeight: 0 },
   sectionButton: { paddingHorizontal: theme.spacing[2], borderRadius: theme.borderRadius.lg },
   sectionRow: { flex: 1, flexDirection: "row", alignItems: "center" },

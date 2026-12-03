@@ -1,12 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { RestartHoldError } from "./restart-hold.js";
 import { pendingCodexAsyncQuestions } from "./providers/codex/async-questions.js";
 import type { HeldRestart } from "@getpaseo/protocol/messages";
 import {
+  type ChecklistWakeAvailability,
   blockedReviewDue,
   hasReviewableBlockedWork,
-  isFinalBlockedReview,
+  reviewableTasks,
   BLOCKED_REVIEW_PROMPT,
-  FINAL_BLOCKED_REVIEW_NOTE,
 } from "./task-checklist/blocked-review.js";
 import { JournalError } from "./journal/model.js";
 import {
@@ -18,12 +19,25 @@ import {
   QuestionError,
 } from "./questions/model.js";
 import { editThreadGoal, type ThreadGoalEdit } from "./agent-goal.js";
-import { AGENT_LAUNCH_GUIDANCE, composeSystemPromptParts } from "./system-prompt.js";
+import {
+  LEAD_LAUNCH_EXPIRY_ACTOR,
+  leadLaunchExpired,
+  LEAD_LAUNCH_ID_LABEL,
+  leadLaunchOutcomeText,
+  chosenOptionId,
+  type ConfirmedLeadLaunch,
+  type LeadLaunchRecord,
+} from "./lead-launch/model.js";
+import {
+  AGENT_LAUNCH_GUIDANCE,
+  composeSystemPromptParts,
+  ownerTimeZoneGuidance,
+} from "./system-prompt.js";
 import {
   mergeProviderChecklistEvent,
   mergeProviderChecklist,
   managedChecklist,
-  type ChecklistMutation,
+  type ChecklistMutationInput,
 } from "./task-checklist/model.js";
 import type { AgentTaskItem } from "@getpaseo/protocol/agent-types";
 import { installationProviderReference } from "@getpaseo/protocol/installation-settings";
@@ -60,10 +74,11 @@ import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/inde
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { managedWorkerLimit } from "./worker-limit.js";
+import { hasManagedWorkers, managedWorkerLimit } from "./worker-limit.js";
 import { countRunningWorkers } from "./worker-activity.js";
 import { basename, resolve } from "node:path";
 import { stat } from "node:fs/promises";
+import { isPrivateAcceptanceWorkspace } from "./private-acceptance-workspace.js";
 import { controllerSessionView } from "./controller-session.js";
 import {
   AGENT_LIFECYCLE_STATUSES,
@@ -131,12 +146,26 @@ import {
   type UsageLimitReport,
 } from "./agent-sdk-types.js";
 import type { AgentUsageLimitResumeAction, UsageLimitHold } from "@getpaseo/protocol/usage-limit";
+import {
+  AccountQuotaGate,
+  USAGE_LIMIT_UNKNOWN_RESET_MS,
+  type AccountQuotaCheck,
+} from "./usage-limit/account-quota-gate.js";
 import { usageLimitContinuationText } from "./usage-limit/resume-service.js";
 import { buildArchivedAgentRecord, type ArchivedStoredAgentRecord } from "./agent-archive.js";
 import { restoreStoredUsage, toStoredAgentRecord } from "./agent-projections.js";
-import type { StoredAgentRecord, AgentStorage } from "./agent-storage.js";
+import type {
+  StoredAgentRecord,
+  AgentStorage,
+  ChecklistWakeGeneration,
+  WorkerGovernance,
+} from "./agent-storage.js";
 import type { AgentOwner } from "./agent-owner.js";
-import { ProviderQuotaExhaustedError } from "./quota-error.js";
+import {
+  isTransientProviderLimit,
+  providerStartFailureCode,
+  providerLimitReviewAt,
+} from "./quota-error.js";
 import {
   InMemoryAgentTimelineStore,
   type SeedAgentTimelineOptions,
@@ -158,12 +187,17 @@ import {
   type PendingForegroundRun,
 } from "./agent-run-state.js";
 import { invokeRewindCapability, type RewindMode } from "./rewind/rewind.js";
-import { hasArmedFinishNotification, isSystemInjectedEnvelope } from "./agent-prompt.js";
 import {
-  buildSwitchHistory,
+  hasArmedFinishNotification,
+  isSystemInjectedEnvelope,
+  waitForAgentRunStartWithTimeout,
+} from "./agent-prompt.js";
+import {
   prependSwitchHistory,
+  selectSwitchSegmentEvents,
   type ProfileSwitchRecord,
 } from "./profile-switch/history.js";
+import { SwitchHistoryTooLargeError } from "./profile-switch/history-store.js";
 import { readRecordedContext } from "./profile-switch/context.js";
 import type {
   AgentToolAccessSetting,
@@ -172,6 +206,7 @@ import type {
 } from "@getpaseo/protocol/agent-types";
 import { parseAgentMessage, projectAgentMessages } from "./agent-messages/index.js";
 import { isStaleProviderSessionError } from "./stale-provider-session-error.js";
+import { isSessionHostFrameTooLargeError } from "../session-host/client.js";
 import {
   PASEO_MCP_SERVER_NAME,
   stripInternalPaseoMcpServer,
@@ -205,15 +240,107 @@ const STORED_AGENT_CAPABILITIES: AgentCapabilityFlags = {
 
 type TimeoutResult = "completed" | "timed_out";
 
-export class ProfileSwitchError extends Error {}
+/**
+ * Machine-readable reasons a thread cannot switch accounts. The wire carries these as plain
+ * strings so clients tolerate codes added later.
+ */
+export type ProfileSwitchRefusalCode =
+  | "not-found"
+  | "archived"
+  | "managed"
+  | "not-loaded"
+  | "busy"
+  | "source-changed"
+  | "out-of-scope"
+  | "unknown-setting"
+  | "incompatible-target"
+  | "invalid-selection"
+  | "refused";
+
+export class ProfileSwitchError extends Error {
+  readonly code: ProfileSwitchRefusalCode;
+
+  constructor(message: string, code: ProfileSwitchRefusalCode = "refused") {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** A managed-worker launch refused by policy. The code is safe to log; the message is not. */
+export class WorkerLaunchRefusal extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+    this.name = "WorkerLaunchRefusal";
+  }
+}
+
+export type ProviderSubagentHistoryEvent = Extract<AgentStreamEvent, { type: "provider_subagent" }>;
+
+/** Runs at most `limit` tasks at once, in arrival order. */
+class ConcurrencyLimit {
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    // A finishing task hands its slot straight to the next waiter.
+    if (this.active >= this.limit) await new Promise<void>((wake) => this.waiting.push(wake));
+    else this.active += 1;
+    try {
+      return await task();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active -= 1;
+    }
+  }
+}
+
+/**
+ * Retained switch history replayed into a thread's in-memory timeline, in JSON bytes. Older
+ * events stay on disk. Parsed timeline objects cost a multiple of their JSON size, so this
+ * keeps one thread well inside the daemon's heap.
+ */
+const SWITCH_HISTORY_REPLAY_MAX_BYTES = 48 * 1024 * 1024;
+/** One switch's new history, in JSON bytes. A larger switch is refused before anything changes. */
+const SWITCH_SEGMENT_MAX_BYTES = 256 * 1024 * 1024;
+/** Saved transcripts read at once; each read holds one thread's history transiently. */
+const SAVED_TIMELINE_CONCURRENT_READS = 2;
 
 export interface AgentProfileSwitchInput {
   /** Fully resolved launch configuration for the target account and profile. */
   config: AgentSessionConfig;
   reason: ProfileSwitchTimelineItem["reason"];
   carriedContextChars: number;
+  /** Effective source settings captured before profile resolution. */
+  preservedSettings?: Pick<AgentSessionConfig, "modeId" | "thinkingOptionId" | "featureValues">;
+  /** Live settings captured by the command before any asynchronous target resolution. */
+  expectedSource?: {
+    config: AgentSessionConfig;
+    runtimeInfo?: AgentRuntimeInfo;
+    workspaceId?: string;
+    currentModeId?: string | null;
+    features?: AgentFeature[];
+  };
+  validateScope?: (source: {
+    provider: string;
+    cwd: string;
+    workspaceId?: string;
+  }) => Promise<void>;
+  carryContext?: (context: string) => string;
   /** Captured without resuming the unavailable source account. Rechecked under the lifecycle lock. */
   storedSource?: { record: StoredAgentRecord; rows: AgentTimelineRow[] };
+}
+
+interface AgentProfileSwitchPreviewInput extends Pick<
+  AgentProfileSwitchInput,
+  "expectedSource" | "validateScope"
+> {
+  storedSource?: Pick<NonNullable<AgentProfileSwitchInput["storedSource"]>, "record">;
 }
 
 function describeProfileEndpoint(
@@ -380,11 +507,33 @@ function buildStoredAgentConfig(record: StoredAgentRecord): AgentSessionConfig {
   if (record.config.quotaReserve) config.quotaReserve = record.config.quotaReserve;
   if (record.config.mcpServers != null) config.mcpServers = record.config.mcpServers;
   if (record.config.toolAccess === "none") config.toolAccess = "none";
+  config.factoryCodexBoundary = record.config.factoryCodexBoundary;
+  config.factoryReviewHead = record.config.factoryReviewHead;
   return stripInternalPaseoMcpServer(config);
 }
 
+function factoryOpeningToolAccess(config: AgentSessionConfig): AgentToolAccessSetting | undefined {
+  return config.factoryReviewHead || config.factoryCodexBoundary ? "none" : config.toolAccess;
+}
+
 /** Effective tool access reported to the authorization layer. */
+class FactoryDeliveryAttachmentUnavailable extends Error {}
+
 export type AgentToolAccess = "none" | "default";
+
+interface FactoryHostRunnerBinding {
+  role: string;
+  privateAcceptance?: true;
+  account: string | null;
+  head?: string;
+  deliveryClosing?: boolean;
+}
+
+type FactoryHostRunnerLookup = (
+  agentId: string,
+  workspaceId: string,
+  projectId: string,
+) => Promise<FactoryHostRunnerBinding | null>;
 
 /** Only the Claude provider disables every built-in tool, so tool-less agents run only there. */
 const TOOL_LESS_PROVIDER_FAMILY = "claude";
@@ -509,6 +658,7 @@ type ProviderEnabledMap = Partial<Record<AgentProvider, ProviderEnabledFlag>>;
 type ProviderClientMap = Partial<Record<AgentProvider, AgentClient>>;
 
 export interface CreateAgentOptions {
+  workerGovernance?: WorkerGovernance;
   labels?: Record<string, string>;
   initialPrompt?: string;
   env?: Record<string, string>;
@@ -517,9 +667,29 @@ export interface CreateAgentOptions {
   // undefined is an explicit decision: the agent never appears in the sidebar.
   workspaceId: string | undefined;
   owner?: AgentOwner;
+  createdByAgentId?: string | null;
+}
+
+/** How long an approval waits on a supervising thread before the owner sees it too (#659). */
+export const PERMISSION_OWNER_ESCALATION_MS = 3 * 60_000;
+
+/** The context this daemon records on a permission request (#659), carried across refreshes. */
+const PERMISSION_CONTEXT_KEYS = ["askedAt", "askedSeq", "askedEpoch", "ownerEscalated"] as const;
+
+function pickPermissionContext(
+  recorded: Record<string, unknown>,
+  current: AgentPermissionRequest["metadata"],
+): NonNullable<AgentPermissionRequest["metadata"]> {
+  const context: Record<string, unknown> = { ...current };
+  for (const key of PERMISSION_CONTEXT_KEYS) {
+    if (recorded[key] !== undefined) context[key] = recorded[key];
+  }
+  return context as NonNullable<AgentPermissionRequest["metadata"]>;
 }
 
 export interface AgentManagerOptions {
+  /** Overrides PERMISSION_OWNER_ESCALATION_MS; for tests. */
+  permissionOwnerEscalationMs?: number;
   getSharedProviderConfig?: () => MutableDaemonConfig;
   installationSettingsReader?: InstallationSettingsReader;
   assertWorkspaceArchiveAllowed?: (workspaceId: string) => Promise<void>;
@@ -548,17 +718,26 @@ export interface AgentManagerOptions {
   paseoToolCatalogFactory?: PaseoToolCatalogFactory;
   resolvePaseoToolPolicy?: (provider: AgentProvider) => ProviderPaseoToolsPolicy | undefined;
   appendSystemPrompt?: string;
+  /** The owner's effective IANA time zone; launches name it in the prompt. */
+  ownerTimeZone?: string | null;
   agentStreamCoalesceWindowMs?: number;
   rescueTimeouts?: AgentManagerRescueTimeouts;
   beforeSteerUnavailableFallback?: (input: {
     agentId: string;
     expectedTurnId: string;
   }) => Promise<void>;
+  /**
+   * A pending wait while the installation coordinator refreshes this provider's Codex sign-in,
+   * or undefined. The daemon ends every hold within its lease bound.
+   */
+  holdProviderStart?: (provider: AgentProvider) => Promise<void> | undefined;
   logger: Logger;
 }
 
 export type ActiveTurnSteerDispatchResult =
   | { status: "inactive" | "steered" }
+  // Only with fallback "defer": the turn is running and could not take the message.
+  | { status: "busy" }
   | { status: "replaced"; iterator: AsyncGenerator<AgentStreamEvent> };
 
 function stripSteerOptions(options?: AgentSteerOptions): AgentRunOptions | undefined {
@@ -603,6 +782,40 @@ function matchesIdleObservation(
   return agent.updatedAt.getTime() === expected.updatedAt && agent.session === expected.session;
 }
 
+/** A thread held by a quota latch refused a prompt. */
+export class QuotaLatchError extends Error {}
+
+/** The recipient refused a prompt at admission because of a quota latch or reserve. */
+export function isQuotaAdmissionRefusal(error: unknown): boolean {
+  return error instanceof QuotaLatchError || error instanceof QuotaReserveAdmissionError;
+}
+
+/**
+ * The team a quota latch covers: a worker-profile supervisor and its workers. A thread whose
+ * parent is not such a supervisor is its own root. Shared by the stop and the startup release.
+ */
+function quotaTeamRoot(
+  thread: { id: string },
+  parentId: string | undefined,
+  parentConfig: Pick<AgentSessionConfig, "profileLaunch"> | null | undefined,
+): string {
+  return parentId && hasManagedWorkers(parentConfig?.profileLaunch) ? parentId : thread.id;
+}
+
+/**
+ * The quota latch a child inherits from its parent. A parent's latch means its account is
+ * limited, so it holds only a child on that same account; see pauseQuotaTeam.
+ */
+function inheritedQuotaPause(
+  parent:
+    | { provider: AgentProvider; config?: { quotaPausedAt?: string | null } | null }
+    | null
+    | undefined,
+  provider: AgentProvider,
+): string | undefined {
+  return parent?.provider === provider ? (parent.config?.quotaPausedAt ?? undefined) : undefined;
+}
+
 /** Quota, usage-limit and controller custody each expect the agent's current session to stay. */
 function hasQuotaOrControllerHold(config: AgentSessionConfig): boolean {
   const usageLimitHeld = Boolean(config.usageLimitHold && !config.usageLimitHold.releasedAt);
@@ -639,6 +852,11 @@ interface HandleStreamEventOptions {
   fromHistory?: boolean;
 }
 
+interface RegistrationMetadata {
+  title: string | null;
+  authority: Pick<ManagedAgentBase, "workerGovernance" | "createdByAgentId">;
+}
+
 interface ManagedAgentBase {
   journal?: import("@getpaseo/protocol/agent-journal").AgentJournalEntry[];
   questions?: import("@getpaseo/protocol/agent-questions").AgentQuestion[];
@@ -658,6 +876,11 @@ interface ManagedAgentBase {
    */
   workspaceId?: string;
   owner?: AgentOwner;
+  createdByAgentId?: string | null;
+  /** Daemon-authored team authority, restored from the internal thread record. */
+  workerGovernance?: WorkerGovernance;
+  /** The creator holds a live finish subscription for this thread (#659); refreshed on emit. */
+  permissionWatchedByCreator?: boolean;
   capabilities: AgentCapabilityFlags;
   config: AgentSessionConfig;
   /** Explicit launch overrides, before per-opening hooks and daemon-owned variables. */
@@ -971,8 +1194,6 @@ function detachedAgentLabelPatch(labels: Record<string, string>): AgentLabelPatc
   return patch;
 }
 
-/** How long an account counts as limited after a stop that reported no reset time. */
-const USAGE_LIMIT_UNKNOWN_RESET_MS = 60 * 60 * 1000;
 /**
  * How long an archived internal agent stays readable by id. Storage plays this
  * role for public agents; internal agents never reach it, and a one-shot helper
@@ -987,6 +1208,9 @@ export interface RetiredInternalAgent {
 }
 
 export class AgentManager {
+  private creatorWatchProbe?: (creatorAgentId: string, childAgentId: string) => boolean;
+  private readonly permissionOwnerEscalationMs: number;
+  private readonly escalationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingWorkerCreations = new Map<string, number>();
   private readonly pendingReserveWrites = new Map<string, number>();
   private readonly failedReserveWrites = new Set<string>();
@@ -995,6 +1219,8 @@ export class AgentManager {
     string,
     { observedAtMs: number; maxAgeMs: number }
   >();
+  private readonly manualQuotaOverrideAgents = new Set<string>();
+  private accountQuotaGate: AccountQuotaGate | null = null;
   private readonly now: () => number;
   private quotaReserveObservationReader:
     | ((
@@ -1008,8 +1234,34 @@ export class AgentManager {
     this.quotaReserveObservationReader = reader;
   }
 
+  private autoResumeEnabledLookup: ((provider: AgentProvider) => boolean) | null = null;
+
+  setAccountQuotaGate(
+    gate: AccountQuotaGate,
+    autoResumeEnabled?: (provider: AgentProvider) => boolean,
+  ): void {
+    this.accountQuotaGate = gate;
+    this.autoResumeEnabledLookup = autoResumeEnabled ?? null;
+  }
+
+  resolveProviderType(provider: AgentProvider): string {
+    return this.resolveProviderFamily(provider) ?? provider;
+  }
+
+  wakeMessageQueue(agentId: string): void {
+    this.messageQueueControl?.wake(agentId);
+  }
+
+  async hasPendingQueuedMessages(agentId: string): Promise<boolean> {
+    return (await this.messageQueueControl?.hasPendingItems?.(agentId)) ?? false;
+  }
+
   private usageLimitObserver:
-    | ((provider: AgentProvider, stop: Extract<AgentStreamEvent, { type: "turn_failed" }>) => void)
+    | ((
+        provider: AgentProvider,
+        stop: Extract<AgentStreamEvent, { type: "turn_failed" }>,
+        model?: string,
+      ) => void)
     | null = null;
 
   /** Receives each live usage-limit stop, including internal and structured-generation runs. */
@@ -1267,6 +1519,8 @@ export class AgentManager {
           : undefined,
       );
     }
+    this.accountQuotaGate?.clearLiveStop(providerId);
+    void this.accountQuotaGate?.recheckWaitingAgents(providerId);
   }
 
   private async clearQuotaPause(agentId: string, resetAt: string): Promise<void> {
@@ -1308,7 +1562,13 @@ export class AgentManager {
   /** An owner message or other non-agent prompt takes over from the automatic continuation. */
   private takeOverUsageLimitHold(agent: ManagedAgent, options: AgentRunOptions | undefined): void {
     const hold = agent.config.usageLimitHold;
-    if (!hold || hold.releasedAt || options?.origin === "agent") return;
+    if (
+      !hold ||
+      hold.releasedAt ||
+      options?.origin === "agent" ||
+      (options?.queuedMessage && !options.queuedMessage.sendNow)
+    )
+      return;
     agent.config.usageLimitHold = { ...hold, releasedAt: new Date(this.now()).toISOString() };
     this.emitState(agent);
   }
@@ -1351,33 +1611,109 @@ export class AgentManager {
     options: { manual: boolean; text: string },
   ): Promise<UsageLimitHold | false | null> {
     const record = await this.requireRegistry().get(agentId);
-    const hold = this.agents.get(agentId)?.config.usageLimitHold ?? record?.config?.usageLimitHold;
+    const liveAgent = this.agents.get(agentId);
+    const hold = liveAgent ? liveAgent.config.usageLimitHold : record?.config?.usageLimitHold;
     if (!record || record.archivedAt || !hold) return null;
     if (hold.releasedAt) return hold;
     const queue = this.messageQueueControl?.queueUsageLimitContinuation;
     if (!queue) throw new Error("This daemon cannot queue a usage-limit continuation.");
     const snapshot = await this.messageQueueControl?.read?.(agentId);
     if (snapshot?.paused) return false;
-    // The reset ends the team pause the stop latched; queued delivery would refuse otherwise.
-    if (record.config?.quotaPausedAt || this.agents.get(agentId)?.config.quotaPausedAt)
-      await this.releaseQuotaTeam(agentId);
+    await this.prepareUsageLimitRelease(agentId, record, options.manual);
+    const releasedAt = new Date(this.now()).toISOString();
+    // Stamp releasedAt and recover error lifecycle before waking queued work so queue admission
+    // immediately sees the released hold and idle runtime.
+    const updatedHold = await this.stampReleasedUsageLimitHold(agentId, releasedAt, options.manual);
+    const previousError = this.clearHeldAgentErrorLifecycle(agentId);
     // The stable operation keeps a retried release from queueing twice.
-    const outcome = await queue.call(
-      this.messageQueueControl,
-      agentId,
-      `${hold.stoppedAt}-${hold.attempts}`,
-      options.text,
-    );
-    if (outcome === "paused") return false;
-    return this.updateUsageLimitHold(agentId, (current) =>
-      current && !current.releasedAt
-        ? {
-            ...current,
-            attempts: current.attempts + (options.manual ? 0 : 1),
-            releasedAt: new Date(this.now()).toISOString(),
-          }
-        : undefined,
-    );
+    let outcome: "queued" | "existing" | "paused";
+    try {
+      outcome = await queue.call(
+        this.messageQueueControl,
+        agentId,
+        `${hold.stoppedAt}-${hold.attempts}`,
+        options.text,
+      );
+    } catch (error) {
+      await this.rollbackUsageLimitRelease(agentId, releasedAt, hold.attempts, previousError);
+      throw error;
+    }
+    if (outcome === "paused") {
+      await this.rollbackUsageLimitRelease(agentId, releasedAt, hold.attempts, previousError);
+      return false;
+    }
+    return updatedHold;
+  }
+
+  private async prepareUsageLimitRelease(
+    agentId: string,
+    record: StoredAgentRecord,
+    manual: boolean,
+  ): Promise<void> {
+    if (record.config?.quotaPausedAt || this.agents.get(agentId)?.config.quotaPausedAt) {
+      await this.releaseQuotaTeam(agentId);
+    }
+    if (manual) {
+      this.manualQuotaOverrideAgents.add(agentId);
+      this.accountQuotaGate?.clearLiveStop(record.provider, record.config?.model);
+    }
+    this.accountQuotaGate?.clearWaitingAgent(agentId);
+  }
+
+  private stampReleasedUsageLimitHold(
+    agentId: string,
+    releasedAt: string,
+    manual: boolean,
+  ): Promise<UsageLimitHold | null> {
+    return this.updateUsageLimitHold(agentId, (current) => {
+      if (!current || current.releasedAt) return undefined;
+      return {
+        ...current,
+        attempts: current.attempts + (manual ? 0 : 1),
+        releasedAt,
+      };
+    });
+  }
+
+  private clearHeldAgentErrorLifecycle(agentId: string): string | null {
+    const liveAgent = this.agents.get(agentId);
+    if (
+      !liveAgent ||
+      liveAgent.lifecycle !== "error" ||
+      this.hasInFlightRun(agentId) ||
+      liveAgent.activeTurnId !== null
+    ) {
+      return null;
+    }
+    const previousError = liveAgent.lastError;
+    const target = liveAgent as unknown as ManagedAgentIdle;
+    target.lifecycle = "idle";
+    delete target.lastError;
+    this.emitState(target);
+    return previousError;
+  }
+
+  private async rollbackUsageLimitRelease(
+    agentId: string,
+    releasedAt: string,
+    priorAttempts: number,
+    previousError: string | null,
+  ): Promise<void> {
+    this.manualQuotaOverrideAgents.delete(agentId);
+    await this.updateUsageLimitHold(agentId, (current) => {
+      if (!current || current.releasedAt !== releasedAt) return undefined;
+      const rolledBack: UsageLimitHold = { ...current, attempts: priorAttempts };
+      delete rolledBack.releasedAt;
+      return rolledBack;
+    });
+    if (previousError === null) return;
+    const current = this.agents.get(agentId);
+    if (current && current.lifecycle === "idle" && !this.hasInFlightRun(agentId)) {
+      const target = current as unknown as ManagedAgentError;
+      target.lifecycle = "error";
+      target.lastError = previousError;
+      this.emitState(target);
+    }
   }
 
   /** The owner's Resume now or Don't resume choice for a thread held at a usage limit. */
@@ -1390,7 +1726,8 @@ export class AgentManager {
         hold && !hold.releasedAt ? { ...hold, optOut: true } : undefined,
       );
     const record = await this.requireRegistry().get(agentId);
-    const hold = this.agents.get(agentId)?.config.usageLimitHold ?? record?.config?.usageLimitHold;
+    const liveAgent = this.agents.get(agentId);
+    const hold = liveAgent ? liveAgent.config.usageLimitHold : record?.config?.usageLimitHold;
     if (!hold) return null;
     const result = await this.resumeAfterUsageLimit(agentId, {
       manual: true,
@@ -1401,24 +1738,170 @@ export class AgentManager {
     return result;
   }
 
+  async readHeldThreadsForProvider(
+    provider: AgentProvider,
+  ): Promise<Array<{ model?: string; hold: UsageLimitHold }>> {
+    const records = (await this.registry?.list()) ?? [];
+    const result: Array<{ model?: string; hold: UsageLimitHold }> = [];
+    const seen = new Set<string>();
+    for (const record of records) {
+      if (record.provider !== provider || record.archivedAt) continue;
+      seen.add(record.id);
+      const live = this.agents.get(record.id);
+      const hold = live ? live.config.usageLimitHold : record.config?.usageLimitHold;
+      if (!hold || hold.releasedAt) continue;
+      result.push({
+        model: (live ? live.config.model : record.config?.model) ?? undefined,
+        hold,
+      });
+    }
+    for (const live of this.agents.values()) {
+      if (live.provider !== provider || seen.has(live.id)) continue;
+      const hold = live.config.usageLimitHold;
+      if (!hold || hold.releasedAt) continue;
+      result.push({ model: live.config.model ?? undefined, hold });
+    }
+    return result;
+  }
+
+  /**
+   * Answers whether the account (and Antigravity model bucket when narrowable) has headroom to
+   * start new or automatic work, combining live stops, held threads, and cached usage telemetry.
+   */
+  async isAccountQuotaAllowed(
+    provider: AgentProvider,
+    model?: string | null,
+  ): Promise<AccountQuotaCheck> {
+    if (this.accountQuotaGate) {
+      return this.accountQuotaGate.check(provider, model);
+    }
+    const until = await this.usageLimitedUntil(provider);
+    return until ? { allowed: false, source: "usage_hold", resetsAt: until } : { allowed: true };
+  }
+
+  /**
+   * Checks whether an automatic queued message can start on this thread without hitting a known
+   * quota wall. Registers held threads with `AccountQuotaGate` so recovery wakes their queue.
+   */
+  async admitQueuedMessageQuota(agentId: string): Promise<boolean> {
+    const meta = await this.resolveQueuedAgentQuotaMeta(agentId);
+    if (!meta) return false;
+    if (this.manualQuotaOverrideAgents.has(agentId)) return true;
+
+    if (this.isAwaitingAutoResumeHold(meta.provider, meta.hold)) {
+      // Auto-resumable threads wait for UsageLimitResumeService to send their continuation first.
+      this.accountQuotaGate?.registerWaitingAgent(
+        agentId,
+        meta.provider,
+        meta.model,
+        meta.hold?.resetsAt,
+      );
+      return false;
+    }
+
+    const verdict = await this.isAccountQuotaAllowed(meta.provider, meta.model);
+    if (!verdict.allowed) {
+      this.accountQuotaGate?.registerWaitingAgent(
+        agentId,
+        meta.provider,
+        meta.model,
+        verdict.resetsAt,
+      );
+      return false;
+    }
+    this.accountQuotaGate?.clearWaitingAgent(agentId);
+    await this.recoverQuotaHeldErrorLifecycle(agentId);
+    return true;
+  }
+
+  private async resolveQueuedAgentQuotaMeta(agentId: string): Promise<{
+    provider: AgentProvider;
+    model: string | null | undefined;
+    hold: UsageLimitHold | undefined;
+  } | null> {
+    const live = this.agents.get(agentId);
+    const stored =
+      this.registry?.getLoadedRecord(agentId) ??
+      (live ? undefined : await this.registry?.get(agentId));
+    if (stored?.archivedAt) return null;
+    const provider = live?.provider ?? stored?.provider;
+    if (!provider) return null;
+    return {
+      provider,
+      model: live ? live.config.model : stored?.config?.model,
+      hold: live ? live.config.usageLimitHold : stored?.config?.usageLimitHold,
+    };
+  }
+
+  private isAwaitingAutoResumeHold(
+    provider: AgentProvider,
+    hold: UsageLimitHold | undefined,
+  ): boolean {
+    if (!hold || hold.releasedAt || hold.optOut || hold.gaveUp) return false;
+    return this.autoResumeEnabledLookup ? this.autoResumeEnabledLookup(provider) : true;
+  }
+
+  private async recoverQuotaHeldErrorLifecycle(agentId: string): Promise<void> {
+    const live = this.agents.get(agentId);
+    const hold = live?.config.usageLimitHold;
+    if (!live || live.lifecycle !== "error" || !hold) return;
+    if (this.hasInFlightRun(agentId) || live.activeTurnId !== null) return;
+    if (!hold.releasedAt) {
+      await this.stampReleasedUsageLimitHold(agentId, new Date(this.now()).toISOString(), true);
+    }
+    this.clearHeldAgentErrorLifecycle(agentId);
+  }
+
   /**
    * The latest reset among this account's unreleased usage stops, or null when the account
    * is not known to be limited. A stop without a reset time counts for an hour.
    */
   async usageLimitedUntil(provider: AgentProvider): Promise<string | null> {
+    return (await this.usageLimitsByProvider(provider)).get(provider) ?? null;
+  }
+
+  /** Read the registry once when a placement decision compares multiple accounts. */
+  async usageLimitsByProvider(onlyProvider?: AgentProvider): Promise<ReadonlyMap<string, string>> {
     const now = this.now();
-    let until: string | null = null;
-    for (const record of await this.requireRegistry().list()) {
-      if (record.provider !== provider || record.archivedAt) continue;
-      const hold =
-        this.agents.get(record.id)?.config.usageLimitHold ?? record.config?.usageLimitHold;
-      if (!hold || hold.releasedAt) continue;
-      const end =
-        hold.resetsAt ??
-        new Date(Date.parse(hold.stoppedAt) + USAGE_LIMIT_UNKNOWN_RESET_MS).toISOString();
-      if (Date.parse(end) > now && (!until || end > until)) until = end;
+    const limits = new Map<string, string>();
+    const records = (await this.registry?.list()) ?? [];
+    const seen = new Set<string>();
+    for (const record of records) {
+      if ((onlyProvider !== undefined && record.provider !== onlyProvider) || record.archivedAt)
+        continue;
+      seen.add(record.id);
+      const live = this.agents.get(record.id);
+      const hold = live ? live.config.usageLimitHold : record.config?.usageLimitHold;
+      recordProviderHoldEnd(limits, record.provider, hold, now);
     }
-    return until;
+    for (const live of this.agents.values()) {
+      if ((onlyProvider !== undefined && live.provider !== onlyProvider) || seen.has(live.id))
+        continue;
+      recordProviderHoldEnd(limits, live.provider, live.config.usageLimitHold, now);
+    }
+    return limits;
+  }
+
+  /**
+   * Refuses a thread held by a quota latch. Unknown threads pass; the full admission check
+   * reports them. Agent message delivery calls this at enqueue so a sender learns of the pause
+   * from its receipt instead of after the queued dispatch fails.
+   */
+  assertNoQuotaLatch(agentId: string): void {
+    const agent = this.agents.get(agentId) ?? this.registry?.getLoadedRecord(agentId);
+    if (!agent) return;
+    const parentId = agent.labels[PARENT_AGENT_ID_LABEL];
+    const parent = parentId
+      ? (this.agents.get(parentId) ?? this.registry?.getLoadedRecord(parentId))
+      : undefined;
+    // A parent's pause says its account is limited. It holds a child only on that same account
+    // (a child resumed or created around the latch); a child on another account has its own quota.
+    const parentPaused = parent?.config?.quotaPausedAt && parent.provider === agent.provider;
+    if (agent.config?.quotaPausedAt || parentPaused) {
+      throw new QuotaLatchError(
+        "Quota exhausted. This task is paused until the usage limit resets, then continues automatically unless resume is off. To continue sooner, select a preset and start a successor task.",
+      );
+    }
   }
 
   assertQuotaNotPaused(agentId: string): void {
@@ -1434,11 +1917,7 @@ export class AgentManager {
     ) {
       throw new QuotaReserveAdmissionError("usage_unavailable");
     }
-    if (agent.config?.quotaPausedAt || parent?.config?.quotaPausedAt) {
-      throw new Error(
-        "Quota exhausted. This task is paused until the usage limit resets, then continues automatically unless resume is off. To continue sooner, select a preset and start a successor task.",
-      );
-    }
+    this.assertNoQuotaLatch(agentId);
     assertQuotaReserveAdmission(agent.config?.quotaReserve);
     assertQuotaReserveAdmission(parent?.config?.quotaReserve);
     this.assertFreshReserveObservation(agent);
@@ -1460,28 +1939,52 @@ export class AgentManager {
     return Number.isFinite(age) && age >= 0 && age <= (observation?.maxAgeMs ?? -1);
   }
 
+  /**
+   * The team latch covers only the exhausted account, so a supervisor with quota keeps running.
+   * It must not start a new worker into that account's wall instead.
+   */
+  private async assertWorkerAccountAvailable(
+    parent: ManagedAgent | StoredAgentRecord | null | undefined,
+    provider: AgentProvider,
+  ): Promise<void> {
+    if (!hasManagedWorkers(parent?.config?.profileLaunch) || !this.registry) return;
+    const limitedUntil = await this.usageLimitedUntil(provider);
+    if (limitedUntil)
+      throw new WorkerLaunchRefusal(
+        `Quota exhausted on this account until ${limitedUntil}. Start the worker on another account.`,
+        "quota-exhausted",
+      );
+  }
+
   private async quotaRootId(failed: ManagedAgent): Promise<string> {
     const parentId = failed.labels[PARENT_AGENT_ID_LABEL];
     if (!parentId) return failed.id;
     const config =
       this.agents.get(parentId)?.config ?? (await this.registry?.get(parentId))?.config;
-    return config?.profileLaunch?.worker ? parentId : failed.id;
+    return quotaTeamRoot(failed, parentId, config);
   }
 
   /**
-   * Latches a worker team when one member stops at a usage limit, so a supervisor cannot keep
-   * starting work into the same wall. A thread without teammates only records its hold.
+   * Latches the members of a worker team that share the exhausted account when one member stops
+   * at a usage limit. Teammates on other accounts, the supervisor included, keep running: their
+   * quota is not spent. A supervisor still cannot start work into the same wall, because
+   * createAgent refuses a new worker on an account usageLimitedUntil reports as limited.
+   * A thread without teammates only records its hold.
    */
   private async pauseQuotaTeam(failed: ManagedAgent): Promise<void> {
     const pausedAt = new Date().toISOString();
     const rootId = await this.quotaRootId(failed);
-    const isTeammate = (labels: Record<string, string>, id: string) =>
-      id === rootId || labels[PARENT_AGENT_ID_LABEL] === rootId;
+    const isTeammate = (labels: Record<string, string>, id: string, provider: AgentProvider) =>
+      (id === rootId || labels[PARENT_AGENT_ID_LABEL] === rootId) && provider === failed.provider;
     // Only worker-profile teams latch: a worker's supervisor, or a supervisor itself.
-    if (rootId === failed.id && !failed.config.profileLaunch?.worker) return;
+    if (rootId === failed.id && !hasManagedWorkers(failed.config.profileLaunch)) return;
     const records = (await this.registry?.list()) ?? [];
-    const loadedTeam = this.listAgents().filter((agent) => isTeammate(agent.labels, agent.id));
-    const storedTeam = records.filter((record) => isTeammate(record.labels, record.id));
+    const loadedTeam = this.listAgents().filter((agent) =>
+      isTeammate(agent.labels, agent.id, agent.provider),
+    );
+    const storedTeam = records.filter((record) =>
+      isTeammate(record.labels, record.id, record.provider),
+    );
     failed.config.quotaPausedAt = pausedAt;
     const team = loadedTeam;
     // Latch the entire team before persistence or cancellation can wake a parent.
@@ -1519,7 +2022,10 @@ export class AgentManager {
       }
     }
   }
-  /** Clears the team latch around one thread, for a resume after its usage limit reset. */
+  /**
+   * Clears the team latch around one thread, for a resume after its usage limit reset. Only
+   * teammates on the thread's own account clear: another account's latch waits for its own reset.
+   */
   async releaseQuotaTeam(agentId: string): Promise<void> {
     const registry = this.requireRegistry();
     const records = await registry.list();
@@ -1529,12 +2035,50 @@ export class AgentManager {
     const parent = parentId
       ? (this.agents.get(parentId) ?? records.find((record) => record.id === parentId))
       : undefined;
-    const rootId = parent?.config?.profileLaunch?.worker ? parent.id : agentId;
+    const rootId = parent && hasManagedWorkers(parent.config?.profileLaunch) ? parent.id : agentId;
     const resetAt = new Date(this.now()).toISOString();
     for (const record of records) {
       if (record.id !== rootId && record.labels[PARENT_AGENT_ID_LABEL] !== rootId) continue;
+      if (record.provider !== subject.provider) continue;
       await this.clearQuotaPause(record.id, resetAt);
     }
+  }
+
+  /**
+   * Clears quota latches the account-scoped rule would not have set. Before latches were scoped,
+   * one stop also latched teammates on other accounts, and nothing would ever release them. A
+   * latch stays while a teammate on its own account holds an unreleased usage-limit hold, with
+   * or without a reset time; that hold's release or reset path clears it. A hold set to Don't
+   * resume is never released automatically, so once its known reset time passes it no longer
+   * keeps teammates latched. Runs once at daemon start.
+   */
+  async releaseStaleQuotaPauses(): Promise<number> {
+    const registry = this.requireRegistry();
+    const now = this.now();
+    const resetAt = new Date(now).toISOString();
+    const records = (await registry.list()).filter((record) => !record.archivedAt);
+    const byId = new Map(records.map((record) => [record.id, record]));
+    // Same team root as quotaRootId: a worker-profile supervisor and its workers.
+    const rootOf = (record: StoredAgentRecord) => {
+      const parentId = record.labels[PARENT_AGENT_ID_LABEL];
+      return quotaTeamRoot(record, parentId, parentId ? byId.get(parentId)?.config : undefined);
+    };
+    const heldAccounts = new Set<string>();
+    for (const record of records) {
+      const live = this.agents.get(record.id);
+      const hold = live ? live.config.usageLimitHold : record.config?.usageLimitHold;
+      if (!hold || hold.releasedAt) continue;
+      if (hold.optOut && hold.resetsAt && Date.parse(hold.resetsAt) <= now) continue;
+      heldAccounts.add(JSON.stringify([rootOf(record), record.provider]));
+    }
+    let released = 0;
+    for (const record of records) {
+      if (!record.config?.quotaPausedAt) continue;
+      if (heldAccounts.has(JSON.stringify([rootOf(record), record.provider]))) continue;
+      await this.clearQuotaPause(record.id, resetAt);
+      released += 1;
+    }
+    return released;
   }
 
   private readonly pluginLifecycle: PluginLifecycle | undefined;
@@ -1571,16 +2115,26 @@ export class AgentManager {
   private readonly idFactory: () => string;
   private readonly registry?: AgentStorage;
   private readonly durableTimelineStore?: AgentTimelineStore;
+  private readonly savedTimelineReads = new ConcurrencyLimit(SAVED_TIMELINE_CONCURRENT_READS);
   private readonly previousStatuses = new Map<string, AgentLifecycleStatus>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly agentRegistrationTasks = new Set<Promise<void>>();
   private readonly inFlightAgentCloses = new Map<string, Promise<void>>();
   /** Agents whose idle session is being released; no run may start until the close settles. */
   private readonly automaticCloses = new Set<string>();
+  /** Agents whose closed state is being emitted by an automatic release, not an explicit close. */
+  private readonly releasingRuntimes = new Set<string>();
+  /**
+   * Closed agents whose retained in-memory timeline held their full history at close. Saved reads
+   * serve it, so a closed thread keeps the epoch its clients already follow and the one it resumes
+   * with in this process, instead of a transcript-hash epoch that resets every client.
+   */
+  private readonly completeRetainedTimelines = new Set<string>();
   private readonly reloadedSessionCloses = new WeakMap<AgentSession, Promise<void>>();
   private readonly runtimeCleanupIdentities = new WeakMap<AgentSession, object>();
   private readonly collectingRuntimes = new Set<string>();
   private readonly lifecycleMutationTails = new Map<string, Promise<void>>();
+  private readonly pendingCancellations = new Map<string, Promise<unknown>>();
   private readonly agentStreamCoalescer: AgentStreamCoalescer;
   private mcpBaseUrl: string | null;
   private readonly mcpAuthToken: string | null;
@@ -1595,6 +2149,7 @@ export class AgentManager {
     provider: AgentProvider,
   ) => ProviderPaseoToolsPolicy | undefined;
   private appendSystemPrompt: string;
+  private ownerTimeZone: string | null;
   private onAgentAttention?: AgentAttentionCallback;
   private onAgentArchived?: AgentArchivedCallback;
   private onWorkspaceStateMayHaveChanged?: (params: { cwd: string }) => void;
@@ -1614,6 +2169,7 @@ export class AgentManager {
             MessageQueueService,
             | "withIdleQueue"
             | "queueQuestionAnswer"
+            | "queueOwnerMessage"
             | "steerQueuedMessage"
             | "onMessageAccepted"
             | "captureRestartContinuation"
@@ -1625,14 +2181,21 @@ export class AgentManager {
             | "queueHostedSessionContinuation"
             | "queueUsageLimitContinuation"
             | "read"
+            | "hasPendingItems"
           >
         >)
     | null = null;
   private messageQueueAcceptedSubscription: (() => void) | null = null;
+  /**
+   * The Previews gallery service. It lives here only so agent tools and client sessions,
+   * which already hold the manager, reach it without another constructor parameter.
+   */
+  previews: import("../previews/service.js").PreviewsService | null = null;
   private readonly queueGoalMutationTails = new Map<string, Promise<void>>();
   private logger: Logger;
   private readonly rescueTimeouts: Required<AgentManagerRescueTimeouts>;
   private readonly beforeSteerUnavailableFallback?: AgentManagerOptions["beforeSteerUnavailableFallback"];
+  private readonly holdProviderStart?: AgentManagerOptions["holdProviderStart"];
   private acceptingAgentRegistrations = true;
   private readonly stoppedRestartContinuations = new Set<string>();
   private readonly releasedRestartContinuations = new Set<string>();
@@ -1658,6 +2221,8 @@ export class AgentManager {
   private readonly assertThreadArchiveAllowed?: AgentManagerOptions["assertThreadArchiveAllowed"];
 
   constructor(options: AgentManagerOptions) {
+    this.permissionOwnerEscalationMs =
+      options.permissionOwnerEscalationMs ?? PERMISSION_OWNER_ESCALATION_MS;
     this.getSharedProviderConfig = options.getSharedProviderConfig;
     this.installationSettingsReader = options.installationSettingsReader;
     this.assertWorkspaceArchiveAllowed = options.assertWorkspaceArchiveAllowed;
@@ -1678,9 +2243,11 @@ export class AgentManager {
     this.configurePaseoTools(options);
     this.resolvePaseoToolPolicy = options.resolvePaseoToolPolicy ?? (() => undefined);
     this.appendSystemPrompt = options.appendSystemPrompt ?? "";
+    this.ownerTimeZone = options.ownerTimeZone ?? null;
     this.logger = options.logger.child({ module: "agent", component: "agent-manager" });
     this.rescueTimeouts = this.resolveRescueTimeouts(options);
     this.beforeSteerUnavailableFallback = options.beforeSteerUnavailableFallback;
+    this.holdProviderStart = options.holdProviderStart;
     this.agentStreamCoalescer = new AgentStreamCoalescer({
       windowMs: options.agentStreamCoalesceWindowMs ?? AGENT_STREAM_COALESCE_DEFAULT_WINDOW_MS,
       timers: { setTimeout, clearTimeout },
@@ -1871,6 +2438,116 @@ export class AgentManager {
     };
   }
 
+  private leadLauncher:
+    | ((launch: ConfirmedLeadLaunch, record: LeadLaunchRecord) => Promise<{ agentId: string }>)
+    | null = null;
+  /** Launches this process is running now; recovery must not mark them interrupted. */
+  private readonly leadLaunchesInFlight = new Set<string>();
+
+  /** The daemon's create path for owner-confirmed lead launches, set once at startup. */
+  setLeadLauncher(
+    launcher: (
+      launch: ConfirmedLeadLaunch,
+      record: LeadLaunchRecord,
+    ) => Promise<{ agentId: string }>,
+  ): void {
+    this.leadLauncher = launcher;
+  }
+
+  async readLeadLaunch(agentId: string, launchId: string): Promise<LeadLaunchRecord | null> {
+    return this.requireRegistry().readLeadLaunch(agentId, launchId);
+  }
+
+  /** Stores the launch record and asks the owner on the caller's thread. Starts nothing. */
+  async requestLeadLaunch(
+    agentId: string,
+    record: LeadLaunchRecord,
+    question: import("@getpaseo/protocol/agent-questions").AgentQuestion,
+  ): Promise<void> {
+    const agent = this.requireAgent(agentId);
+    if (!this.leadLauncher)
+      throw new QuestionError("unavailable", "This daemon cannot start confirmed lead launches.");
+    agent.questions = await this.requireRegistry().requestLeadLaunch(agentId, record, question);
+    this.emitState(agent, { persist: false });
+  }
+
+  /**
+   * Runs a launch the owner just confirmed. The claim is a single serialized write, so a repeated
+   * or concurrent answer finds the record no longer pending and starts nothing.
+   */
+  private async runConfirmedLeadLaunch(
+    agentId: string,
+    question: import("@getpaseo/protocol/agent-questions").AgentQuestion,
+  ): Promise<"done" | "already-claimed"> {
+    const registry = this.requireRegistry();
+    const optionId = question.answerOptionIds?.[0];
+    if (!optionId || !question.answeredBy) return "done";
+    let claimed: LeadLaunchRecord;
+    try {
+      claimed = await registry.updateLeadLaunch(agentId, question.id, {
+        kind: "claim",
+        optionId,
+        approvedBy: question.answeredBy,
+      });
+    } catch {
+      // A launch another request is still starting delivers its own outcome; a settled one is
+      // delivered again here, which the stable answer message ID makes idempotent.
+      const current = await registry.readLeadLaunch(agentId, question.id);
+      return current?.status === "starting" ? "already-claimed" : "done";
+    }
+    if (claimed.status !== "starting") return "done";
+    const option = claimed.options.find((candidate) => candidate.optionId === optionId)!;
+    try {
+      if (!this.leadLauncher) throw new Error("lead launcher unavailable");
+      const { agentId: launchedAgentId } = await this.leadLauncher(
+        { launchId: claimed.id, callerAgentId: agentId, option },
+        claimed,
+      );
+      await registry.updateLeadLaunch(agentId, claimed.id, {
+        kind: "finish",
+        status: "launched",
+        agentId: launchedAgentId,
+      });
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error && typeof error.code === "string"
+          ? error.code
+          : "error";
+      this.logger.warn({ agentId, launchId: claimed.id, code }, "Confirmed lead launch failed");
+      await registry
+        .updateLeadLaunch(agentId, claimed.id, {
+          kind: "finish",
+          status: "failed",
+          failureCode: code,
+        })
+        .catch(() => undefined);
+    }
+    return "done";
+  }
+
+  /**
+   * After a restart, a confirmed launch left pending or starting never resumes on its own. One
+   * that registered its thread before the stop is recorded as launched; any other is interrupted.
+   */
+  private async settleInterruptedLeadLaunch(agentId: string, launchId: string): Promise<void> {
+    if (this.leadLaunchesInFlight.has(launchId)) return;
+    const registry = this.requireRegistry();
+    const record = await registry.readLeadLaunch(agentId, launchId);
+    if (!record || (record.status !== "pending" && record.status !== "starting")) return;
+    const launched =
+      record.status === "starting"
+        ? (await registry.list()).find((item) => item.labels[LEAD_LAUNCH_ID_LABEL] === launchId)
+        : undefined;
+    await registry
+      .updateLeadLaunch(agentId, launchId, {
+        kind: "finish",
+        ...(launched
+          ? { status: "launched" as const, agentId: launched.id }
+          : { status: "interrupted" as const }),
+      })
+      .catch(() => undefined);
+  }
+
   setMessageQueueControl(
     control: Pick<
       MessageQueueService,
@@ -1887,6 +2564,7 @@ export class AgentManager {
           MessageQueueService,
           | "withIdleQueue"
           | "queueQuestionAnswer"
+          | "queueOwnerMessage"
           | "steerQueuedMessage"
           | "onMessageAccepted"
           | "captureRestartContinuation"
@@ -1896,6 +2574,9 @@ export class AgentManager {
           | "restartContinuationReleased"
           | "abandonRestartContinuation"
           | "queueHostedSessionContinuation"
+          | "queueUsageLimitContinuation"
+          | "read"
+          | "hasPendingItems"
         >
       >,
   ): void {
@@ -1914,10 +2595,117 @@ export class AgentManager {
       }) ?? null;
   }
 
+  /**
+   * Advisory, for the stall review: whether a loaded runtime reports work that will wake the
+   * thread by itself, such as a background watcher or subagent. Asked outside every lock, with a
+   * bound, so a slow provider cannot hold the thread or the scan. The provider's stop check also
+   * says no while a process is starting, so that case, a provider without the check and a failed
+   * check are all "unknown" rather than live work.
+   */
+  async backgroundWork(agentId: string): Promise<"live" | "none" | "unknown"> {
+    const session = this.agents.get(agentId)?.session;
+    if (!session?.canStopRuntime || session.isProviderSettling?.()) return "unknown";
+    try {
+      const idle = await withTimeout(
+        session.canStopRuntime(),
+        10_000,
+        `Runtime safety probe timed out for ${agentId}`,
+      );
+      return idle === true ? "none" : "live";
+    } catch {
+      return "unknown";
+    }
+  }
+
   /** Review one existing idle thread; never steer, replace, or resume a goal implicitly. */
   async startBlockedTaskReview(
     agentId: string,
     canContinue: () => boolean,
+  ): Promise<AsyncGenerator<AgentStreamEvent> | null> {
+    return this.startBlockedWork(agentId, canContinue, { kind: "review" });
+  }
+
+  /** The monitor supplies satisfied observations, never a direct provider start. */
+  startChecklistConditionWake(
+    agentId: string,
+    observed: readonly ChecklistWakeGeneration[],
+    canContinue: () => boolean,
+  ): Promise<AsyncGenerator<AgentStreamEvent> | null> {
+    return this.startBlockedWork(agentId, canContinue, {
+      kind: "condition",
+      observed: structuredClone(observed),
+    });
+  }
+
+  /** Refuse known holds before a condition scan restores a provider runtime. */
+  async canPrepareChecklistConditionWake(
+    agentId: string,
+    observed: readonly ChecklistWakeGeneration[],
+    canContinue: () => boolean,
+  ): Promise<boolean> {
+    const eligible = () => {
+      const record = this.registry?.getLoadedRecord(agentId);
+      return (
+        !!record &&
+        this.supportsChecklistWakeConditions() &&
+        canContinue() &&
+        this.blockedWorkRecordEligible(record) &&
+        !!this.registry?.currentChecklistWakeGenerations(agentId, observed).length
+      );
+    };
+    if (!eligible()) return false;
+    const record = this.registry!.getLoadedRecord(agentId)!;
+    if (!(await this.isAccountQuotaAllowed(record.provider, record.config?.model)).allowed)
+      return false;
+    return eligible();
+  }
+
+  private blockedWorkRecordEligible(record: StoredAgentRecord): boolean {
+    return !(
+      record.archivedAt ||
+      record.internal ||
+      record.owner ||
+      record.config?.controllerExecutionId ||
+      record.queueGoalHold ||
+      record.config?.quotaPausedAt ||
+      (record.config?.usageLimitHold && !record.config.usageLimitHold.releasedAt) ||
+      !record.persistence?.sessionId
+    );
+  }
+
+  private blockedWorkRuntimeEligible(agent: ActiveManagedAgent): boolean {
+    const agentId = agent.id;
+    if (
+      this.agents.get(agentId) !== agent ||
+      agent.lifecycle !== "idle" ||
+      agent.queueGoalHold ||
+      agent.activeTurnId ||
+      agent.pendingPermissions.size ||
+      this.runs.hasRun(agentId) ||
+      this.collectingRuntimes.has(agentId) ||
+      this.automaticCloses.has(agentId) ||
+      agent.config.quotaPausedAt ||
+      agent.owner ||
+      this.controllerSessions.has(agentId) ||
+      agent.config.controllerExecutionId ||
+      (agent.config.usageLimitHold && !agent.config.usageLimitHold.releasedAt)
+    )
+      return false;
+    try {
+      this.assertQuotaNotPaused(agentId);
+      this.assertManagedWorkerStartAllowed(agent, agentId);
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  private async startBlockedWork(
+    agentId: string,
+    canContinue: () => boolean,
+    trigger:
+      | { kind: "review" }
+      | { kind: "condition"; observed: readonly ChecklistWakeGeneration[] },
   ): Promise<AsyncGenerator<AgentStreamEvent> | null> {
     const registry = this.registry;
     const queue = this.messageQueueControl;
@@ -1928,19 +2716,17 @@ export class AgentManager {
         if (!agent || !agent.session || agent.lifecycle !== "idle") return null;
         const threadEligible = () => {
           const record = registry.getLoadedRecord(agentId);
-          if (!record || !hasReviewableBlockedWork(record)) return false;
-          if (!foregroundAllowsStart() || !goalAllowsStart()) return false;
-          if (!canContinue() || !this.acceptingAgentRegistrations || this.isRestartDraining())
-            return false;
+          if (!record) return false;
           if (
-            this.agents.get(agentId) !== agent ||
-            agent.lifecycle !== "idle" ||
-            agent.queueGoalHold
+            trigger.kind === "review" &&
+            !hasReviewableBlockedWork(record, this.checklistWakeMonitorAvailable)
           )
             return false;
-          if (agent.activeTurnId || agent.pendingPermissions.size || this.runs.hasRun(agentId))
+          if (trigger.kind === "condition" && !this.supportsChecklistWakeConditions()) return false;
+          if (!this.blockedWorkRecordEligible(record) || !this.blockedWorkRuntimeEligible(agent))
             return false;
-          if (agent.config.quotaPausedAt || agent.owner || this.controllerSessions.has(agentId))
+          if (!foregroundAllowsStart() || !goalAllowsStart()) return false;
+          if (!canContinue() || !this.acceptingAgentRegistrations || this.isRestartDraining())
             return false;
           return true;
         };
@@ -1949,8 +2735,11 @@ export class AgentManager {
           const state = agent.session.goals?.state;
           if (!state) {
             const record = registry.getLoadedRecord(agentId);
-            return (record?.tasks ?? []).some(
-              (task) => !task.completed && task.status === "blocked",
+            return (
+              trigger.kind === "condition" ||
+              (record !== null &&
+                record !== undefined &&
+                reviewableTasks(record, this.checklistWakeMonitorAvailable).length > 0)
             );
           }
           if (
@@ -1962,28 +2751,86 @@ export class AgentManager {
           const goal = state.goal;
           if (!goal) {
             const record = registry.getLoadedRecord(agentId);
-            return (record?.tasks ?? []).some(
-              (task) => !task.completed && task.status === "blocked",
+            return (
+              trigger.kind === "condition" ||
+              (record !== null &&
+                record !== undefined &&
+                reviewableTasks(record, this.checklistWakeMonitorAvailable).length > 0)
             );
           }
           if (goal.status !== "blocked") return false;
           return goal.tokenBudget === null || goal.tokensUsed < goal.tokenBudget;
         };
-        if (!threadEligible()) return null;
-        if (agent.session.goals) await this.readAgentGoal(agentId);
-        const record = registry.getLoadedRecord(agentId);
-        if (!eligible() || !record || !blockedReviewDue(record, this.now())) return null;
+        const triggerEligible = () => {
+          const record = registry.getLoadedRecord(agentId);
+          return trigger.kind === "review"
+            ? !!record && blockedReviewDue(record, this.now(), this.checklistWakeMonitorAvailable)
+            : registry.currentChecklistWakeGenerations(agentId, trigger.observed).length > 0;
+        };
+        if (!threadEligible() || !triggerEligible()) return null;
+        if (agent.session.goals) {
+          try {
+            await this.readAgentGoal(agentId);
+          } catch (error) {
+            if (trigger.kind === "review") throw error;
+            return null;
+          }
+        }
+        if (!eligible() || !triggerEligible()) return null;
+        if (!(await this.isAccountQuotaAllowed(agent.provider, agent.config.model)).allowed)
+          return null;
+        if (!eligible() || !triggerEligible()) return null;
         return queue.withIdleQueue!(agentId, async (queueAllowsStart) => {
-          if (!eligible() || !queueAllowsStart()) return null;
-          if (!(await registry.claimBlockedReview(agentId, this.now()))) return null;
-          if (!eligible() || !queueAllowsStart()) return null;
-          // No await between the last admission check and synchronous run reservation.
-          const prompt = isFinalBlockedReview(record)
-            ? BLOCKED_REVIEW_PROMPT + FINAL_BLOCKED_REVIEW_NOTE
-            : BLOCKED_REVIEW_PROMPT;
-          return this.streamAgent(agentId, prompt, {
-            origin: "agent",
-          });
+          const admissionAllowsStart = () => eligible() && queueAllowsStart();
+          if (!admissionAllowsStart() || !triggerEligible()) return null;
+          if (!(await this.isAccountQuotaAllowed(agent.provider, agent.config.model)).allowed)
+            return null;
+          if (!admissionAllowsStart() || !triggerEligible()) return null;
+          if (trigger.kind === "review") {
+            if (!(await registry.claimBlockedReview(agentId, this.now()))) return null;
+            if (!admissionAllowsStart()) return null;
+            // No await between the last admission check and synchronous run reservation.
+            return this.streamAgent(agentId, BLOCKED_REVIEW_PROMPT, { origin: "agent" });
+          }
+          const claims = await registry.claimChecklistWakeGenerations(
+            agentId,
+            trigger.observed,
+            this.now(),
+            admissionAllowsStart,
+          );
+          if (claims.length === 0) return null;
+          let reserved = false;
+          try {
+            const claimsAllowStart = () =>
+              admissionAllowsStart() &&
+              registry.currentChecklistWakeClaims(agentId, claims).length === claims.length;
+            if (!claimsAllowStart()) return null;
+            // Persistence yielded: refresh native goal authority before reserving the run.
+            if (agent.session.goals) {
+              try {
+                await this.readAgentGoal(agentId);
+              } catch {
+                return null;
+              }
+            }
+            if (!claimsAllowStart()) return null;
+            if (!(await this.isAccountQuotaAllowed(agent.provider, agent.config.model)).allowed)
+              return null;
+            if (!claimsAllowStart()) return null;
+            const taskIds: string[] = [];
+            for (const claim of claims) taskIds.push(claim.taskId);
+            const prompt =
+              "A monitored prerequisite is satisfied for checklist item(s): " +
+              taskIds.join(", ") +
+              ". Recheck current evidence and continue only within existing authorization. " +
+              "This notification does not complete work, change goals, or override any pause or budget.";
+            // Account usage was checked above; streamAgent checks quota and reserves synchronously.
+            const stream = this.streamAgent(agentId, prompt, { origin: "agent" });
+            reserved = true;
+            return stream;
+          } finally {
+            if (!reserved) await registry.releaseChecklistWakeClaims(agentId, claims);
+          }
         });
       }),
     );
@@ -1993,6 +2840,7 @@ export class AgentManager {
     agentId: string,
     prompt: AgentPromptInput,
     item: QueueItem,
+    clientMessageId?: string,
   ): AsyncGenerator<AgentStreamEvent> | null {
     if (this.isRestartDraining() || this.automaticCloses.has(agentId)) return null;
     const agent = this.getAgent(agentId);
@@ -2007,7 +2855,15 @@ export class AgentManager {
     }
     // streamAgent checks reserve state and reserves the run synchronously.
     // Never route automatic delivery through replacement or steering.
-    return this.streamAgent(agentId, prompt, { clientMessageId: item.id, queuedMessage: item });
+    try {
+      return this.streamAgent(agentId, prompt, {
+        clientMessageId: clientMessageId ?? item.id,
+        queuedMessage: item,
+      });
+    } catch (error) {
+      this.manualQuotaOverrideAgents.delete(agentId);
+      throw error;
+    }
   }
 
   setAgentAttentionCallback(callback: AgentAttentionCallback): void {
@@ -2019,12 +2875,18 @@ export class AgentManager {
     prompt: AgentPromptInput,
     item: QueueItem,
     canStart: () => boolean,
+    clientMessageId?: string,
   ): Promise<AsyncGenerator<AgentStreamEvent> | null> {
     return this.runForegroundMutation(agentId, async () => {
       if (this.isRestartDraining() || !canStart()) return null;
       const agent = this.requireAgent(agentId);
       if (!item.sendNow || agent.activeTurnId !== item.sendNow.expectedTurnId)
         throw new Error("The active turn changed. Review the task before sending now.");
+      // An undeliverable message must not stop the turn it would replace.
+      this.agents.get(agentId)?.session?.assertPromptFits?.(prompt, {
+        clientMessageId: clientMessageId ?? item.id,
+        queuedMessage: item,
+      });
       if (this.hasInFlightRun(agentId)) {
         if (item.sendNow.expectedTurnId === null)
           throw new Error("A turn is starting. Wait for its state before sending now.");
@@ -2032,8 +2894,18 @@ export class AgentManager {
         if (cancelled.status === "refused")
           throw new Error("The provider did not stop the active turn.");
       }
+      if (
+        agent.lifecycle === "error" &&
+        !this.hasInFlightRun(agentId) &&
+        agent.activeTurnId === null
+      ) {
+        const target = agent as unknown as ManagedAgentIdle;
+        target.lifecycle = "idle";
+        delete target.lastError;
+        this.emitState(target);
+      }
       if (!canStart()) return null;
-      const stream = this.startQueuedMessage(agentId, prompt, item);
+      const stream = this.startQueuedMessage(agentId, prompt, item, clientMessageId);
       if (!stream) throw new Error("The task changed before the queued message could start.");
       return stream;
     });
@@ -2265,16 +3137,32 @@ export class AgentManager {
       );
     if (!notify || this.restartDrainId !== requestId || !this.hasInFlightRun(agentId)) return;
     if ((agent.activeForegroundTurnId ?? agent.activeTurnId) !== turnId) return;
-    // Steering never replaces or interrupts a turn. Unsupported providers finish normally.
+    // Steering never replaces or interrupts an actively working turn. Unsupported or busy
+    // providers finish normally, and the timeline records when the warning could not be delivered.
+    let steerDelivered = false;
     try {
-      await this.steerAgentRun(agentId, warning, {
+      const steerResult = await this.steerAgentRun(agentId, warning, {
         clientMessageId: `restart-warning-${requestId}-${agentId}`,
       });
+      steerDelivered = steerResult.status === "accepted";
+      if (!steerDelivered) {
+        this.logger.warn(
+          { agentId, provider: agent.provider, status: steerResult.status },
+          "Restart warning was not accepted by the provider; waiting for its current turn",
+        );
+      }
     } catch (error) {
       this.logger.warn(
         { err: error, agentId },
         "Restart warning could not reach the provider; waiting for its current turn",
       );
+    }
+    if (
+      !steerDelivered &&
+      this.restartDrainId === requestId &&
+      this.hasInFlightRun(agentId) &&
+      (agent.activeForegroundTurnId ?? agent.activeTurnId) === turnId
+    ) {
       await this.appendTimelineItem(agentId, {
         type: "notification",
         level: "warning",
@@ -2329,11 +3217,16 @@ export class AgentManager {
     );
     const agents = managed
       .filter((agent) => agent.lifecycle === "initializing" || this.hasInFlightRun(agent.id))
-      .map((agent) => ({
-        id: agent.id,
-        title: agent.config.title || agent.id,
-        status: String(agent.lifecycle),
-      }));
+      .map((agent) => {
+        const blocker: { id: string; title: string; status: string; turnStartedAt?: string } = {
+          id: agent.id,
+          title: agent.config.title || agent.id,
+          status: String(agent.lifecycle),
+        };
+        if (agent.activeTurnStartedAt)
+          blocker.turnStartedAt = agent.activeTurnStartedAt.toISOString();
+        return blocker;
+      });
     for (const parent of managed) {
       for (const [id, child] of this.liveProviderChildren.get(parent) ?? []) {
         if (child.status === "running") {
@@ -2492,6 +3385,46 @@ export class AgentManager {
 
   prepareForShutdown(): void {
     this.acceptingAgentRegistrations = false;
+    if (this.leadLaunchExpiryTimer) clearInterval(this.leadLaunchExpiryTimer);
+    this.leadLaunchExpiryTimer = null;
+  }
+
+  private leadLaunchExpiryTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** Closes expired lead launch requests now and then hourly (#360, decision D4). */
+  startLeadLaunchExpiry(intervalMs = 60 * 60_000): void {
+    const sweep = () =>
+      void this.expireLeadLaunches().catch((error: unknown) =>
+        this.logger.warn({ err: error }, "Lead launch expiry sweep failed"),
+      );
+    sweep();
+    this.leadLaunchExpiryTimer ??= setInterval(sweep, intervalMs);
+    this.leadLaunchExpiryTimer.unref?.();
+  }
+
+  /** Closes every pending lead launch request past its time limit. */
+  async expireLeadLaunches(now = Date.now()): Promise<void> {
+    for (const { agentId, launchId } of await this.requireRegistry().listExpiredLeadLaunches(now))
+      await this.closeExpiredLeadLaunch(agentId, launchId, now);
+  }
+
+  /**
+   * Closes one expired request: the card shows a plain outcome line and the coordinator is told
+   * to ask again. A thread that is not loaded receives the message when it next loads.
+   */
+  private async closeExpiredLeadLaunch(agentId: string, launchId: string, now: number) {
+    const registry = this.requireRegistry();
+    const closed = await registry.expireLeadLaunch(agentId, launchId, now);
+    if (!closed) return;
+    this.logger.info({ agentId, launchId }, "Lead launch request expired");
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    agent.questions = (await registry.get(agentId))?.questions;
+    this.emitState(agent, { persist: false });
+    if (!this.messageQueueControl?.queueQuestionAnswer) return;
+    await this.deliverAnswer(agentId, closed).catch((error: unknown) =>
+      this.logger.warn({ err: error, agentId }, "Expired lead launch notice was not delivered"),
+    );
   }
 
   setPaseoToolsEnabled(enabled: boolean): void {
@@ -2542,6 +3475,8 @@ export class AgentManager {
     if (!agent || agent.lifecycle === "closed") throw new Error(`Agent is not live: ${agentId}`);
     if (!this.pluginAgentTools) throw new Error("Plugin tools are unavailable");
     const record = await this.registry?.get(agentId);
+    if (record?.factoryRunnerProjectId || this.needsFactoryConfig(agentId, agent.config))
+      throw new ToolAccessError("Daemon tools are unavailable for this agent.");
     return this.pluginAgentTools.callTool(
       tool.pluginId,
       tool.pluginInstanceId,
@@ -2550,6 +3485,278 @@ export class AgentManager {
       input,
       signal,
     );
+  }
+
+  setFactoryHostRunnerLookup(lookup: FactoryHostRunnerLookup): void {
+    this.factoryHostRunnerLookup = lookup;
+  }
+
+  async hasFactoryOperationalRole(agentId: string): Promise<boolean> {
+    if (!this.factoryProjects.get(agentId)) return false;
+    try {
+      return (await this.factoryHostRunner(agentId)).role === "foreman-op";
+    } catch (error) {
+      if (error instanceof ToolAccessError) return false;
+      throw error;
+    }
+  }
+
+  private readonly factoryWorkspaces = new Set<string>();
+
+  reserveFactoryWorkspace(workspaceId: string): void {
+    this.factoryWorkspaces.add(workspaceId);
+  }
+
+  private checkFactoryWorkspace(agentId: string, workspaceId?: string): void {
+    if (
+      workspaceId &&
+      this.factoryWorkspaces.has(workspaceId) &&
+      !this.factoryProjects.get(agentId)
+    )
+      throw new ToolAccessError("Factory runner recovery requires a verified project reservation.");
+  }
+
+  private readonly factoryProjects = new Map<string, string | null>();
+  private readonly privateAcceptanceAgents = new Set<string>();
+  private readonly privateAcceptanceOutput = new Map<
+    string,
+    { parts: string[]; length: number; adjacent: boolean }
+  >();
+
+  // Only the daemon's sealed launch ledger can supply a project. Null parks an
+  // ambiguous legacy session until the installation can verify its reservation.
+  trackFactoryHostRunner(
+    agentId: string,
+    projectId: string | null,
+    privateAcceptance?: true,
+  ): void {
+    const previous = this.factoryProjects.get(agentId);
+    if (previous && projectId && previous !== projectId)
+      throw new ToolAccessError("The Factory runner belongs to another project.");
+    this.factoryProjects.set(agentId, previous ?? projectId);
+    if (privateAcceptance) this.privateAcceptanceAgents.add(agentId);
+  }
+
+  isPrivateFactoryAcceptance(agentId: string): boolean {
+    return this.privateAcceptanceAgents.has(agentId);
+  }
+
+  async readFactoryAcceptanceReply(agentId: string): Promise<string | null> {
+    const binding = await this.factoryHostRunner(agentId);
+    const record = await this.requireRegistry().get(agentId);
+    if (
+      !binding.privateAcceptance ||
+      !this.isPrivateFactoryAcceptance(agentId) ||
+      !record?.factoryPrivateAcceptance ||
+      record.archivedAt
+    )
+      return null;
+    return record.factoryAcceptanceReply ?? null;
+  }
+
+  async assertPublicNativeHistory(handle: AgentPersistenceHandle, cwd: string | undefined) {
+    const client = this.requireClient(handle.provider);
+    if (!client.assertPublicHistory) return;
+    const directory = cwd ?? handle.metadata?.cwd;
+    const identities = new Set([handle.sessionId, handle.nativeHandle].filter(Boolean));
+    for (const id of identities) {
+      await client.assertPublicHistory({
+        ...(typeof directory === "string" && { cwd: directory }),
+        providerHandleId: id!,
+      });
+    }
+  }
+
+  private readonly deliveryCreate = new AsyncLocalStorage<{
+    agentId: string;
+    authorize(): Promise<boolean>;
+    restoreUnstarted?: "claude" | "hosted";
+  }>();
+
+  // Only the Delivery adapter holds callbacks to its fenced executor transaction.
+  async withFactoryDeliveryCreate<T>(
+    agentId: string,
+    authorize: () => Promise<boolean>,
+    create: () => Promise<T>,
+    restoreUnstarted?: "claude" | "hosted",
+  ): Promise<T> {
+    return this.deliveryCreate.run({ agentId, authorize, restoreUnstarted }, create);
+  }
+
+  private readonly deliveryTurn = new AsyncLocalStorage<{
+    agentId: string;
+    prompt: string;
+    authorize(): Promise<boolean>;
+  }>();
+
+  async startFactoryDeliveryPrompt(
+    agentId: string,
+    prompt: string,
+    authorizeRestore: () => Promise<boolean>,
+    authorizeTurn: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const record = await this.requireRegistry().get(agentId);
+    if (!record?.workspaceId || record.archivedAt) return false;
+    const runner = await this.factoryHostRunner(agentId, record.workspaceId);
+    if (runner.role !== "delivery" || runner.account !== record.provider) return false;
+    if (!this.getAgent(agentId)?.session) {
+      if (!(await authorizeRestore())) return false;
+      const load = () =>
+        ensureAgentLoaded(agentId, {
+          agentManager: this,
+          agentStorage: this.requireRegistry(),
+          logger: this.logger,
+        });
+      if (record.persistence?.sessionId) {
+        await load();
+      } else if (this.resolveProviderFamily(record.provider) === TOOL_LESS_PROVIDER_FAMILY) {
+        // Tool-less Claude is local and its pre-turn create only makes a wrapper. With a
+        // saved registration and no admitted first turn, there is no native Claude query.
+        await this.withFactoryDeliveryCreate(agentId, authorizeRestore, load, "claude");
+      } else {
+        try {
+          await this.withFactoryDeliveryCreate(agentId, authorizeRestore, load, "hosted");
+        } catch (error) {
+          if (error instanceof FactoryDeliveryAttachmentUnavailable) return false;
+          throw error;
+        }
+      }
+    }
+    if (this.hasInFlightRun(agentId)) return false;
+    return this.deliveryTurn.run({ agentId, prompt, authorize: authorizeTurn }, async () => {
+      const started = this.runAgent(agentId, prompt, { origin: "agent", clientMessageId: agentId });
+      // A Delivery turn has no steering or automatic re-send path.
+      void started.catch((err: unknown) =>
+        this.logger.warn({ err, agentId }, "Delivery runner turn did not complete"),
+      );
+      await waitForAgentRunStartWithTimeout(this, agentId).catch(async (error: unknown) => {
+        if (this.hasInFlightRun(agentId)) throw error;
+        // A short turn may have settled before the start waiter was installed.
+        await started;
+      });
+      return true;
+    });
+  }
+
+  private factoryHostRunnerLookup?: FactoryHostRunnerLookup;
+
+  private async factoryHostRunner(agentId: string, workspaceId?: string) {
+    const projectId = this.factoryProjects.get(agentId);
+    if (!projectId || !this.factoryHostRunnerLookup)
+      throw new ToolAccessError("Factory runner recovery requires a verified project reservation.");
+    const workspace =
+      workspaceId ??
+      this.agents.get(agentId)?.workspaceId ??
+      (await this.registry?.get(agentId))?.workspaceId;
+    const binding =
+      workspace && (await this.factoryHostRunnerLookup(agentId, workspace, projectId));
+    if (!binding) throw new ToolAccessError("The Factory runner reservation is unavailable.");
+    return binding;
+  }
+
+  private assertFactoryHostRunner(
+    runner: FactoryHostRunnerBinding,
+    config: AgentSessionConfig,
+    mode?: string | null,
+  ): void {
+    if (config.factoryCodexBoundary) {
+      if (this.factoryCodexPermitted(runner, config, mode)) return;
+      throw new ToolAccessError("The Factory Codex runner has no verified tool boundary.");
+    }
+    const pinned =
+      runner.role === "reviewer" &&
+      runner.head !== undefined &&
+      config.factoryReviewHead === runner.head &&
+      config.toolAccess !== "none" &&
+      config.modeId === "plan";
+    const toolLess =
+      (runner.role === "foreman-op" || runner.role === "delivery") &&
+      config.toolAccess === "none" &&
+      config.modeId === "default";
+    if (
+      (!pinned && !toolLess) ||
+      config.provider !== runner.account ||
+      this.resolveProviderFamily(config.provider) !== "claude" ||
+      (mode !== undefined && mode !== config.modeId)
+    )
+      throw new ToolAccessError("The Factory Host runner has no verified tool boundary.");
+  }
+
+  private factoryCodexPermitted(
+    runner: FactoryHostRunnerBinding,
+    config: AgentSessionConfig,
+    mode: string | null | undefined,
+  ): boolean {
+    if (
+      process.platform !== "darwin" ||
+      this.resolveProviderFamily(config.provider) !== "codex" ||
+      config.provider !== runner.account ||
+      config.modeId !== "auto" ||
+      (mode !== undefined && mode !== "auto")
+    )
+      return false;
+    if (runner.role === "lead") return config.factoryCodexBoundary === "checkout-write";
+    if (config.factoryCodexBoundary !== "no-tool-effects") return false;
+    if (runner.role === "foreman-op" || runner.role === "delivery") return true;
+    return (
+      runner.role === "reviewer" &&
+      runner.head !== undefined &&
+      config.factoryReviewHead === runner.head
+    );
+  }
+
+  private assertNotControllerManaged(agentId: string, record?: StoredAgentRecord | null): void {
+    if (
+      this.controllerSessions.has(agentId) ||
+      this.agents.get(agentId)?.config.controllerExecutionId ||
+      record?.config?.controllerExecutionId
+    )
+      throw new Error("Controller-managed execution must be created through its controller.");
+  }
+
+  private needsFactoryConfig(agentId: string, config: AgentSessionConfig): boolean {
+    return (
+      this.factoryProjects.has(agentId) ||
+      Boolean(config.factoryReviewHead || config.factoryCodexBoundary)
+    );
+  }
+
+  private async bindFactoryCreateConfig(
+    config: AgentSessionConfig,
+    resolvedAgentId: string,
+    workspaceId: string | undefined,
+  ): Promise<AgentSessionConfig> {
+    const factoryRunner = this.factoryProjects.has(resolvedAgentId)
+      ? await this.factoryHostRunner(resolvedAgentId, workspaceId)
+      : null;
+    if (factoryRunner) {
+      if (
+        factoryRunner.privateAcceptance !== true &&
+        this.isPrivateFactoryAcceptance(resolvedAgentId)
+      )
+        throw new ToolAccessError("The private Acceptance reservation cannot be verified.");
+      const saved = (await this.registry?.get(resolvedAgentId))?.config;
+      if (saved?.factoryReviewHead)
+        config = { ...config, factoryReviewHead: saved.factoryReviewHead };
+      if (saved?.factoryCodexBoundary)
+        config = { ...config, factoryCodexBoundary: saved.factoryCodexBoundary };
+      if (config.factoryCodexBoundary) config = { ...config, modeId: "auto" };
+      if (
+        !config.factoryCodexBoundary &&
+        factoryRunner.role === "reviewer" &&
+        config.factoryReviewHead === factoryRunner.head
+      )
+        config = { ...config, modeId: "plan" };
+      if (
+        (factoryRunner.role === "foreman-op" || factoryRunner.role === "delivery") &&
+        config.toolAccess === "none"
+      )
+        config = { ...config, modeId: "default" };
+      this.assertFactoryHostRunner(factoryRunner, config);
+    } else if (config.factoryReviewHead || config.factoryCodexBoundary) {
+      throw new ToolAccessError("The Factory Reviewer has no authenticated runner record.");
+    }
+    return config;
   }
 
   private detachPluginTools(agentId: string): void {
@@ -2574,6 +3781,11 @@ export class AgentManager {
 
   setAppendSystemPrompt(prompt: string | null | undefined): void {
     this.appendSystemPrompt = prompt ?? "";
+  }
+
+  /** The owner's effective IANA time zone, named in each later launch's prompt. */
+  setOwnerTimeZone(zone: string | null | undefined): void {
+    this.ownerTimeZone = zone ?? null;
   }
 
   public getMetricsSnapshot(): AgentMetricsSnapshot {
@@ -2650,10 +3862,27 @@ export class AgentManager {
   }
 
   /**
-   * The session host no longer runs this agent's session, as after a host crash. Like a restart,
-   * the agent continues from a queued message on a fresh session, hosted again when possible.
+   * The session host no longer runs this agent's session, as after a host crash or restart. An
+   * interrupted turn, or background work that died with the host, continues from a queued message
+   * on a fresh session, hosted again when possible. An idle session with nothing in progress is
+   * released like an idle agent and reopens on demand, so a host restart neither starts a provider
+   * for every loaded thread nor prompts threads that had no work.
    */
-  async continueAfterHostedSessionLoss(agentId: string): Promise<void> {
+  async continueAfterHostedSessionLoss(
+    agentId: string,
+    loss: "turn" | "background" | "idle" = "turn",
+    reason?: string,
+  ): Promise<void> {
+    // Factory owns recovery of its private Acceptance runners.
+    if (this.isPrivateFactoryAcceptance(agentId)) return;
+    if (loss === "idle") {
+      await this.releaseAfterHostedSessionLoss(agentId, reason);
+      return;
+    }
+    this.logger.info(
+      { agentId, loss, reason },
+      "Hosted session ended with its host; the agent continues its work",
+    );
     if (this.agents.has(agentId)) {
       await this.drainSessionEvents(agentId).catch(() => {});
       // During a restart drain no session may open. The next worker loads the agent afresh and
@@ -2669,7 +3898,36 @@ export class AgentManager {
         }
       }
     }
-    await this.messageQueueControl?.queueHostedSessionContinuation?.(agentId, String(Date.now()));
+    await this.messageQueueControl?.queueHostedSessionContinuation?.(
+      agentId,
+      String(Date.now()),
+      loss,
+    );
+    this.messageQueueControl?.wake(agentId);
+  }
+
+  /**
+   * Leaves an idle agent whose host ended closed and resumable. A release the idle checks refuse,
+   * such as for an agent with a live goal, keeps the agent loaded on its lost session, which the
+   * next prompt replaces. Neither path starts a provider; queued work still runs.
+   */
+  private async releaseAfterHostedSessionLoss(agentId: string, reason?: string): Promise<void> {
+    if (this.agents.has(agentId)) {
+      await this.drainSessionEvents(agentId).catch(() => {});
+      if (!this.isRestartDraining()) {
+        const released = await this.releaseIdleSession(agentId).catch((error: unknown) => {
+          this.logger.warn(
+            { err: error, agentId },
+            "Could not release an idle agent after its host ended",
+          );
+          return false;
+        });
+        this.logger.info(
+          { agentId, released, loss: "idle", reason },
+          "Idle agent's hosted session ended with its host; it reopens on demand",
+        );
+      }
+    }
     this.messageQueueControl?.wake(agentId);
   }
 
@@ -2745,6 +4003,29 @@ export class AgentManager {
       .map((agent) => Object.assign({}, agent));
   }
 
+  /**
+   * For the coordinator's Codex refresh lease: `busy` while any session is being started, resumed,
+   * reloaded or switched, or a turn runs on this provider; `loaded` when a session on it is loaded
+   * but idle. Registrations do not yet name their final provider, so any one counts as busy.
+   */
+  providerSessionActivity(provider: AgentProvider): "busy" | "loaded" | "none" {
+    if (this.agentRegistrationTasks.size > 0) return "busy";
+    const sessions = Array.from(this.agents.values()).filter(
+      (agent) => agent.provider === provider,
+    );
+    if (sessions.some((agent) => isAgentBusy(agent.lifecycle) || this.runs.hasRun(agent.id)))
+      return "busy";
+    return sessions.length > 0 ? "loaded" : "none";
+  }
+
+  /** Titles of the sessions on this provider that start or run a turn; empty when untitled. */
+  providerBusyTitles(provider: AgentProvider): string[] {
+    return Array.from(this.agents.values())
+      .filter((agent) => agent.provider === provider)
+      .filter((agent) => isAgentBusy(agent.lifecycle) || this.runs.hasRun(agent.id))
+      .map((agent) => this.registry?.getLoadedRecord(agent.id)?.title ?? agent.config.title ?? "");
+  }
+
   isProviderInUse(provider: AgentProvider): boolean {
     // A registering session can already own credentials before entering agents.
     // Its final provider is not indexed yet, so defer deletion until registration settles.
@@ -2790,6 +4071,7 @@ export class AgentManager {
           );
           return {
             sessions: sessions
+              .filter((session) => !isPrivateAcceptanceWorkspace(session.cwd))
               .filter((session) => matchesImportableSessionQuery(session, options?.query))
               .map((session) => Object.assign(session, { provider })),
             error: null,
@@ -3036,11 +4318,13 @@ export class AgentManager {
 
   getTimeline(id: string): AgentTimelineItem[] {
     this.requireAgent(id);
+    if (this.isPrivateFactoryAcceptance(id)) return [];
     return this.timelineStore.getItems(id);
   }
 
   async getTimelineRows(id: string): Promise<AgentTimelineRow[]> {
     this.requireAgent(id);
+    if (this.isPrivateFactoryAcceptance(id)) return [];
     if (this.durableTimelineStore) {
       return projectTimelineRows({
         rows: await this.durableTimelineStore.getCommittedRows(id),
@@ -3052,7 +4336,16 @@ export class AgentManager {
 
   fetchTimeline(id: string, options?: AgentTimelineFetchOptions): AgentTimelineFetchResult {
     this.requireAgent(id);
+    if (this.isPrivateFactoryAcceptance(id))
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
     return this.timelineStore.fetch(id, options);
+  }
+
+  /** True when a closed agent's retained timeline held its full history when it closed. */
+  hasCompleteRetainedTimeline(id: string): boolean {
+    return (
+      !this.agents.has(id) && this.completeRetainedTimelines.has(id) && this.timelineStore.has(id)
+    );
   }
 
   async fetchSavedTimeline(
@@ -3061,24 +4354,56 @@ export class AgentManager {
     loadLegacyRows?: () => Promise<AgentTimelineRow[]>,
     savedSource?: { useRetainedTimeline: boolean },
   ): Promise<AgentTimelineFetchResult> {
+    const record = await this.registry?.get(id);
+    if (
+      this.isPrivateFactoryAcceptance(id) ||
+      record?.factoryPrivateAcceptance ||
+      (record && isPrivateAcceptanceWorkspace(record.cwd))
+    )
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
     // Reading committed history must not require starting its original provider.
     if (this.durableTimelineStore) return this.durableTimelineStore.fetchCommitted(id, options);
-    // A closed runtime can still have rows recorded before it obtained a native handle.
+    // A closed runtime can still have rows recorded before it obtained a native handle, and a
+    // runtime closed in this process keeps its complete timeline, which it also resumes with.
     if (savedSource?.useRetainedTimeline && this.timelineStore.has(id))
       return this.timelineStore.fetch(id, options);
     if (!loadLegacyRows) throw new Error("Saved timeline storage is unavailable");
-    const rows = await loadLegacyRows();
+    const rows = await this.savedTimelineReads.run(loadLegacyRows);
     // Native transcripts predate durable timelines. Keep pagination stable across reads,
     // and reset cursors if the transcript changes, without registering a live session.
-    const epoch = createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+    // Hash row by row: one string for a whole long transcript can exceed the heap.
+    const hash = createHash("sha256");
+    for (const row of rows) hash.update(`${JSON.stringify(row)}\n`);
     const saved = new InMemoryAgentTimelineStore();
-    saved.initialize(id, { rows, epoch });
+    saved.initialize(id, { rows, epoch: hash.digest("hex") });
     return saved.fetch(id, options);
   }
 
   listProviderSubagents(parentAgentId: string): ProviderSubagentDescriptor[] {
     this.requirePublicAgent(parentAgentId);
     return this.providerSubagents.list(parentAgentId);
+  }
+
+  /**
+   * Lists an unloaded thread's provider children from its saved history without loading it.
+   * Only descriptors are kept; child transcripts load with the thread, which replaces these.
+   */
+  restoreSavedProviderSubagents(
+    parentAgentId: string,
+    events: readonly ProviderSubagentHistoryEvent[],
+  ): void {
+    if (this.agents.has(parentAgentId)) return;
+    const before = JSON.stringify(this.providerSubagents.list(parentAgentId));
+    const removed = this.providerSubagents.deleteParent(parentAgentId);
+    const updates: ProviderSubagentStoreEvent[] = [];
+    for (const { provider, event } of events) {
+      if (event.type === "timeline") continue;
+      updates.push(this.providerSubagents.apply(parentAgentId, provider, event));
+    }
+    // Paging rereads the same history; announce only an actual change.
+    if (JSON.stringify(this.providerSubagents.list(parentAgentId)) === before) return;
+    for (const event of [...removed, ...updates])
+      this.dispatch({ type: "provider_subagent", event });
   }
 
   listProviderSubagentActivity(): ProviderSubagentDescriptor[] {
@@ -3119,17 +4444,21 @@ export class AgentManager {
       ? (this.agents.get(parentId) ?? (await this.registry?.get(parentId)))
       : undefined;
     if (parent) this.assertQuotaNotPaused(parent.id);
-    if (parent?.config?.profileLaunch?.worker) {
+    // Only team workers wait on the check; other creation must not yield here.
+    const launch = parent?.config?.profileLaunch;
+    if (parent && hasManagedWorkers(launch)) {
+      await this.assertWorkerAccountAvailable(parent, config.provider);
       const pending = this.pendingWorkerCreations.get(parent.id) ?? 0;
       const running = this.listAgents().filter(
         (agent) =>
           agent.labels[PARENT_AGENT_ID_LABEL] === parent.id &&
           (isAgentBusy(agent.lifecycle) || this.runs.hasRun(agent.id)),
       ).length;
-      const limit = managedWorkerLimit(parent.config.profileLaunch.profile);
+      const limit = managedWorkerLimit(launch.profile);
       if (limit !== null && pending + running >= limit) {
-        throw new Error(
+        throw new WorkerLaunchRefusal(
           "Worker limit reached. Wait for a worker to finish before creating another.",
+          "worker-limit",
         );
       }
       this.pendingWorkerCreations.set(parent.id, pending + 1);
@@ -3219,6 +4548,64 @@ export class AgentManager {
     };
   }
 
+  private async deliveryCreationAdmission(
+    agentId: string,
+    config: AgentSessionConfig,
+    workspaceId?: string,
+  ) {
+    if (!this.factoryProjects.has(agentId)) return undefined;
+    if ((await this.factoryHostRunner(agentId, workspaceId)).role !== "delivery") return undefined;
+    const admission = this.deliveryCreate.getStore();
+    if (admission?.agentId !== agentId)
+      throw new ToolAccessError("Delivery creation requires its current run fence.");
+    const saved = await this.registry?.get(agentId);
+    if (this.agents.has(agentId))
+      throw new ToolAccessError("The assigned Delivery session is already live.");
+    if (
+      admission.restoreUnstarted
+        ? !saved ||
+          saved.archivedAt ||
+          saved.persistence ||
+          saved.provider !== config.provider ||
+          saved.workspaceId !== workspaceId ||
+          saved.factoryRunnerProjectId !== this.factoryProjects.get(agentId) ||
+          this.resolveProviderFamily(config.provider) !==
+            (admission.restoreUnstarted === "claude" ? TOOL_LESS_PROVIDER_FAMILY : "codex")
+        : saved
+    )
+      throw new ToolAccessError("Delivery creation does not match its saved registration.");
+    return admission;
+  }
+
+  private async admitDeliveryProviderCall(agentId: string, authorize: () => Promise<boolean>) {
+    try {
+      if (!(await authorize()))
+        throw new ToolAccessError("The Delivery provider call lost its run fence.");
+      this.assertAcceptingAgentRegistrations();
+    } catch (error) {
+      this.paseoToolPolicies.delete(agentId);
+      this.detachPluginTools(agentId);
+      throw error;
+    }
+  }
+
+  private async attachFactoryDelivery(
+    agentId: string,
+    client: AgentClient,
+    config: AgentSessionConfig,
+    context: AgentLaunchContext,
+  ): Promise<AgentSession> {
+    try {
+      const session = await client.attachFactoryDeliverySession?.(config, context);
+      if (!session) throw new FactoryDeliveryAttachmentUnavailable();
+      return session;
+    } catch (error) {
+      this.paseoToolPolicies.delete(agentId);
+      this.detachPluginTools(agentId);
+      throw error;
+    }
+  }
+
   private async createAgentInternal(
     config: AgentSessionConfig,
     agentId: string | undefined,
@@ -3228,22 +4615,23 @@ export class AgentManager {
     const assertInternalBindings = await this.admitInternalAgent(config);
     const resolvedAgentId = validateAgentId(agentId ?? this.idFactory(), "createAgent");
     ({ config, options } = await this.applyCreatePluginDefaults(config, options));
-    if (
-      this.controllerSessions.has(resolvedAgentId) ||
-      this.agents.get(resolvedAgentId)?.config.controllerExecutionId ||
-      (await this.registry?.get(resolvedAgentId))?.config?.controllerExecutionId
-    )
-      throw new Error("Controller-managed execution must be created through its controller.");
-    // Recreating a stored tool-less agent, as loading one without a provider handle does,
-    // keeps it tool-less even though its record is replaced.
+    this.assertNotControllerManaged(resolvedAgentId, await this.registry?.get(resolvedAgentId));
+    this.checkFactoryWorkspace(resolvedAgentId, options.workspaceId);
+    if (this.needsFactoryConfig(resolvedAgentId, config))
+      config = await this.bindFactoryCreateConfig(config, resolvedAgentId, options.workspaceId);
+    const delivery = await this.deliveryCreationAdmission(
+      resolvedAgentId,
+      config,
+      options.workspaceId,
+    );
     if ((await this.readStoredToolAccess(resolvedAgentId)) === "none")
       config = { ...config, toolAccess: "none" };
-    await this.deleteAgentState(resolvedAgentId);
+    if (!delivery?.restoreUnstarted) await this.deleteAgentState(resolvedAgentId);
     this.assertAcceptingAgentRegistrations();
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       config,
       resolvedAgentId,
-      { env: options?.env },
+      { env: options?.env, workspaceId: options.workspaceId },
     );
     this.assertAcceptingAgentRegistrations();
     this.requireEnabledProvider(storedConfig.provider);
@@ -3267,7 +4655,7 @@ export class AgentManager {
       storedConfig.cwd,
       paseoToolPolicy,
       options?.env,
-      { ...buildCreateOpening(), toolAccess: storedConfig.toolAccess },
+      { ...buildCreateOpening(), toolAccess: factoryOpeningToolAccess(storedConfig) },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(options);
@@ -3280,16 +4668,33 @@ export class AgentManager {
       this.detachPluginTools(resolvedAgentId);
       throw error;
     }
-    const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
+    await this.awaitProviderStart(storedConfig.provider);
+    if (delivery) await this.admitDeliveryProviderCall(resolvedAgentId, delivery.authorize);
+    const session =
+      delivery?.restoreUnstarted === "hosted"
+        ? await this.attachFactoryDelivery(
+            resolvedAgentId,
+            client,
+            providerLaunchConfig,
+            launchContext,
+          )
+        : await client.createSession(providerLaunchConfig, launchContext, createOptions);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     const parentId = options.labels?.[PARENT_AGENT_ID_LABEL];
-    const pausedAt = parentId ? this.agents.get(parentId)?.config.quotaPausedAt : undefined;
+    // A latch that landed while this worker was starting.
+    const pausedAt = inheritedQuotaPause(
+      parentId ? this.agents.get(parentId) : undefined,
+      storedConfig.provider,
+    );
     if (pausedAt) storedConfig.quotaPausedAt = pausedAt;
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
       labels: options.labels,
       initialTitle: options.initialTitle,
       workspaceId: options.workspaceId,
       owner: options.owner,
+      workerGovernance: options.workerGovernance,
+      // The authenticated creating agent, passed by create_agent; never read from labels (#659).
+      createdByAgentId: options.createdByAgentId ?? undefined,
       launchEnv: options.env ? { ...options.env } : undefined,
       historyPrimed: true,
     });
@@ -3322,6 +4727,7 @@ export class AgentManager {
       labels?: Record<string, string>;
       workspaceId?: string;
       owner?: AgentOwner;
+      createdByAgentId?: string | null;
       attention?: AttentionState;
       lastUsage?: AgentUsage;
     },
@@ -3385,6 +4791,7 @@ export class AgentManager {
       labels?: Record<string, string>;
       workspaceId?: string;
       owner?: AgentOwner;
+      createdByAgentId?: string | null;
       attention?: AttentionState;
       lastUsage?: AgentUsage;
     },
@@ -3404,9 +4811,8 @@ export class AgentManager {
     } as AgentSessionConfig;
     const parentId = options?.labels?.[PARENT_AGENT_ID_LABEL];
     if (parentId) {
-      const parent = await this.registry?.get(parentId);
-      const pausedAt =
-        this.agents.get(parentId)?.config.quotaPausedAt ?? parent?.config?.quotaPausedAt;
+      const parent = this.agents.get(parentId) ?? (await this.registry?.get(parentId));
+      const pausedAt = inheritedQuotaPause(parent, handle.provider);
       if (pausedAt) mergedConfig.quotaPausedAt = pausedAt;
     }
     // Decide residency from durable state inside the lifecycle lane. A loader may
@@ -3451,9 +4857,10 @@ export class AgentManager {
       storedConfig.cwd,
       paseoToolPolicy,
       launchEnv,
-      { ...buildResumeOpening(), toolAccess: storedConfig.toolAccess },
+      { ...buildResumeOpening(), toolAccess: factoryOpeningToolAccess(storedConfig) },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
+    await this.awaitProviderStart(storedConfig.provider);
     const session = await client.resumeSession(
       handle,
       providerLaunchConfig,
@@ -3487,10 +4894,18 @@ export class AgentManager {
     labels?: Record<string, string>;
   }): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
+    if (isPrivateAcceptanceWorkspace(input.cwd))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
     const records = await this.registry?.listByProviderSession(
       input.provider,
       input.providerHandleId,
     );
+    if (
+      records?.some(
+        (record) => record.factoryPrivateAcceptance || isPrivateAcceptanceWorkspace(record.cwd),
+      )
+    )
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
     if (records?.some((record) => record.config?.controllerExecutionId))
       throw new Error("Controller-managed execution cannot be imported as an ordinary agent.");
     const resolvedAgentId = validateAgentId(this.idFactory(), "importProviderSession");
@@ -3580,6 +4995,15 @@ export class AgentManager {
     );
   }
 
+  private async assertFactoryReloadHasHandle(agent: ActiveManagedAgent): Promise<void> {
+    if (
+      !agent.persistence &&
+      this.factoryProjects.has(agent.id) &&
+      (await this.factoryHostRunner(agent.id, agent.workspaceId)).role === "delivery"
+    )
+      throw new ToolAccessError("Delivery has no saved provider session to reload.");
+  }
+
   private async reloadAgentSessionInternal(
     agentId: string,
     overrides?: Partial<AgentSessionConfig>,
@@ -3587,6 +5011,7 @@ export class AgentManager {
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
     let existing = this.requireSessionAgent(agentId);
+    await this.assertFactoryReloadHasHandle(existing);
     if (this.hasInFlightRun(agentId)) {
       await this.cancelAgentRunBefore(agentId, "reload");
       existing = this.requireSessionAgent(agentId);
@@ -3621,9 +5046,9 @@ export class AgentManager {
         reason: "refresh",
         purpose: "interactive",
         workspaceId: existing.workspaceId,
-        title: await this.resolveInitialPersistedTitle(agentId, existing.config, null),
+        title: (await this.readRegistrationMetadata(agentId, existing.config, null)).title,
         labels: existing.labels,
-        toolAccess: storedConfig.toolAccess,
+        toolAccess: factoryOpeningToolAccess(storedConfig),
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
@@ -3647,6 +5072,7 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
+      await this.awaitProviderStart(storedConfig.provider);
       session = handle
         ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
         : await client.createSession(providerLaunchConfig, launchContext);
@@ -3656,6 +5082,7 @@ export class AgentManager {
       if (rehydrateFromDisk) {
         // Wipe the in-memory timeline so registerSession mints a new epoch and
         // hydrateTimelineFromProvider re-streams the freshly read provider history.
+        this.completeRetainedTimelines.delete(agentId);
         this.timelineStore.delete(agentId);
         for (const event of this.providerSubagents.deleteParent(agentId)) {
           this.dispatch({ type: "provider_subagent", event });
@@ -3668,6 +5095,7 @@ export class AgentManager {
         labels: existing.labels,
         workspaceId: existing.workspaceId,
         owner: existing.owner,
+        createdByAgentId: existing.createdByAgentId,
         launchEnv: existing.launchEnv,
         createdAt: existing.createdAt,
         updatedAt: existing.updatedAt,
@@ -3705,7 +5133,10 @@ export class AgentManager {
   async readStoredSwitchHistory(
     record: StoredAgentRecord,
     history: AsyncIterable<AgentStreamEvent>,
+    onProviderSubagent?: (event: ProviderSubagentHistoryEvent) => void,
   ): Promise<AgentTimelineRow[]> {
+    if (record.factoryPrivateAcceptance || this.isPrivateFactoryAcceptance(record.id))
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
     const events: AgentStreamEvent[] = [];
     for await (const event of history) events.push(event);
     if (record.persistence && !events.some((event) => event.type === "timeline"))
@@ -3717,6 +5148,7 @@ export class AgentManager {
       passive: true,
     })) {
       const event = limitAgentStreamEventContent(rawEvent);
+      if (event.type === "provider_subagent") onProviderSubagent?.(event);
       if (event.type !== "timeline") continue;
       if (event.item.type === "user_message" && isSystemInjectedEnvelope(event.item.text)) continue;
       rows.push({
@@ -3747,25 +5179,262 @@ export class AgentManager {
     );
   }
 
+  /**
+   * Checks source eligibility and scope under the lifecycle lock. Resolves when the source could
+   * switch; never contacts the target account, because provider discovery can start sessions.
+   */
+  previewAgentProfile(agentId: string, input: AgentProfileSwitchPreviewInput): Promise<void> {
+    return this.runLifecycleMutation(agentId, async () => {
+      this.assertAcceptingAgentRegistrations();
+      const { existing, source } = await this.resolveProfileSwitchSource(
+        agentId,
+        input.storedSource,
+      );
+      const expectedSource =
+        input.expectedSource ??
+        structuredClone({
+          config: source.config,
+          runtimeInfo: source.runtimeInfo,
+          workspaceId: source.workspaceId,
+          currentModeId: existing?.currentModeId,
+          features: existing?.features,
+        });
+      await this.checkProfileSwitchScope(input, expectedSource);
+      await this.assertProfileSwitchSourceCurrent(agentId, input, expectedSource, existing);
+    });
+  }
+
+  private async checkProfileSwitchScope(
+    input: AgentProfileSwitchPreviewInput,
+    expectedSource: NonNullable<AgentProfileSwitchInput["expectedSource"]>,
+  ): Promise<void> {
+    if (!input.validateScope) return;
+    try {
+      await input.validateScope({
+        provider: expectedSource.config.provider,
+        cwd: expectedSource.config.cwd,
+        workspaceId: expectedSource.workspaceId,
+      });
+    } catch (error) {
+      if (error instanceof ProfileSwitchError) throw error;
+      throw new ProfileSwitchError(
+        error instanceof Error ? error.message : String(error),
+        "out-of-scope",
+      );
+    }
+  }
+
+  /** Coordinator requests and source preconditions recheck the source; app switches do not. */
+  private async recheckProfileSwitchSource(
+    agentId: string,
+    input: AgentProfileSwitchPreviewInput,
+    expectedSource: NonNullable<AgentProfileSwitchInput["expectedSource"]>,
+    existing: ManagedAgent | undefined,
+  ): Promise<void> {
+    if (input.expectedSource === undefined && input.validateScope === undefined) return;
+    await this.assertProfileSwitchSourceCurrent(agentId, input, expectedSource, existing);
+  }
+
+  private async prepareProfileSwitch(agentId: string, input: AgentProfileSwitchInput) {
+    this.assertAcceptingAgentRegistrations();
+    const { existing, source } = await this.resolveProfileSwitchSource(agentId, input.storedSource);
+    const expectedSource =
+      input.expectedSource ??
+      structuredClone({
+        config: source.config,
+        runtimeInfo: source.runtimeInfo,
+        workspaceId: source.workspaceId,
+        currentModeId: existing?.currentModeId,
+        features: existing?.features,
+      });
+    this.requireEnabledProvider(input.config.provider);
+    const client = await this.requireAvailableClient({ provider: input.config.provider });
+    const prepared = await this.prepareSessionConfig(input.config, agentId);
+    if (input.preservedSettings) {
+      await this.validateProfileSwitchSettings(
+        expectedSource.config.provider,
+        input.preservedSettings,
+        prepared.storedConfig,
+        client,
+      );
+    }
+    await this.checkProfileSwitchScope(input, expectedSource);
+    await this.recheckProfileSwitchSource(agentId, input, expectedSource, existing);
+    return { existing, source, client, expectedSource, ...prepared };
+  }
+
+  private async assertProfileSwitchSourceCurrent(
+    agentId: string,
+    input: AgentProfileSwitchPreviewInput,
+    expectedSource: NonNullable<AgentProfileSwitchInput["expectedSource"]>,
+    existing: ManagedAgent | undefined,
+  ): Promise<void> {
+    const current = await this.resolveProfileSwitchSource(agentId, input.storedSource);
+    if (
+      input.validateScope &&
+      !isDeepStrictEqual(
+        {
+          provider: current.stored?.provider,
+          cwd: current.stored?.cwd,
+          workspaceId: current.stored?.workspaceId,
+        },
+        {
+          provider: expectedSource.config.provider,
+          cwd: expectedSource.config.cwd,
+          workspaceId: expectedSource.workspaceId,
+        },
+      )
+    ) {
+      throw new ProfileSwitchError(
+        "The thread's scope changed. Retry the account switch.",
+        "source-changed",
+      );
+    }
+    if (
+      current.existing !== existing ||
+      current.source.workspaceId !== expectedSource.workspaceId ||
+      !isDeepStrictEqual(current.source.config, expectedSource.config) ||
+      !isDeepStrictEqual(current.source.runtimeInfo, expectedSource.runtimeInfo) ||
+      current.existing?.currentModeId !== expectedSource.currentModeId ||
+      !isDeepStrictEqual(current.existing?.features, expectedSource.features)
+    ) {
+      throw new ProfileSwitchError(
+        "The thread's settings changed. Retry the account switch.",
+        "source-changed",
+      );
+    }
+  }
+
+  async validateProfileSwitchSettings(
+    sourceProvider: AgentProvider,
+    preserved: NonNullable<AgentProfileSwitchInput["preservedSettings"]>,
+    target: AgentSessionConfig,
+    client?: AgentClient,
+  ): Promise<void> {
+    const sourceFamily = this.resolveProviderFamily(sourceProvider);
+    if (
+      sourceProvider !== target.provider &&
+      (!sourceFamily || sourceFamily !== this.resolveProviderFamily(target.provider))
+    ) {
+      throw new ProfileSwitchError(
+        "Incompatible target: permission and feature preservation across providers cannot be established.",
+        "incompatible-target",
+      );
+    }
+    const resolved = {
+      modeId: target.modeId,
+      thinkingOptionId: target.thinkingOptionId,
+      featureValues: target.featureValues ?? {},
+    };
+    const expected = {
+      modeId: preserved.modeId,
+      thinkingOptionId: preserved.thinkingOptionId,
+      featureValues: preserved.featureValues ?? {},
+    };
+    if (!isDeepStrictEqual(resolved, expected)) {
+      throw new ProfileSwitchError(
+        "Incompatible target: profile resolution changed preserved mode, thinking or feature values.",
+        "incompatible-target",
+      );
+    }
+    // Resolve the client only after family compatibility, before provider-specific admission.
+    client ??= await this.requireAvailableClient({ provider: target.provider });
+    const catalog = await client.fetchCatalog({
+      scope: "workspace",
+      cwd: target.cwd,
+      force: false,
+      providerOptions: target.providerOptions,
+    });
+    if (
+      target.modeId
+        ? !catalog.modes.some((mode) => mode.id === target.modeId)
+        : catalog.modes.length > 0
+    ) {
+      throw new ProfileSwitchError(
+        "Incompatible target: the preserved permission mode is unsupported or unknown.",
+        "incompatible-target",
+      );
+    }
+    const model = target.model
+      ? catalog.models.find(
+          (candidate) =>
+            candidate.id === target.model || candidate.aliases?.includes(target.model!),
+        )
+      : catalog.models.find((candidate) => candidate.isDefault);
+    if (target.model && !model)
+      throw new ProfileSwitchError(
+        "Incompatible target: the model is not advertised.",
+        "incompatible-target",
+      );
+    if (
+      target.thinkingOptionId &&
+      !model?.thinkingOptions?.some((option) => option.id === target.thinkingOptionId)
+    ) {
+      throw new ProfileSwitchError(
+        "Incompatible target: the preserved thinking option is not advertised for this model.",
+        "incompatible-target",
+      );
+    }
+    await this.validateProfileSwitchFeatures(target, client);
+  }
+
+  private async validateProfileSwitchFeatures(
+    target: AgentSessionConfig,
+    client: AgentClient,
+  ): Promise<void> {
+    const entries = Object.entries(target.featureValues ?? {});
+    const features = (await client.listFeatures?.(target)) ?? [];
+    if (features.some((feature) => !Object.hasOwn(target.featureValues ?? {}, feature.id))) {
+      throw new ProfileSwitchError(
+        "Incompatible target: effective source feature values are unknown.",
+        "unknown-setting",
+      );
+    }
+    for (const [id, value] of entries) {
+      const feature = features.find((candidate) => candidate.id === id);
+      const supported =
+        feature?.type === "toggle"
+          ? typeof value === "boolean"
+          : feature?.type === "select" &&
+            typeof value === "string" &&
+            feature.options.some((option) => option.id === value);
+      if (!supported)
+        throw new ProfileSwitchError(
+          `Incompatible target: preserved feature '${id}' is unsupported.`,
+          "incompatible-target",
+        );
+    }
+  }
+
   private async switchAgentProfileInternal(
     agentId: string,
     input: AgentProfileSwitchInput,
   ): Promise<ManagedAgent> {
-    this.assertAcceptingAgentRegistrations();
     const {
       existing,
       source,
-      rows: sourceRows,
-    } = await this.resolveProfileSwitchSource(agentId, input.storedSource);
-
-    this.requireEnabledProvider(input.config.provider);
-    const client = await this.requireAvailableClient({ provider: input.config.provider });
-    const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
-      input.config,
-      agentId,
-    );
-    const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
-    const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
+      client,
+      storedConfig,
+      launchConfig,
+      paseoToolPolicy,
+      expectedSource,
+    } = await this.prepareProfileSwitch(agentId, input);
+    if (existing) await this.hydrateTimelineFromLegacyProviderHistory(existing);
+    const sourceRows = input.storedSource
+      ? input.storedSource.rows
+      : this.timelineStore.getRows(agentId);
+    let carriedContextChars = input.carriedContextChars;
+    if (input.carryContext) {
+      const context = readRecordedContext(sourceRows.map((row) => row.item));
+      const instructions = input.carryContext(context);
+      storedConfig.systemPrompt = [storedConfig.systemPrompt, instructions]
+        .filter(Boolean)
+        .join("\n\n");
+      launchConfig.systemPrompt = [launchConfig.systemPrompt, instructions]
+        .filter(Boolean)
+        .join("\n\n");
+      carriedContextChars = context.length;
+    }
     const launchContext = await this.buildLaunchContext(
       agentId,
       client,
@@ -3776,7 +5445,7 @@ export class AgentManager {
         reason: "create",
         purpose: "interactive",
         workspaceId: source.workspaceId,
-        toolAccess: storedConfig.toolAccess,
+        toolAccess: factoryOpeningToolAccess(storedConfig),
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
@@ -3792,15 +5461,85 @@ export class AgentManager {
           source.runtimeInfo?.model ?? source.config.model,
         ),
         to: describeProfileEndpoint(storedConfig, storedConfig.model),
-        carriedContextChars: input.carriedContextChars,
+        carriedContextChars,
       },
     };
     // The record only references this history once registration commits the switch.
-    await this.requireRegistry().writeSwitchHistory(
-      agentId,
-      buildSwitchHistory(sourceRows, record),
-    );
+    const previousSwitchId = source.profileSwitches?.at(-1)?.marker.switchId ?? null;
+    await this.writeProfileSwitchSegment(agentId, sourceRows, previousSwitchId, record);
 
+    // History and launch preparation yield. Recheck before closing the source; settings
+    // setters share this lifecycle lane and resolve their session only after acquiring it.
+    await this.checkProfileSwitchScope(input, expectedSource);
+    await this.recheckProfileSwitchSource(agentId, input, expectedSource, existing);
+
+    const session = await this.openSwitchedProfileSession({
+      agentId,
+      existing,
+      source,
+      sourceRows,
+      storedConfig,
+      providerLaunchConfig,
+      client,
+      launchContext,
+      paseoToolPolicy,
+      includeStoredRows: Boolean(input.storedSource),
+      record,
+    });
+    void session;
+    await this.finalizeProfileSwitch(agentId, record, source.profileSwitches);
+    return this.requireAgent(agentId);
+  }
+
+  private async writeProfileSwitchSegment(
+    agentId: string,
+    sourceRows: AgentTimelineRow[],
+    previousSwitchId: string | null,
+    record: ProfileSwitchRecord,
+  ): Promise<void> {
+    try {
+      await this.requireRegistry().switchHistory.writeSegment(agentId, {
+        switchId: record.marker.switchId,
+        previousSwitchId,
+        events: selectSwitchSegmentEvents(sourceRows, previousSwitchId, record),
+        maxBytes: SWITCH_SEGMENT_MAX_BYTES,
+      });
+    } catch (error) {
+      if (!(error instanceof SwitchHistoryTooLargeError)) throw error;
+      throw new ProfileSwitchError(
+        "This thread's history since its last switch is too large to switch accounts safely. Start a new task instead; this thread has not changed.",
+      );
+    }
+  }
+
+  private async openSwitchedProfileSession(params: {
+    agentId: string;
+    existing: LiveManagedAgent | undefined;
+    source: Awaited<ReturnType<AgentManager["resolveProfileSwitchSource"]>>["source"];
+    sourceRows: AgentTimelineRow[];
+    storedConfig: AgentSessionConfig;
+    providerLaunchConfig: AgentSessionConfig;
+    client: AgentClient;
+    launchContext: AgentLaunchContext;
+    paseoToolPolicy: ProviderPaseoToolsPolicy | undefined;
+    includeStoredRows: boolean;
+    record: ProfileSwitchRecord;
+  }): Promise<AgentSession> {
+    const {
+      agentId,
+      existing,
+      source,
+      sourceRows,
+      storedConfig,
+      providerLaunchConfig,
+      client,
+      launchContext,
+      paseoToolPolicy,
+      includeStoredRows,
+      record,
+    } = params;
+    const hadPreviousPaseoToolPolicy = this.paseoToolPolicies.has(agentId);
+    const previousPaseoToolPolicy = this.paseoToolPolicies.get(agentId);
     let session: AgentSession | undefined;
     let closedExisting: ManagedAgentClosed | undefined;
     let handedToRegistration = false;
@@ -3815,24 +5554,28 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
+      await this.awaitProviderStart(storedConfig.provider);
       session = await client.createSession(providerLaunchConfig, launchContext);
       await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
       this.assertAcceptingAgentRegistrations();
 
       handedToRegistration = true;
+      delete storedConfig.usageLimitHold;
       await this.registerSession(session, storedConfig, agentId, {
         labels: source.labels,
         workspaceId: source.workspaceId,
         owner: source.owner,
+        createdByAgentId: source.createdByAgentId,
         createdAt: source.createdAt,
         updatedAt: source.updatedAt,
         lastUserMessageAt: source.lastUserMessageAt,
         historyPrimed: true,
-        ...(input.storedSource ? { timelineRows: sourceRows } : {}),
+        ...(includeStoredRows ? { timelineRows: sourceRows } : {}),
         attention: source.attention,
         restoring: true,
         profileSwitches: [...(source.profileSwitches ?? []), record],
       });
+      return session;
     } catch (error) {
       if (closedExisting) {
         this.emitClosedAgent(closedExisting, { persist: false });
@@ -3850,50 +5593,70 @@ export class AgentManager {
         }
       }
     }
+  }
+
+  private async finalizeProfileSwitch(
+    agentId: string,
+    record: ProfileSwitchRecord,
+    previousSwitches: ProfileSwitchRecord[] | undefined,
+  ): Promise<void> {
     await this.appendTimelineItem(agentId, record.marker);
+    await this.requireRegistry()
+      .switchHistory.pruneUnreferenced(agentId, [
+        ...(previousSwitches ?? []).map((entry) => entry.marker.switchId),
+        record.marker.switchId,
+      ])
+      .catch((error: unknown) => {
+        this.logger.warn({ err: error, agentId }, "Failed to prune superseded switch history");
+      });
+    this.accountQuotaGate?.clearWaitingAgent(agentId);
+    this.messageQueueControl?.wake(agentId);
     this.logger.info(
       { agentId, from: record.marker.from.provider, to: record.marker.to.provider },
       "agent.profile.switched",
     );
-    return this.requireAgent(agentId);
   }
 
   private async resolveProfileSwitchSource(
     agentId: string,
-    storedSource: AgentProfileSwitchInput["storedSource"],
+    storedSource: AgentProfileSwitchPreviewInput["storedSource"],
   ) {
     const existing = this.agents.get(agentId);
     const stored = await this.requireRegistry().get(agentId);
     if (stored?.archivedAt)
-      throw new ProfileSwitchError("Restore this thread before switching accounts.");
+      throw new ProfileSwitchError("Restore this thread before switching accounts.", "archived");
     if (!existing && !storedSource)
-      throw new ProfileSwitchError("Reload this thread before switching accounts.");
+      throw new ProfileSwitchError("Reload this thread before switching accounts.", "not-loaded");
     if (storedSource && !isDeepStrictEqual(stored, storedSource.record))
       throw new ProfileSwitchError(
         "The thread changed during recovery. Retry to read its latest state.",
+        "source-changed",
       );
     const source = existing ?? this.profileSwitchSource(storedSource?.record);
     const isBusy = this.hasInFlightRun(agentId) || (existing?.pendingPermissions.size ?? 0) > 0;
     if (isBusy)
       throw new ProfileSwitchError(
         "Wait for the current turn and any permission requests to finish before switching.",
+        "busy",
       );
     if (source.internal || source.config.controllerExecutionId)
-      throw new ProfileSwitchError("This thread is managed by Vorteo and cannot switch accounts.");
-    if (existing) await this.hydrateTimelineFromLegacyProviderHistory(existing);
-    const rows = storedSource?.rows ?? this.timelineStore.getRows(agentId);
-
-    return { existing, source, rows };
+      throw new ProfileSwitchError(
+        "This thread is managed by Vorteo and cannot switch accounts.",
+        "managed",
+      );
+    return { existing, source, stored };
   }
 
   private profileSwitchSource(record: StoredAgentRecord | undefined) {
-    if (!record) throw new ProfileSwitchError("The source thread is missing. Reload and retry.");
+    if (!record)
+      throw new ProfileSwitchError("The source thread is missing. Reload and retry.", "not-found");
     return {
       config: { ...buildStoredAgentConfig(record), title: record.title ?? undefined },
       runtimeInfo: undefined,
       internal: record.internal,
       workspaceId: record.workspaceId,
       owner: record.owner,
+      createdByAgentId: record.createdByAgentId,
       labels: record.labels,
       createdAt: new Date(record.createdAt),
       updatedAt: new Date(record.updatedAt),
@@ -4091,6 +5854,37 @@ export class AgentManager {
     return close;
   }
 
+  async closeFactoryDeliveryAgent(
+    agentId: string,
+    binding: { projectId: string; workspaceId: string; account: string },
+    settle: (detach?: () => Promise<void>) => Promise<boolean>,
+  ): Promise<boolean> {
+    if (this.automaticCloses.has(agentId)) return false;
+    this.automaticCloses.add(agentId);
+    try {
+      return await this.runLifecycleMutation(agentId, async () => {
+        const agent = this.agents.get(agentId);
+        if (
+          !agent?.session.isDurablyHosted ||
+          this.factoryProjects.get(agentId) !== binding.projectId ||
+          agent.workspaceId !== binding.workspaceId ||
+          agent.provider !== binding.account ||
+          agent.config.factoryCodexBoundary !== "no-tool-effects"
+        )
+          return false;
+        return this.closeAgentRuntime(agentId, undefined, async () => {
+          if (!agent.session.isDurablyHosted?.()) return settle();
+          if (!agent.session.detach || !(await agent.session.canStopRuntime?.())) return false;
+          if (this.hasInFlightRun(agentId) || agent.activeTurnId || agent.pendingPermissions.size)
+            return false;
+          return settle(() => agent.session.detach!());
+        });
+      });
+    } finally {
+      this.automaticCloses.delete(agentId);
+    }
+  }
+
   /**
    * Closes an idle agent's provider session so its process exits; the agent reopens on demand
    * the way an unloaded agent does after a restart. Leaves the agent loaded, returning false,
@@ -4128,6 +5922,14 @@ export class AgentManager {
     }
   }
 
+  /**
+   * True while an automatic release (idle release, hosted upgrade release, runtime collector)
+   * emits this agent's closed state. Subscribers run synchronously inside that emit.
+   */
+  isReleasingRuntime(agentId: string): boolean {
+    return this.releasingRuntimes.has(agentId);
+  }
+
   private isIdleReleasable(agentId: string, expected?: IdleSessionObservation): boolean {
     const agent = this.agents.get(agentId);
     if (!agent?.session || agent.lifecycle !== "idle" || agent.internal) return false;
@@ -4144,9 +5946,26 @@ export class AgentManager {
     return !hasQuotaOrControllerHold(agent.config) && !hasLiveGoal(agent.session);
   }
 
+  private async stopAgentSession(
+    agent: LiveManagedAgent,
+    onlyIfIdle: boolean,
+    settleFactoryClose?: () => Promise<boolean>,
+  ) {
+    if (settleFactoryClose) return settleFactoryClose();
+    if (onlyIfIdle) {
+      if (!agent.session.isDurablyHosted?.() || !agent.session.closeIfIdle)
+        throw new Error("Hosted conditional idle close is unavailable.");
+      await agent.session.closeIfIdle();
+    } else {
+      await agent.session.close();
+    }
+    return true;
+  }
+
   private async closeAgentRuntime(
     agentId: string,
     condition?: boolean | (() => boolean),
+    settleFactoryClose?: () => Promise<boolean>,
   ): Promise<boolean> {
     const onlyIfIdle = condition === true;
     const canClose = typeof condition === "function" ? condition : undefined;
@@ -4168,15 +5987,14 @@ export class AgentManager {
     if (canClose && !canClose()) return false;
     // Retain ownership until shutdown succeeds. A failed close may still own a
     // native writer, so publishing a resumable closed snapshot would orphan it.
-    if (onlyIfIdle) {
-      if (!agent.session.isDurablyHosted?.() || !agent.session.closeIfIdle)
-        throw new Error("Hosted conditional idle close is unavailable.");
-      await agent.session.closeIfIdle();
-    } else {
-      await agent.session.close();
-    }
+    if (!(await this.stopAgentSession(agent, onlyIfIdle, settleFactoryClose))) return false;
     this.cancelRunningProviderSubagents(agentId);
     const closedAgent = this.prepareAgentForClosure(agent, "agent closed");
+    // Kept, a native thread's partial timeline (its history read failed or never ran) would
+    // register as primed on the next resume, skip hydration and then pass as complete to saved
+    // reads. Its rows are in the transcript, so dropping it makes that resume hydrate. Threads
+    // without a native session keep theirs: it is their only copy (6531c0a6d).
+    if (!agent.historyPrimed && agent.persistence?.sessionId) this.timelineStore.delete(agentId);
 
     let persistError: unknown;
     try {
@@ -4185,7 +6003,15 @@ export class AgentManager {
       persistError = error;
     }
     this.detachPluginTools(agentId);
-    this.emitClosedAgent(closedAgent, { persist: false });
+    // Idle release, the hosted upgrade release and the runtime collector close a runtime that
+    // reopens on demand. Watchers must not take that close as the agent's end.
+    const automatic = condition !== undefined || this.automaticCloses.has(agentId);
+    if (automatic) this.releasingRuntimes.add(agentId);
+    try {
+      this.emitClosedAgent(closedAgent, { persist: false });
+    } finally {
+      this.releasingRuntimes.delete(agentId);
+    }
     this.logger.trace(
       {
         agentId,
@@ -4406,6 +6232,7 @@ export class AgentManager {
         cwd: record.cwd,
         workspaceId: record.workspaceId,
         owner: record.owner,
+        createdByAgentId: record.createdByAgentId,
         session: null,
         capabilities: STORED_AGENT_CAPABILITIES,
         config: buildStoredAgentConfig(record),
@@ -4440,20 +6267,54 @@ export class AgentManager {
     });
   }
 
-  async setAgentMode(agentId: string, modeId: string): Promise<AgentProviderNotice | null> {
-    const agent = this.requireSessionAgent(agentId);
-    const notice = (await agent.session.setMode(modeId)) ?? null;
-    await this.drainSessionEvents(agentId);
-    const currentMode = (await agent.session.getCurrentMode()) ?? modeId;
-    agent.config.modeId = currentMode ?? undefined;
-    agent.currentModeId = currentMode;
-    // Update runtimeInfo to reflect the new mode
-    if (agent.runtimeInfo) {
-      agent.runtimeInfo = { ...agent.runtimeInfo, modeId: currentMode };
+  /** Inside the agent's lane: transparently reopens a retired plugin session before applying config. */
+  private async withLiveInteractiveSessionUnlocked<T>(
+    agentId: string,
+    operation: (agent: ActiveManagedAgent) => Promise<T>,
+  ): Promise<T> {
+    const pendingCancellation = this.pendingCancellations.get(agentId);
+    if (pendingCancellation) {
+      await this.waitWithTimeout({
+        operation: pendingCancellation.then(
+          () => undefined,
+          () => undefined,
+        ),
+        timeoutMs: this.rescueTimeouts.interruptSessionMs,
+      });
     }
-    this.touchUpdatedAt(agent);
-    this.emitState(agent);
-    return notice;
+    const agent = this.requireSessionAgent(agentId);
+    try {
+      return await operation(agent);
+    } catch (error) {
+      if (!isStaleProviderSessionError(error)) throw error;
+      await this.runs.getPendingRun(agentId)?.settledPromise.catch(() => undefined);
+      if (this.hasInFlightRun(agentId)) throw error;
+      await this.trackAgentRegistrationOperation(this.reloadAgentSessionInternal(agentId));
+      return await operation(this.requireSessionAgent(agentId));
+    }
+  }
+
+  async setAgentMode(agentId: string, modeId: string): Promise<AgentProviderNotice | null> {
+    return this.runLifecycleMutation(agentId, () =>
+      this.withLiveInteractiveSessionUnlocked(agentId, async (agent) => {
+        const factoryRunner = this.factoryProjects.has(agentId)
+          ? await this.factoryHostRunner(agentId, agent.workspaceId)
+          : null;
+        if (factoryRunner) this.assertFactoryHostRunner(factoryRunner, agent.config, modeId);
+        const notice = (await agent.session.setMode(modeId)) ?? null;
+        await this.drainSessionEvents(agentId);
+        const currentMode = (await agent.session.getCurrentMode()) ?? modeId;
+        agent.config.modeId = currentMode ?? undefined;
+        agent.currentModeId = currentMode;
+        // Update runtimeInfo to reflect the new mode
+        if (agent.runtimeInfo) {
+          agent.runtimeInfo = { ...agent.runtimeInfo, modeId: currentMode };
+        }
+        this.touchUpdatedAt(agent);
+        this.emitState(agent);
+        return notice;
+      }),
+    );
   }
 
   /** Null when the agent's provider does not report a context breakdown. */
@@ -4800,70 +6661,78 @@ export class AgentManager {
   }
 
   async setAgentModel(agentId: string, modelId: string | null): Promise<void> {
-    const agent = this.requireSessionAgent(agentId);
-    const normalizedModelId =
-      typeof modelId === "string" && modelId.trim().length > 0 ? modelId : null;
+    return this.runLifecycleMutation(agentId, () =>
+      this.withLiveInteractiveSessionUnlocked(agentId, async (agent) => {
+        const normalizedModelId =
+          typeof modelId === "string" && modelId.trim().length > 0 ? modelId : null;
 
-    if (agent.session.setModel) {
-      await agent.session.setModel(normalizedModelId);
-    }
-    await this.drainSessionEvents(agentId);
+        if (agent.session.setModel) {
+          await agent.session.setModel(normalizedModelId);
+        }
+        await this.drainSessionEvents(agentId);
 
-    agent.config.model = normalizedModelId ?? undefined;
-    if (agent.runtimeInfo) {
-      agent.runtimeInfo = { ...agent.runtimeInfo, model: normalizedModelId };
-    }
-    this.refreshSessionPersistence(agent);
-    this.touchUpdatedAt(agent);
-    this.emitState(agent);
+        agent.config.model = normalizedModelId ?? undefined;
+        if (agent.runtimeInfo) {
+          agent.runtimeInfo = { ...agent.runtimeInfo, model: normalizedModelId };
+        }
+        this.refreshSessionPersistence(agent);
+        this.touchUpdatedAt(agent);
+        this.emitState(agent);
+      }),
+    );
   }
 
   async setAgentThinkingOption(
     agentId: string,
     thinkingOptionId: string | null,
   ): Promise<AgentProviderNotice | null> {
-    const agent = this.requireSessionAgent(agentId);
-    const normalizedThinkingOptionId =
-      typeof thinkingOptionId === "string" && thinkingOptionId.trim().length > 0
-        ? thinkingOptionId
-        : null;
+    return this.runLifecycleMutation(agentId, () =>
+      this.withLiveInteractiveSessionUnlocked(agentId, async (agent) => {
+        const normalizedThinkingOptionId =
+          typeof thinkingOptionId === "string" && thinkingOptionId.trim().length > 0
+            ? thinkingOptionId
+            : null;
 
-    let notice: AgentProviderNotice | null = null;
-    if (agent.session.setThinkingOption) {
-      notice = (await agent.session.setThinkingOption(normalizedThinkingOptionId)) ?? null;
-    }
-    await this.drainSessionEvents(agentId);
+        let notice: AgentProviderNotice | null = null;
+        if (agent.session.setThinkingOption) {
+          notice = (await agent.session.setThinkingOption(normalizedThinkingOptionId)) ?? null;
+        }
+        await this.drainSessionEvents(agentId);
 
-    let effectiveThinkingOptionId = normalizedThinkingOptionId;
-    const runtimeInfo = await agent.session.getRuntimeInfo();
-    if (runtimeInfo.thinkingOptionId !== undefined) {
-      effectiveThinkingOptionId = runtimeInfo.thinkingOptionId;
-    }
+        let effectiveThinkingOptionId = normalizedThinkingOptionId;
+        const runtimeInfo = await agent.session.getRuntimeInfo();
+        if (runtimeInfo.thinkingOptionId !== undefined) {
+          effectiveThinkingOptionId = runtimeInfo.thinkingOptionId;
+        }
 
-    agent.config.thinkingOptionId = effectiveThinkingOptionId ?? undefined;
-    if (agent.runtimeInfo) {
-      agent.runtimeInfo = {
-        ...agent.runtimeInfo,
-        thinkingOptionId: effectiveThinkingOptionId,
-      };
-    }
-    this.touchUpdatedAt(agent);
-    this.emitState(agent);
-    return notice;
+        agent.config.thinkingOptionId = effectiveThinkingOptionId ?? undefined;
+        if (agent.runtimeInfo) {
+          agent.runtimeInfo = {
+            ...agent.runtimeInfo,
+            thinkingOptionId: effectiveThinkingOptionId,
+          };
+        }
+        this.touchUpdatedAt(agent);
+        this.emitState(agent);
+        return notice;
+      }),
+    );
   }
 
   async setAgentFeature(agentId: string, featureId: string, value: unknown): Promise<void> {
-    const agent = this.requireAgent(agentId);
+    return this.runLifecycleMutation(agentId, () =>
+      this.withLiveInteractiveSessionUnlocked(agentId, async (agent) => {
+        if (!agent.session.setFeature) {
+          throw new Error("Agent session does not support setting features");
+        }
 
-    if (!agent.session.setFeature) {
-      throw new Error("Agent session does not support setting features");
-    }
-
-    await agent.session.setFeature(featureId, value);
-    await this.drainSessionEvents(agentId);
-    agent.config.featureValues = { ...agent.config.featureValues, [featureId]: value };
-    this.touchUpdatedAt(agent);
-    this.emitState(agent);
+        await agent.session.setFeature(featureId, value);
+        await this.drainSessionEvents(agentId);
+        agent.config.featureValues = { ...agent.config.featureValues, [featureId]: value };
+        this.touchUpdatedAt(agent);
+        this.emitState(agent);
+      }),
+    );
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {
@@ -4986,7 +6855,29 @@ export class AgentManager {
   }
 
   async clearAgentAttention(agentId: string): Promise<void> {
-    const agent = this.requireAgent(agentId);
+    const agent = this.agents.get(agentId);
+    if (!agent) {
+      // Viewing a thread must not start its provider, so an unloaded agent's record is updated.
+      // Resume runs in the same lane, so its writes cannot interleave with this read and write,
+      // and a thread it loaded meanwhile takes the loaded path.
+      await this.runLifecycleMutation(agentId, async () => {
+        if (this.agents.has(agentId)) return this.clearAgentAttention(agentId);
+        const registry = this.requireRegistry();
+        const record = await registry.get(agentId);
+        if (!record) throw new Error(`Agent not found: ${agentId}`);
+        if (record.archivedAt || !record.requiresAttention) return;
+        const nextRecord: StoredAgentRecord = {
+          ...record,
+          updatedAt: this.nextStoredUpdatedAt(record),
+          requiresAttention: false,
+          attentionReason: null,
+          attentionTimestamp: null,
+        };
+        await registry.upsert(nextRecord);
+        this.dispatchStoredAgentState(nextRecord);
+      });
+      return;
+    }
     if (agent.attention.requiresAttention) {
       agent.attention = { requiresAttention: false };
       await this.persistSnapshot(agent);
@@ -5014,24 +6905,28 @@ export class AgentManager {
       return;
     }
 
-    const registry = this.requireRegistry();
-    const record = await registry.get(agentId);
-    const hasFinishedStatus = record?.lastStatus === "idle" || record?.lastStatus === "closed";
-    const canMarkUnread =
-      record && !record.internal && !record.archivedAt && !record.requiresAttention;
-    if (!canMarkUnread || !hasFinishedStatus) {
-      throw new Error(`Agent is no longer finished and read: ${agentId}`);
-    }
-    const updatedAt = this.nextStoredUpdatedAt(record);
-    const nextRecord: StoredAgentRecord = {
-      ...record,
-      updatedAt,
-      requiresAttention: true,
-      attentionReason: "finished",
-      attentionTimestamp: updatedAt,
-    };
-    await registry.upsert(nextRecord);
-    this.dispatchStoredAgentState(nextRecord);
+    // Same lane as resume, as for clearing attention.
+    return this.runLifecycleMutation(agentId, async () => {
+      if (this.agents.has(agentId)) return this.markAgentUnread(agentId);
+      const registry = this.requireRegistry();
+      const record = await registry.get(agentId);
+      const hasFinishedStatus = record?.lastStatus === "idle" || record?.lastStatus === "closed";
+      const canMarkUnread =
+        record && !record.internal && !record.archivedAt && !record.requiresAttention;
+      if (!canMarkUnread || !hasFinishedStatus) {
+        throw new Error(`Agent is no longer finished and read: ${agentId}`);
+      }
+      const updatedAt = this.nextStoredUpdatedAt(record);
+      const nextRecord: StoredAgentRecord = {
+        ...record,
+        updatedAt,
+        requiresAttention: true,
+        attentionReason: "finished",
+        attentionTimestamp: updatedAt,
+      };
+      await registry.upsert(nextRecord);
+      this.dispatchStoredAgentState(nextRecord);
+    });
   }
 
   async archiveSnapshot(agentId: string, archivedAt: string): Promise<StoredAgentRecord> {
@@ -5328,6 +7223,7 @@ export class AgentManager {
     // Providers parse slash commands from the raw text, so a command another agent sent
     // must reach them without its sender envelope.
     const agentMessage = typeof prompt === "string" ? parseAgentMessage(prompt) : null;
+    if (this.factoryProjects.has(agentId)) return false;
     const handler = agent.session.tryHandleOutOfBand?.(
       agentMessage?.source ? agentMessage.text : prompt,
     );
@@ -5399,6 +7295,15 @@ export class AgentManager {
     return { seq: row.seq, epoch: this.timelineStore.getEpoch(agentId) };
   }
 
+  /** Queue an owner message for a thread; it is delivered now or when the active turn ends. */
+  async queueOwnerMessage(agentId: string, messageId: string, text: string): Promise<void> {
+    this.requireAgent(agentId);
+    const queue = this.messageQueueControl;
+    if (!queue?.queueOwnerMessage)
+      throw new Error("This daemon cannot deliver messages to the thread.");
+    await queue.queueOwnerMessage(agentId, messageId, text);
+  }
+
   async readJournal(
     agentId: string,
   ): Promise<import("@getpaseo/protocol/agent-journal").AgentJournalEntry[]> {
@@ -5431,7 +7336,17 @@ export class AgentManager {
     mutation: import("@getpaseo/protocol/agent-questions").QuestionMutation,
   ): Promise<import("@getpaseo/protocol/agent-questions").AgentQuestion[]> {
     const agent = this.requireAgent(agentId);
-    const questions = await this.requireRegistry().mutateQuestions(agentId, mutation);
+    // Where the question was asked, so the owner's client can open the conversation there.
+    // A sequence number means something only within its epoch, so both are recorded.
+    const hasTimeline = this.timelineStore.has(agentId);
+    const askedSeq = hasTimeline
+      ? (this.timelineStore.getLatestSeq(agentId) ?? undefined)
+      : undefined;
+    const askedEpoch = hasTimeline ? this.timelineStore.getEpoch(agentId) : undefined;
+    const questions = await this.requireRegistry().mutateQuestions(agentId, mutation, {
+      askedSeq,
+      askedEpoch,
+    });
     agent.questions = questions;
     this.emitState(agent, { persist: false });
     return structuredClone(questions);
@@ -5445,11 +7360,42 @@ export class AgentManager {
     const agent = this.requireAgent(agentId);
     if (!this.messageQueueControl?.queueQuestionAnswer)
       throw new QuestionError("unavailable", "This daemon cannot deliver answers to the thread.");
-    const { questions, answered } = await this.requireRegistry().answerQuestion(agentId, input);
-    agent.questions = questions;
-    this.emitState(agent, { persist: false });
-    if (answered.answerDeliveredAt) return structuredClone(questions);
-    return this.deliverAnswer(agentId, answered);
+    const launch = await this.requireRegistry().readLeadLaunch(agentId, input.questionId);
+    if (launch && leadLaunchExpired(launch, Date.now())) {
+      await this.closeExpiredLeadLaunch(agentId, launch.id, Date.now());
+      throw new QuestionError(
+        "conflict",
+        "This launch request expired after 24 hours, so nothing was started. The agent can ask again.",
+      );
+    }
+    if (launch) {
+      // A launch answer must name exactly one stored option; free text is never interpreted.
+      const question = (await this.readQuestions(agentId)).find(
+        (item) => item.id === input.questionId,
+      );
+      if (question?.status === "open") {
+        try {
+          input = { ...input, optionIds: [chosenOptionId(question, input)], source: "option" };
+        } catch (error) {
+          throw new QuestionError("invalid", (error as Error).message);
+        }
+      }
+    }
+    // Recovery must not settle this launch between the answer's write and its claim.
+    const guarded = launch && !this.leadLaunchesInFlight.has(launch.id) ? launch.id : null;
+    if (guarded) this.leadLaunchesInFlight.add(guarded);
+    try {
+      const { questions, answered } = await this.requireRegistry().answerQuestion(agentId, input);
+      agent.questions = questions;
+      this.emitState(agent, { persist: false });
+      if (answered.answerDeliveredAt) return structuredClone(questions);
+      if (launch && (await this.runConfirmedLeadLaunch(agentId, answered)) === "already-claimed")
+        // Another answer request owns this launch and delivers its outcome.
+        return structuredClone(questions);
+      return this.deliverAnswer(agentId, answered);
+    } finally {
+      if (guarded) this.leadLaunchesInFlight.delete(guarded);
+    }
   }
 
   /**
@@ -5468,7 +7414,13 @@ export class AgentManager {
     // An acceptance committed before a crash cut off its record needs only the record.
     if ((await queue.acceptedHistory(agentId)).some((entry) => entry.item.id === messageId))
       return this.recordAnswerReceived(agentId, question.id);
-    await queue.queueQuestionAnswer(agentId, question.id, answerMessage(question));
+    const launch = await this.requireRegistry().readLeadLaunch(agentId, question.id);
+    const outcome = leadLaunchOutcomeText(launch ?? undefined);
+    // An expired request was closed by the daemon, not answered by the owner.
+    const expired = question.answeredBy === LEAD_LAUNCH_EXPIRY_ACTOR;
+    let message = answerMessage(question);
+    if (outcome) message = expired ? outcome : `${message}\n\n${outcome}`;
+    await queue.queueQuestionAnswer(agentId, question.id, message);
     const steered = await queue.steerQueuedMessage?.(agentId, messageId, async (item) => {
       const agent = this.agents.get(agentId);
       const turnId = agent?.activeForegroundTurnId ?? agent?.activeTurnId;
@@ -5515,7 +7467,10 @@ export class AgentManager {
     try {
       await registry.appendJournal(agentId, {
         entryId: answerJournalEntryId(question.id),
-        text: answerJournalText(question),
+        text:
+          question.answeredBy === LEAD_LAUNCH_EXPIRY_ACTOR
+            ? "A lead launch request expired after 24 hours without the owner's choice, so nothing was started."
+            : answerJournalText(question),
         machineContext: `questionId=${question.id}\nansweredBy=${question.answeredBy}`,
       });
       const loaded = this.agents.get(agentId);
@@ -5535,16 +7490,49 @@ export class AgentManager {
     const pending = (this.agents.get(agentId)?.questions ?? []).filter(
       (question) => question.status === "answered" && !question.answerDeliveredAt,
     );
-    for (const question of pending) await this.deliverAnswer(agentId, question);
+    for (const question of pending) {
+      await this.settleInterruptedLeadLaunch(agentId, question.id);
+      await this.deliverAnswer(agentId, question);
+    }
+  }
+
+  private checklistWakeMonitorAvailable: ChecklistWakeAvailability = () => false;
+
+  setChecklistWakeMonitorAvailability(reader: ChecklistWakeAvailability): void {
+    this.checklistWakeMonitorAvailable = reader;
+  }
+
+  private checklistWakeConditionsReady: (() => boolean) | null = null;
+
+  /** Bootstrap supplies live readiness only when all condition monitors are installed together. */
+  setChecklistWakeConditionsReadiness(reader: () => boolean): void {
+    this.checklistWakeConditionsReady = reader;
+  }
+
+  supportsChecklistWakeConditions(): boolean {
+    return (
+      this.acceptingAgentRegistrations &&
+      !this.isRestartDraining() &&
+      this.checklistWakeConditionsReady?.() === true
+    );
   }
 
   readChecklist(agentId: string): AgentTaskItem[] {
     return structuredClone(this.requireAgent(agentId).tasks ?? []);
   }
 
-  async mutateChecklist(agentId: string, mutation: ChecklistMutation): Promise<AgentTaskItem[]> {
+  /**
+   * Apply one mutation, or a batch that commits as one write. Either way clients receive a single
+   * checklist update.
+   */
+  async mutateChecklist(
+    agentId: string,
+    mutation: ChecklistMutationInput,
+  ): Promise<AgentTaskItem[]> {
     const agent = this.requireAgent(agentId);
-    const committed = await this.requireRegistry().mutateChecklist(agentId, mutation);
+    const committed = await this.requireRegistry().mutateChecklist(agentId, mutation, () =>
+      this.supportsChecklistWakeConditions(),
+    );
     const items = mergeProviderChecklist(agent.tasks ?? [], committed);
     this.touchUpdatedAt(agent);
     this.recordAndDispatchTimelineItem(agentId, { type: "todo", items }, agent.provider);
@@ -5562,6 +7550,22 @@ export class AgentManager {
     });
   }
 
+  private async admitDeliveryFirstTurn(
+    agentId: string,
+    prompt: AgentPromptInput,
+    options?: AgentRunOptions,
+  ) {
+    const delivery = this.deliveryTurn.getStore();
+    if (
+      options?.origin !== "agent" ||
+      options.clientMessageId !== agentId ||
+      delivery?.agentId !== agentId ||
+      delivery.prompt !== prompt ||
+      !(await delivery.authorize())
+    )
+      throw new ToolAccessError("Only Factory can start the assigned Delivery turn.");
+  }
+
   private async startPendingForegroundTurn(params: {
     agent: ActiveManagedAgent;
     agentId: string;
@@ -5571,24 +7575,53 @@ export class AgentManager {
   }): Promise<string> {
     const { agent, agentId, pendingRun, prompt, options } = params;
     try {
+      const factoryRunner = this.factoryProjects.has(agentId)
+        ? await this.factoryHostRunner(agentId, agent.workspaceId)
+        : null;
+      if (factoryRunner)
+        this.assertFactoryHostRunner(factoryRunner, agent.config, agent.currentModeId);
+      if (factoryRunner?.role === "delivery")
+        await this.admitDeliveryFirstTurn(agentId, prompt, options);
+      if (this.isPrivateFactoryAcceptance(agentId)) {
+        if (!factoryRunner?.privateAcceptance)
+          throw new ToolAccessError("The private Acceptance reservation cannot be verified.");
+        this.privateAcceptanceOutput.delete(agentId);
+        await this.requireRegistry().recordFactoryAcceptanceReply(agentId, undefined);
+      }
       const result = await agent.session.startTurn(prompt, options);
       if (pendingRun.settled) {
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);
       }
       return result.turnId;
     } catch (error) {
+      const visibleError = this.acceptanceStartError(agentId, error);
       if (pendingRun.settled) {
-        throw error;
+        throw visibleError;
       }
       if (isStaleProviderSessionError(error)) {
-        this.runs.settleForegroundStart(pendingRun, { status: "failed", error: error.message });
+        this.runs.settleForegroundStart(pendingRun, {
+          status: "failed",
+          error: visibleError instanceof Error ? visibleError.message : "Failed to start turn",
+        });
         agent.pendingReplacement = false;
         if (!agent.activeForegroundTurnId) agent.lifecycle = "idle";
         this.runs.settleForegroundRun(agentId, pendingRun.token);
-        throw error;
+        throw visibleError;
       }
       agent.pendingReplacement = false;
-      const errorMsg = error instanceof Error ? error.message : "Failed to start turn";
+      if (isSessionHostFrameTooLargeError(error)) {
+        // Refused before anything was sent, so no turn exists to fail and the attempt stays in
+        // the composer or queue that submitted it. The caller shows the reason there, once.
+        this.runs.settleForegroundStart(pendingRun, { status: "failed", error: error.message });
+        try {
+          this.finalizeForegroundTurn(agent);
+        } finally {
+          this.runs.settleForegroundRun(agentId, pendingRun.token);
+        }
+        throw error;
+      }
+      const errorMsg =
+        visibleError instanceof Error ? visibleError.message : "Failed to start turn";
       this.runs.settleForegroundStart(pendingRun, { status: "failed", error: errorMsg });
       try {
         // A terminal rejection belongs after the submitted prompt even though no provider turn exists.
@@ -5601,15 +7634,21 @@ export class AgentManager {
           type: "turn_failed",
           provider: agent.provider,
           error: errorMsg,
-          ...(error instanceof ProviderQuotaExhaustedError ? { code: error.code } : {}),
+          code: providerStartFailureCode(error, errorMsg),
         });
         this.finalizeForegroundTurn(agent);
       } finally {
         // A steer waiting on this start is released only once the run is cleared.
         this.runs.settleForegroundRun(agentId, pendingRun.token);
       }
-      throw error;
+      throw visibleError;
     }
+  }
+
+  private acceptanceStartError(agentId: string, error: unknown): unknown {
+    return this.isPrivateFactoryAcceptance(agentId)
+      ? new Error("Private Acceptance could not start.")
+      : error;
   }
 
   private async *streamAfterRuntimeCollection(
@@ -5632,14 +7671,15 @@ export class AgentManager {
   ): void {
     const parentId = existingAgent.labels[PARENT_AGENT_ID_LABEL];
     const parent = parentId ? this.agents.get(parentId) : undefined;
-    if (parent?.config.profileLaunch?.worker) {
+    const launch = parent?.config.profileLaunch;
+    if (parent && hasManagedWorkers(launch)) {
       const running = this.listAgents().filter(
         (agent) =>
           agent.id !== agentId &&
           agent.labels[PARENT_AGENT_ID_LABEL] === parent.id &&
           (isAgentBusy(agent.lifecycle) || this.runs.hasRun(agent.id)),
       ).length;
-      const limit = managedWorkerLimit(parent.config.profileLaunch.profile);
+      const limit = managedWorkerLimit(launch.profile);
       if (limit !== null && running >= limit) {
         throw new Error(
           "Worker limit reached. Wait for a worker to finish before starting another.",
@@ -5659,6 +7699,7 @@ export class AgentManager {
     const existingAgent = this.requireSessionAgent(agentId);
     this.assertNotAutomaticallyClosing(agentId);
     this.assertQuotaNotPaused(agentId);
+    existingAgent.session.assertPromptFits?.(prompt, options);
     options?.automaticRecoveryPermit?.assertValidForDispatch();
     this.takeOverUsageLimitHold(existingAgent, options);
     this.assertManagedWorkerStartAllowed(existingAgent, agentId);
@@ -5880,6 +7921,8 @@ export class AgentManager {
     }
 
     const agent = this.requireSessionAgent(agentId);
+    // An undeliverable prompt must not cancel the turn it would replace.
+    agent.session.assertPromptFits?.(prompt, options);
     agent.pendingReplacement = true;
     agent.lifecycle = "running";
     this.touchUpdatedAt(agent);
@@ -5934,10 +7977,17 @@ export class AgentManager {
     return result;
   }
 
+  /**
+   * fallback "defer" never cancels the running turn: a refused steer reports busy so the caller
+   * can deliver at the next turn boundary. Agent messages use it, because providers such as
+   * ACP Antigravity only accept a steer while the turn waits on background tools, and replacing
+   * a coordinator's turn for every child notification discards the work it was doing.
+   */
   async steerOrReplaceActiveTurn(
     agentId: string,
     prompt: AgentPromptInput,
     options?: AgentSteerOptions,
+    fallback: "replace" | "defer" = "replace",
   ): Promise<ActiveTurnSteerDispatchResult> {
     // During a restart hold a message may still join a turn that is already running: that adds
     // no new work, and it lets a coordinator waiting on a child's reply finish its turn. Starting
@@ -5954,6 +8004,8 @@ export class AgentManager {
       this.assertAcceptingAgentRegistrations();
       return { status: "inactive" };
     }
+    // A refused steer would otherwise fall back to replacing the running turn.
+    agent.session.assertPromptFits?.(prompt);
 
     const result = agent.session.steerActiveTurn
       ? await this.runSteerAdmission(agent, expectedTurnId, async () => {
@@ -5977,6 +8029,11 @@ export class AgentManager {
       : { status: "unavailable" as const };
     if (result.status === "accepted") {
       return { status: "steered" };
+    }
+    if (fallback === "defer") {
+      return agent.activeForegroundTurnId === null && agent.activeTurnId === expectedTurnId
+        ? { status: "inactive" }
+        : { status: "busy" };
     }
     this.assertAcceptingAgentRegistrations();
 
@@ -6015,6 +8072,12 @@ export class AgentManager {
     return this.runForegroundMutation(agent.id, async () => {
       await this.drainSessionEvents(agent.id);
       this.agentStreamCoalescer.flushFor(agent.id);
+      const runner = this.factoryProjects.has(agent.id)
+        ? await this.factoryHostRunner(agent.id, agent.workspaceId)
+        : null;
+      if (runner) this.assertFactoryHostRunner(runner, agent.config, agent.currentModeId);
+      if (runner?.role === "delivery")
+        throw new ToolAccessError("Factory Delivery turns cannot be steered.");
       this.assertSteerAdmissionOwnsTurn(agent, expectedTurnId);
       const barrier: SteerEventBarrier = { events: [] };
       this.steerEventBarriers.set(agent.id, barrier);
@@ -6220,6 +8283,8 @@ export class AgentManager {
     response: AgentPermissionResponse,
   ): Promise<AgentPermissionResult | void> {
     const agent = this.requireAgent(agentId);
+    if (response.behavior === "allow" && this.factoryProjects.has(agentId))
+      throw new ToolAccessError("Factory Host runners cannot receive tool approval overrides.");
     if (agent.inFlightPermissionResponses.has(requestId)) {
       throw new Error("A response to this permission request is already being submitted");
     }
@@ -6285,7 +8350,15 @@ export class AgentManager {
       }
       if (!hadRun) return { status: "not_running" };
     }
-    return this.runForegroundMutation(agentId, () => this.cancelAgentRunNow(agentId));
+    const cancellation = this.runForegroundMutation(agentId, () => this.cancelAgentRunNow(agentId));
+    this.pendingCancellations.set(agentId, cancellation);
+    try {
+      return await cancellation;
+    } finally {
+      if (this.pendingCancellations.get(agentId) === cancellation) {
+        this.pendingCancellations.delete(agentId);
+      }
+    }
   }
 
   private async pauseGoalForManualStop(agentId: string): Promise<void> {
@@ -6566,6 +8639,7 @@ export class AgentManager {
   }
 
   async getLastAssistantMessage(agentId: string): Promise<string | null> {
+    if (this.isPrivateFactoryAcceptance(agentId)) return null;
     if (!this.timelineStore.has(agentId)) {
       return (await this.durableTimelineStore?.getLastAssistantMessage(agentId)) ?? null;
     }
@@ -6842,17 +8916,19 @@ export class AgentManager {
       publishWhenReady?: boolean;
       workspaceId?: string;
       owner?: AgentOwner;
+      createdByAgentId?: string | null;
       launchEnv?: Record<string, string>;
+      workerGovernance?: WorkerGovernance;
     },
   ): Promise<ManagedAgent> {
     let registered = false;
     try {
-      if (!this.acceptingAgentRegistrations) throw new AgentManagerShuttingDownError();
+      this.assertRegistrationCanFinish();
       const resolvedAgentId = validateAgentId(agentId, "registerSession");
       if (this.agents.has(resolvedAgentId)) {
         throw new Error(`Agent with id ${resolvedAgentId} already exists`);
       }
-      const initialPersistedTitle = await this.resolveInitialPersistedTitle(
+      const { title: initialPersistedTitle, authority } = await this.readRegistrationMetadata(
         resolvedAgentId,
         config,
         options?.initialTitle ?? null,
@@ -6874,18 +8950,23 @@ export class AgentManager {
         options,
       });
 
+      Object.assign(managed, authority);
       await this.restoreGoalPersistence(managed, options);
       // Read history before publishing the agent: a provider failure must leave the
       // session unregistered so the registration catch closes it.
-      const startupHistory: AgentStreamEvent[] = [];
-      if (session.initialTimeline?.length && !managed.historyPrimed) {
-        for await (const event of session.streamHistory()) {
-          startupHistory.push(limitAgentStreamEventContent(event));
-        }
-      }
+      const startupHistory = await this.readRegistrationHistory(managed);
 
-      if (!this.acceptingAgentRegistrations) throw new AgentManagerShuttingDownError();
+      this.assertRegistrationCanFinish();
       this.restoreLatestQuotaReserve(resolvedAgentId, managed.config);
+      const authorityWrite = this.persistRegistrationAuthority(
+        managed,
+        initialPersistedTitle,
+        options,
+      );
+      if (authorityWrite) {
+        await authorityWrite;
+        this.assertRegistrationCanFinish();
+      }
       this.agents.set(resolvedAgentId, managed);
       registered = true;
       void this.deliverPendingAnswers(resolvedAgentId).catch((error: unknown) => {
@@ -6896,17 +8977,7 @@ export class AgentManager {
       });
       // Initialize previousStatus to track transitions
       this.previousStatuses.set(resolvedAgentId, managed.lifecycle);
-      if (session.initialTimeline?.length) {
-        if (!managed.historyPrimed) {
-          // Legacy/imported chats need their existing history before startup rows.
-          await this.primeTimelineFromLegacyProviderHistory(managed, false, startupHistory);
-        } else {
-          for (const entry of buildImportedTimelineRows(session.initialTimeline)) {
-            this.recordTimeline(managed.id, entry.item, { timestamp: entry.timestamp });
-          }
-        }
-        this.refreshSessionPersistence(managed);
-      }
+      await this.applyRegistrationHistory(managed, startupHistory);
       await this.refreshRuntimeInfo(managed, { emit: false });
       this.assertAgentRegistrationActive(managed);
       await this.persistSnapshot(managed, {
@@ -6941,6 +9012,38 @@ export class AgentManager {
     }
   }
 
+  private async readRegistrationHistory(agent: ActiveManagedAgent): Promise<AgentStreamEvent[]> {
+    const history: AgentStreamEvent[] = [];
+    if (
+      this.isPrivateFactoryAcceptance(agent.id) ||
+      agent.historyPrimed ||
+      !agent.session.initialTimeline?.length
+    )
+      return history;
+    for await (const event of agent.session.streamHistory()) {
+      history.push(limitAgentStreamEventContent(event));
+    }
+    return history;
+  }
+
+  private async applyRegistrationHistory(agent: ActiveManagedAgent, history: AgentStreamEvent[]) {
+    if (this.isPrivateFactoryAcceptance(agent.id)) {
+      agent.historyPrimed = true;
+      return;
+    }
+    const initial = agent.session.initialTimeline;
+    if (!initial?.length) return;
+    if (!agent.historyPrimed) {
+      // Legacy/imported chats need their existing history before startup rows.
+      await this.primeTimelineFromLegacyProviderHistory(agent, false, history);
+    } else {
+      for (const entry of buildImportedTimelineRows(initial)) {
+        this.recordTimeline(agent.id, entry.item, { timestamp: entry.timestamp });
+      }
+    }
+    this.refreshSessionPersistence(agent);
+  }
+
   private restartHoldWaiters = new Set<() => void>();
 
   private clearRestartDrain(): void {
@@ -6961,6 +9064,11 @@ export class AgentManager {
       this.restartHoldWaiters.add(done);
       signal?.addEventListener("abort", done, { once: true });
     });
+  }
+
+  /** A restart drains registrations already in progress. Shutdown rejects them. */
+  private assertRegistrationCanFinish(): void {
+    if (!this.acceptingAgentRegistrations) throw new AgentManagerShuttingDownError();
   }
 
   private assertAcceptingAgentRegistrations(): void {
@@ -7059,6 +9167,7 @@ export class AgentManager {
           persistence?: AgentPersistenceHandle;
           workspaceId?: string;
           owner?: AgentOwner;
+          createdByAgentId?: string | null;
           launchEnv?: Record<string, string>;
         }
       | undefined;
@@ -7076,6 +9185,7 @@ export class AgentManager {
       cwd: config.cwd,
       workspaceId: options?.workspaceId,
       owner: options?.owner,
+      createdByAgentId: options?.createdByAgentId,
       launchEnv: options?.launchEnv,
       session,
       capabilities: session.capabilities,
@@ -7128,6 +9238,12 @@ export class AgentManager {
     cancelReason: string,
   ): ManagedAgentClosed {
     this.agentStreamCoalescer.flushAndDiscard(agent.id);
+    // A timeline whose history read failed or never ran is partial; saved reads use the transcript.
+    if (agent.historyPrimed && this.timelineStore.has(agent.id)) {
+      this.completeRetainedTimelines.add(agent.id);
+    } else {
+      this.completeRetainedTimelines.delete(agent.id);
+    }
     this.agents.delete(agent.id);
     this.previousStatuses.delete(agent.id);
     if (agent.unsubscribeSession) {
@@ -7161,6 +9277,8 @@ export class AgentManager {
   }
 
   private discardRetainedAgentState(agentId: string): void {
+    this.privateAcceptanceOutput.delete(agentId);
+    this.completeRetainedTimelines.delete(agentId);
     this.timelineStore.delete(agentId);
     this.paseoToolPolicies.delete(agentId);
     this.detachPluginTools(agentId);
@@ -7233,13 +9351,14 @@ export class AgentManager {
   }
 
   private enqueueSessionEvent(agentId: string, event: AgentStreamEvent): void {
+    const privateAcceptance = this.isPrivateFactoryAcceptance(agentId);
     this.logger.trace(
       {
         agentId,
         provider: event.provider,
         sessionId: this.agents.get(agentId)?.persistence?.sessionId ?? undefined,
         turnId: getAgentStreamEventTurnId(event),
-        event,
+        event: privateAcceptance ? event.type : event,
       },
       "agent.manager.enqueue",
     );
@@ -7262,6 +9381,11 @@ export class AgentManager {
           return;
         }
         if (current.session == null) {
+          return;
+        }
+        if (privateAcceptance) {
+          const projected = await this.ingestPrivateAcceptanceEvent(current, event);
+          if (projected) await this.dispatchSessionEvent(current, projected);
           return;
         }
         this.logger.trace(
@@ -7291,6 +9415,77 @@ export class AgentManager {
         this.sessionEventTails.delete(agentId);
       }
     });
+  }
+
+  private async ingestPrivateAcceptanceEvent(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+  ): Promise<AgentStreamEvent | null> {
+    const agentId = agent.id;
+    if (event.type === "thread_started") {
+      this.refreshSessionPersistence(agent);
+      if (agent.persistence) await this.persistSnapshot(agent);
+      return event;
+    }
+    if (event.type === "timeline" || isTurnTerminalEvent(event)) {
+      const receivedTurn = getAgentStreamEventTurnId(event);
+      if (!receivedTurn || receivedTurn !== agent.activeForegroundTurnId) return null;
+    }
+    if (event.type === "timeline") {
+      this.recordPrivateAcceptanceChunk(agentId, event.item);
+      return null;
+    }
+    if (event.type === "turn_completed") {
+      const output = this.privateAcceptanceOutput.get(agentId);
+      this.privateAcceptanceOutput.delete(agentId);
+      if (output && output.length <= 65536) {
+        try {
+          await this.requireRegistry().recordFactoryAcceptanceReply(agentId, output.parts.join(""));
+        } catch {
+          return {
+            type: "turn_failed",
+            provider: event.provider,
+            turnId: event.turnId,
+            error: "Could not retain the private Acceptance reply.",
+          };
+        }
+      }
+      return event;
+    }
+    if (event.type === "turn_failed" || event.type === "turn_canceled") {
+      this.privateAcceptanceOutput.delete(agentId);
+      if (event.type === "turn_canceled")
+        return { ...event, reason: "Private Acceptance was canceled." };
+      const { provider, turnId, code, usageLimit } = event;
+      return {
+        type: "turn_failed",
+        provider,
+        turnId,
+        code,
+        usageLimit,
+        error: "Private Acceptance failed.",
+      };
+    }
+    if (
+      event.type === "turn_started" ||
+      event.type === "usage_updated" ||
+      event.type === "mode_changed" ||
+      event.type === "thinking_option_changed"
+    )
+      return event;
+    return null;
+  }
+
+  private recordPrivateAcceptanceChunk(agentId: string, item: AgentTimelineItem): void {
+    const prior = this.privateAcceptanceOutput.get(agentId);
+    if (item.type !== "assistant_message") {
+      if (prior) prior.adjacent = false;
+      return;
+    }
+    const output = prior?.adjacent ? prior : { parts: [], length: 0, adjacent: true };
+    output.length += item.text.length;
+    if (output.length <= 65536) output.parts.push(item.text);
+    this.privateAcceptanceOutput.set(agentId, output);
   }
 
   /**
@@ -7338,6 +9533,9 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
   ): Promise<void> {
+    if (event.type === "turn_failed" && isTransientProviderLimit(event.code, event.error)) {
+      event = { ...event, code: "provider_unavailable" };
+    }
     if (event.type === "goal_changed") {
       this.observeGoalState(agent, event.state);
       return;
@@ -7346,6 +9544,12 @@ export class AgentManager {
       const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
       this.dispatch({ type: "provider_subagent", event: update });
       return;
+    }
+    if (
+      event.type === "turn_started" &&
+      this.registry?.getLoadedRecord(agent.id)?.providerLimitReviewAt
+    ) {
+      await this.registry.setProviderLimitReviewAt(agent.id, undefined);
     }
     const turnId = getAgentStreamEventTurnId(event);
     const matchingWaiters = this.runs.getMatchingWaiters(agent, turnId);
@@ -7384,20 +9588,68 @@ export class AgentManager {
     );
   }
 
-  private async resolveInitialPersistedTitle(
+  private async readRegistrationMetadata(
     agentId: string,
     config: AgentSessionConfig,
     fallbackTitle: string | null,
-  ): Promise<string | null> {
+  ): Promise<RegistrationMetadata> {
     const existing = await this.registry?.get(agentId);
     if (existing) {
-      return existing.title ?? null;
+      return {
+        title: existing.title ?? null,
+        authority: {
+          workerGovernance: structuredClone(existing.workerGovernance),
+          ...(existing.createdByAgentId !== undefined
+            ? { createdByAgentId: existing.createdByAgentId }
+            : {}),
+        },
+      };
     }
-    const explicitTitle =
-      typeof config.title === "string" && config.title.trim().length > 0
-        ? config.title.trim()
-        : null;
-    return explicitTitle ?? fallbackTitle;
+    const title = config.title?.trim() || fallbackTitle;
+    return { title, authority: {} };
+  }
+
+  private persistRegistrationAuthority(
+    agent: ManagedAgent,
+    title: string | null,
+    options?: Pick<CreateAgentOptions, "workerGovernance">,
+  ): Promise<void> | undefined {
+    const project = this.factoryProjects.get(agent.id);
+    const saveProject = () =>
+      this.requireRegistry().recordFactoryRunnerProject(
+        agent.id,
+        project!,
+        { agent, title },
+        this.isPrivateFactoryAcceptance(agent.id) ? true : undefined,
+      );
+    if (options?.workerGovernance) {
+      const worker = this.persistWorkerGovernance(agent, title, options);
+      return project ? worker.then(saveProject) : worker;
+    }
+    return project ? saveProject() : undefined;
+  }
+
+  private async persistWorkerGovernance(
+    agent: ManagedAgent,
+    title: string | null,
+    options?: Pick<CreateAgentOptions, "workerGovernance">,
+  ): Promise<void> {
+    const governance = options?.workerGovernance;
+    if (!governance) return;
+    const registry = this.requireRegistry();
+    if (agent.internal) {
+      throw new WorkerLaunchRefusal(
+        "A managed team worker requires a durable thread.",
+        "worker-governance-unavailable",
+      );
+    }
+    if (!(await registry.recordWorkerGovernance(agent.id, governance, { agent, title }))) {
+      throw new WorkerLaunchRefusal(
+        "Could not save the worker's team authority.",
+        "worker-governance-unavailable",
+      );
+    }
+    agent.workerGovernance = structuredClone(governance);
   }
 
   private async persistSnapshot(
@@ -7452,8 +9704,7 @@ export class AgentManager {
     }
 
     try {
-      const pending = agent.session.getPendingPermissions();
-      agent.pendingPermissions = new Map(pending.map((request) => [request.id, request]));
+      this.adoptPendingPermissions(agent, agent.session.getPendingPermissions());
     } catch {
       agent.pendingPermissions.clear();
     }
@@ -7510,26 +9761,23 @@ export class AgentManager {
   private async readSwitchHistory(agent: Pick<ActiveManagedAgent, "id" | "profileSwitches">) {
     const latest = agent.profileSwitches?.at(-1);
     if (!latest || !this.registry) return null;
-    try {
-      return await this.registry.readSwitchHistory(agent.id, latest.marker.switchId);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      // Keep the thread loadable and the switch visible when its retained history is gone.
-      this.logger.warn(
-        { agentId: agent.id },
-        "Retained history before a profile switch is missing",
-      );
-      return {
-        switchId: latest.marker.switchId,
-        events: [{ timestamp: latest.switchedAt, item: latest.marker }],
-      };
-    }
+    const retained = await this.registry.switchHistory.read(agent.id, latest.marker.switchId, {
+      maxBytes: SWITCH_HISTORY_REPLAY_MAX_BYTES,
+    });
+    if (retained) return retained;
+    // Keep the thread loadable and the switch visible when its retained history is unavailable.
+    this.logger.warn({ agentId: agent.id }, "Retained history before a profile switch is missing");
+    return [{ timestamp: latest.switchedAt, item: latest.marker }];
   }
 
   private async hydrateTimelineFromLegacyProviderHistory(
     agent: ActiveManagedAgent,
     options?: HydrateTimelineOptions,
   ): Promise<void> {
+    if (this.isPrivateFactoryAcceptance(agent.id)) {
+      agent.historyPrimed = true;
+      return;
+    }
     if (agent.historyPrimed && !options?.force) {
       return;
     }
@@ -8040,9 +10288,16 @@ export class AgentManager {
     // it from the completion event.
     agent.lastError = undefined;
     // A completed turn proves the account has room again, so the usage-limit stop is over.
-    if (agent.config.usageLimitHold && !params.options?.fromHistory) {
-      delete agent.config.usageLimitHold;
-      this.emitState(agent);
+    if (!params.options?.fromHistory) {
+      this.manualQuotaOverrideAgents.delete(agent.id);
+      this.accountQuotaGate?.clearLiveStop(agent.provider, agent.config.model, {
+        recordCompletion: true,
+      });
+      if (agent.config.usageLimitHold) {
+        delete agent.config.usageLimitHold;
+        this.emitState(agent);
+      }
+      void this.accountQuotaGate?.recheckWaitingAgents(agent.provider);
     }
     if (
       !isForegroundEvent &&
@@ -8081,15 +10336,22 @@ export class AgentManager {
       "handleStreamEvent: turn_failed",
     );
     if (terminalDisposition === "stale") return;
+    if (!options?.fromHistory) {
+      this.manualQuotaOverrideAgents.delete(agent.id);
+    }
     if (event.code === "quota_exhausted" && !options?.fromHistory) {
-      this.usageLimitObserver?.(agent.provider, event);
+      this.usageLimitObserver?.(agent.provider, event, agent.config.model);
       this.holdForUsageLimit(agent, event.usageLimit);
       await this.pauseQuotaTeam(agent);
     }
+    // A capacity refusal ends this turn, but the session can accept its next prompt.
+    // Leave it eligible for ordinary idle-thread review on the next eligible tick.
+    const unavailable = event.code === "provider_unavailable";
+    await this.recordProviderLimitReview(agent, event, isForegroundEvent, options);
     if (!isForegroundEvent && !agent.activeForegroundTurnId) {
-      agent.lifecycle = "error";
+      agent.lifecycle = unavailable ? "idle" : "error";
     }
-    agent.lastError = event.error;
+    agent.lastError = unavailable ? undefined : event.error;
     await this.appendSystemErrorTimelineMessage(
       agent,
       event.provider,
@@ -8100,6 +10362,24 @@ export class AgentManager {
     if (!isForegroundEvent && !agent.activeForegroundTurnId) {
       this.emitState(agent);
     }
+  }
+
+  private async recordProviderLimitReview(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "turn_failed" }>,
+    foreground: boolean,
+    options?: HandleStreamEventOptions,
+  ): Promise<void> {
+    if (
+      options?.fromHistory ||
+      (!foreground && agent.activeForegroundTurnId) ||
+      event.code !== "provider_unavailable"
+    )
+      return;
+    await this.registry?.setProviderLimitReviewAt(
+      agent.id,
+      providerLimitReviewAt(event.error, event.usageLimit?.resetsAt, this.now()),
+    );
   }
 
   private onStreamTurnCanceled(params: {
@@ -8128,6 +10408,9 @@ export class AgentManager {
       "agent.manager.turn.canceled",
     );
     if (terminalDisposition === "stale") return;
+    if (!options?.fromHistory) {
+      this.manualQuotaOverrideAgents.delete(agent.id);
+    }
     if (!isForegroundEvent && !agent.activeForegroundTurnId && !agent.pendingReplacement) {
       agent.lifecycle = "idle";
     }
@@ -8181,7 +10464,9 @@ export class AgentManager {
     event: Extract<AgentStreamEvent, { type: "permission_requested" }>,
   ): void {
     const hadPendingPermissions = agent.pendingPermissions.size > 0;
-    agent.pendingPermissions.set(event.request.id, event.request);
+    const request = this.recordPermissionContext(agent, event.request);
+    agent.pendingPermissions.set(request.id, request);
+    this.armPermissionEscalation(agent, request);
     this.refreshSessionPersistence(agent);
     if (!hadPendingPermissions && !agent.internal) {
       this.broadcastAgentAttention(agent, "permission");
@@ -8299,6 +10584,7 @@ export class AgentManager {
       queuedMessage?: QueueItem;
     },
   ): void {
+    if (this.isPrivateFactoryAcceptance(agent.id)) return;
     const outcome = typeof outcomeOrOptions === "string" ? outcomeOrOptions : "accepted";
     const options =
       (typeof outcomeOrOptions === "string" ? suppliedOptions : outcomeOrOptions) ?? {};
@@ -8491,7 +10777,134 @@ export class AgentManager {
     return row;
   }
 
+  /**
+   * When and where a permission was requested (#659): the daemon's time, so a client never relies
+   * on its own clock, and the timeline position, so "Open thread" outside the thread lands on it.
+   * A position means something only within its timeline epoch, so both are recorded.
+   */
+  private recordPermissionContext(
+    agent: ManagedAgent,
+    request: AgentPermissionRequest,
+    known?: AgentPermissionRequest,
+  ): AgentPermissionRequest {
+    const recorded = { ...known?.metadata, ...request.metadata };
+    if (typeof recorded.askedAt === "string") {
+      // Already recorded, by this daemon or by the provider: keep it, never restart the clock.
+      return { ...request, metadata: pickPermissionContext(recorded, request.metadata) };
+    }
+    const askedSeq = this.timelineStore.has(agent.id)
+      ? this.timelineStore.getLatestSeq(agent.id)
+      : null;
+    return {
+      ...request,
+      metadata: {
+        ...request.metadata,
+        askedAt: new Date().toISOString(),
+        ...(askedSeq === null
+          ? {}
+          : { askedSeq, askedEpoch: this.timelineStore.getEpoch(agent.id) }),
+      },
+    };
+  }
+
+  /**
+   * Replaces the pending approvals with the session's own list, keeping what this daemon recorded
+   * for each one by id (#659): when it was asked and where. Every approval, however it arrived,
+   * gets its escalation timer.
+   */
+  private adoptPendingPermissions(
+    agent: ManagedAgent,
+    requests: readonly AgentPermissionRequest[],
+  ): void {
+    const previous = agent.pendingPermissions;
+    // Questions have their own card and no escalation; they pass through as the session has them.
+    agent.pendingPermissions = new Map(
+      requests.map((request) => [
+        request.id,
+        request.kind === "question"
+          ? request
+          : this.recordPermissionContext(agent, request, previous.get(request.id)),
+      ]),
+    );
+    for (const request of agent.pendingPermissions.values()) {
+      if (request.kind !== "question") this.armPermissionEscalation(agent, request);
+    }
+  }
+
+  /**
+   * An approval still unanswered PERMISSION_OWNER_ESCALATION_MS after its recorded askedAt reaches
+   * the owner, whoever created the thread (#659): a supervising thread that was told may still
+   * never answer. The flag is derived from askedAt on every emit; this timer only re-sends the
+   * thread's state when the bound passes. One timer per approval id.
+   */
+  private armPermissionEscalation(agent: ManagedAgent, request: AgentPermissionRequest): void {
+    const key = `${agent.id}:${request.id}`;
+    if (this.escalationTimers.has(key)) return;
+    const askedAt = Date.parse(String(request.metadata?.askedAt ?? ""));
+    if (Number.isNaN(askedAt)) return;
+    const remaining = askedAt + this.permissionOwnerEscalationMs - Date.now();
+    const timer = setTimeout(
+      () => {
+        this.escalationTimers.delete(key);
+        // The live agent: the one this timer was armed with may have been replaced since.
+        const live = this.agents.get(agent.id);
+        const current = live?.pendingPermissions.get(request.id);
+        if (!live || !current) return;
+        // The timer runs on the monotonic clock and the bound is checked against the wall clock.
+        // A wall clock even a millisecond behind (load, NTP slew) would make the emit below skip
+        // the approval, and with this timer spent it would never reach the owner (#646). Until
+        // the wall clock agrees, wait out the difference instead.
+        if (Date.now() - askedAt < this.permissionOwnerEscalationMs) {
+          this.armPermissionEscalation(live, current);
+          return;
+        }
+        this.emitState(live);
+      },
+      Math.max(0, remaining),
+    );
+    timer.unref?.();
+    this.escalationTimers.set(key, timer);
+  }
+
+  /** Marks approvals pending past the bound, from their recorded askedAt (#659). */
+  private markEscalatedPermissions(agent: ManagedAgent): void {
+    const now = Date.now();
+    for (const [id, request] of agent.pendingPermissions) {
+      if (request.metadata?.ownerEscalated === true) continue;
+      const askedAt = Date.parse(String(request.metadata?.askedAt ?? ""));
+      if (Number.isNaN(askedAt) || now - askedAt < this.permissionOwnerEscalationMs) continue;
+      agent.pendingPermissions.set(id, {
+        ...request,
+        metadata: { ...request.metadata, ownerEscalated: true },
+      });
+    }
+  }
+
+  /**
+   * Supplies whether a thread's creator still holds a live finish subscription for it, so it will
+   * be told of the thread's approvals (#659). Without a probe, no creator counts as watching.
+   */
+  setCreatorWatchProbe(probe: (creatorAgentId: string, childAgentId: string) => boolean): void {
+    this.creatorWatchProbe = probe;
+  }
+
+  /** Re-sends a thread's state after its creator started or stopped watching it. */
+  refreshCreatorWatch(childAgentId: string): void {
+    const agent = this.agents.get(childAgentId);
+    if (!agent || agent.internal || !agent.createdByAgentId) return;
+    const watched = this.isWatchedByCreator(agent);
+    if (watched === agent.permissionWatchedByCreator) return;
+    this.emitState(agent, { persist: false });
+  }
+
+  private isWatchedByCreator(agent: ManagedAgent): boolean {
+    const creator = agent.createdByAgentId;
+    return Boolean(creator && this.creatorWatchProbe?.(creator, agent.id));
+  }
+
   private emitState(agent: ManagedAgent, options?: { persist?: boolean }): void {
+    if (agent.createdByAgentId) agent.permissionWatchedByCreator = this.isWatchedByCreator(agent);
+    this.markEscalatedPermissions(agent);
     // Keep attention as an edge-triggered unread signal, not a level signal.
     this.checkAndSetAttention(agent);
     if (options?.persist !== false) {
@@ -8841,13 +11254,105 @@ export class AgentManager {
     }
   }
 
+  private assertFactoryProviderOpen(
+    runner: FactoryHostRunnerBinding,
+    purpose?: AgentResumePurpose,
+  ) {
+    if (runner.deliveryClosing && purpose !== "history")
+      throw new ToolAccessError("The Delivery session is waiting for verified close retirement.");
+  }
+
+  private async prepareFactoryConfig(
+    config: AgentSessionConfig,
+    agentId: string,
+    options: NormalizeConfigOptions & { workspaceId?: string },
+  ): Promise<PreparedSessionConfig | null> {
+    const live = this.agents.get(agentId)?.config;
+    const saved = (await this.registry?.get(agentId))?.config;
+    const runner = this.factoryProjects.has(agentId)
+      ? await this.factoryHostRunner(agentId, options.workspaceId)
+      : null;
+    const head = live?.factoryReviewHead ?? saved?.factoryReviewHead ?? config.factoryReviewHead;
+    const codex =
+      live?.factoryCodexBoundary ?? saved?.factoryCodexBoundary ?? config.factoryCodexBoundary;
+    if (!runner && (head || codex))
+      throw new ToolAccessError("The Factory Reviewer has no authenticated runner record.");
+    if (!runner) return null;
+    this.assertFactoryProviderOpen(runner, options.purpose);
+    if (codex) return this.prepareFactoryCodexConfig(config, runner, codex, head, options);
+    if (head) return this.prepareFactoryReviewConfig(config, runner, head, agentId, options);
+    if (options.purpose !== "history") this.assertFactoryHostRunner(runner, config);
+    return null;
+  }
+
+  private async prepareFactoryCodexConfig(
+    config: AgentSessionConfig,
+    runner: FactoryHostRunnerBinding,
+    codex: NonNullable<AgentSessionConfig["factoryCodexBoundary"]>,
+    head: string | undefined,
+    options: NormalizeConfigOptions,
+  ): Promise<PreparedSessionConfig> {
+    if (config.factoryCodexBoundary && config.factoryCodexBoundary !== codex)
+      throw new ToolAccessError("The Factory Codex launch does not match its runner record.");
+    const source = withoutToolGrants({
+      ...config,
+      factoryCodexBoundary: codex,
+      factoryReviewHead: head,
+      modeId: "auto",
+      featureValues: {},
+      providerOptions: {},
+    });
+    delete source.toolAccess;
+    delete source.skillSnapshot;
+    return this.finishFactoryConfig(source, runner, options);
+  }
+
+  private async prepareFactoryReviewConfig(
+    config: AgentSessionConfig,
+    runner: FactoryHostRunnerBinding,
+    head: string,
+    agentId: string,
+    options: NormalizeConfigOptions,
+  ): Promise<PreparedSessionConfig> {
+    if (config.factoryReviewHead && config.factoryReviewHead !== head)
+      throw new ToolAccessError("The Factory Reviewer commit cannot change.");
+    if (config.toolAccess === "none" || (await this.readStoredToolAccess(agentId)) === "none")
+      throw new ToolAccessError("A tool-less session cannot become an ordinary Factory Reviewer.");
+    const source = withoutToolGrants({ ...config, factoryReviewHead: head, modeId: "plan" });
+    delete source.toolAccess;
+    return this.finishFactoryConfig(source, runner, options);
+  }
+
+  private async finishFactoryConfig(
+    config: AgentSessionConfig,
+    runner: FactoryHostRunnerBinding,
+    options: NormalizeConfigOptions,
+  ): Promise<PreparedSessionConfig> {
+    const storedConfig = await this.normalizeConfig(config, options);
+    this.assertFactoryHostRunner(runner, storedConfig);
+    return {
+      storedConfig,
+      launchConfig: this.applyDaemonAppendSystemPrompt(storedConfig),
+      paseoToolPolicy: { enabled: false },
+    };
+  }
+
   private async prepareSessionConfig(
     config: AgentSessionConfig,
     agentId: string,
-    options: { env?: Record<string, string>; purpose?: AgentResumePurpose } = {},
+    options: {
+      env?: Record<string, string>;
+      purpose?: AgentResumePurpose;
+      workspaceId?: string;
+    } = {},
   ): Promise<PreparedSessionConfig> {
     if (config.controllerExecutionId)
       throw new Error("Controller-managed execution requires trusted registration.");
+    this.checkFactoryWorkspace(agentId, options.workspaceId);
+    if (this.needsFactoryConfig(agentId, config)) {
+      const factoryConfig = await this.prepareFactoryConfig(config, agentId, options);
+      if (factoryConfig) return factoryConfig;
+    }
     // Tool access only narrows. Once an agent is tool-less, no override, profile switch or
     // reload config can restore its tools.
     const toolLess =
@@ -8866,7 +11371,7 @@ export class AgentManager {
       ? this.resolvePaseoToolPolicy(storedConfig.provider)
       : { enabled: false };
     if (
-      storedConfig.profileLaunch?.worker &&
+      hasManagedWorkers(storedConfig.profileLaunch) &&
       (!isPaseoToolPolicyEnabled(paseoToolPolicy) ||
         paseoToolPolicy?.disabledTools?.includes("create_agent"))
     ) {
@@ -8927,9 +11432,17 @@ export class AgentManager {
    * Every other agent, including an unknown one, reports "default".
    */
   async getToolAccess(agentId: string): Promise<AgentToolAccess> {
-    if ((await this.readStoredToolAccess(agentId)) !== "none") return "default";
-    const provider =
-      this.agents.get(agentId)?.provider ?? (await this.registry?.get(agentId))?.provider;
+    const live = this.agents.get(agentId);
+    const saved = live ? undefined : await this.registry?.get(agentId);
+    const config = live?.config ?? saved?.config;
+    if (
+      config?.factoryReviewHead ||
+      config?.factoryCodexBoundary ||
+      this.factoryProjects.has(agentId)
+    )
+      return "none";
+    if (config?.toolAccess !== "none") return "default";
+    const provider = live?.provider ?? saved?.provider;
     if (!provider) return "default";
     return this.resolveProviderFamily(provider) === TOOL_LESS_PROVIDER_FAMILY ? "none" : "default";
   }
@@ -8937,6 +11450,7 @@ export class AgentManager {
   private applyDaemonAppendSystemPrompt(config: AgentSessionConfig): AgentSessionConfig {
     const daemonAppendSystemPrompt = composeSystemPromptParts(
       config.internal ? undefined : AGENT_LAUNCH_GUIDANCE,
+      config.internal ? undefined : ownerTimeZoneGuidance(this.ownerTimeZone),
       this.appendSystemPrompt,
     );
     const next = { ...config };
@@ -8948,6 +11462,18 @@ export class AgentManager {
           daemonAppendSystemPrompt,
         }
       : next;
+  }
+
+  private privateAcceptanceRequirement(
+    agentId: string,
+    cwd: string,
+    client: AgentClient,
+  ): true | undefined {
+    const privateAcceptance =
+      this.isPrivateFactoryAcceptance(agentId) || isPrivateAcceptanceWorkspace(cwd);
+    if (privateAcceptance && client.supportsHostedPrivateAcceptance !== true)
+      throw new Error("Private Factory Acceptance requires a compatible Session Host.");
+    return privateAcceptance ? true : undefined;
   }
 
   private async buildLaunchContext(
@@ -8966,6 +11492,7 @@ export class AgentManager {
       toolAccess?: AgentToolAccessSetting;
     },
   ): Promise<AgentLaunchContext> {
+    const requirePrivateAcceptance = this.privateAcceptanceRequirement(agentId, cwd, client);
     // A plugin changing during this open must still make the resulting session stale.
     const generation = this.sessionOpenGeneration;
     this.detachPluginTools(agentId);
@@ -8998,6 +11525,7 @@ export class AgentManager {
     }
     const context: AgentLaunchContext = {
       agentId,
+      requirePrivateAcceptance,
       mcpServers,
       mcpServerOwners,
       env: {
@@ -9037,6 +11565,11 @@ export class AgentManager {
     launchConfig: AgentSessionConfig,
     launchContext: AgentLaunchContext,
   ): AgentSessionConfig {
+    if (launchConfig.factoryReviewHead || launchConfig.factoryCodexBoundary) {
+      const confined = resolveToolLessLaunchConfig(launchConfig, launchContext);
+      delete confined.toolAccess;
+      return confined;
+    }
     if (launchConfig.toolAccess === "none")
       return resolveToolLessLaunchConfig(launchConfig, launchContext);
     const savedServerNames = new Set(
@@ -9100,6 +11633,11 @@ export class AgentManager {
 
   private getConfiguredProviderIds(): AgentProvider[] {
     return Array.from(new Set([...this.providerEnabled.keys(), ...this.clients.keys()]));
+  }
+
+  /** Waits only while the installation coordinator holds a Codex refresh lease on it. */
+  private async awaitProviderStart(provider: AgentProvider): Promise<void> {
+    await this.holdProviderStart?.(provider);
   }
 
   private requireClient(provider: AgentProvider): AgentClient {
@@ -9212,4 +11750,20 @@ export function commandMayHaveChangedExternalState(command: string): boolean {
 function withReportedCost(usage: AgentUsage, previous: AgentUsage | undefined): AgentUsage {
   if (usage.totalCostUsd !== undefined || previous?.totalCostUsd === undefined) return usage;
   return { ...usage, totalCostUsd: previous.totalCostUsd };
+}
+
+function recordProviderHoldEnd(
+  limits: Map<string, string>,
+  provider: string,
+  hold: UsageLimitHold | undefined,
+  now: number,
+): void {
+  if (!hold || hold.releasedAt) return;
+  const end =
+    hold.resetsAt ??
+    new Date(Date.parse(hold.stoppedAt) + USAGE_LIMIT_UNKNOWN_RESET_MS).toISOString();
+  const until = limits.get(provider);
+  if (Date.parse(end) > now && (!until || end > until)) {
+    limits.set(provider, end);
+  }
 }

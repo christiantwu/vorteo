@@ -57,6 +57,13 @@ test("ask records an open question and retries are idempotent", () => {
   );
 });
 
+// #660: the owner's client opens the conversation where a question was asked.
+test("a new question records the thread's timeline position when one is known", () => {
+  const [question] = mutateQuestions([], ask, { ...context, askedSeq: 42, askedEpoch: "e1" });
+  expect(question).toMatchObject({ askedSeq: 42, askedEpoch: "e1" });
+  expect(asked()[0]).not.toHaveProperty("askedSeq");
+});
+
 test("blocked tasks must exist in the thread checklist", () => {
   expect(() => mutateQuestions([], { ...ask, blocks: ["missing"] }, context)).toThrow(
     "Checklist task missing does not exist",
@@ -79,6 +86,14 @@ test("agents update and withdraw open questions but cannot reopen answered ones"
   expect(() =>
     answerQuestion(withdrawn, { questionId: id, answer: "Yes", answeredBy: "owner", now: "x" }),
   ).toThrow("withdrew");
+  // A daemon-built question (a lead launch confirmation) can be withdrawn but never reworded.
+  const daemonAsked: AgentQuestion[] = [{ ...asked()[0]!, askedBy: "daemon:lead-launch" }];
+  expect(() =>
+    mutateQuestions(daemonAsked, { operation: "update", id, why: "Changed" }, context),
+  ).toThrow("cannot be revised");
+  expect(mutateQuestions(daemonAsked, { operation: "withdraw", id }, context)[0]?.status).toBe(
+    "withdrawn",
+  );
 });
 
 test("owner answers once; the same answer is idempotent and a different one conflicts", () => {

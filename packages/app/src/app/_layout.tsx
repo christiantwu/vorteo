@@ -11,6 +11,8 @@ import { ScheduledWorkspaceProvider } from "@/workspace/lifecycle/scheduled";
 import { ProjectMoveModalHost } from "@/workspace/project-move/modal";
 import { SidebarFolderDialogHost } from "@/sidebar-folders/dialogs";
 import { InstallationSessionHost } from "@/execution-installation/panel";
+import { MaintenancePhoneEntry } from "@/execution-installation/maintenance-status";
+import { BrowserTimeZoneReporter } from "@/execution-installation/time-zone";
 import { BottomSheetModalProvider } from "@gorhom/bottom-sheet";
 import { PortalProvider } from "@gorhom/portal";
 import { LucideProvider } from "lucide-react-native";
@@ -70,6 +72,7 @@ import { HorizontalScrollProvider } from "@/contexts/horizontal-scroll-context";
 import { SessionProvider } from "@/contexts/session-context";
 import { SidebarCalloutProvider } from "@/contexts/sidebar-callout-context";
 import { InstallationUpdateToasts } from "@/components/installation-update-toasts";
+import { DictationStorageNotices } from "@/dictation/storage-notices";
 import { FloatingNoticeLayoutProvider } from "@/contexts/floating-notice-layout";
 import { ToastProvider } from "@/contexts/toast-context";
 import { VoiceProvider } from "@/contexts/voice-context";
@@ -468,7 +471,14 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
         <WindowChromeRegion
           corners={compactGesturesEnabled ? "both" : appChromeLayout.contentCorners}
         >
-          <View style={flexStyle}>{children}</View>
+          <View style={flexStyle}>
+            {/* On phones the sidebar is closed, so running maintenance shows beneath each screen's
+                mobile toolbar. The context provider stays mounted so toggling never remounts the
+                page (#720). */}
+            <MaintenancePhoneEntry enabled={isCompactLayout && chromeEnabled}>
+              {children}
+            </MaintenancePhoneEntry>
+          </View>
         </WindowChromeRegion>
       </CompactExplorerSidebarHost>
     </View>
@@ -521,6 +531,7 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
       <AppDiagnosticHost />
       <ChangelogHost />
       <InstallationSessionHost />
+      <BrowserTimeZoneReporter />
       <QuittingOverlay />
     </View>
   );
@@ -803,6 +814,7 @@ function AppWithSidebar({ children }: { children: ReactNode }) {
       pathname === "/new" ||
       pathname === "/sessions" ||
       pathname === "/schedules" ||
+      pathname === "/dashboard" ||
       pathname === "/usage" ||
       routeHasHostShell);
 
@@ -836,6 +848,7 @@ function RootStack() {
         <Stack.Screen name="usage" />
         <Stack.Screen name="pair-scan" />
       </Stack.Protected>
+      <Stack.Screen name="dashboard" />
       <Stack.Screen name="h/[serverId]" />
       <Stack.Screen name="settings/hosts/[serverId]/index" />
       <Stack.Screen name="settings/hosts/[serverId]/[hostSection]" />
@@ -889,6 +902,7 @@ function RuntimeProviders({ children }: { children: ReactNode }) {
           <ProjectMoveModalHost />
           <SidebarFolderDialogHost />
           <InstallationUpdateToasts />
+          <DictationStorageNotices />
         </ProvidersWrapper>
       </SidebarCalloutProvider>
     </HostRuntimeBootstrapProvider>

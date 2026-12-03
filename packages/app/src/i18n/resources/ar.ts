@@ -1,9 +1,46 @@
+import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ar: TranslationResources = {
-  projectFactory: en.projectFactory,
+  previewStatus: previewStatus.ar,
+  projectFactory: {
+    ...en.projectFactory,
+    releases: {
+      ...en.projectFactory.releases,
+      recipeGrant: {
+        title: "وصفة التسليم",
+        hint: "لا يسلّم Factory إلا وصفة وافق عليها المالك عند إيداع محدد.",
+        review: "مراجعة وصفة التسليم",
+        reading: "جارٍ قراءة الوصفة…",
+        enrollTitle: "الموافقة على وصفة التسليم",
+        rebaselineTitle: "الموافقة على وصفة التسليم المعدلة",
+        replaces: "تحل محل الوصفة المعتمدة {{id}}",
+        repository: "{{repository}} على {{branch}}",
+        commit: "الإيداع {{sha}}",
+        primary: "يسلّم من {{primary}}",
+        recipeDigest: "ملخص الوصفة {{digest}}",
+        checkoutDigest: "ملخص النسخة {{digest}}",
+        files: "الملفات المحمية",
+        noFiles:
+          "لا تعلن هذه الوصفة أي ملفات. تغطي الموافقة الوصفة المضمنة أعلاه فقط، ولا تُثبَّت ملفات البرامج النصية التي تشغّلها.",
+        file: "{{path}} · الوضع {{mode}} · {{sha}}",
+        recipe: "الوصفة القابلة للتنفيذ",
+        approve: "الموافقة على هذه الوصفة",
+        approving: "جارٍ الموافقة…",
+        approved: "تمت الموافقة على وصفة التسليم.",
+        expired: "انتهت صلاحية وصول المالك. افتح القفل وراجع الوصفة مجددًا.",
+        unavailable: "لم يؤكد Factory هذه الوصفة. راجعها مجددًا قبل الموافقة.",
+        unsupported: "حدّث المنسق لمراجعة وصفات التسليم هنا.",
+      },
+    },
+  },
+  factorySetup: en.factorySetup,
+  projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
+  // Draft English until the wording is approved, then translated.
+  codexAdoption: en.codexAdoption,
+  automaticPrimary: en.automaticPrimary,
   paneFind: {
     connectionFailure: "تعذر البحث في هذه المحادثة. تحقق من الاتصال بالمضيف وأعد المحاولة.",
     historyChangedFailure: "تغيّرت المحادثة أثناء البحث. أعد البحث.",
@@ -72,6 +109,8 @@ export const ar: TranslationResources = {
       folderOutsideWorkspace: "{{path}} خارج مساحة العمل هذه",
       unexpectedDictationError: "حدث خطأ غير متوقع أثناء معالجة الإملاء.",
       hostConnectionLost: "انقطع الاتصال بالمضيف. حاول مرة أخرى بعد إعادة الاتصال.",
+      hostRequestTimeout: "لم يستجب المضيف في الوقت المحدد. تحقق من الاتصال وحاول مرة أخرى.",
+      hostRestarting: "المضيف يعيد التشغيل أو يثبّت تحديثًا. حاول مرة أخرى بعد إعادة الاتصال.",
     },
     connectionStatus: {
       online: "متصل",
@@ -256,6 +295,9 @@ export const ar: TranslationResources = {
       implement: "ينفذ",
       question: "كيف تريد المتابعة؟",
       proposedPlan: "الخطة المقترحة",
+      questionNotFound: "تعذر العثور على موضع طرح هذا السؤال في المحادثة.",
+      approvalNotFound: "تعذر العثور على موضع طلب هذه الموافقة في المحادثة.",
+      mode: "هذا الموضوع في وضع {{mode}}.",
     },
   },
   agentPanel: {
@@ -377,10 +419,50 @@ export const ar: TranslationResources = {
       start: "بدء الإملاء الصوتي",
       cancel: "إلغاء الإملاء",
       retry: "أعد محاولة الإملاء",
+      saveAudio: "حفظ الصوت",
+      audioReady: "ملف الصوت جاهز. اضغط على حفظ الصوت مرة أخرى.",
+      preparingAudio: "جارٍ تجهيز ملف الصوت…",
+      saveFailed: "تعذّر حفظ الصوت. حاول مرة أخرى.",
+      truncatedNotice: "قد تكون نهاية هذا التسجيل مفقودة.",
+      unsent: {
+        title: "تسجيلات غير مُرسلة",
+        notice: "تسجيلات غير مُرسلة: {{count}}",
+        dismiss: "إخفاء الآن",
+        overlayAction: "تسجيلات أخرى غير مُرسلة",
+        complete: "مكتمل",
+        partial: "جزئي",
+        mayBeTruncated: "قد تكون نهايته مفقودة",
+        memoryOnly: "غير محفوظ على هذا الجهاز",
+        draft: "مسودة",
+        threadUnavailable: "المحادثة غير متاحة",
+        retryHere: "إعادة المحاولة في هذا المحرر",
+        busy: "أنهِ الإملاء الحالي أو تجاهله أولًا.",
+        gone: "هذا التسجيل لم يعد متاحًا.",
+        retryFailed: "تعذّرت إعادة محاولة هذا التسجيل. لا يزال في القائمة.",
+        discard: "تجاهل",
+        discardConfirm: "هل تريد تجاهل التسجيل من {{date}} ({{length}})؟ لا يمكن استعادته.",
+        keep: "احتفاظ",
+        empty: "لا توجد تسجيلات غير مُرسلة.",
+      },
+      recordingKept: "تم الاحتفاظ بتسجيلك.",
+      recordingNotSaved:
+        "لم يُحفظ هذا التسجيل على هذا الجهاز. أبقِ هذه الصفحة مفتوحة حتى يُرسل، أو احفظ الصوت.",
+      recordingEvicted: "أُزيل تسجيل أقدم لم يُرسل لتوفير مساحة.",
+      storageUnavailable:
+        "لا يمكن لهذا الجهاز حفظ التسجيلات الآن. أبقِ هذه الصفحة مفتوحة حتى يُرسل الإملاء.",
       insert: "إدراج النسخ",
       insertAndSend: "أدخل النسخ وأرسل",
       failed: "فشل الإملاء:{{error}}",
       failedRetry: "فشل الإملاء. اضغط على إعادة المحاولة.",
+      stillTranscribing: "لا يزال المضيف ينسخ تسجيلًا طويلًا. لم يفشل.",
+      errors: {
+        speechService: "لم تستجب خدمة الكلام على المضيف. حاول مرة أخرى.",
+        speechDecodeFailed: "تعذّر على خدمة الكلام في المضيف نسخ هذا التسجيل. حاول مرة أخرى.",
+        speechNotConfigured: "الإملاء غير مُعدّ على المضيف.",
+        streamLost: "فقد المضيف هذا الإملاء. حاول مرة أخرى.",
+        transcriptionTimeout: "استغرق المضيف وقتًا طويلًا في النسخ. حاول مرة أخرى.",
+        hostRestarting: "المضيف يعيد التشغيل أو يثبّت تحديثًا. حاول مرة أخرى عند عودته.",
+      },
     },
     question: {
       responseFailed: "تعذر إرسال ردك. حاول مرة أخرى.",
@@ -2219,6 +2301,13 @@ export const ar: TranslationResources = {
     },
   },
   providerUsage: {
+    codexSignOut: {
+      action: "تسجيل الخروج في كل البيئات",
+      title: "تسجيل الخروج من Codex في كل البيئات؟",
+      message:
+        "يسجّل هذا خروج المضيف من حساب ChatGPT هذا ويلغي تسجيل دخوله، فيفقده المضيف وبيئة التطوير حتى تتصل مجددًا.",
+      confirm: "تسجيل الخروج في كل مكان",
+    },
     checkUsage: "التحقق من الاستخدام",
     checkUsageHint: "ينطبق على {{host}} على جميع الأجهزة",
     off: "التحقق من الاستخدام متوقف على {{host}}.",
@@ -2330,6 +2419,8 @@ export const ar: TranslationResources = {
     title: "إعدادات",
     loading: "جارٍ تحميل الإعدادات...",
     groups: {
+      thisDevice: "هذا الجهاز",
+      vorteo: "Vorteo",
       app: "برنامج",
       host: "Host",
     },
@@ -2949,8 +3040,8 @@ export const ar: TranslationResources = {
         },
         blockedWorkReview: {
           title: "مراجعة العمل المتوقف",
-          hint: "معطّل افتراضيًا. حتى ثلاث مراجعات قصيرة بعد توقف السلسلة، ثم تنتظر رسالة.",
-          info: "عندما تتوقف سلسلة ولديها مهمة أو هدف متوقف، تتلقى حتى ثلاث رسائل، بعد نحو 5 و15 و30 دقيقة، لإعادة فحص أسباب التوقف والمتابعة. بعد ذلك تتوقف المراجعات حتى يرسل أحدهم رسالة إلى السلسلة.\n\nتستأنف كل مراجعة محادثة السلسلة. تعيد الفواصل القصيرة استخدام ذاكرة التخزين المؤقت لدى المزوّد، فتكلّف أقل بكثير من الاستئناف البارد، لكن كثرة السلاسل المتوقفة تتراكم.\n\nتُتخطّى أسباب التوقف التي تنتظر سؤالًا مفتوحًا؛ إجابتك توقظ السلسلة.",
+          hint: "معطّل افتراضيًا. مراجعة قصيرة بعد توقف السلسلة وفيها عمل غير مكتمل، وتتكرر فقط ما دامت مفيدة.",
+          info: "عندما تتوقف سلسلة ولديها مهمة متوقفة أو قيد التنفيذ ولا يوجد ما يوقظها، تتلقى بعد نحو 5 دقائق رسالة قصيرة لفحص عملها غير المكتمل والمتابعة. قد تتبعها مراجعتان أخريان على الأكثر، بفاصل نحو 15 و30 دقيقة، لكن فقط ما دامت المراجعة تغيّر شيئًا. بعد ذلك تتوقف المراجعات حتى يرسل أحدهم رسالة إلى السلسلة.\n\nتستأنف كل مراجعة محادثة السلسلة، لذا لا تُجرى أبدًا بعد أن تبرد ذاكرة التخزين المؤقت لدى المزوّد. تحصل السلسلة على 6 مراجعات يوميًا على الأكثر، والتثبيت كله على 12 في الساعة على الأكثر.\n\nيُتخطّى ما ينتظر سؤالًا مفتوحًا أو مراجعتك؛ إجابتك توقظ السلسلة.",
         },
       },
       workspaces: {

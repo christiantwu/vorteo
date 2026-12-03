@@ -1,8 +1,14 @@
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgentStorage } from "../agent-storage.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
+import { createChecklistTools } from "./tools.js";
 import { z } from "zod";
 import type { AgentTaskItem } from "@getpaseo/protocol/agent-types";
 import { AgentTaskItemSchema, type WSOutboundMessage } from "@getpaseo/protocol/messages";
 import { serializeLegacyChecklistMessage } from "./compatibility.js";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, it, vi } from "vitest";
 import { ChecklistMutationSchema, mutateChecklist } from "./model.js";
 
 describe("thread checklist mutations", () => {
@@ -168,6 +174,153 @@ describe("thread checklist mutations", () => {
       mutateChecklist(tasks, { operation: "create", id: "b", text: "Duplicate" }),
     ).toThrow("already exists");
   });
+});
+
+test("wake conditions round-trip optionally, clear explicitly and protect expected snapshots", async () => {
+  const legacy = { text: "Old task", completed: false };
+  expect(AgentTaskItemSchema.parse(legacy)).toEqual(legacy);
+  const condition = { kind: "deadline", at: "2026-11-18T20:00:00Z" } as const;
+  const created = mutateChecklist(
+    [],
+    ChecklistMutationSchema.parse({
+      operation: "create",
+      id: "wake",
+      text: "Wait",
+      wakeCondition: condition,
+    }),
+  );
+  expect(AgentTaskItemSchema.parse(JSON.parse(JSON.stringify(created[0])))).toEqual(created[0]);
+  expect(created[0].wakeCondition).toEqual(condition);
+  const { wakeCondition: _condition, ...oldSnapshot } = created[0];
+  expect(AgentTaskItemSchema.omit({ wakeCondition: true }).parse(created[0])).toEqual(oldSnapshot);
+  expect(
+    mutateChecklist(created, { operation: "update", id: "wake", text: "Renamed" })[0].wakeCondition,
+  ).toEqual(condition);
+  for (const operation of ["update", "delete"] as const) {
+    expect(() =>
+      mutateChecklist(created, {
+        operation,
+        id: "wake",
+        expectedTask: oldSnapshot,
+      }),
+    ).toThrow("changed while");
+  }
+  const cleared = mutateChecklist(
+    created,
+    ChecklistMutationSchema.parse({
+      operation: "update",
+      id: "wake",
+      expectedTask: created[0],
+      wakeCondition: null,
+    }),
+  );
+  expect(cleared[0]).toEqual(oldSnapshot);
+  expect(
+    mutateChecklist([], { operation: "create", text: "No condition", wakeCondition: null })[0],
+  ).not.toHaveProperty("wakeCondition");
+  expect(() =>
+    mutateChecklist([{ ...created[0], source: "provider" }], {
+      operation: "update",
+      id: "wake",
+      wakeCondition: null,
+    }),
+  ).toThrow("native provider task tool");
+  const targets = [
+    {
+      kind: "github_pull_request",
+      owner: "example",
+      repository: "repo",
+      number: 1,
+      state: "merged",
+    },
+    { kind: "github_workflow_run", owner: "example", repository: "repo", runId: 2, attempt: 1 },
+    {
+      kind: "github_required_checks",
+      owner: "example",
+      repository: "repo",
+      number: 1,
+      headSha: "a".repeat(40),
+      checks: ["build"],
+    },
+  ];
+  for (const wakeCondition of targets) {
+    const updated = mutateChecklist(
+      created,
+      ChecklistMutationSchema.parse({
+        operation: "update",
+        id: "wake",
+        wakeCondition,
+      }),
+    );
+    expect(AgentTaskItemSchema.parse(updated[0]).wakeCondition).toEqual(wakeCondition);
+  }
+  for (const wakeCondition of [
+    { ...condition, at: "2026-02-30T00:00:00Z" },
+    { ...targets[0], owner: "https://example.com" },
+    { ...targets[1], attempt: 0 },
+    { ...targets[2], headSha: "abc" },
+    { ...targets[2], checks: [] },
+  ]) {
+    const mutation = ChecklistMutationSchema.parse({
+      operation: "update",
+      id: "wake",
+      wakeCondition,
+    });
+    expect(() => mutateChecklist(created, mutation)).toThrow();
+  }
+  const directory = mkdtempSync(join(tmpdir(), "wake-wire-"));
+  const storage = new AgentStorage(directory, createTestLogger());
+  try {
+    await storage.upsert({
+      id: "thread",
+      provider: "codex",
+      cwd: directory,
+      createdAt: condition.at,
+      updatedAt: condition.at,
+      labels: {},
+      lastStatus: "idle",
+    });
+    await expect(
+      storage.mutateChecklist("thread", {
+        operation: "create",
+        id: "task",
+        text: "Wait",
+        wakeCondition: condition,
+      }),
+    ).rejects.toThrow("monitoring is unavailable");
+    await storage.mutateChecklist("thread", { operation: "create", id: "task", text: "Wait" });
+    await expect(
+      storage.mutateChecklist("thread", {
+        operation: "update",
+        id: "task",
+        wakeCondition: condition,
+      }),
+    ).rejects.toThrow("monitoring is unavailable");
+    // Readiness may disappear while a mutation awaits the store's serialized write.
+    let ready = true;
+    const pending = storage.mutateChecklist(
+      "thread",
+      {
+        operation: "update",
+        id: "task",
+        wakeCondition: condition,
+      },
+      () => ready,
+    );
+    ready = false;
+    await expect(pending).rejects.toThrow("monitoring is unavailable");
+    const ordinary = await storage.mutateChecklist("thread", {
+      operation: "update",
+      id: "task",
+      text: "Still editable",
+      wakeCondition: null,
+    });
+    expect(ordinary[0]).toMatchObject({ text: "Still editable" });
+    expect(ordinary[0]).not.toHaveProperty("wakeCondition");
+  } finally {
+    await storage.flush();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("blocked is discretionary, incomplete, and independent of prerequisite edges", () => {
@@ -451,5 +604,358 @@ describe("checklist progress review follow-ups", () => {
       },
     ];
     expect(update(legacy, { text: "Renamed" })[0].text).toBe("Renamed");
+  });
+});
+
+describe("thread checklist tool projections", () => {
+  it("returns only affected compact tasks and status counts", async () => {
+    const tasks = [
+      { id: "other", text: "Other", completed: false, source: "vorteo" as const },
+      { id: "new", text: "New", completed: false, source: "vorteo" as const },
+    ];
+    const manager = {
+      readChecklist: vi.fn(() => tasks.slice(0, 1)),
+      mutateChecklist: vi.fn(async () => tasks),
+    };
+    const tool = createChecklistTools(manager, "thread")[1];
+    const created = await tool.handler({ mutation: { operation: "create", text: "New" } }, {});
+    expect(created.structuredContent).toEqual({
+      task: expect.objectContaining({ id: "new" }),
+      summary: { pending: 2, in_progress: 0, review: 0, blocked: 0, completed: 0 },
+    });
+    const updated = await tool.handler({ mutation: { operation: "update", id: "new" } }, {});
+    expect(updated.structuredContent).toMatchObject({ tasks: [{ id: "new" }] });
+    const deleted = await tool.handler({ mutation: { operation: "delete", id: "new" } }, {});
+    expect(deleted.structuredContent).toMatchObject({ id: "new" });
+    const reordered = await tool.handler(
+      { mutation: { operation: "reorder", ids: ["new", "other"] } },
+      {},
+    );
+    expect(reordered.structuredContent).toMatchObject({ ids: ["new", "other"] });
+  });
+
+  it("returns the created Vorteo task when a provider task follows it", async () => {
+    const existing: AgentTaskItem = {
+      id: "existing",
+      text: "Existing",
+      source: "vorteo",
+      completed: false,
+    };
+    const provider: AgentTaskItem = {
+      id: "new",
+      text: "Native task",
+      source: "provider",
+      completed: false,
+    };
+    const created: AgentTaskItem = {
+      id: "new",
+      text: "Created task",
+      source: "vorteo",
+      completed: false,
+    };
+    const manager = {
+      readChecklist: vi.fn(() => [existing, provider]),
+      mutateChecklist: vi.fn(async () => [existing, created, provider]),
+    };
+    const tool = createChecklistTools(manager, "thread")[1];
+    const response = await tool.handler(
+      { mutation: { operation: "create", text: "Created task" } },
+      {},
+    );
+    expect(response.structuredContent).toEqual({
+      task: { id: "new", text: "Created task", source: "vorteo", status: "pending" },
+      summary: { pending: 3, in_progress: 0, review: 0, blocked: 0, completed: 0 },
+    });
+  });
+
+  it("lists compact tasks while preserving full detail by id", async () => {
+    const task = {
+      id: "large",
+      text: "Large",
+      completed: false,
+      description: "d".repeat(1000),
+      metadata: { record: "x".repeat(86000) },
+      checks: [{ text: "Check", done: true }],
+    };
+    const manager = { readChecklist: vi.fn(() => [task]), mutateChecklist: vi.fn(async () => []) };
+    const tool = createChecklistTools(manager, "thread")[0];
+    const listed = await tool.handler({}, {});
+    expect(listed.structuredContent).toEqual({
+      tasks: [
+        {
+          id: "large",
+          text: "Large",
+          status: "pending",
+          description: "d".repeat(200),
+          checks: { total: 1, done: 1 },
+        },
+      ],
+    });
+    expect(JSON.stringify(listed.structuredContent).length).toBeLessThan(1000);
+    const detail = await tool.handler({ id: "large" }, {});
+    expect(detail.structuredContent).toEqual({ task, blocks: [] });
+  });
+
+  it("caps merged metadata and preserves untouched legacy records", async () => {
+    const base = mutateChecklist([], {
+      operation: "create",
+      id: "task",
+      text: "Task",
+      metadata: { a: "x".repeat(4000) },
+    });
+    expect(() =>
+      mutateChecklist(base, {
+        operation: "update",
+        id: "task",
+        metadata: { b: "界".repeat(2000) },
+      }),
+    ).toThrow("journal's machineContext");
+    expect(() =>
+      mutateChecklist([], {
+        operation: "create",
+        text: "Too big",
+        metadata: { a: "x".repeat(8192) },
+      }),
+    ).toThrow("8 KiB");
+    const legacy = [{ ...base[0], metadata: { a: "x".repeat(86000) } }];
+    expect(
+      mutateChecklist(legacy, { operation: "update", id: "task", status: "in_progress" })[0]
+        .metadata,
+    ).toEqual(legacy[0].metadata);
+    expect(
+      mutateChecklist(legacy, { operation: "update", id: "task", metadata: { a: null } })[0]
+        .metadata,
+    ).toEqual({});
+  });
+});
+
+describe("batched checklist updates", () => {
+  /** Real storage behind the tool, so atomicity is checked against what reaches disk. */
+  async function batchFixture() {
+    const directory = mkdtempSync(join(tmpdir(), "checklist-batch-"));
+    const storage = new AgentStorage(directory, createTestLogger());
+    await storage.upsert({
+      id: "thread",
+      provider: "codex",
+      cwd: directory,
+      createdAt: "2026-11-21T00:00:00Z",
+      updatedAt: "2026-11-21T00:00:00Z",
+      labels: {},
+      lastStatus: "idle",
+    });
+    for (const id of ["a", "b"]) {
+      await storage.mutateChecklist("thread", { operation: "create", id, text: id.toUpperCase() });
+    }
+    await storage.flush();
+    const manager = {
+      readChecklist: () => storage.getLoadedRecord("thread")?.tasks ?? [],
+      mutateChecklist: vi.fn(
+        (_agentId: string, input: Parameters<AgentStorage["mutateChecklist"]>[1]) =>
+          storage.mutateChecklist("thread", input, () => true),
+      ),
+    };
+    const tool = createChecklistTools(manager, "thread")[1];
+    const disk = () =>
+      readdirSync(directory, { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => [
+          join(entry.parentPath, entry.name),
+          readFileSync(join(entry.parentPath, entry.name), "utf8"),
+        ]);
+    const state = async () => {
+      const record = await storage.get("thread");
+      return { tasks: record?.tasks, wake: record?.checklistWakeGenerations, files: disk() };
+    };
+    const cleanup = async () => {
+      await storage.flush();
+      rmSync(directory, { recursive: true, force: true });
+    };
+    return { storage, manager, tool, state, cleanup };
+  }
+
+  it.each([
+    {
+      name: "a missing task",
+      failing: { operation: "update", id: "missing" },
+      error: "Task missing does not exist.",
+    },
+    {
+      name: "a rule violation",
+      failing: { operation: "update", id: "k", status: "completed" },
+      error: "Mark every acceptance check",
+    },
+  ] as const)("rolls back memory and disk when a middle mutation hits $name", async (row) => {
+    const { storage, tool, state, cleanup } = await batchFixture();
+    try {
+      const before = await state();
+      const mutations = [
+        { operation: "create", id: "k", text: "K", checks: [{ text: "Passes", done: false }] },
+        row.failing,
+        { operation: "delete", id: "b" },
+      ];
+      await expect(tool.handler({ mutations }, {})).rejects.toThrow(
+        `Mutation 2 of 3 (update ${row.failing.id}) failed, so none were applied: ${row.error}`,
+      );
+      await storage.flush();
+      expect(await state()).toEqual(before);
+
+      const writes = vi.spyOn(
+        storage as unknown as { writeRecord: () => Promise<void> },
+        "writeRecord",
+      );
+      await tool.handler({ mutations: [mutations[0], mutations[2]] }, {});
+      expect(writes).toHaveBeenCalledTimes(1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each([
+    {
+      name: "create then start the same item",
+      mutations: [
+        { operation: "create", id: "x", text: "X" },
+        { operation: "update", id: "x", status: "in_progress" },
+      ],
+      expected: { tasks: [expect.objectContaining({ id: "x", status: "in_progress" })] },
+    },
+    {
+      name: "complete a prerequisite created earlier in the batch",
+      mutations: [
+        { operation: "create", id: "p", text: "P" },
+        { operation: "create", id: "q", text: "Q", blockedBy: ["p"] },
+        { operation: "update", id: "p", status: "completed" },
+        { operation: "update", id: "q", status: "in_progress" },
+      ],
+      expected: {
+        tasks: [
+          expect.objectContaining({ id: "p", status: "completed" }),
+          expect.objectContaining({ id: "q", status: "in_progress", blockedBy: ["p"] }),
+        ],
+      },
+    },
+    {
+      name: "reorder every ID left after the batch's creates and deletes",
+      mutations: [
+        { operation: "create", id: "c", text: "C" },
+        { operation: "delete", id: "b" },
+        { operation: "reorder", ids: ["c", "a"] },
+      ],
+      expected: { tasks: [expect.objectContaining({ id: "c" })], deleted: ["b"], ids: ["c", "a"] },
+    },
+    {
+      name: "a deleted item cannot be referenced later",
+      mutations: [
+        { operation: "delete", id: "b" },
+        { operation: "update", id: "b", text: "Gone" },
+      ],
+      error: "Mutation 2 of 2 (update b) failed, so none were applied: Task b does not exist.",
+    },
+    {
+      name: "a reorder must account for the batch's deletes",
+      mutations: [
+        { operation: "delete", id: "b" },
+        { operation: "reorder", ids: ["b", "a"] },
+      ],
+      error: "Mutation 2 of 2 (reorder) failed",
+    },
+    {
+      name: "a prerequisite still open in the batch blocks starting",
+      mutations: [
+        { operation: "create", id: "q", text: "Q", blockedBy: ["a"] },
+        { operation: "update", id: "q", status: "in_progress" },
+      ],
+      error: "Complete dependency a",
+    },
+  ] as const)("sees earlier mutations in the batch: $name", async (row) => {
+    const { tool, state, cleanup } = await batchFixture();
+    try {
+      const before = await state();
+      const run = tool.handler({ mutations: row.mutations }, {});
+      if ("error" in row) {
+        await expect(run).rejects.toThrow(row.error);
+        expect(await state()).toEqual(before);
+      } else {
+        expect((await run).structuredContent).toMatchObject(row.expected);
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("keeps the single-mutation request, response and errors unchanged", async () => {
+    const { manager, tool, cleanup } = await batchFixture();
+    try {
+      const mutation = { operation: "update", id: "a", status: "in_progress" } as const;
+      const response = await tool.handler({ mutation }, {});
+      expect(manager.mutateChecklist).toHaveBeenLastCalledWith("thread", mutation);
+      expect(response.structuredContent).toEqual({
+        tasks: [{ id: "a", text: "A", source: "vorteo", status: "in_progress" }],
+        summary: { pending: 1, in_progress: 1, review: 0, blocked: 0, completed: 0 },
+      });
+      await expect(
+        tool.handler({ mutation: { operation: "update", id: "missing" } }, {}),
+      ).rejects.toThrow(/^Task missing does not exist\.$/);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("arms a wake condition set in a batch once on commit and never on rollback", async () => {
+    const { storage, tool, state, cleanup } = await batchFixture();
+    try {
+      const wait = {
+        operation: "update",
+        id: "a",
+        status: "blocked",
+        wakeCondition: { kind: "deadline", at: "2026-11-22T00:00:00Z" },
+      } as const;
+      const before = await state();
+      await expect(
+        tool.handler({ mutations: [wait, { operation: "update", id: "missing" }] }, {}),
+      ).rejects.toThrow("Mutation 2 of 2");
+      await storage.flush();
+      expect(await state()).toEqual(before);
+
+      await tool.handler(
+        { mutations: [wait, { operation: "update", id: "a", text: "Waiting" }] },
+        {},
+      );
+      const generations = (await storage.get("thread"))?.checklistWakeGenerations;
+      expect(generations).toEqual([
+        expect.objectContaining({ taskId: "a", condition: wait.wakeCondition }),
+      ]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("returns generated IDs for batch creates and validates every item before applying any", async () => {
+    const { tool, state, cleanup } = await batchFixture();
+    try {
+      const created = await tool.handler(
+        { mutation: null, mutations: [{ operation: "create", text: "Unnamed" }] },
+        {},
+      );
+      const [task] = (created.structuredContent as { tasks: AgentTaskItem[] }).tasks;
+      expect(task).toMatchObject({ text: "Unnamed", status: "pending" });
+      expect(task.id).toMatch(/^[0-9a-f-]{36}$/);
+      // The loose batch declaration must refuse anything the strict mutation schema refuses.
+      const before = await state();
+      await expect(
+        tool.handler(
+          {
+            mutations: [
+              { operation: "create", id: "ok", text: "OK" },
+              { operation: "update", id: "a", unknownField: true },
+            ],
+          },
+          {},
+        ),
+      ).rejects.toThrow("Mutation 2 of 2 is invalid, so none were applied");
+      expect(await state()).toEqual(before);
+    } finally {
+      await cleanup();
+    }
   });
 });

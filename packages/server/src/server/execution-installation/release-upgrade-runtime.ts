@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { createDelegationEvidence, type DelegationGrant } from "./delegated-admission.js";
 import {
   closeSync,
@@ -25,6 +26,7 @@ import type { RestartJob, SourceUpdate } from "@getpaseo/protocol/execution-inst
 import { writePrivateFileAtomicSync } from "../private-files.js";
 import type { InstallationConfig } from "./config.js";
 import { connectInstallationDaemon } from "./daemon.js";
+import { publishInstalledMountTopology } from "./managed-mount-topology.js";
 import {
   launchHandoff,
   readCurrentLink,
@@ -73,6 +75,8 @@ import type { InstallationSourceUpdates } from "./source-updates.js";
 import { readInstallationType } from "./installation-type.js";
 
 const COORDINATOR_READY_TIMEOUT_MS = 120_000;
+const DEV_TOPOLOGY_TIMEOUT_MS = 30_000;
+const execFileAsync = promisify(execFile);
 const UPGRADE_REASON_PREFIX = "Release upgrade";
 const SOURCE_UPGRADE_REASON_PREFIX = "Source upgrade";
 /** Where source upgrades keep the fetched `main` in the source checkout. */
@@ -84,6 +88,59 @@ const SUPERVISOR_ENTRYPOINT = "packages/server/dist/scripts/supervisor-entrypoin
 const COMMIT = /^[a-f0-9]{40}$/;
 /** Where a release holds the coordinator entrypoint. */
 const COORDINATOR_DIRECTORY = "packages/server/dist/server/server/execution-installation";
+
+export function createDevTopologyDeadline(
+  assertCurrent: () => void,
+  timeoutMs = DEV_TOPOLOGY_TIMEOUT_MS,
+) {
+  const deadline = performance.now() + timeoutMs;
+  function beforePublish() {
+    if (performance.now() >= deadline)
+      throw new Error(`Dev mount topology observation exceeded ${timeoutMs / 1000} seconds.`);
+    assertCurrent();
+  }
+  async function observe(
+    binary: string,
+    args: string[],
+    options?: { timeout?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number },
+  ) {
+    beforePublish();
+    const remaining = Math.max(1, Math.floor(deadline - performance.now()));
+    const timeout = Math.min(remaining, options?.timeout ?? remaining);
+    const { stdout } = await execFileAsync(binary, args, {
+      timeout,
+      killSignal: "SIGKILL",
+      maxBuffer: options?.maxBuffer ?? 32 * 1024 * 1024,
+      encoding: "buffer",
+      env: options?.env,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && "killed" in error && error.killed === true)
+        throw new Error("A Dev mount topology command timed out.", { cause: error });
+      throw error;
+    });
+    beforePublish();
+    return stdout;
+  }
+  return { beforePublish, observe };
+}
+
+function devIdFromArchive(archive: Buffer): string {
+  // Docker archives a single regular file under its basename. Refuse links and extra records.
+  const name = archive.toString("ascii", 0, 100).split("\0", 1)[0];
+  const size = archive.toString("ascii", 124, 136).split("\0", 1)[0].trim();
+  const type = archive[156];
+  if (name !== "server-id" || !/^[0-7]+$/u.test(size) || (type !== 0 && type !== 48))
+    throw new Error("The Dev server identity is not a regular file.");
+  const length = Number.parseInt(size, 8);
+  if (
+    length < 1 ||
+    length > 256 ||
+    archive.length < 1536 ||
+    archive.subarray(512 + length).some(Boolean)
+  )
+    throw new Error("The Dev server identity archive is invalid.");
+  return archive.toString("utf8", 512, 512 + length).trim();
+}
 
 export interface ReleaseUpgradeRuntime {
   upgrades: InstallationUpgrades | null;
@@ -490,6 +547,59 @@ export function createReleaseUpgradeRuntime(input: {
     }
   }
 
+  async function refreshDevMountTopology(assertCurrent: () => void) {
+    const { beforePublish, observe } = createDevTopologyDeadline(() => {
+      assertCurrent();
+      if (upgrades?.dispatching() || sourceUpgrades?.dispatching())
+        throw new Error("Another installation upgrade has started.");
+    });
+    beforePublish();
+    const name = devContainerName(config.deployment?.containerDirectory);
+    const docker = findDocker();
+    const host = config.public.environments.find((entry) => entry.kind === "host");
+    const dev = config.public.environments.find((entry) => entry.kind === "container");
+    const configuredHome = config.deployment?.containerHome;
+    const configuredState = config.containerSourceUpdates?.home;
+    if (!name || !docker || !host || !dev || !configuredHome || !("release" in startedRelease))
+      throw new Error("The installation has no complete managed Dev topology configuration.");
+    const home = realpathSync(configuredHome);
+    await publishInstalledMountTopology(
+      path.dirname(path.join(startedRelease.release, INSTALLER_ENGINE)),
+      {
+        root: realpathSync(path.dirname(configFile)),
+        docker,
+        binding: {
+          installationId: config.public.installationId,
+          hostServerId: host.serverId,
+          devServerId: dev.serverId,
+          containerName: name,
+        },
+        command: async (binary, args, options) =>
+          (await observe(binary, args, options)).toString().trim(),
+        beforePublish,
+        async readDevId(container, socket, mounts) {
+          const homes = mounts.filter(({ type, source }) => type === "bind" && source === home);
+          if (homes.length !== 1) throw new Error("Dev's configured home bind cannot be verified.");
+          const guestHome = homes[0].destination;
+          const guestState = configuredState ?? path.posix.join(guestHome, ".paseo");
+          const relativeState = path.posix.relative(guestHome, guestState);
+          if (path.posix.isAbsolute(relativeState) || relativeState.split("/").includes(".."))
+            throw new Error("Dev's configured state is outside its verified home bind.");
+          const file = path.posix.join(guestState, "server-id");
+          // A read-only archive avoids starting a guest process that could survive an aborted CLI.
+          const archive = await observe(
+            docker,
+            ["--host", `unix://${socket}`, "cp", `${container}:${file}`, "-"],
+            {
+              maxBuffer: 16 * 1024,
+            },
+          );
+          return devIdFromArchive(archive);
+        },
+      },
+    );
+  }
+
   async function devReleaseCommand(
     tool: string,
     command: string,
@@ -611,9 +721,10 @@ export function createReleaseUpgradeRuntime(input: {
     mkdirSync(work, { recursive: true, mode: 0o700 });
     await git(["init", "--bare", "--quiet", scratch]);
     // Fetch by ref, not by object ID: a local upload-pack may refuse unadvertised objects.
-    // The release contains the installed commit, so its history brings the bundle's base.
+    // Tracked updates can leave an installed merge absent from the release history.
     const temporary = `refs/vorteo-upgrade/${upgrade.id}`;
     await git(["-C", source, "update-ref", temporary, upgrade.sourceCommit]);
+    await git(["-C", source, "update-ref", `${temporary}-base`, base]);
     try {
       await git([
         "-C",
@@ -623,17 +734,14 @@ export function createReleaseUpgradeRuntime(input: {
         "--no-tags",
         source,
         `${temporary}:${settings.integrationRef}`,
+        `${temporary}-base:refs/vorteo-installed`,
       ]);
     } finally {
       await git(["-C", source, "update-ref", "-d", temporary]);
+      await git(["-C", source, "update-ref", "-d", `${temporary}-base`]);
     }
-    await git(["-C", scratch, "merge-base", "--is-ancestor", base, upgrade.sourceCommit]).catch(
-      () => {
-        throw new Error(
-          `${upgradeTarget(upgrade)} does not contain the installed Host source ${base}.`,
-        );
-      },
-    );
+    const sourceCommit = await releaseIntegrationCommit(scratch, base, upgrade.sourceCommit, git);
+    await git(["-C", scratch, "update-ref", settings.integrationRef, sourceCommit]);
     const bundle = path.join(work, "release.bundle");
     rmSync(bundle, { force: true });
     await git([
@@ -648,7 +756,7 @@ export function createReleaseUpgradeRuntime(input: {
     ]);
     const bytes = readFileSync(bundle);
     const update: SourceUpdate = {
-      sourceCommit: upgrade.sourceCommit,
+      sourceCommit,
       baseCommit: base,
       sha256: createHash("sha256").update(bytes).digest("hex"),
       bytes: bytes.length,
@@ -688,19 +796,6 @@ export function createReleaseUpgradeRuntime(input: {
       plan,
     });
     logger.info({ id, next }, "Coordinator handoff started");
-  }
-
-  /** True when the Host commit was installed by a source upgrade. */
-  function sourceInstalled(commit: string): boolean {
-    return Boolean(
-      sourceUpgrades
-        ?.list()
-        .some(
-          (item) =>
-            item.sourceCommit === commit &&
-            item.steps.some((step) => step.name === "host" && step.status === "succeeded"),
-        ),
-    );
   }
 
   /** Fetches `main` of the release repository into the source checkout's source-upgrade ref. */
@@ -850,6 +945,9 @@ export function createReleaseUpgradeRuntime(input: {
       return commit;
     },
     async snapshot(upgrade) {
+      // Refusals must not consume backup space or evict a valid rollback point. The
+      // fetch step repeats validation after backup in case the tag or Host changed.
+      await ports.fetchRelease(upgrade);
       if (!snapshots) throw new Error("Snapshots are unavailable");
       const snapshot = await snapshots.take({
         reason: "upgrade",
@@ -878,14 +976,10 @@ export function createReleaseUpgradeRuntime(input: {
         throw new Error(
           `Release ${upgrade.release} now names ${commit}, not the reviewed ${upgrade.sourceCommit}. Request the upgrade again.`,
         );
-      // A Host the installer builds takes any revision, so a release cut without a commit a
-      // source upgrade installed would silently drop it. Restart-queue Hosts refuse that when
-      // staging the bundle.
+      // Validate before the safety snapshot, including tracked local merge commits
+      // that cannot appear in the release history. This neither stages nor installs.
       const installed = currentCommit();
-      if (installed && sourceInstalled(installed) && !(await contains(source, commit, installed)))
-        throw new Error(
-          `Release ${upgrade.release} does not contain commit ${installed.slice(0, 12)}, which a source upgrade installed. Nothing was restarted. Wait for a release that includes it.`,
-        );
+      if (installed) await releaseContainedTree(source, installed, commit, git);
     },
     async requestHostUpdate(upgrade) {
       if (directHostUpgrades(config)) return launchDirectHostRelease(upgrade);
@@ -1086,6 +1180,8 @@ export function createReleaseUpgradeRuntime(input: {
         }
       }
     },
+    refreshDevTopology: refreshDevMountTopology,
+    logDevTopologyWarning: (detail) => logger.warn(detail),
   };
 
   const upgrades = blocker
@@ -1224,7 +1320,11 @@ export function createReleaseUpgradeRuntime(input: {
   function installedRelease(commit: string): { release: string | null; aheadOf: string | null } {
     const release = upgrades
       ?.list()
-      .find((item) => item.status === "succeeded" && item.sourceCommit === commit)?.release;
+      .find(
+        (item) =>
+          item.status === "succeeded" &&
+          (item.sourceCommit === commit || upgradeJob(item.id)?.update?.sourceCommit === commit),
+      )?.release;
     if (release) return { release, aheadOf: null };
     const source = sourceUpgrades
       ?.list()
@@ -1361,7 +1461,67 @@ export function createReleaseUpgradeRuntime(input: {
         container: managedDev(config),
         upgrades: upgrades?.list() ?? [],
         ...(updates ? { policy: updates.policy(), check: updates.lastCheck() } : {}),
+        // Issue #639: `acknowledge` also dismisses a failed upgrade that was not automatic.
+        acknowledgesFailures: true,
       };
     },
   };
+}
+
+/** Return the release tree only when a synthetic integration commit is needed. */
+async function releaseContainedTree(
+  repository: string,
+  base: string,
+  release: string,
+  git: (args: string[]) => Promise<string>,
+): Promise<string | null> {
+  const args = ["-C", repository];
+  try {
+    await git([...args, "merge-base", "--is-ancestor", base, release]);
+    return null;
+  } catch {
+    // Local integration commits need not occur upstream. Only a clean merge whose tree
+    // equals the release proves that installing it preserves all installed changes.
+  }
+  const tree = await git([...args, "rev-parse", `${release}^{tree}`]);
+  let merged: string;
+  try {
+    merged = await git([...args, "merge-tree", "--write-tree", base, release]);
+  } catch {
+    throw new Error(
+      `Release ${release} lacks installed changes from ${base}: the histories conflict.`,
+    );
+  }
+  if (merged !== tree)
+    throw new Error(
+      `Release ${release} lacks installed changes from ${base}: merging changes the release tree.`,
+    );
+  return tree;
+}
+
+/** Preserve the installed prerequisite without dropping changes absent from the release. */
+export async function releaseIntegrationCommit(
+  repository: string,
+  base: string,
+  release: string,
+  git: (args: string[]) => Promise<string>,
+): Promise<string> {
+  const tree = await releaseContainedTree(repository, base, release, git);
+  if (tree === null) return release;
+  const args = ["-C", repository];
+  return git([
+    ...args,
+    "-c",
+    "user.name=Vorteo",
+    "-c",
+    "user.email=updates@vorteo.local",
+    "commit-tree",
+    tree,
+    "-p",
+    base,
+    "-p",
+    release,
+    "-m",
+    `Integrate release ${release} with installed Host ${base}`,
+  ]);
 }

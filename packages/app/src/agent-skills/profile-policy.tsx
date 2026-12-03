@@ -98,14 +98,29 @@ export function ProfileSkillPolicy({
     );
   return (
     <Field label="Skills">
-      <View style={styles.actions}>
-        <Button variant={policy.mode === "inherit" ? "secondary" : "outline"} onPress={inherit}>
+      <View style={styles.actions} accessibilityRole="radiogroup" accessibilityLabel="Skills">
+        <Button
+          variant={policy.mode === "inherit" ? "secondary" : "outline"}
+          onPress={inherit}
+          accessibilityRole="radio"
+          aria-checked={policy.mode === "inherit"}
+        >
           Inherit defaults
         </Button>
-        <Button variant={policy.mode === "selected" ? "secondary" : "outline"} onPress={select}>
+        <Button
+          variant={policy.mode === "selected" ? "secondary" : "outline"}
+          onPress={select}
+          accessibilityRole="radio"
+          aria-checked={policy.mode === "selected"}
+        >
           Selected only
         </Button>
-        <Button variant={policy.mode === "none" ? "secondary" : "outline"} onPress={none}>
+        <Button
+          variant={policy.mode === "none" ? "secondary" : "outline"}
+          onPress={none}
+          accessibilityRole="radio"
+          aria-checked={policy.mode === "none"}
+        >
           No optional skills
         </Button>
       </View>
@@ -190,7 +205,7 @@ function UnavailableSkill({
   return (
     <View style={styles.row}>
       <Text style={styles.label}>Saved skill unavailable here: {identity}</Text>
-      <Button variant="outline" onPress={remove}>
+      <Button variant="outline" onPress={remove} accessibilityLabel={`Remove ${identity}`}>
         Remove
       </Button>
     </View>

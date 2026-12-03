@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
+  ProjectFactoryAssignmentDiagnosticSchema,
   ProjectFactoryIssueAgentsSchema,
   ProjectFactoryRoleIdSchema,
 } from "@getpaseo/server/factory-project";
@@ -87,14 +88,18 @@ const AssignmentStateSchema = z.object({
   triage: z.string().nullable(),
   releases: z.string().nullable(),
   detail: z.string().nullable(),
+  diagnostics: ProjectFactoryAssignmentDiagnosticSchema.optional(),
   readAt: z.string(),
 });
 export type AssignmentState = z.infer<typeof AssignmentStateSchema>;
 
 const ProjectStateSchema = z.object({
+  mode: z.enum(["lean", "crew"]).optional(),
   repository: z.string(),
   enabled: z.boolean(),
   paused: z.boolean(),
+  cleanupPending: z.boolean().optional(),
+  leanPauseId: z.string().uuid().optional(),
   workers: z.object({
     plannerProfileId: nullableId.default(null),
     planning: z.boolean().default(true),
@@ -213,12 +218,15 @@ export class ProjectFactoryStateStore {
   constructor(private readonly filePath: string) {}
 
   async read(): Promise<ProjectFactoryStateFile> {
+    return (await this.readExisting()) ?? { schemaVersion: 1, projects: {} };
+  }
+
+  async readExisting(): Promise<ProjectFactoryStateFile | null> {
     let raw: string;
     try {
       raw = await fs.readFile(this.filePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT")
-        return { schemaVersion: 1, projects: {} };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
     }
     let parsed: unknown;

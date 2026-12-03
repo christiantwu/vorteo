@@ -1,7 +1,10 @@
 import copy
+import ctypes
 import importlib.util
 import json
 import os
+import socket
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 import uuid
-from https_broker import Broker, Runtime, NativeRuntime, atomic, safe_read, validate
+from https_broker import Broker, STOP_RETRY_SECONDS, DAEMON_DOWN_MESSAGE, DAEMON_GAP_MESSAGE, DAEMON_GAP_SECONDS, DaemonUnavailable, DELAYED_MESSAGE, ListenerLost, PROBE_ONLY_SECONDS, Runtime, TIMED_OUT_MESSAGE, NativeRuntime, WorkspaceUnavailable, public_error, RESTART_ATTRIBUTION_SECONDS, STATUS_FIELDS, STATUS_FILE, _libproc_socket_types, atomic, loopback_listener_port, safe_read, validate
 
 
 class NativeWorkspacePolicyTests(unittest.TestCase):
@@ -33,6 +36,200 @@ class NativeWorkspacePolicyTests(unittest.TestCase):
             with self.assertRaises(subprocess.SubprocessError):
                 runtime.free(32768, retained=True)
 
+    def test_dedicated_previews_node_is_addressed_by_socket(self):
+        calls = []
+        for config, expected in (
+            ({'tailscale': '/bin/ts'}, ['/bin/ts', 'status']),
+            ({'tailscale': '/bin/ts', 'tailscaleSocket': '/run/previews.sock'},
+             ['/bin/ts', '--socket=/run/previews.sock', 'status']),
+        ):
+            runtime = NativeRuntime(config)
+            runtime.command = lambda args: calls.append(args) or ''
+            runtime.ts(['status'])
+            self.assertEqual(calls[-1], expected)
+
+    def test_previews_node_runs_in_userspace_with_its_own_state(self):
+        spec = importlib.util.spec_from_file_location('previews_node', Path(__file__).with_name('install-previews-node.py'))
+        node = importlib.util.module_from_spec(spec); spec.loader.exec_module(node)
+        planned = node.plan('/srv/previews-node', '/opt/bin/tailscaled', 'vorton-previews')
+        self.assertEqual(planned['content']['ProgramArguments'],
+                         ['/opt/bin/tailscaled', '--tun=userspace-networking', '--statedir=/srv/previews-node/state',
+                          '--socket=/srv/previews-node/tailscaled.sock', '--port=0'])
+        for name in ('Bad_Name', '-lead', 'a.b', ''):
+            with self.assertRaises(ValueError):
+                node.plan('/srv/previews-node', '/opt/bin/tailscaled', name)
+        with self.assertRaises(ValueError):
+            node.plan('relative/dir', '/opt/bin/tailscaled', 'previews')
+        with tempfile.TemporaryDirectory() as directory:
+            node.private_directory(directory)
+            os.chmod(directory, 0o755)
+            with self.assertRaises(ValueError):
+                node.private_directory(directory)
+            link = Path(directory) / 'link'; link.symlink_to(directory)
+            with self.assertRaises(ValueError):
+                node.private_directory(link)
+            # A shim that links to the binary names the same login agent as its target,
+            # at install and at removal, including after the binary is gone.
+            target = Path(os.path.realpath(directory)) / 'tailscaled'; target.write_text('')
+            shim = Path(directory) / 'shim'; shim.symlink_to(target)
+            self.assertEqual(node.canonical(shim), target)
+            installed = node.plan('/srv/previews-node', node.canonical(shim), 'previews')
+            removing = node.plan('/srv/previews-node', node.canonical(shim), 'previews')
+            self.assertEqual(installed['content']['ProgramArguments'][0], str(target))
+            self.assertEqual(installed['label'], removing['label'])
+            target.unlink()
+            self.assertEqual(node.canonical(target), target)
+
+    def test_broker_moves_node_only_when_nothing_is_published(self):
+        spec = importlib.util.spec_from_file_location('native_installer', Path(__file__).with_name('install-native-https-broker.py'))
+        installer = importlib.util.module_from_spec(spec); spec.loader.exec_module(installer)
+        base = {'runtime': 'native', 'daemonHome': '/home', 'cliCommand': ['/node', '/cli'], 'channel': '/channel',
+                'workspacePolicy': 'registered', 'allowedRoots': []}
+        old = {**base, 'tailscale': '/app/ts', 'nodeId': 'old', 'hostname': 'mac.ts.net', 'packetFilterHash': 'a'}
+        new = {**base, 'tailscale': '/bin/ts', 'tailscaleSocket': '/run/previews.sock', 'nodeId': 'new',
+               'hostname': 'previews.ts.net', 'packetFilterHash': 'b'}
+        stopped = {'entries': {'w.s': {'frontend': 32770, 'desired': 'stopped'}}}
+        running = {'entries': {'w.s': {'frontend': 32770, 'desired': 'running'}}}
+        nothing = lambda: {}
+        # Unchanged identity and a first install need no flag.
+        installer.check_identity(old, dict(old), running, False, nothing)
+        installer.check_identity({}, new, {}, False, nothing)
+        # A different node is refused without the explicit move, while a preview runs, and
+        # while the old node still publishes a port the ledger owns.
+        for ledger, move, publication in ((stopped, False, nothing), (running, True, nothing),
+                                          (stopped, True, lambda: {'TCP': {'32770': {'HTTPS': True}}})):
+            with self.assertRaises(ValueError):
+                installer.check_identity(old, new, ledger, move, publication)
+        installer.check_identity(old, new, stopped, True, lambda: {'TCP': {'443': {'HTTPS': True}}})
+        # The switch happens under the broker's lock, on what is on disk at that moment.
+        # A start the old broker consumed after any earlier look is seen and refused,
+        # and nothing is replaced or re-pinned.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(os.path.realpath(directory)) / 'broker'; channel = root / 'channel'
+            (channel / 'origins').mkdir(parents=True); root.chmod(0o700)
+            origin = channel / 'origins' / 'w.s.json'; origin.write_text('{}')
+            atomic(root / 'host-config.json', old)
+            atomic(root / 'https-broker-ledger.json', running)
+            replaced = []
+            class OldNode:
+                def __init__(self, config): self.config = config
+                def verify_node(self): replaced.append('preflight')
+                def publication(self): return {}
+            with self.assertRaises(ValueError):
+                installer.switch_pins(root, channel, new, True, lambda: replaced.append('files'), OldNode)
+            self.assertEqual(safe_read(root / 'host-config.json'), old)
+            self.assertNotIn('files', replaced)
+            self.assertTrue(origin.exists())
+            # While a broker run holds the lock the installer waits, then gives up cleanly.
+            with installer.broker_lock(root):
+                with self.assertRaises(ValueError):
+                    installer.switch_pins(root, channel, new, True, lambda: None, OldNode, wait=0.2)
+            # With everything stopped the old node is verified, files and pins switch, and
+            # reservations that name the old hostname are dropped.
+            atomic(root / 'https-broker-ledger.json', stopped)
+            installer.switch_pins(root, channel, new, True, lambda: replaced.append('files'), OldNode)
+            self.assertEqual(safe_read(root / 'host-config.json'), new)
+            self.assertEqual(replaced[-2:], ['preflight', 'files'])
+            self.assertFalse(origin.exists())
+            # A socket is accepted only when this user owns it inside a private directory.
+            import socket as sockets
+            private = root / 'node'; private.mkdir(mode=0o700)
+            listener = sockets.socket(sockets.AF_UNIX); listener.bind(str(private / 'd.sock'))
+            try:
+                installer.private_socket(private / 'd.sock')
+                private.chmod(0o755)
+                with self.assertRaises(ValueError):
+                    installer.private_socket(private / 'd.sock')
+                with self.assertRaises(ValueError):
+                    installer.private_socket(root / 'host-config.json')
+            finally:
+                listener.close()
+        # The CLI is pinned through its stable link, not the release an update will replace,
+        # so a reinstall after an update still matches the existing pin.
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(os.path.realpath(directory))
+            for release in ('release-1', 'release-2'):
+                (base / release / 'bin').mkdir(parents=True); (base / release / 'bin' / 'paseo').write_text('')
+            current = base / 'current'; current.symlink_to(base / 'release-1')
+            pinned = installer.stable_path(current / 'bin' / 'paseo')
+            self.assertEqual(pinned, str(current / 'bin' / 'paseo'))
+            current.unlink(); current.symlink_to(base / 'release-2')
+            self.assertEqual(installer.stable_path(current / 'bin' / 'paseo'), pinned)
+            installer.check_identity({**old, 'cliCommand': ['/node', pinned]},
+                                     {**old, 'cliCommand': ['/node', installer.stable_path(current / 'bin' / 'paseo')]},
+                                     running, False, nothing)
+            for bad in ('relative/paseo', str(base / 'current' / '..' / 'release-1' / 'bin' / 'paseo'), str(base / 'missing')):
+                with self.assertRaises(ValueError):
+                    installer.stable_path(bad)
+        # An existing broker directory that others can write is refused, never adopted.
+        with tempfile.TemporaryDirectory() as directory:
+            fresh = installer.prepare_deployment(Path(os.path.realpath(directory)) / 'new')
+            self.assertEqual(os.lstat(fresh).st_mode & 0o777, 0o700)
+            open_root = Path(os.path.realpath(directory)) / 'open'; open_root.mkdir(); open_root.chmod(0o777)
+            with self.assertRaises(ValueError):
+                installer.prepare_deployment(open_root)
+        # Leaving a node needs its identity and publication, not its access scope: adding the
+        # new node to the tailnet has usually changed the old node's filter already.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(os.path.realpath(directory)) / 'broker'; channel = root / 'channel'
+            (channel / 'origins').mkdir(parents=True); root.chmod(0o700)
+            atomic(root / 'host-config.json', old)
+            atomic(root / 'https-broker-ledger.json', stopped)
+            class ScopeChangedNode:
+                def __init__(self, config): pass
+                def verify_node(self): pass
+                def preflight(self): raise ValueError('Tailnet access scope changed; administrator review required')
+                def publication(self): return {}
+            installer.switch_pins(root, channel, new, True, lambda: None, ScopeChangedNode)
+            self.assertEqual(safe_read(root / 'host-config.json'), new)
+        # The same node with a changed access scope is re-pinned only on request, and the
+        # request never covers a different node.
+        rescoped = {**old, 'packetFilterHash': 'changed'}
+        with self.assertRaises(ValueError):
+            installer.check_identity(old, rescoped, running, False, nothing)
+        installer.check_identity(old, rescoped, running, False, nothing, accept_scope=True)
+        with self.assertRaises(ValueError):
+            installer.check_identity(old, {**rescoped, 'nodeId': 'other'}, stopped, False, nothing, accept_scope=True)
+        # Accepting a scope on the same node keeps the reservations running previews rely on.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(os.path.realpath(directory)) / 'broker'; channel = root / 'channel'
+            (channel / 'origins').mkdir(parents=True); root.chmod(0o700)
+            origin = channel / 'origins' / 'w.s.json'; origin.write_text('{}')
+            atomic(root / 'host-config.json', old)
+            atomic(root / 'https-broker-ledger.json', running)
+            installer.switch_pins(root, channel, rescoped, False, lambda: None, accept_scope=True)
+            self.assertEqual(safe_read(root / 'host-config.json'), rescoped)
+            self.assertTrue(origin.exists())
+        # What is accepted is shown grant by grant, with device names, so it can be judged.
+        rule = lambda source, first, last: {'Srcs': [source], 'IPProto': [6],
+                                            'Dsts': [{'Net': '100.64.0.1/32', 'Ports': {'First': first, 'Last': last}}]}
+        names = installer.device_names({'Self': {'DNSName': 'mac.ts.net.', 'TailscaleIPs': ['100.64.0.1']},
+                                        'Peer': {'k': {'DNSName': 'previews.ts.net.', 'TailscaleIPs': ['100.64.0.9']}}})
+        scope = lambda *rules: {'accessScope': installer.access_scope(list(rules))}
+        # Two sources swap what they may reach. Sets of sources and destinations are equal,
+        # yet one source gains every port, and the summary must say so.
+        before = scope(rule('100.64.0.9/32', 443, 443), rule('100.64.0.3/32', 0, 65535))
+        after = scope(rule('100.64.0.9/32', 0, 65535), rule('100.64.0.3/32', 443, 443))
+        change = installer.scope_change(before, after, names)
+        gained = [grant for grant in change['addedGrants'] if grant['source'] == '100.64.0.9/32']
+        self.assertEqual([(grant['ports'], grant['sourceDevice'], grant['destinationDevice']) for grant in gained],
+                         [('0-65535', 'previews', 'mac')])
+        self.assertEqual(len(change['addedGrants']), 2); self.assertEqual(len(change['removedGrants']), 2)
+        self.assertEqual({grant['sourceDevice'] for grant in change['removedGrants']}, {'previews', 'unknown device'})
+        # A protocol or other rule field is part of a grant too.
+        widened = scope({**rule('100.64.0.9/32', 443, 443), 'IPProto': [6, 17]})
+        self.assertEqual(len(installer.scope_change(scope(rule('100.64.0.9/32', 443, 443)), widened, names)['addedGrants']), 1)
+        # A changed hash with no grant difference, and an install with no earlier record,
+        # are stated as such with the full picture, never as "nothing changed".
+        raw = [rule('100.64.0.9/32', 443, 443)]
+        same = installer.scope_change(before, before, names, raw)
+        self.assertIn('not represented', same['comparison']); self.assertEqual(same['rawRules'], raw)
+        first = installer.scope_change({}, before, names)
+        self.assertIn('no earlier record', first['comparison']); self.assertEqual(len(first['allGrants']), 2)
+        # The move never excuses a change to anything else the broker is pinned to.
+        with self.assertRaises(ValueError):
+            installer.check_identity(old, {**new, 'daemonHome': '/elsewhere'}, stopped, True, nothing)
+
     def test_native_listener_rejects_wildcard_and_other_terminal(self):
         runtime = NativeRuntime({})
         runtime.command = lambda args: 'p123\nn*:40001\n'
@@ -44,24 +241,122 @@ class NativeWorkspacePolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'managed terminal'):
             runtime.listener_identity(40001, 'terminal_expected')
 
+    def test_native_in_process_checks_without_libproc(self):
+        # Runs on every platform: real structure types, stubbed kernel answers.
+        _, SocketFDInfo = _libproc_socket_types()
+        def socket_record(state=1, vflag=1, address=(127, 0, 0, 1), kind=2, reuse=False, port=40001):
+            info = SocketFDInfo()
+            info.psi.soi_kind = kind
+            info.psi.soi_options = 0x0200 if reuse else 0
+            tcp = info.psi.soi_proto.pri_tcp
+            tcp.tcpsi_state = state
+            tcp.tcpsi_ini.insi_vflag = vflag
+            tcp.tcpsi_ini.insi_lport = socket.htons(port)
+            for index, byte in enumerate(address): tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4[index] = byte
+            return info
+        size = ctypes.sizeof(SocketFDInfo)
+        cases = [
+            ({}, (40001, False)),
+            ({'state': 4}, None),  # an accepted connection on the backend port is not a listener
+            ({'vflag': 2}, None),  # IPv6 socket whose IPv4 view happens to read 127.0.0.1
+            ({'address': (0, 0, 0, 0)}, None),  # wildcard
+            ({'kind': 1}, None),  # not TCP
+            ({'reuse': True}, (40001, True)),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                self.assertEqual(loopback_listener_port(socket_record(**fields), size), expected)
+        with self.assertRaisesRegex(OSError, 'layout'):
+            loopback_listener_port(socket_record(), size - 8)
+
+        runtime = NativeRuntime({})
+        runtime.loopback_listening_ports = lambda pid: {40001: False}
+        self.assertTrue(runtime.in_process_check_agrees(40001, '123:1:2'))
+        self.assertFalse(runtime.in_process_check_agrees(40002, '123:1:2'))
+        runtime.loopback_listening_ports = lambda pid: {40001: True}
+        self.assertFalse(runtime.in_process_check_agrees(40001, '123:1:2'))  # shared port
+        def unevaluable(pid): raise OSError('Unexpected socket_fdinfo layout')
+        runtime.loopback_listening_ports = unevaluable
+        self.assertFalse(runtime.in_process_check_agrees(40001, '123:1:2'))
+        # agree_always_true: a check that says yes for every port never agrees.
+        runtime.loopback_listening_ports = lambda pid: {40001: False}
+        runtime.loopback_listener_held = lambda pid, port: True
+        self.assertFalse(runtime.in_process_check_agrees(40001, '123:1:2'))
+
+        recheck = NativeRuntime({})
+        recorded = {'listener': '123:1:2', 'terminal': 'terminal_fixture', 'backend': 40001}
+        recheck.process_identity = lambda pid: {'pid': pid, 'parent': 1, 'birth': '1:2'}
+        recheck.loopback_listening_ports = lambda pid: {40001: False}
+        def unreadable(pid): raise ValueError('Listener environment unavailable')
+        recheck.terminal_environment = unreadable
+        # An unreadable environment is a lost listener, never an identity change that stops the preview.
+        with self.assertRaisesRegex(ListenerLost, 'environment unavailable'):
+            recheck.listener_unchanged(recorded)
+        recheck.terminal_environment = lambda pid: 'terminal_other'
+        with self.assertRaisesRegex(ValueError, 'managed terminal'):
+            recheck.listener_unchanged(recorded)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process ownership probe')
+    def test_native_daemon_worker_alive_needs_the_same_birth(self):
+        runtime = NativeRuntime({})
+        me = runtime.process_identity(os.getpid())
+        self.assertIs(runtime.daemon_worker_alive(f"{os.getpid()}:{me['birth']}"), True)
+        self.assertIs(runtime.daemon_worker_alive(f"{os.getpid()}:1:2"), False)  # pid reused
+        self.assertIs(runtime.daemon_worker_alive('unreadable'), True)  # cannot tell: keep it
+
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS process ownership probe')
     def test_real_native_listener_identity(self):
         # Disposable HTTP fixture only; never start or stop an installed daemon.
         runtime = NativeRuntime({})
-        code = 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); print(s.getsockname()[1],flush=True); time.sleep(30)'
-        process = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, text=True,
+        code = ('import socket,sys,time; s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); '
+                'print(s.getsockname()[1],flush=True); c,_=s.accept(); print("accepted",flush=True); '
+                'sys.stdin.readline(); s.close(); print("closed",flush=True); time.sleep(30)')
+        process = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                    env={**os.environ, 'PASEO_TERMINAL_ID': 'terminal_fixture'})
+        client = None
         try:
             port = int(process.stdout.readline())
+            client = socket.create_connection(('127.0.0.1', port), timeout=5)
+            self.assertEqual(process.stdout.readline().strip(), 'accepted')
             identity = runtime.listener_identity(port, 'terminal_fixture')
             self.assertTrue(identity.startswith(str(process.pid) + ':'))
             self.assertEqual(runtime.listener_identity(port, 'terminal_fixture'), identity)
             with self.assertRaisesRegex(ValueError, 'managed terminal'):
                 runtime.listener_identity(port, 'terminal_other')
+            # The in-process recheck used during a timeout grace: no subprocess,
+            # and its libproc socket layout agrees with what lsof just proved.
+            recorded = {'listener': identity, 'terminal': 'terminal_fixture', 'backend': port}
+            self.assertTrue(runtime.in_process_check_agrees(port, identity))
+            self.assertFalse(runtime.in_process_check_agrees(port + 1 if port < 65535 else port - 1, identity))
+            self.assertTrue(runtime.listener_unchanged(recorded))
+            with self.assertRaisesRegex(ValueError, 'managed terminal'):
+                runtime.listener_unchanged({**recorded, 'terminal': 'terminal_other'})
+            process.stdin.write('\n'); process.stdin.flush(); process.stdout.readline()
+            # Alive with the same identity and an accepted connection still open on
+            # the backend port, but no longer listening: the listener is lost.
+            with self.assertRaisesRegex(ListenerLost, 'loopback port'):
+                runtime.listener_unchanged(recorded)
         finally:
-            process.terminate()
+            if client: client.close()
+            process.kill()
             process.wait(timeout=5)
-            process.stdout.close()
+            process.stdout.close(); process.stdin.close()
+        with self.assertRaisesRegex(ListenerLost, 'exited'):
+            runtime.listener_unchanged(recorded)
+        # A wildcard bind is not the loopback address the route proxies to, and a
+        # listener that allows shared-port binding cannot be vouched for: neither earns grace.
+        variants = {'wildcard': code.replace('"127.0.0.1"', '"0.0.0.0"'),
+                    'shared': code.replace('s.bind(', 's.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEPORT,1); s.bind(')}
+        for name, variant in variants.items():
+            other = subprocess.Popen([sys.executable, '-c', variant], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                port = int(other.stdout.readline())
+                self.assertFalse(runtime.in_process_check_agrees(port, f'{other.pid}:0'), name)
+                if name == 'shared':
+                    with self.assertRaisesRegex(OSError, 'Shared-port'):
+                        runtime.loopback_listener_held(other.pid, port)
+            finally:
+                other.kill(); other.wait(timeout=5); other.stdout.close(); other.stdin.close()
 
     def test_registered_native_workspace_uses_real_host_path(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -77,6 +372,10 @@ class NativeWorkspacePolicyTests(unittest.TestCase):
             workspace['archivedAt'] = '2026-10-11'
             with self.assertRaisesRegex(ValueError, 'archived'):
                 runtime.current('wks_native', 'preview')
+            # A stop still finds the archived workspace's service by its exact name.
+            self.assertEqual(runtime.stoppable('wks_native', 'preview')['scriptName'], 'preview')
+            with self.assertRaisesRegex(ValueError, 'could not be found to stop'):
+                runtime.stoppable('wks_native', 'other')
             del workspace['archivedAt']
             alias = root / 'alias'
             alias.symlink_to(root, target_is_directory=True)
@@ -296,6 +595,53 @@ class WorkspacePolicyTests(unittest.TestCase):
                 installer.approve_workspaces(self.config, [approval], self.workspaces)
 
 
+    def test_installer_accepts_reviewed_scope_on_same_node_only(self):
+        spec = importlib.util.spec_from_file_location('installer', Path(__file__).with_name('install-https-broker.py'))
+        installer = importlib.util.module_from_spec(spec); spec.loader.exec_module(installer)
+        rule = lambda source: {'Srcs': [source], 'IPProto': [6],
+                               'Dsts': [{'Net': '100.64.0.1/32', 'Ports': {'First': 32768, 'Last': 60999}}]}
+        status = {'Self': {'DNSName': 'aubrey.ts.net.', 'TailscaleIPs': ['100.64.0.1']},
+                  'Peer': {'k': {'DNSName': 'previews.ts.net.', 'TailscaleIPs': ['100.64.0.9']}}}
+        before_rules, after_rules = [rule('100.64.0.3/32')], [rule('100.64.0.3/32'), rule('100.64.0.9/32')]
+        pinned = lambda **change: {'nodeId': 'n1', 'hostname': 'aubrey.ts.net', 'packetFilterHash': 'old', **change}
+        old = pinned(accessScope=installer.access_scope(before_rules))
+        self.assertIsNone(installer.pin_network(old, pinned(), status, before_rules))
+        self.assertIsNone(installer.pin_network({}, pinned(packetFilterHash='new'), status, after_rules))
+        # A changed scope on the same node refuses without the flag, printing what it would accept.
+        with self.assertRaisesRegex(ValueError, '--accept-access-scope') as refused:
+            installer.pin_network(old, pinned(packetFilterHash='new'), status, after_rules)
+        self.assertIn('"sourceDevice": "previews"', str(refused.exception))
+        config = pinned(packetFilterHash='new')
+        accepted = installer.pin_network(old, config, status, after_rules, accept_scope=True)
+        self.assertEqual([(grant['source'], grant['sourceDevice'], grant['destinationDevice']) for grant in accepted['addedGrants']],
+                         [('100.64.0.9/32', 'previews', 'aubrey')])
+        self.assertEqual(accepted['removedGrants'], [])
+        self.assertEqual(config['accessScope'], installer.access_scope(after_rules))
+        # The flag never covers a different node or hostname.
+        for other in (pinned(packetFilterHash='new', nodeId='n2'), pinned(packetFilterHash='new', hostname='other.ts.net'),
+                      pinned(nodeId='n2')):
+            with self.assertRaisesRegex(ValueError, 'network identity'):
+                installer.pin_network(old, other, status, after_rules, accept_scope=True)
+        # A config pinned before access scopes were recorded lists every current grant.
+        legacy = {key: old[key] for key in ('nodeId', 'hostname', 'packetFilterHash')}
+        first = installer.pin_network(legacy, pinned(packetFilterHash='new'), status, after_rules, accept_scope=True)
+        self.assertIn('no earlier record', first['comparison']); self.assertEqual(len(first['allGrants']), 2)
+        # The commit happens under the broker's own lock, against the config that was checked.
+        from channel_identity import broker_lock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(os.path.realpath(directory)); root.chmod(0o700)
+            atomic(root / 'host-config.json', old)
+            replaced = []
+            installer.commit_under_lock(root, old, config, lambda: replaced.append('first'))
+            self.assertEqual((safe_read(root / 'host-config.json'), replaced), (config, ['first']))
+            with self.assertRaisesRegex(ValueError, 'changed during install'):
+                installer.commit_under_lock(root, old, pinned(packetFilterHash='other'), lambda: replaced.append('stale'))
+            with broker_lock(root):
+                with self.assertRaisesRegex(ValueError, 'busy'):
+                    installer.commit_under_lock(root, config, config, lambda: replaced.append('busy'), wait=0.2)
+            self.assertEqual((safe_read(root / 'host-config.json'), replaced), (config, ['first']))
+
+
 class Fake:
     def __init__(self):
         self.config = {'TCP': {'44443': {'HTTPS': True}}, 'Web': {'test.example.ts.net:44443': {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:39000'}}}}}
@@ -306,11 +652,25 @@ class Fake:
         self.fail_verify = False
         self.daemon = 'boot:100:1'
     def daemon_identity(self): return self.daemon
+    daemon_started = 0.0
+    def daemon_worker(self): return {'identity': self.daemon, 'startedAt': self.daemon_started}
+    def daemon_worker_alive(self, identity): return identity == self.daemon
     def preflight(self): pass
     def registered_ports(self): return {33487,39000}
+    # 'archived': start policy refuses the workspace; 'missing': the daemon no longer knows it.
+    workspace_state = 'available'
+    # The daemon is restarting: its CLI cannot connect.
+    daemon_down = False
     def current(self, w, s):
+        if self.daemon_down: raise DaemonUnavailable('Daemon unreachable')
+        if self.workspace_state != 'available': raise WorkspaceUnavailable('Unknown, archived or unsupported workspace')
         if w != 'wks_test' or s != 'preview': raise ValueError('Unknown service')
         return copy.deepcopy(self.entry)
+    def stoppable(self, w, s):
+        if self.workspace_state == 'missing' or w != 'wks_test' or s != 'preview':
+            return Runtime.stoppable(self, w, s)
+        return copy.deepcopy(self.entry)
+    def cli(self, args): raise ValueError('Native daemon CLI refused the preview operation')
     def publication(self):
         if any(self.config.get('AllowFunnel', {}).values()): raise ValueError('Unexpected Funnel')
         return copy.deepcopy(self.config)
@@ -329,6 +689,24 @@ class Fake:
         self.config['TCP'].pop(str(p), None); self.config['Web'].pop(f'test.example.ts.net:{p}', None)
     def verify(self, url):
         if self.fail_verify: raise subprocess.CalledProcessError(1, 'verify')
+    # The in-process recheck during a timeout grace: 'same', 'exited', 'terminal',
+    # 'closed' (alive but no longer listening) or 'error' (cannot evaluate).
+    listener_state = 'same'
+    agrees = True
+    def listener_unchanged(self, entry):
+        state = self.listener_state
+        if state == 'exited': raise ListenerLost('Backend listener process exited')
+        if state == 'closed': raise ListenerLost('Backend listener no longer holds its loopback port')
+        if state == 'terminal': raise ValueError('Listener is not owned by the managed terminal')
+        if state == 'error': raise OSError('Unexpected socket_fdinfo layout')
+        return True
+    def in_process_check_agrees(self, port, listener): return self.agrees
+    # The direct loopback connect during a timeout grace: 'yes', 'refused' or 'error'.
+    accepts = 'yes'
+    def backend_accepts(self, port):
+        if self.accepts == 'refused': raise ListenerLost('Backend port refused a direct connection')
+        if self.accepts == 'error': raise OSError('timed out')
+        return True
 
 
 class Tests(unittest.TestCase):
@@ -358,6 +736,17 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):self.b.handle(queued)
         self.b.reconcile();self.assertEqual(self.runtime.starts,0);self.assertNotIn('44444',self.runtime.config['TCP'])
         self.assertEqual(self.b.handle(self.request())['frontendPort'],44444)
+    def test_stop_in_unavailable_workspace_still_ends_the_service(self):
+        # Stopping is always safe, so start policy for an archived workspace must not keep it running.
+        self.b.handle(self.request()); self.runtime.workspace_state = 'archived'
+        self.assertEqual(self.b.handle(self.request('stop')), {'status': 'stopped'})
+        self.assertEqual(self.runtime.entry['lifecycle'], 'stopped')
+        self.assertNotIn('44444', self.runtime.config['TCP'])
+        # A workspace the daemon no longer knows cannot name its service: say so, in a fixed message.
+        self.runtime.entry['lifecycle'] = 'running'; self.runtime.workspace_state = 'missing'
+        with self.assertRaises(WorkspaceUnavailable) as raised: self.b.handle(self.request('stop'))
+        self.assertEqual(public_error(str(raised.exception)), str(raised.exception))
+        self.assertEqual(self.b.ledger['entries']['wks_test.preview']['desired'], 'stopped')
     def test_backend_reuse_fails_closed(self):
         self.b.handle(self.request());self.runtime.entry['terminalId']='different-process'
         self.b.reconcile();self.assertNotIn('44444',self.runtime.config['TCP']);self.assertEqual(self.runtime.starts,0)
@@ -373,6 +762,261 @@ class Tests(unittest.TestCase):
         self.runtime.fail_verify=True
         self.assertEqual(self.b.handle(self.request())['status'],'pending')
         self.assertNotIn('44444',self.runtime.config['TCP'])
+    def test_check_timeouts_keep_route_only_within_grace(self):
+        def timeout(p): raise subprocess.TimeoutExpired('curl', 3)
+        def refused(p): raise subprocess.CalledProcessError(7, 'curl')
+        def timing_out(state):
+            return lambda b, rt: (setattr(rt, 'backend_ready', timeout), setattr(rt, 'listener_state', state))
+        def ledger_entry(b): return b.ledger['entries']['wks_test.preview']
+        def later(b, seconds):
+            entry = ledger_entry(b)
+            for field in ('daemonGapSince', 'verifiedAt'):
+                if type(entry.get(field)) in (int, float): entry[field] -= seconds
+        def stop(b):
+            # During the daemon gap the link goes and the stop is recorded at once; only
+            # the daemon's own stop of the process waits for the daemon (a known edge).
+            try: b.handle(self.request('stop'))
+            except DaemonUnavailable: pass
+        container = lambda rt: (setattr(rt, 'listener_unchanged', lambda e: Runtime.listener_unchanged(rt, e)),
+                                setattr(rt, 'in_process_check_agrees', lambda p, l: Runtime.in_process_check_agrees(rt, p, l)))
+        steps = {
+            'ok': lambda b, rt: (setattr(rt, 'backend_ready', lambda p: None), setattr(rt, 'listener_state', 'same'), setattr(rt, 'accepts', 'yes'), setattr(rt, 'daemon_down', False)),
+            # #587 slice 4: a check that lands while the daemon restarts.
+            'daemon down': lambda b, rt: setattr(rt, 'daemon_down', True),
+            'gap over': lambda b, rt: (setattr(rt, 'daemon_down', True), ledger_entry(b).update(daemonGapSince=time.time() - DAEMON_GAP_SECONDS - 1)),
+            'back, service gone': lambda b, rt: (setattr(rt, 'daemon_down', False), rt.entry.update(lifecycle='stopped')),
+            # Time passes between checks: the gap start and the last verification age.
+            'down 20s later': lambda b, rt: (later(b, 20), setattr(rt, 'daemon_down', True), timing_out('same')(b, rt)),
+            'timeout 20s later': lambda b, rt: (later(b, 20), setattr(rt, 'daemon_down', False), timing_out('same')(b, rt)),
+            'down 61s later': lambda b, rt: (later(b, 61), setattr(rt, 'daemon_down', True)),
+            'back, other listener': lambda b, rt: (setattr(rt, 'daemon_down', False), setattr(rt, 'listener_identity', lambda p, t: 'another:1')),
+            'timeout': timing_out('same'),
+            'refused': lambda b, rt: setattr(rt, 'backend_ready', refused),
+            'terminal': timing_out('terminal'),  # a live process now claims another terminal
+            'exited': timing_out('exited'),
+            'closed': timing_out('closed'),  # alive, same identity, no longer listening
+            'unevaluable': timing_out('error'),
+            # Same process still listed as listening, but the port refuses a connection.
+            'port refuses': lambda b, rt: (timing_out('same')(b, rt), setattr(rt, 'accepts', 'refused')),
+            'connect unknown': lambda b, rt: (timing_out('same')(b, rt), setattr(rt, 'accepts', 'error')),
+            # Sustained load: checks keep timing out for nine of the ten minutes.
+            'later': lambda b, rt: (timing_out('same')(b, rt), ledger_entry(b).update(verifiedAt=time.time() - PROBE_ONLY_SECONDS + 60)),
+            'stale': lambda b, rt: (setattr(rt, 'backend_ready', timeout), ledger_entry(b).update(verifiedAt=time.time() - PROBE_ONLY_SECONDS - 1)),
+            'clock back': lambda b, rt: (setattr(rt, 'backend_ready', timeout), ledger_entry(b).update(verifiedAt=time.time() + 60)),
+            'disagreeing ok': lambda b, rt: (setattr(rt, 'backend_ready', lambda p: None), setattr(rt, 'agrees', False)),
+            'stop': lambda b, rt: stop(b),
+        }
+        # setup, steps, then (route published, ledger status, desired, misses)
+        cases = [
+            (None, ['timeout'], (True, 'unverified', 'running', 1)),
+            # Sustained timeouts with a healthy listener keep the route (#358).
+            (None, ['timeout'] * 6, (True, 'unverified', 'running', 6)),
+            (None, ['timeout'] * 3 + ['later'], (True, 'unverified', 'running', 4)),
+            (None, ['timeout'] * 6 + ['ok'], (True, 'ready', 'running', None)),
+            # Past the bound the probe alone no longer keeps it; a clean check republishes.
+            (None, ['timeout', 'stale'], (False, 'withdrawn', 'running', None)),
+            (None, ['timeout', 'stale', 'ok'], (True, 'ready', 'running', None)),
+            (None, ['clock back'], (False, 'withdrawn', 'running', None)),
+            (None, ['timeout', 'timeout', 'ok', 'timeout', 'timeout'], (True, 'unverified', 'running', 2)),
+            (None, ['timeout', 'terminal'], (False, 'failed', 'stopped', None)),
+            (None, ['timeout', 'refused'], (False, 'failed', 'running', None)),
+            # A process that exits, is replaced or stops accepting withdraws at once but
+            # keeps the running intent, so the next clean check republishes it.
+            (None, ['timeout'] * 4 + ['exited'], (False, 'failed', 'running', None)),
+            (None, ['timeout'] * 4 + ['closed'], (False, 'failed', 'running', None)),
+            (None, ['timeout'] * 4 + ['port refuses'], (False, 'failed', 'running', None)),
+            (None, ['timeout', 'closed', 'ok'], (True, 'ready', 'running', None)),
+            (None, ['unevaluable'], (False, 'withdrawn', 'running', None)),
+            (None, ['connect unknown'], (False, 'withdrawn', 'running', None)),
+            (None, ['disagreeing ok', 'timeout'], (False, 'withdrawn', 'running', None)),
+            (container, ['timeout'], (False, 'withdrawn', 'running', None)),
+            (None, ['timeout'] * 4 + ['stop'], (False, 'stopped', 'stopped', None)),
+            # The daemon restart gap keeps a healthy route while the probe passes, and the
+            # first check after it must find the same running service and listener.
+            (None, ['daemon down'] * 3, (True, 'unverified', 'running', 3)),
+            (None, ['daemon down', 'daemon down', 'ok'], (True, 'ready', 'running', None)),
+            (None, ['daemon down', 'gap over'], (False, 'withdrawn', 'running', None)),
+            # The 60 seconds run from the first down check: repeated failures do not renew
+            # them, nor does a timeout in between.
+            (None, ['daemon down'] + ['down 20s later'] * 3, (False, 'withdrawn', 'running', None)),
+            (None, ['daemon down', 'timeout 20s later', 'down 20s later', 'timeout 20s later', 'down 20s later'], (False, 'withdrawn', 'running', None)),
+            # A full verification ends the gap, so a later restart gets its own 60 seconds.
+            (None, ['daemon down', 'ok', 'down 61s later'], (True, 'unverified', 'running', 1)),
+            (None, ['daemon down', 'exited'], (False, 'failed', 'running', None)),
+            (None, ['daemon down', 'back, service gone'], (False, 'failed', 'stopped', None)),
+            (None, ['daemon down', 'back, other listener'], (False, 'failed', 'stopped', None)),
+            (container, ['daemon down'], (False, 'withdrawn', 'running', None)),
+            (None, ['daemon down', 'stop'], (False, 'stopped', 'stopped', None)),
+        ]
+        for driver in ('reconcile', 'status'):
+            for setup, sequence, expected in cases:
+                with self.subTest(driver=driver, sequence=sequence, container=setup is not None):
+                    runtime = Fake(); broker = Broker(self.c, runtime)
+                    broker.ledger = {'entries': {}, 'requests': {}}
+                    if setup: setup(runtime)
+                    broker.handle(self.request())
+                    for step in sequence:
+                        steps[step](broker, runtime)
+                        if driver == 'reconcile':
+                            broker.reconcile()
+                        else:
+                            try: result = broker.handle(self.request('status'))
+                            except Exception: result = {'status': 'failed'}
+                            # An unverified route is never reported as ready or with its URL.
+                            if step not in ('ok', 'disagreeing ok'): self.assertNotIn('url', result)
+                    entry = safe_read(broker.ledger_path)['entries']['wks_test.preview']
+                    self.assertEqual(('44444' in runtime.config['TCP'], entry['status'], entry['desired'], entry.get('misses')), expected)
+                    gap = sequence[-1] in ('daemon down', 'gap over', 'down 20s later', 'down 61s later')
+                    if expected[1] == 'unverified': self.assertEqual(entry['error'], DAEMON_GAP_MESSAGE if gap else DELAYED_MESSAGE)
+                    if not expected[0]: self.assertNotIn('url', entry)
+                    if expected[1] == 'stopped': self.assertNotIn('error', entry)
+                    lost = {'exited': 'Backend listener process exited', 'closed': 'Backend listener no longer holds its loopback port',
+                            'port refuses': 'Backend port refused a direct connection'}
+                    if sequence[-1] in lost: self.assertEqual(entry['error'], lost[sequence[-1]])
+                    if expected[1] == 'withdrawn': self.assertEqual(entry['error'], DAEMON_DOWN_MESSAGE if gap else TIMED_OUT_MESSAGE)
+
+    def test_direct_probe_connects_and_curl_timeouts_count_as_timeouts(self):
+        # The real probe: a listening loopback port accepts; a closed one is evidence.
+        runtime = Runtime({'docker': '/usr/bin/false', 'context': 'none'})
+        with socket.socket() as server:
+            server.bind(('127.0.0.1', 0)); server.listen(1)
+            port = server.getsockname()[1]
+            self.assertIs(runtime.backend_accepts(port), True)
+        with self.assertRaises(ListenerLost):
+            runtime.backend_accepts(port)
+        # curl's own --max-time (exit 28) is a check that did not finish, not a failure.
+        def run(args, **kw): raise subprocess.CalledProcessError(kw.get('code', 28), args)
+        with patch('subprocess.run', side_effect=lambda args, **kw: run(args)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runtime.command(['/usr/bin/curl', '--max-time', '3', 'http://127.0.0.1:1/'])
+        with patch('subprocess.run', side_effect=subprocess.CalledProcessError(7, ['/usr/bin/curl'])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                runtime.command(['/usr/bin/curl', 'http://127.0.0.1:1/'])
+        with patch('subprocess.run', side_effect=subprocess.CalledProcessError(28, ['/usr/sbin/lsof'])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                runtime.command(['/usr/sbin/lsof'])
+
+    def test_native_daemon_down_needs_evidence(self):
+        home = self.root / 'daemon-home'; home.mkdir()
+        runtime = NativeRuntime({'daemonHome': str(home), 'cliCommand': ['/usr/bin/false']})
+        self.assertIs(runtime.daemon_unreachable(), True)  # no pid file
+        with socket.socket() as server:
+            server.bind(('127.0.0.1', 0)); server.listen(1)
+            port = server.getsockname()[1]
+            (home / 'paseo.pid').write_text(json.dumps({'pid': 1, 'listen': f'127.0.0.1:{port}'}))
+            self.assertIs(runtime.daemon_unreachable(), False)
+            # A CLI failure while the daemon answers is a real failure, as before.
+            with patch('subprocess.run', side_effect=subprocess.CalledProcessError(1, ['/usr/bin/false'])):
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    runtime.cli(['workspace', 'ls'])
+                self.assertNotIsInstance(raised.exception, DaemonUnavailable)
+        self.assertIs(runtime.daemon_unreachable(), True)  # port refuses
+        with patch('subprocess.run', side_effect=subprocess.CalledProcessError(1, ['/usr/bin/false'])):
+            with self.assertRaises(DaemonUnavailable):
+                runtime.cli(['workspace', 'ls'])
+        # A port that neither accepts nor refuses, as on a loaded machine, is no evidence.
+        with patch('socket.create_connection', side_effect=socket.timeout('timed out')):
+            self.assertIs(runtime.daemon_unreachable(), False)
+        (home / 'paseo.pid').write_text('not json')
+        self.assertIs(runtime.daemon_unreachable(), False)  # unreadable: no evidence
+
+    def test_stop_during_daemon_gap_is_carried_out_when_the_daemon_returns(self):
+        def stopped_during_gap():
+            runtime = Fake(); broker = Broker(self.c, runtime)
+            broker.ledger = {'entries': {}, 'requests': {}}
+            broker.handle(self.request())
+            runtime.daemon_down = True
+            with self.assertRaises(DaemonUnavailable):
+                broker.handle(self.request('stop'))
+            entry = broker.ledger['entries']['wks_test.preview']
+            # The link goes and the stop is recorded at once.
+            self.assertEqual((entry['desired'], entry['status'], '44444' in runtime.config['TCP']), ('stopped', 'stopped', False))
+            return runtime, broker, entry
+        # The daemon is back: the next cycle stops the same process, once.
+        runtime, broker, entry = stopped_during_gap()
+        broker.reconcile()
+        self.assertEqual(runtime.entry['lifecycle'], 'running')  # still down: kept pending
+        runtime.daemon_down = False
+        broker.reconcile()
+        self.assertEqual((runtime.entry['lifecycle'], entry['status'], entry.get('stopPending')), ('stopped', 'stopped', None))
+        # A service started again since then runs in another terminal and is left alone.
+        runtime, broker, entry = stopped_during_gap()
+        runtime.daemon_down = False
+        runtime.entry['terminalId'] = 'started-again'
+        broker.reconcile()
+        self.assertEqual((runtime.entry['lifecycle'], entry.get('stopPending')), ('running', None))
+        # Too long after the stop, nothing is repeated.
+        runtime, broker, entry = stopped_during_gap()
+        runtime.daemon_down = False
+        entry['stoppedAt'] -= STOP_RETRY_SECONDS + 1
+        broker.reconcile()
+        self.assertEqual((runtime.entry['lifecycle'], entry.get('stopPending')), ('running', None))
+
+    def test_restart_recovery_survives_a_timed_out_identity_check(self):
+        # restore-after-restart on; the daemon restart kills the service, and the
+        # next cycle's daemon identity call times out. The route is withdrawn, but
+        # recovery still brings the preview back after a clean cycle, as on main.
+        self.c['restoreAfterRestart'] = True
+        self.b.handle(self.request())
+        self.runtime.daemon = 'boot:200:2'
+        self.runtime.entry.update(lifecycle='stopped', terminalId=None, port=33488)
+        self.runtime.listener_state = 'exited'
+        def slow(): raise subprocess.TimeoutExpired('lsof', 12)
+        self.runtime.daemon_identity = slow
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['desired'], entry['status']), ('running', 'failed'))
+        self.assertNotIn('44444', self.runtime.config['TCP'])
+        del self.runtime.daemon_identity
+        self.runtime.listener_state = 'same'
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['status'], entry['backend'], self.runtime.starts), ('ready', 33488, 1))
+        self.assertIn('44444', self.runtime.config['TCP'])
+
+    def test_timed_out_cleanup_removal_keeps_the_definite_error(self):
+        # The daemon changes during verification and the cleanup removal times out:
+        # the recovery decision stands with the removal pending, and no grace starts.
+        self.c['restoreAfterRestart'] = True
+        self.b.handle(self.request())
+        calls = iter(['boot:100:1', 'boot:100:1', 'boot:200:2'])
+        self.runtime.daemon_identity = lambda: next(calls, 'boot:200:2')
+        def slow(p): raise subprocess.TimeoutExpired('tailscale', 12)
+        self.runtime.remove_mapping = slow
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['status'], entry['error'], entry.get('removalPending')), ('pending', 'Daemon changed during verification', True))
+        self.assertNotIn('misses', entry); self.assertNotIn('url', entry)
+        self.assertIn('44444', self.runtime.config['TCP'])  # still published until a removal succeeds
+
+    def test_timed_out_stale_route_removal_after_restart_keeps_recovery_pending(self):
+        # After a daemon restart the stale route must go before recovery starts the
+        # service. If that removal times out, recovery stays pending with the removal
+        # pending, the service is not started and no grace begins.
+        self.c['restoreAfterRestart'] = True
+        self.b.handle(self.request())
+        self.runtime.daemon = 'boot:200:2'
+        self.runtime.entry.update(lifecycle='stopped', terminalId=None, port=33488)
+        def slow(p): raise subprocess.TimeoutExpired('tailscale', 12)
+        self.runtime.remove_mapping = slow
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['status'], entry['error'], entry.get('removalPending'), entry['desired']),
+                         ('pending', 'Removing the stale route after a daemon restart is pending', True, 'running'))
+        self.assertNotIn('misses', entry); self.assertNotIn('url', entry); self.assertEqual(self.runtime.starts, 0)
+
+    def test_start_during_timeout_grace_starts_a_fresh_count(self):
+        self.b.handle(self.request())
+        def timeout(p): raise subprocess.TimeoutExpired('curl', 3)
+        self.runtime.backend_ready = timeout
+        self.b.reconcile()
+        self.assertEqual(safe_read(self.b.ledger_path)['entries']['wks_test.preview']['misses'], 1)
+        result = self.b.handle(self.request())
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        # An explicit start under load still withdraws an unproven route, as before.
+        self.assertEqual(result['status'], 'pending'); self.assertNotIn('url', result)
+        self.assertNotIn('misses', entry); self.assertNotIn('44444', self.runtime.config['TCP'])
+
     def test_external_conflict_never_removed(self):
         self.b.handle(self.request());self.runtime.config['Web']['test.example.ts.net:44444']['Handlers']['/']['Proxy']='http://127.0.0.1:55555'
         with self.assertRaises(ValueError):self.b.handle(self.request('stop'))
@@ -442,6 +1086,168 @@ class Tests(unittest.TestCase):
         self.b.handle(self.request());Broker(self.c,self.runtime).reconcile()
         self.assertEqual(self.runtime.sets,1);self.assertEqual(self.runtime.starts,0)
 
+    def test_stop_reason_is_recorded_only_when_it_can_be_shown(self):
+        def stop_service_and_check(daemon=None, started_after_verify=None):
+            entry = self.b.ledger['entries']['wks_test.preview']
+            if daemon:
+                self.runtime.daemon = daemon
+                self.runtime.daemon_started = entry['verifiedAt'] + started_after_verify
+            self.runtime.entry['lifecycle'] = 'stopped'
+            self.b.reconcile()
+            return self.b.ledger['entries']['wks_test.preview']
+        self.b.handle(self.request())
+        self.assertEqual(stop_service_and_check()['stopReason'], 'exited')
+        self.b.handle(self.request())
+        restarted = stop_service_and_check('boot:200:2', 5)
+        self.assertEqual(restarted['stopReason'], 'daemon_restart')
+        self.assertEqual(restarted['restartedAt'], self.runtime.daemon_started)
+        # A stop that may have happened up to a minute before an unrelated restart, or
+        # just beyond one broker cycle, cannot be tied to the restart.
+        for gap in (60, RESTART_ATTRIBUTION_SECONDS + 1):
+            self.b.handle(self.request())
+            unexplained = stop_service_and_check(f'boot:{300 + gap}:3', gap)
+            self.assertNotIn('stopReason', unexplained)
+            self.assertNotIn('restartedAt', unexplained)
+            self.assertEqual(unexplained['desired'], 'stopped')
+        self.b.handle(self.request())
+        self.b.handle(self.request('stop'))
+        self.assertEqual(self.b.ledger['entries']['wks_test.preview']['stopReason'], 'stopped')
+
+    def test_restart_cause_counts_every_time_the_service_was_seen_alive(self):
+        # Nov 23, 6:35 PM: a restart that closed a preview's terminal in the middle of a
+        # check read as process_changed, and one whose last full verification was 30.19 s
+        # old read as no cause. Both previews were seen alive just before the restart.
+        def entry(): return self.b.ledger['entries']['wks_test.preview']
+        def restart_now():
+            self.runtime.daemon = f'boot:{uuid.uuid4().int % 10**9}:9'
+            self.runtime.daemon_started = time.time()
+            self.runtime.entry['lifecycle'] = 'stopped'
+        def age(seconds):
+            for field in ('verifiedAt', 'aliveAt'): entry()[field] -= seconds
+        # Stopped mid-check: a stop whose cause is decided, not a changed process.
+        self.b.handle(self.request()); age(100)
+        self.runtime.verify = lambda url: restart_now()
+        self.b.reconcile()
+        self.assertEqual((entry()['desired'], entry().get('stopReason')), ('stopped', 'daemon_restart'))
+        del self.runtime.verify
+        # Seen alive only by the direct probe, while the daemon was down for the restart.
+        self.b.handle(self.request()); age(100)
+        self.runtime.daemon_down = True
+        self.b.reconcile()
+        self.assertEqual(entry()['status'], 'unverified')
+        self.runtime.daemon_down = False
+        restart_now()
+        self.b.reconcile()
+        self.assertEqual(entry().get('stopReason'), 'daemon_restart')
+        # Not seen alive within the window: still no cause.
+        self.b.handle(self.request()); age(RESTART_ATTRIBUTION_SECONDS + 1)
+        restart_now()
+        self.b.reconcile()
+        self.assertNotIn('stopReason', entry())
+        # A probe that fails proves nothing alive: the listener is gone (or refuses) while
+        # the daemon is down, so the restart that follows is not named.
+        for failure in (('listener_state', 'exited'), ('accepts', 'refused')):
+            self.b.handle(self.request()); age(RESTART_ATTRIBUTION_SECONDS + 1)
+            self.runtime.daemon_down = True
+            setattr(self.runtime, *failure)
+            self.b.reconcile()
+            self.runtime.daemon_down = False
+            self.runtime.listener_state, self.runtime.accepts = 'same', 'yes'
+            restart_now()
+            self.b.reconcile()
+            self.assertNotIn('stopReason', entry())
+
+    def test_serving_worker_is_read_once_per_run(self):
+        # Two previews survive one restart; the reconcile run reads the serving worker
+        # once for both. A restart between them in the same run kills the second, which
+        # still reads daemon_restart, not the first one's worker.
+        def two_previews():
+            runtime = Fake(); broker = Broker(self.c, runtime)
+            broker.ledger = {'entries': {}, 'requests': {}}
+            broker.handle(self.request())
+            second = copy.deepcopy(broker.ledger['entries']['wks_test.preview'])
+            second.update(service='second', frontend=44445)
+            broker.ledger['entries']['wks_test.second'] = second
+            base = runtime.current
+            runtime.current = lambda w, s: base(w, 'preview') if s == 'second' else base(w, s)
+            reads = []
+            real = runtime.daemon_worker
+            runtime.daemon_worker = lambda: (reads.append(runtime.daemon), real())[1]
+            runtime.daemon, runtime.daemon_started = 'boot:500:2', time.time()
+            return runtime, broker, reads
+        runtime, broker, reads = two_previews()
+        broker.reconcile()
+        self.assertEqual(len(reads), 1)
+        self.assertEqual({e['daemonWorker']['identity'] for e in broker.ledger['entries'].values()}, {'boot:500:2'})
+        # A restart between the two entries of one run.
+        runtime, broker, reads = two_previews()
+        calls = []
+        checked = runtime.current
+        def current(w, s):
+            calls.append(s)
+            if len(calls) == 3:  # the second entry's first read: restart and kill it
+                runtime.daemon, runtime.daemon_started = 'boot:600:3', time.time()
+                runtime.entry['lifecycle'] = 'stopped'
+            return checked(w, s)
+        runtime.current = current
+        broker.reconcile()
+        self.assertNotEqual(calls[0], calls[2])
+        entries = {e['service']: e for e in broker.ledger['entries'].values()}
+        survivor, killed = entries[calls[0]], entries[calls[2]]
+        self.assertEqual((survivor['status'], survivor['daemonWorker']['identity']), ('ready', 'boot:500:2'))
+        self.assertEqual((killed.get('stopReason'), killed['daemonWorker']['identity']), ('daemon_restart', 'boot:100:1'))
+
+    def test_preview_that_survived_a_restart_records_its_own_exit(self):
+        def entry(): return self.b.ledger['entries']['wks_test.preview']
+        def restart(survives):
+            self.runtime.daemon = f'boot:{uuid.uuid4().int % 10**9}:7'
+            self.runtime.daemon_started = time.time()
+            if not survives: self.runtime.entry['lifecycle'] = 'stopped'
+        # Survived and re-linked: the next check records the new worker, so a later
+        # exit of the preview itself reads exited, not no cause.
+        self.b.handle(self.request())
+        restart(survives=True)
+        self.b.reconcile()
+        self.assertEqual(entry()['daemonWorker']['identity'], self.runtime.daemon)
+        self.runtime.entry['lifecycle'] = 'stopped'
+        self.b.reconcile()
+        self.assertEqual(entry().get('stopReason'), 'exited')
+        # A restart that kills the preview still reads daemon_restart, including one that
+        # lands right after a check succeeded, before the next one.
+        self.b.handle(self.request())
+        fired = []
+        real = self.runtime.daemon_worker
+        def worker_then_restart():
+            if not fired: fired.append(1); restart(survives=False)
+            return real()
+        self.runtime.daemon_worker = worker_then_restart
+        self.b.reconcile()
+        del self.runtime.daemon_worker
+        if not fired: restart(survives=False)
+        self.b.reconcile()
+        self.assertEqual(entry().get('stopReason'), 'daemon_restart')
+
+    def test_status_file_publishes_only_listed_fields(self):
+        self.b.handle(self.request())
+        self.b.reconcile()
+        # A library error can echo its input; only fixed broker text or a type name leaves.
+        self.b.ledger['entries']['legacy.preview'] = {'workspaceId': 'wks_old', 'service': 'web', 'frontend': 44445,
+            'desired': 'stopped', 'status': 'failed', 'error': "invalid literal for int() with base 10: '/Users/x'"}
+        self.b.publish_status()
+        path = Path(self.c['channel']) / STATUS_FILE
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+        published = json.loads(path.read_text())
+        service, legacy = published['services']
+        self.assertEqual(legacy['error'], 'Error')
+        self.assertIn('publishedAt', published)
+        self.assertIn('checkedAt', service)
+        self.assertLessEqual(set(service), set(STATUS_FIELDS))
+        self.assertEqual((service['status'], service['frontend']), ('ready', 44444))
+        entry = self.b.ledger['entries']['wks_test.preview']
+        for private in ('cwd', 'terminal', 'listener', 'fingerprint', 'daemonWorker', 'url'):
+            self.assertNotIn(private, service)
+        self.assertNotIn(entry['cwd'], path.read_text())
+
     def test_opted_in_preview_recovers_after_daemon_restart(self):
         self.c['restoreAfterRestart'] = True
         before = self.b.handle(self.request())
@@ -454,6 +1260,35 @@ class Tests(unittest.TestCase):
         self.assertEqual(entry['backend'], 33488)
         self.assertEqual(self.runtime.starts, 1)
         self.assertEqual(self.runtime.config['Web']['test.example.ts.net:44443']['Handlers']['/']['Proxy'], 'http://127.0.0.1:39000')
+
+    def test_relinked_survivor_keeps_its_preview_across_daemon_restart(self):
+        # The new daemon re-linked the service whose terminal outlived the old one: same
+        # terminal, same backend, same listener process. No start, and the link stays.
+        self.c['restoreAfterRestart'] = True
+        before = self.b.handle(self.request())
+        self.runtime.daemon = 'boot:200:2'
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['status'], entry['desired'], entry['backend']), ('ready', 'running', before['backendPort']))
+        self.assertEqual((self.runtime.starts, entry['daemon']), (0, 'boot:200:2'))
+        self.assertIn('44444', self.runtime.config['TCP'])
+        # The same terminal and backend under a different listener process is refused.
+        self.runtime.daemon = 'boot:300:3'
+        self.runtime.listener_identity = lambda port, terminal: 'another-process'
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['desired'], entry['stopReason'], self.runtime.starts), ('stopped', 'process_changed', 0))
+
+    def test_unrecognized_running_service_after_daemon_restart_is_still_refused(self):
+        # Another terminal running under the same name is not the verified one.
+        self.c['restoreAfterRestart'] = True
+        self.b.handle(self.request())
+        self.runtime.daemon = 'boot:200:2'
+        self.runtime.entry['terminalId'] = 'term-other'
+        Broker(self.c, self.runtime).reconcile()
+        entry = safe_read(self.b.ledger_path)['entries']['wks_test.preview']
+        self.assertEqual((entry['desired'], entry['stopReason'], self.runtime.starts), ('stopped', 'process_changed', 0))
+        self.assertNotIn('44444', self.runtime.config['TCP'])
 
     def test_explicit_stop_stays_stopped_across_restart(self):
         self.c['restoreAfterRestart'] = True

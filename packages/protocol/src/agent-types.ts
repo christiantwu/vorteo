@@ -197,6 +197,7 @@ export interface AgentRunOptions {
 }
 
 export interface AgentUsage {
+  sessionTokens?: number;
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
@@ -397,6 +398,7 @@ export interface PluginTimelineItem {
 }
 
 export interface AgentTaskItem {
+  wakeCondition?: import("./task-checklist.js").ChecklistWakeCondition;
   text: string;
   completed: boolean;
   id?: string;
@@ -432,6 +434,8 @@ export type AgentTimelineItem =
       type: "notification";
       level: "info" | "warning" | "error";
       message: string;
+      /** Optional longer text the client shows on request, such as a full command. */
+      details?: string;
     }
   | CompactionTimelineItem
   | ProfileSwitchTimelineItem

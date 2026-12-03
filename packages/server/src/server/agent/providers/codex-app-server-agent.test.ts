@@ -1,5 +1,6 @@
 import type { AgentPromptInput } from "../agent-sdk-types.js";
 import { afterAll, describe, expect, test, vi } from "vitest";
+import pino from "pino";
 
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 
@@ -107,6 +108,12 @@ describe("Codex executable discovery", () => {
 });
 
 import { CodexAppServerClient } from "./codex/app-server-transport.js";
+import {
+  factoryCodexArgs,
+  factoryCodexConfig,
+  type FactoryCodexOpening,
+  type FactoryManagedCodexAccount,
+} from "./codex/factory-boundary.js";
 
 import { QuotaConstructionCleanupError } from "../agent-sdk-types.js";
 
@@ -381,6 +388,328 @@ function createProviderWithFakeAppServer(
   internals.spawnAppServer = async () => appServer.child;
   return provider;
 }
+
+test.skipIf(process.platform !== "darwin")(
+  "managed Factory Codex pins the native account on launch and resume",
+  async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), "factory-managed-codex-")));
+    const cwd = path.join(root, "checkout");
+    const codexHome = path.join(root, "managed-home");
+    const codexBinary = path.join(root, "installed-codex");
+    mkdirSync(cwd);
+    mkdirSync(codexHome, { mode: 0o700 });
+    writeFileSync(codexBinary, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const customProvider = { id: "codex-managed-test", label: "Managed", extends: "codex" };
+    const account: FactoryManagedCodexAccount = {
+      providerId: customProvider.id,
+      accountKey: "installation-account",
+      codexHome,
+      codexBinary,
+    };
+    const boundary = "no-tool-effects";
+    const runtimeSettings = {
+      command: { mode: "replace" as const, argv: [codexBinary] },
+      env: { CODEX_HOME: codexHome },
+    };
+    const launchContext = {
+      env: { CODEX_HOME: "/different/home", OPENAI_API_KEY: "unused-fixture-value" },
+    };
+    const config = createConfig({ cwd, factoryCodexBoundary: boundary });
+    const authority = vi.fn<() => Promise<FactoryManagedCodexAccount | null>>(async () => account);
+    const safeConfig = { ...factoryCodexConfig(boundary), model_provider: "openai" };
+    const response = {
+      cwd,
+      runtimeWorkspaceRoots: [cwd],
+      thread: { id: "thread-1" },
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandbox: { type: "readOnly", networkAccess: false },
+    };
+
+    function fixture(
+      effectiveConfig: Record<string, unknown> = safeConfig,
+      userAgent = "codex/0.162.1",
+    ) {
+      const rpc = createFakeCodexAppServer({
+        initialize: () => ({ userAgent }),
+        "config/read": () => ({ config: effectiveConfig }),
+        "thread/start": () => response,
+        "thread/resume": () => response,
+      });
+      const provider = new CodexAppServerAgentClient(createTestLogger(), runtimeSettings, {
+        customProvider,
+        factoryManagedAccount: authority,
+      });
+      interface NativeSpawnOptions {
+        factoryBoundary: typeof boundary;
+        factoryOpening: FactoryCodexOpening;
+        environment: Record<string, string>;
+      }
+      const internals = castInternals<{
+        spawnAppServer(
+          env: unknown,
+          options: NativeSpawnOptions,
+        ): Promise<ChildProcessWithoutNullStreams>;
+        nativeStartCommand(boundary: string, opening: FactoryCodexOpening): Promise<unknown>;
+      }>(provider);
+      const spawn = vi.fn(async (_env: unknown, options: NativeSpawnOptions) => {
+        expect(options.environment).toEqual({
+          HOME: codexHome,
+          CODEX_HOME: codexHome,
+          PATH: "/usr/bin:/bin",
+          SHELL: "/bin/sh",
+        });
+        await expect(
+          internals.nativeStartCommand(options.factoryBoundary, options.factoryOpening),
+        ).resolves.toMatchObject({
+          launchPrefix: { command: codexBinary },
+          args: ["app-server", ...factoryCodexArgs(boundary)],
+        });
+        return rpc.child;
+      });
+      internals.spawnAppServer = spawn;
+      return { rpc, provider, spawn };
+    }
+
+    const first = fixture();
+    const resumed = fixture();
+    const unsafe = fixture({ ...safeConfig, notify: ["/usr/bin/false"] });
+    const sessions: AgentSession[] = [];
+    try {
+      const session = await first.provider.createSession(config, launchContext);
+      sessions.push(session);
+      await session.startTurn("Persist a synthetic Factory conversation");
+      await first.rpc.waitForTurnStart();
+      const saving = waitForNextEvent(session, "thread_started");
+      first.rpc.startsTurn({ threadId: "thread-1" });
+      await saving;
+      const handle = session.describePersistence()!;
+      expect(handle.metadata).toMatchObject({ factoryCodexBoundary: boundary });
+      expect(handle.metadata?.factoryAccountIdentity).toEqual(expect.any(String));
+      await session.close();
+      sessions.pop();
+
+      // No launch override is needed to keep the persisted policy pinned.
+      const same = await resumed.provider.resumeSession(handle, undefined, launchContext);
+      sessions.push(same);
+      const methods = resumed.rpc.requests().map(({ method }) => method);
+      expect(methods).toContain("thread/resume");
+      expect(methods.lastIndexOf("config/read")).toBeLessThan(methods.indexOf("thread/resume"));
+      expect(methods).not.toContain("account/login/start");
+      const permissions = vi.fn();
+      const stopListening = same.subscribe((event) => {
+        if (event.type === "permission_requested") permissions(event);
+      });
+      resumed.rpc.child.stdout.write(
+        JSON.stringify({
+          id: 9001,
+          method: "item/tool/requestUserInput",
+          params: {
+            threadId: "thread-1",
+            turnId: "trial-turn",
+            itemId: "fixture-question",
+            questions: [],
+          },
+        }) + "\n",
+      );
+      // The native transport acknowledges requests with an empty result when no handler exists.
+      await expect
+        .poll(() => resumed.rpc.requests().find(({ id }) => id === 9001))
+        .toEqual({ id: 9001, result: {} });
+      expect(permissions).not.toHaveBeenCalled();
+      stopListening();
+      expect(authority).toHaveBeenCalledTimes(2);
+
+      authority.mockResolvedValueOnce({ ...account, accountKey: "different-installation-account" });
+      await expect(resumed.provider.resumeSession(handle)).rejects.toThrow(/account changed/);
+      authority.mockResolvedValueOnce({ ...account, providerId: "codex-different" });
+      await expect(resumed.provider.resumeSession(handle)).rejects.toThrow(
+        /no verified managed account/,
+      );
+      await expect(
+        resumed.provider.resumeSession(handle, { factoryCodexBoundary: "checkout-write" }),
+      ).rejects.toThrow(/boundary changed/);
+      expect(resumed.spawn).toHaveBeenCalledTimes(1);
+
+      await expect(unsafe.provider.resumeSession(handle)).rejects.toThrow(/verify the Factory/);
+      expect(unsafe.rpc.requests().map(({ method }) => method)).not.toContain("thread/resume");
+
+      const noBinding = new CodexAppServerAgentClient(createTestLogger(), runtimeSettings, {
+        customProvider,
+      });
+      await expect(noBinding.createSession(config)).rejects.toThrow(/no verified managed account/);
+      const verified169 = fixture(safeConfig, "codex/0.169.0-alpha.11.1 (Mac OS 27.2.0)");
+      const session169 = await verified169.provider.createSession(config);
+      await session169.close();
+      for (const badAgent of [
+        "codex/0.999.0",
+        "codex/0.162.1-evil",
+        "codex/0.162.1.2",
+        "codex/0.169.0-alpha.11.1-extra",
+      ]) {
+        const unverified = fixture(safeConfig, badAgent);
+        await expect(unverified.provider.createSession(config)).rejects.toThrow(
+          /no verified Factory sandbox contract/,
+        );
+      }
+      const customCommand = new CodexAppServerAgentClient(
+        createTestLogger(),
+        {
+          ...runtimeSettings,
+          command: { mode: "replace", argv: [codexBinary, "--extra"] },
+        },
+        { customProvider, factoryManagedAccount: authority },
+      );
+      await expect(customCommand.createSession(config)).rejects.toThrow(
+        /unverified native command/,
+      );
+    } finally {
+      await Promise.all(sessions.map((session) => session.close()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("uses native metadata before listing or importing a private Acceptance thread", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "codex-acceptance-import-"));
+  vi.stubEnv("PASEO_HOME", home);
+  try {
+    const cwd = "/workspace/ordinary";
+    const secret = "private-codex-import-fixture";
+    const privateCwd = `/var/example/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-7-${"b".repeat(40)}`;
+    const source = createFakeCodexAppServer({
+      "thread/start": () => ({ thread: { id: "bound-without-cwd" } }),
+      "turn/start": async () => {
+        expect(await isPrivateAcceptanceNativeSession("codex", "bound-without-cwd")).toBe(true);
+        return { turn: { id: "private-turn" } };
+      },
+    });
+    const session = await createProviderWithFakeAppServer(source).createSession(
+      createConfig({ cwd: privateCwd, model: "gpt-5.4" }),
+    );
+    try {
+      await session.startTurn("Private finding");
+      expect(source.requests().some(({ method }) => method === "turn/start")).toBe(true);
+    } finally {
+      await session.close();
+    }
+    const appServer = createFakeCodexAppServer({
+      "thread/list": () => ({
+        data: [
+          { id: "private-thread", cwd: privateCwd, preview: secret },
+          { id: "public-thread", cwd, preview: "Ordinary same-account thread" },
+          { id: "bound-without-cwd", preview: secret },
+          { id: "ordinary-without-cwd", preview: "Ordinary legacy thread" },
+        ],
+      }),
+      "thread/read": (params) => {
+        const id = (params as { threadId: string }).threadId;
+        return { thread: id === "private-thread" ? { id, cwd: privateCwd } : { id } };
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+    const config = createConfig({ cwd });
+    const sessions = await provider.listImportableSessions();
+    expect(sessions.map(({ providerHandleId }) => providerHandleId)).toEqual([
+      "public-thread",
+      "ordinary-without-cwd",
+    ]);
+    expect(JSON.stringify(sessions)).not.toContain(secret);
+    const separateServer = createFakeCodexAppServer({
+      "thread/read": () => ({ thread: { id: "private-thread", cwd: privateCwd } }),
+    });
+    const importer = createProviderWithFakeAppServer(separateServer);
+    const resume = vi.spyOn(importer, "resumeSession");
+    await expect(
+      importer.importSession(
+        { cwd, providerHandleId: "private-thread" },
+        { config, storedConfig: config },
+      ),
+    ).rejects.toThrow(/cannot be imported/);
+    expect(resume).not.toHaveBeenCalled();
+    const missing = createFakeCodexAppServer({
+      "thread/read": () => ({ thread: { id: "ordinary-without-cwd" } }),
+    });
+    const missingImporter = createProviderWithFakeAppServer(missing);
+    await expect(
+      missingImporter.importSession(
+        { cwd, providerHandleId: "bound-without-cwd" },
+        { config, storedConfig: config },
+      ),
+    ).rejects.toThrow(/cannot be imported/);
+    expect(missing.requests()).toHaveLength(0);
+    await expect(
+      missingImporter.assertPublicHistory({ providerHandleId: "ordinary-without-cwd" }),
+    ).resolves.toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Codex resumes the session ID and rejects either protected handle identity", async () => {
+  const home = await mkdtemp(path.join(tmpdir(), "codex-resume-custody-"));
+  vi.stubEnv("PASEO_HOME", home);
+  const appServer = createFakeCodexAppServer();
+  const provider = createProviderWithFakeAppServer(appServer);
+  try {
+    await protectAcceptanceNativeSession("codex", "private-id");
+    const overrides = { cwd: "/workspace/ordinary" };
+    for (const handle of [
+      { sessionId: "thread-1", nativeHandle: "private-id" },
+      { sessionId: "private-id", nativeHandle: "thread-1" },
+    ]) {
+      await expect(provider.resumeSession(handle, overrides)).rejects.toThrow(
+        "Private Factory Acceptance",
+      );
+    }
+    expect(appServer.requests()).toEqual([]);
+    const ordinary = await provider.resumeSession(
+      { sessionId: "thread-1", nativeHandle: "archive-alias" },
+      overrides,
+    );
+    try {
+      expect(appServer.requests()).toContainEqual(
+        expect.objectContaining({
+          method: "thread/resume",
+          params: expect.objectContaining({ threadId: "thread-1" }),
+        }),
+      );
+    } finally {
+      await ordinary.close();
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("private Acceptance omits Codex projected logs without silencing ordinary session events", () => {
+  const entries: string[] = [];
+  const logger = pino({ level: "trace" }, { write: (line) => entries.push(line) });
+  const privateCwd = `/var/example/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-7-${"b".repeat(40)}`;
+  const create = (cwd: string) =>
+    new CodexAppServerAgentSession(
+      createConfig({ cwd }),
+      null,
+      logger,
+      async () => createFakeCodexAppServer().child,
+    );
+  const send = (session: CodexAppServerAgentSession, text: string) =>
+    castInternals<{ notifySubscribers(event: AgentStreamEvent): void }>(session).notifySubscribers({
+      type: "timeline",
+      provider: "codex",
+      item: { type: "assistant_message", text },
+    });
+  const restricted = create(privateCwd);
+  const stream = vi.fn();
+  restricted.subscribe(stream);
+  send(restricted, "private Codex projected sentinel");
+  expect(JSON.stringify(stream.mock.calls)).toContain("private Codex projected sentinel");
+  send(create("/workspace/ordinary"), "ordinary Codex projected control");
+  expect(entries.join("")).not.toContain("private Codex projected sentinel");
+  expect(entries.join("")).toContain("ordinary Codex projected control");
+});
 
 function createGovernedAppServer(
   accountId = "reserved-account",
@@ -3412,6 +3741,14 @@ describe("Codex app-server provider", () => {
   });
 
   test("unarchives Codex when an active Paseo agent resumes an archived thread", async () => {
+    const metadata = createFakeCodexAppServer({
+      "thread/read": () => Promise.reject(new Error("archived thread metadata is unavailable")),
+    });
+    await expect(
+      createProviderWithFakeAppServer(metadata).assertPublicHistory({
+        providerHandleId: "archived-thread-id",
+      }),
+    ).resolves.toBeUndefined();
     const threadRequests: string[] = [];
     let resumeAttempts = 0;
     const appServer = createFakeCodexAppServer({
@@ -4277,6 +4614,7 @@ describe("Codex app-server provider", () => {
     );
     // 200K uncached at $2, 800K cached at $0.10 and 100K output at $10 per million.
     expect(usage?.estimatedCostUsd).toBeCloseTo(0.4 + 0.08 + 1, 10);
+    expect(usage?.sessionTokens).toBe(1_100_000);
     expect(usage?.totalCostUsd).toBeUndefined();
   });
 
@@ -9247,11 +9585,11 @@ describe("Codex app-server provider", () => {
   });
 
   test.each([
-    { info: "usageLimitExceeded", expectedCode: "quota_exhausted" },
-    { info: "httpConnectionFailed", expectedCode: undefined },
+    { info: "usageLimitExceeded", expectedCode: "quota_exhausted", expectedUnproductive: true },
+    { info: "httpConnectionFailed", expectedCode: undefined, expectedUnproductive: undefined },
   ])(
     "classifies structured quota errors without treating transport failures as exhaustion: $info",
-    async ({ info, expectedCode }) => {
+    async ({ info, expectedCode, expectedUnproductive }) => {
       const { appServer, session, events, terminalEvent } = await startCompactionTurnTest();
       try {
         appServer.completeTurn({
@@ -9261,6 +9599,9 @@ describe("Codex app-server provider", () => {
         await terminalEvent;
         const failure = events.find((event) => event.type === "turn_failed");
         expect(failure?.type === "turn_failed" ? failure.code : null).toBe(expectedCode);
+        expect(failure?.type === "turn_failed" ? failure.usageLimit?.unproductive : undefined).toBe(
+          expectedUnproductive,
+        );
         appServer.assertNoErrors();
       } finally {
         await session.close();
@@ -9270,6 +9611,68 @@ describe("Codex app-server provider", () => {
 });
 
 describe("Codex importable sessions", () => {
+  test("reports listing permission failures without exposing a mixed provider payload", async () => {
+    const sentinel = "private-acceptance-listing-sentinel";
+    async function failure(includePrivatePayload: boolean) {
+      const logs: string[] = [];
+      const logger = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+      let pages = 0;
+      const appServer = createFakeCodexAppServer({
+        "thread/list": () => {
+          if (includePrivatePayload) {
+            pages++;
+            if (pages === 1)
+              return {
+                data: [
+                  { id: "ordinary", preview: "Ordinary session" },
+                  {
+                    id: "private",
+                    cwd: `/fixture/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-1-${"b".repeat(40)}`,
+                    preview: sentinel,
+                  },
+                ],
+                nextCursor: "page-two",
+              };
+            appServer.child.stdout.write(`invalid stdout ${sentinel}\n`);
+            appServer.child.stderr.write(`native stderr ${sentinel}\n`);
+            appServer.child.stdout.write(
+              JSON.stringify({
+                method: "thread/updated",
+                params: { preview: sentinel },
+              }) + "\n",
+            );
+          }
+          const detail = includePrivatePayload ? ` ${sentinel}` : "";
+          return {
+            __jsonRpcError: {
+              message: `Permission denied reading saved sessions${detail}`,
+              code: includePrivatePayload ? sentinel : -32000,
+              ...(includePrivatePayload && { data: { preview: sentinel } }),
+            },
+          };
+        },
+      });
+      const provider = new CodexAppServerAgentClient(logger);
+      castInternals<{ spawnAppServer: () => Promise<ChildProcessWithoutNullStreams> }>(
+        provider,
+      ).spawnAppServer = async () => appServer.child;
+      const error = await provider.listImportableSessions().catch((rejected: unknown) => rejected);
+      return { error, logs: logs.join("") };
+    }
+    expect((await failure(false)).error).toMatchObject({
+      message: expect.stringContaining("permissions"),
+      code: -32000,
+    });
+    const result = await failure(true);
+    expect(result.error).toMatchObject({
+      message: expect.stringContaining("permissions"),
+      code: undefined,
+      data: undefined,
+    });
+    expect(String(result.error)).not.toContain(sentinel);
+    expect(result.logs).not.toContain(sentinel);
+  });
+
   const CODEX_THREAD_PAGE_CAP = 100;
 
   // Codex answers thread/list with at most 100 rows per response whatever limit
@@ -10130,3 +10533,93 @@ describe("legacy empty additions", () => {
     expect(item.detail.unifiedDiff).toContain("diff --git a/second.txt b/second.txt");
   });
 });
+
+describe("Codex refresh refusal during session start", () => {
+  const refusal =
+    "Your access token could not be refreshed because your refresh token has expired.";
+
+  async function fixture(method: string, beforeRejection: (home: string) => void) {
+    const home = await mkdtemp(path.join(tmpdir(), "codex-rpc-refresh-refusal-"));
+    writeFileSync(
+      path.join(home, "auth.json"),
+      JSON.stringify({ tokens: { access_token: "synthetic-old" } }),
+    );
+    const appServer = createFakeCodexAppServer({
+      [method]: () => {
+        beforeRejection(home);
+        throw new Error(refusal);
+      },
+    });
+    const logger = createTestLogger();
+    const session = new CodexAppServerAgentSession(
+      createConfig(),
+      null,
+      logger,
+      async () => appServer.child,
+      { codexHome: home },
+    );
+    const { CodexQuotaProvider } =
+      await import("../../../services/quota-fetcher/providers/codex.js");
+    const usage = new CodexQuotaProvider({
+      logger,
+      codexHome: home,
+      strictCodexHome: true,
+      fetch: async () => Response.json({ rate_limit: { primary_window: { used_percent: 1 } } }),
+    });
+    return { home, session, usage, appServer };
+  }
+
+  const attempts = [
+    { method: "initialize", start: (session: CodexAppServerAgentSession) => session.connect() },
+    {
+      method: "thread/start",
+      start: (session: CodexAppServerAgentSession) => session.startTurn("synthetic prompt"),
+    },
+    {
+      method: "turn/start",
+      start: (session: CodexAppServerAgentSession) => session.startTurn("synthetic prompt"),
+    },
+  ];
+
+  test.each(attempts)(
+    "$method refresh refusal asks Settings to reconnect",
+    async ({ method, start }) => {
+      const { home, session, usage, appServer } = await fixture(method, () => {});
+      try {
+        await expect(start(session)).rejects.toThrow(refusal);
+        expect((await usage.fetchUsage()).authRecovery).toMatchObject({ method: "device_code" });
+        appServer.assertNoErrors();
+      } finally {
+        await session.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.each(attempts)(
+    "$method refusal cannot reject a sign-in replaced during the RPC",
+    async ({ method, start }) => {
+      const { home, session, usage, appServer } = await fixture(method, (directory) => {
+        // A different size guarantees a new generation even on coarse timestamp filesystems.
+        writeFileSync(
+          path.join(directory, "auth.json"),
+          JSON.stringify({ tokens: { access_token: "synthetic-new-sign-in-after-reconnect" } }),
+        );
+      });
+      try {
+        await expect(start(session)).rejects.toThrow(refusal);
+        const report = await usage.fetchUsage();
+        expect(report.authRecovery).toBeUndefined();
+        expect(report.status).toBe("available");
+        appServer.assertNoErrors();
+      } finally {
+        await session.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+});
+import {
+  isPrivateAcceptanceNativeSession,
+  protectAcceptanceNativeSession,
+} from "../private-acceptance-workspace.js";

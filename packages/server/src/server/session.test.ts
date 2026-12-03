@@ -1,3 +1,4 @@
+import { FactoryRefusal } from "./factory/project/owner-writes.js";
 import {
   createWorkspaceRuntimeStore,
   type WorkspaceRuntimeStore,
@@ -54,6 +55,10 @@ import { createPersistedProjectRecord } from "./workspace-registry.js";
 import { deriveProjectKey } from "./project-key.js";
 import type { SessionOptions } from "./session.js";
 import type { SessionInboundMessage, SessionOutboundMessage } from "./messages.js";
+import {
+  effectivePresetFencePolicy,
+  readPresetFencePolicyFile,
+} from "./agent/lead-launch/fence-policy.js";
 import {
   asSessionInternals as asSessionInternalsHelper,
   asAgentManager,
@@ -386,6 +391,8 @@ interface SessionForTestOptions {
   pluginRuntime?: SessionOptions["pluginRuntime"];
   orchestrationSkills?: SessionOptions["orchestrationSkills"];
   workspaceLabelService?: WorkspaceLabelService;
+  clientType?: SessionOptions["clientType"];
+  daemonConfigStore?: Parameters<typeof asDaemonConfigStore>[0];
 }
 
 function responseErrorCode(message: SessionOutboundMessage): unknown {
@@ -497,7 +504,9 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
         providers: {},
       })),
       onChange: vi.fn(() => () => {}),
+      ...options.daemonConfigStore,
     }),
+    clientType: options.clientType,
     pluginRuntime: options.pluginRuntime,
     orchestrationSkills: options.orchestrationSkills,
     stt: options.stt ?? null,
@@ -3169,6 +3178,7 @@ describe("session checkout merge handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/base-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "merge-to-base",
     });
     expect(github.invalidate).toHaveBeenCalledTimes(1);
@@ -3254,6 +3264,7 @@ describe("session checkout merge handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "merge-from-base",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -3368,6 +3379,7 @@ diff --git a/file.txt b/file.txt
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledTimes(1);
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "commit-changes",
     });
     expect(checkoutDiffManager.scheduleRefreshForCwd).toHaveBeenCalledWith("/tmp/request-worktree");
@@ -3870,6 +3882,7 @@ diff --git a/file.txt b/file.txt
 
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "create-pr",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -3962,6 +3975,7 @@ describe("session checkout pull request merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "merge-pr",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4098,6 +4112,7 @@ describe("session checkout pull request merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "merge-pr",
     });
     expect(messages).toContainEqual({
@@ -4238,6 +4253,7 @@ describe("session checkout pull request auto-merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "enable-pr-auto-merge",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4312,6 +4328,7 @@ describe("session checkout pull request auto-merge", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenNthCalledWith(2, "/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "disable-pr-auto-merge",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4561,6 +4578,7 @@ describe("session checkout pull and push handling", () => {
     expect(checkoutGitMocks.pullCurrentBranch).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "pull",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4591,6 +4609,7 @@ describe("session checkout pull and push handling", () => {
     expect(checkoutGitMocks.pushCurrentBranch).toHaveBeenCalledWith("/tmp/request-worktree");
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       reason: "push",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
@@ -4628,6 +4647,7 @@ describe("session checkout refresh handling", () => {
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/request-worktree" });
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/request-worktree", {
       force: true,
+      afterInFlight: true,
       includeForge: true,
       reason: "manual-refresh",
     });
@@ -5101,6 +5121,7 @@ describe("session checkout switch branch handling", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      afterInFlight: true,
       reason: "switch-branch",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/repo" });
@@ -5234,6 +5255,7 @@ describe("session checkout rename branch handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      afterInFlight: true,
       reason: "rename-branch",
     });
     expect(github.invalidate).toHaveBeenCalledWith({ cwd: "/tmp/repo" });
@@ -5429,6 +5451,7 @@ describe("session stash mutation handling", () => {
     );
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      afterInFlight: true,
       reason: "stash-push",
     });
     expect(messages).toContainEqual({
@@ -5467,6 +5490,7 @@ describe("session stash mutation handling", () => {
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      afterInFlight: true,
       reason: "stash-pop",
     });
     expect(messages).toContainEqual({
@@ -5508,12 +5532,14 @@ describe("session paseo worktree creation handling", () => {
 
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith("/tmp/repo", {
       force: true,
+      afterInFlight: true,
       reason: "create-worktree",
     });
     expect(workspaceGitService.getSnapshot).toHaveBeenCalledWith(
       "/tmp/paseo/worktrees/new-worktree",
       {
         force: true,
+        afterInFlight: true,
         reason: "create-worktree",
       },
     );
@@ -6802,4 +6828,291 @@ test("a failing direct source observes fire-and-forget file replies without unha
     await session.cleanup();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("only the owner's app can save the preset fence setting, and it waits for a restart (#360)", async () => {
+  const paseoHome = mkdtempSync(join(tmpdir(), "preset-fence-session-"));
+  try {
+    const config = { mcp: { injectIntoAgents: false }, providers: {} };
+    const patchFromClient = vi.fn(async () => config);
+    const request = (presetFence: unknown) =>
+      ({
+        type: "set_daemon_config_request",
+        requestId: "fence",
+        config: { presetFence },
+      }) as SessionInboundMessage;
+
+    // An agent's CLI (or any non-app client) cannot save it, in either direction.
+    const agentMessages: unknown[] = [];
+    const agentSession = createSessionForTest({
+      clientType: "cli",
+      paseoHome,
+      messages: agentMessages,
+      daemonConfigStore: { get: vi.fn(() => config), patchFromClient },
+    });
+    await agentSession.handleMessage(request({ mode: "enforce" }));
+    expect(agentMessages).toContainEqual(
+      expect.objectContaining({
+        type: "rpc_error",
+        payload: expect.objectContaining({ requestId: "fence" }),
+      }),
+    );
+    expect((await readPresetFencePolicyFile(paseoHome)).source).toBe("default");
+    // Other settings from the same client are untouched by this check.
+    await agentSession.handleMessage({
+      type: "set_daemon_config_request",
+      requestId: "other",
+      config: { autoArchiveAfterMerge: true },
+    } as SessionInboundMessage);
+    expect(patchFromClient).toHaveBeenCalledTimes(1);
+
+    // The owner's app saves it outside config.json; the policy in force does not change.
+    const ownerSession = createSessionForTest({
+      clientType: "browser",
+      paseoHome,
+      daemonConfigStore: { get: vi.fn(() => config), patchFromClient },
+    });
+    await ownerSession.handleMessage(request({ mode: "enforce" }));
+    expect((await readPresetFencePolicyFile(paseoHome)).policy).toEqual({ mode: "enforce" });
+    expect(patchFromClient).toHaveBeenCalledTimes(1);
+    expect(effectivePresetFencePolicy()).toBeUndefined();
+  } finally {
+    rmSync(paseoHome, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  {
+    name: "replace quota policy",
+    patch: { accountQuotaPolicy: { version: 1, ladder: {}, accounts: {} } },
+  },
+  { name: "clear quota policy", patch: { accountQuotaPolicy: null } },
+  {
+    name: "write automatic primary eligibility",
+    patch: { providers: { excluded: { automaticPrimary: true } } },
+  },
+  {
+    name: "remove a provider with automatic primary eligibility",
+    patch: { removeProviders: ["excluded"] },
+  },
+])("only the owner's app can $name through daemon config", async ({ patch }) => {
+  const config = {
+    mcp: { injectIntoAgents: false },
+    providers: { excluded: { automaticPrimary: false }, ordinary: {} },
+  };
+  const patchFromClient = vi.fn(async () => config);
+  const daemonConfigStore = { get: vi.fn(() => config), patchFromClient };
+  const messages: unknown[] = [];
+  const cli = createSessionForTest({ clientType: "cli", messages, daemonConfigStore });
+  const owner = createSessionForTest({ clientType: "browser", daemonConfigStore });
+  try {
+    const request: SessionInboundMessage = {
+      type: "set_daemon_config_request",
+      requestId: "protected-config",
+      config: { ...patch, autoArchiveAfterMerge: true },
+    };
+    await cli.handleMessage(request);
+    expect(patchFromClient).not.toHaveBeenCalled();
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        type: "rpc_error",
+        payload: expect.objectContaining({ requestId: request.requestId }),
+      }),
+    );
+    await owner.handleMessage(request);
+    expect(patchFromClient).toHaveBeenCalledExactlyOnceWith(request.config);
+  } finally {
+    await cli.cleanup();
+    await owner.cleanup();
+  }
+});
+
+test("ordinary provider config patches still reach the daemon config store", async () => {
+  const config = {
+    mcp: { injectIntoAgents: false },
+    providers: { excluded: { automaticPrimary: false }, ordinary: {} },
+  };
+  const patchFromClient = vi.fn(async () => config);
+  const cli = createSessionForTest({
+    clientType: "cli",
+    daemonConfigStore: { get: vi.fn(() => config), patchFromClient },
+  });
+  try {
+    const patch = { providers: { excluded: { enabled: false } }, removeProviders: ["ordinary"] };
+    await cli.handleMessage({
+      type: "set_daemon_config_request",
+      requestId: "ordinary-config",
+      config: patch,
+    });
+    expect(patchFromClient).toHaveBeenCalledExactlyOnceWith(patch);
+  } finally {
+    await cli.cleanup();
+  }
+});
+
+test("a CLI or other non-app client cannot write daemon-only labels (#360)", async () => {
+  const updateAgentMetadata = vi.fn();
+  const messages: unknown[] = [];
+  const session = createSessionForTest({
+    clientType: "cli",
+    messages,
+    agentManager: { updateAgentMetadata, getAgent: vi.fn(() => null) },
+  });
+  await session.handleMessage({
+    type: "update_agent_request",
+    agentId: "agent-1",
+    labels: { "vorteo.factory-role": "prj:factory-intake" },
+    requestId: "labels",
+  } as SessionInboundMessage);
+  expect(updateAgentMetadata).not.toHaveBeenCalled();
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      type: "rpc_error",
+      payload: expect.objectContaining({ requestId: "labels" }),
+    }),
+  );
+});
+
+// Every owner-only Factory field, refused from the CLI and accepted from the app, plus the calls
+// role threads still make through the CLI.
+const FACTORY_OWNER_ONLY_WRITES = [
+  ["factory.project.enable", { adopt: { "factory-intake": "agent-1" } }],
+  ["factory.project.configure", { role: "factory-intake", provider: "claude" }],
+  ["factory.project.configure", { role: "factory-intake", profileId: "strong" }],
+  ["factory.project.configure", { plannerProfileId: "strong" }],
+  ["factory.project.configure", { workerProfileId: "strong" }],
+  ["factory.project.configure", { reviewerProfileId: "strong" }],
+  ["factory.project.configure", { issueAgents: "host" }],
+] as const;
+test.each([
+  ...FACTORY_OWNER_ONLY_WRITES.map(([method, fields]) => ["cli", method, fields, false] as const),
+  ...FACTORY_OWNER_ONLY_WRITES.map(
+    ([method, fields]) => ["browser", method, fields, true] as const,
+  ),
+  ["mobile", "factory.project.enable", { adopt: { "factory-intake": "agent-1" } }, true],
+  ["cli", "factory.project.enable", { repository: "acme/app" }, true],
+  ["cli", "factory.project.configure", { planning: false }, true],
+  ["cli", "factory.project.status.set", { role: "factory-intake", line: "Idle" }, true],
+] as const)(
+  "a %s client calling %s with %j reaches the Factory: %s (#360)",
+  async (clientType, method, fields, allowed) => {
+    const messages: SessionOutboundMessage[] = [];
+    const invokePluginRpc = vi.fn(async () => ({ ok: true }));
+    const pluginRuntime = { invokePluginRpc } as unknown as NonNullable<
+      SessionOptions["pluginRuntime"]
+    >;
+    const session = createSessionForTest({ clientType, messages, pluginRuntime });
+    await session.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "factory",
+      pluginId: "factory",
+      method,
+      input: { projectId: "prj_app", ...fields },
+    });
+    expect(invokePluginRpc).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    const errors = messages.filter((message) => message.type === "rpc_error");
+    if (allowed) {
+      expect(errors).toEqual([]);
+      return;
+    }
+    // A typed refusal the caller can act on, not a generic handler failure or an error activity.
+    expect(errors.map((message) => message.payload.code)).toEqual(["factory_owner_only"]);
+    expect(messages.some((message) => message.type === "activity_log")).toBe(false);
+  },
+);
+
+test("a coded Factory refusal reaches the app as its code, not a failure (#360)", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const invokePluginRpc = vi.fn(async () => {
+    throw new FactoryRefusal("Adopt the labelled Foreman", "factory_foreman_unadopted");
+  });
+  const pluginRuntime = { invokePluginRpc } as unknown as NonNullable<
+    SessionOptions["pluginRuntime"]
+  >;
+  const session = createSessionForTest({ clientType: "browser", messages, pluginRuntime });
+  await session.handleMessage({
+    type: "plugin.rpc.invoke.request",
+    requestId: "factory",
+    pluginId: "factory",
+    method: "factory.project.enable",
+    input: { projectId: "prj_app", repository: "acme/app" },
+  });
+  const errors = messages.filter((message) => message.type === "rpc_error");
+  expect(errors.map((message) => message.payload.code)).toEqual(["factory_foreman_unadopted"]);
+  expect(messages.some((message) => message.type === "activity_log")).toBe(false);
+});
+
+test("deduplicates repeated command names in list_commands_response for live agents and drafts", async () => {
+  const duplicateCommands = [
+    {
+      name: "goal",
+      description: "Run until goal is finished",
+      argumentHint: "",
+      kind: "command" as const,
+    },
+    {
+      name: "plan",
+      description: "Plan carefully before executing a task.",
+      argumentHint: "",
+      kind: "command" as const,
+    },
+    {
+      name: "plan",
+      description: "Local plan skill description",
+      argumentHint: "",
+      kind: "skill" as const,
+    },
+  ];
+  const expected = [duplicateCommands[0], duplicateCommands[1]];
+
+  const liveMessages: SessionOutboundMessage[] = [];
+  const liveSession = createSessionForTest({
+    messages: liveMessages,
+    agentManager: {
+      waitForAgentClose: async () => undefined,
+      needsTimelineHydration: () => false,
+      getAgent: () =>
+        ({
+          id: "agent-1",
+          session: { listCommands: async () => duplicateCommands },
+        }) as never,
+    },
+  });
+  await liveSession.handleMessage({
+    type: "list_commands_request",
+    agentId: "agent-1",
+    requestId: "req-live",
+  });
+  expect(findByType(liveMessages, "list_commands_response")).toMatchObject({
+    payload: {
+      agentId: "agent-1",
+      requestId: "req-live",
+      error: null,
+      commands: expected,
+    },
+  });
+
+  const draftMessages: SessionOutboundMessage[] = [];
+  const draftSession = createSessionForTest({
+    messages: draftMessages,
+    agentManager: {
+      getAgent: () => undefined,
+      listDraftCommands: async () => duplicateCommands,
+    },
+    agentStorage: { get: async () => null },
+  });
+  await draftSession.handleMessage({
+    type: "list_commands_request",
+    agentId: "draft-1",
+    requestId: "req-draft",
+    draftConfig: { provider: "antigravity", cwd: "/tmp/repo" },
+  });
+  expect(findByType(draftMessages, "list_commands_response")).toMatchObject({
+    payload: {
+      agentId: "draft-1",
+      requestId: "req-draft",
+      error: null,
+      commands: expected,
+    },
+  });
 });

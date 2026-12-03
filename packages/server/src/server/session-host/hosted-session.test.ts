@@ -14,14 +14,17 @@ import {
   CONTROLLED_SESSION_CAPABILITIES,
   ControlledSession,
 } from "../test-utils/controlled-provider-session.js";
+import { createAppliedSeqStore } from "./applied-store.js";
+import { planHostedStartup } from "./boot-attach.js";
 import { createSessionHostConnector, type SessionHostConnector } from "./connector.js";
 import { HostedSessionSnapshotSchema } from "./session-contract.js";
 import { StaleProviderSessionError } from "../agent/stale-provider-session-error.js";
-import { createHostedAgentClient } from "./hosted-agent-client.js";
+import { createHostedAgentClient, type HostedAdoption } from "./hosted-agent-client.js";
 import { HostedAgentSession, HostedSessionUnavailableError } from "./hosted-agent-session.js";
 import { rotateSessionHostToken, sessionHostPaths } from "./host-files.js";
 import { startSessionHost, type SessionHost, type SessionHostLimits } from "./host.js";
-import { connectSessionHost } from "./client.js";
+import { connectSessionHost, SessionHostFrameTooLargeError } from "./client.js";
+import { MAX_FRAME_BYTES } from "./protocol.js";
 import { createProviderSessionFactory } from "./provider-sessions.js";
 import { durableSessionsSettingsPath, readDurableSessionsSettings } from "./settings.js";
 
@@ -78,7 +81,11 @@ interface HostedFixture {
 }
 
 async function hostedFixture(
-  input: { history?: AgentStreamEvent[]; limits?: Partial<SessionHostLimits> } = {},
+  input: {
+    history?: AgentStreamEvent[];
+    limits?: Partial<SessionHostLimits>;
+    privateAcceptance?: true;
+  } = {},
 ): Promise<HostedFixture> {
   const home = mkdtempSync(join(tmpdir(), "hosted-"));
   cleanups.push(() => rmSync(home, { recursive: true, force: true }));
@@ -91,6 +98,8 @@ async function hostedFixture(
     token,
     mcpToken: "test-mcp-token",
     limits: input.limits,
+    factoryManagedCodex: input.privateAcceptance,
+    factoryPrivateAcceptance: input.privateAcceptance,
     openSession: createProviderSessionFactory({
       logger,
       createClient: () => ({
@@ -357,6 +366,188 @@ test("a dropped connection reattaches and the turn keeps going without a failure
   ).toEqual(["before", "while reconnecting", "after"]);
 });
 
+test("private open and resume require a capable Host before sending content", async () => {
+  const older = await hostedFixture();
+  const capable = await hostedFixture({ privateAcceptance: true });
+  const privateConfig: AgentSessionConfig = { ...config, toolAccess: "none" };
+  const context = { agentId: "private", requirePrivateAcceptance: true } as const;
+  const handle = {
+    provider: "claude",
+    sessionId: "saved-private",
+    metadata: {
+      cwd: `/fixture/factory/lean/runner-workspaces/${"a".repeat(64)}/acceptance-private-1-${"b".repeat(40)}`,
+    },
+  };
+  const refusal = { code: "version" };
+  await expect(older.client.createSession(privateConfig, context)).rejects.toMatchObject(refusal);
+  // Saved private provenance survives a resume override that moves the cwd.
+  await expect(
+    older.client.resumeSession(handle, privateConfig, { agentId: "private-resume" }),
+  ).rejects.toMatchObject(refusal);
+  expect(await older.connector.current()?.list()).toEqual([]);
+  expect(older.local).toHaveLength(0);
+  expect(older.hosted).toHaveLength(0);
+
+  // The ordinary durability setting cannot send private work to the in-process provider.
+  capable.setEnabled(false);
+  const opened = await capable.client.createSession(privateConfig, context);
+  expect(opened).toBeInstanceOf(HostedAgentSession);
+  const direct = await connectSessionHost({ socketPath: capable.socketPath, token: capable.token });
+  cleanups.push(() => direct.close());
+  const attachContext = { ...context, agentId: "attach-private" };
+  await direct.open({
+    sessionId: attachContext.agentId,
+    provider: "claude",
+    config: { kind: "create", agentId: attachContext.agentId, config: privateConfig },
+    requirePrivateAcceptance: true,
+  });
+  const attached = await capable.client.createSession(privateConfig, attachContext);
+  expect(attached).toBeInstanceOf(HostedAgentSession);
+  expect(capable.hosted).toHaveLength(2);
+  const resumed = await capable.client.resumeSession(handle, privateConfig, {
+    agentId: "private-resume",
+  });
+  expect(resumed).toBeInstanceOf(HostedAgentSession);
+  expect(capable.hosted).toHaveLength(3);
+  expect(capable.local).toHaveLength(0);
+  expect(capable.launchSeen.every((launch) => !launch?.requirePrivateAcceptance)).toBe(true);
+});
+
+test("automatic private reattach leaves an older replacement Host untouched", async () => {
+  const fixture = await hostedFixture({ privateAcceptance: true });
+  const context = { agentId: "private", requirePrivateAcceptance: true } as const;
+  const session = await fixture.client.createSession(config, context);
+  const events = collect(session);
+  await session.startTurn("private turn");
+  await expect.poll(() => events.length).toBe(2);
+  const first = fixture.connector.current();
+  expect(first?.factoryPrivateAcceptance).toBe(true);
+  // First show reattachment can recover against a second authenticated capable connection.
+  first?.close();
+  fixture.hosted[0]!.text("while disconnected");
+  await expect.poll(() => events.at(-1)).toMatchObject({ item: { text: "while disconnected" } });
+  expect(fixture.connector.current()).not.toBe(first);
+
+  // Hold off the reattacher long enough to seed the same key on the replacement Host.
+  fixture.failConnects(3);
+  await fixture.host.close();
+  const replacementProvider = localClient();
+  const replacement = await startSessionHost({
+    socketPath: fixture.socketPath,
+    token: fixture.token,
+    mcpToken: "older-mcp",
+    factoryManagedCodex: true,
+    openSession: createProviderSessionFactory({
+      logger,
+      createClient: () => replacementProvider.client,
+    }),
+  });
+  cleanups.push(() => replacement.close());
+  const observer = await connectSessionHost({
+    socketPath: fixture.socketPath,
+    token: fixture.token,
+  });
+  cleanups.push(() => observer.close());
+  const sentinel = await observer.open({
+    sessionId: context.agentId,
+    provider: "claude",
+    config: { kind: "create", agentId: context.agentId, config },
+  });
+  await expect.poll(() => fixture.connector.current()?.host.id).toBe(observer.host.id);
+  expect(fixture.connector.current()?.factoryPrivateAcceptance).toBeUndefined();
+  await expect.poll(() => events.at(-1)?.type, { timeout: 5000 }).toBe("turn_canceled");
+  // An attach frame would have fenced this channel.
+  await expect(
+    sentinel.call({ method: "startTurn", prompt: "ordinary sentinel" }),
+  ).resolves.toEqual({
+    turnId: "turn-1",
+  });
+  expect(fixture.lost).toEqual([]);
+  expect(fixture.local).toHaveLength(0);
+});
+
+test("startup refuses to attach an unrecorded private orphan identified by Factory", async () => {
+  const fixture = await hostedFixture();
+  const direct = await connectSessionHost({ socketPath: fixture.socketPath, token: fixture.token });
+  cleanups.push(() => direct.close());
+  const sessionId = "private-orphan";
+  const sentinel = await direct.open({
+    sessionId,
+    provider: "claude",
+    config: { kind: "create", agentId: sessionId, config },
+  });
+  const plan = await planHostedStartup({
+    routing: {
+      connector: fixture.connector,
+      isEnabled: () => false,
+      logger,
+      applied: createAppliedSeqStore(sessionHostPaths(fixture.home)),
+      adoptions: new Map(),
+    },
+    logger,
+    agents: { get: async () => null },
+    isPrivateAcceptance: (agentId) => agentId === sessionId,
+  });
+  expect(plan.closed).toEqual([]);
+  expect(plan.adopted).toEqual([]);
+  // Neither attaching nor closing the orphan can displace its current channel.
+  await expect(sentinel.call({ method: "startTurn", prompt: "fixture sentinel" })).resolves.toEqual(
+    {
+      turnId: "turn-1",
+    },
+  );
+});
+
+test.each([false, true])(
+  "startup private attachment requires negotiated proof (%s)",
+  async (privileged) => {
+    const fixture = await hostedFixture({ privateAcceptance: privileged ? true : undefined });
+    const direct = await connectSessionHost({
+      socketPath: fixture.socketPath,
+      token: fixture.token,
+    });
+    cleanups.push(() => direct.close());
+    const sessionId = "private-startup";
+    const sentinel = await direct.open({
+      sessionId,
+      provider: "claude",
+      config: { kind: "create", agentId: sessionId, config },
+    });
+    await sentinel.call({ method: "startTurn", prompt: "fixture turn" });
+    const adoptions = new Map<string, HostedAdoption>();
+    const routing = {
+      connector: fixture.connector,
+      isEnabled: () => true,
+      logger,
+      applied: createAppliedSeqStore(sessionHostPaths(fixture.home)),
+      adoptions,
+    };
+    const plan = await planHostedStartup({
+      routing,
+      logger,
+      agents: { get: async () => ({ provider: "claude", factoryPrivateAcceptance: true }) },
+    });
+    expect(plan.adopted).toEqual(privileged ? [sessionId] : []);
+    if (!privileged) {
+      await expect(sentinel.call({ method: "close" })).resolves.toBeNull();
+      expect(adoptions.size).toBe(0);
+      return;
+    }
+    expect(adoptions.get(sessionId)?.privateAcceptanceConnection).toBe(fixture.connector.current());
+    const { client: inner, local } = localClient();
+    const client = createHostedAgentClient({ inner, routing });
+    await expect(
+      client.resumeSession({ provider: "claude", sessionId: "persisted" }, config, {
+        agentId: sessionId,
+        requirePrivateAcceptance: true,
+      }),
+    ).resolves.toBeInstanceOf(HostedAgentSession);
+    expect(adoptions.size).toBe(0);
+    expect(fixture.hosted).toHaveLength(1);
+    expect(local).toHaveLength(0);
+  },
+);
+
 test("losing the host cancels the turn once, hands off to the fallback and goes stale", async () => {
   const fixture = await hostedFixture();
   const session = await fixture.client.createSession(config, { agentId: "agent-1" });
@@ -573,6 +764,47 @@ test("the provider's context breakdown crosses the host, and an old host reports
   expect(await legacy.getContextBreakdown()).toBeNull();
 });
 
+// An old host drops the connection on an unknown method, so the check is offered only when the
+// host advertises it; idle cleanup then keeps its baseline checks.
+test("the provider's background work check crosses the host, and an old host offers none", async () => {
+  const fixture = await hostedFixture();
+  const session = await fixture.client.createSession(config, { agentId: "watcher" });
+  const provider = fixture.hosted[0]!;
+  // Providers answer false before their first turn (Claude before init, Codex without a thread).
+  // A process that never ran a turn has no background work, so loaded sessions stay releasable.
+  provider.canStopRuntime = async () => false;
+  expect(await session.canStopRuntime?.()).toBe(true);
+  await session.startTurn("start a watcher");
+  provider.complete();
+  await expect.poll(() => session.canStopRuntime?.()).toBe(false);
+  provider.canStopRuntime = async () => true;
+  expect(await session.canStopRuntime?.()).toBe(true);
+
+  // The host's idle close shares the gate, so a session only loaded for reading is released.
+  const loaded = await fixture.client.createSession(config, { agentId: "loaded" });
+  fixture.hosted[1]!.canStopRuntime = async () => false;
+  await loaded.closeIfIdle?.();
+  expect(fixture.hosted[1]!.closed).toBe(true);
+
+  const connection = await connectSessionHost({
+    socketPath: fixture.socketPath,
+    token: fixture.token,
+  });
+  cleanups.push(() => connection.close());
+  const channel = await connection.attach({ sessionId: "watcher", afterSeq: null });
+  const snapshot = HostedSessionSnapshotSchema.parse(channel.attach.snapshot);
+  delete snapshot.capabilities?.runtimeStopCheck;
+  const legacy = new HostedAgentSession({
+    provider: "claude",
+    capabilities: CONTROLLED_SESSION_CAPABILITIES,
+    channel: { ...channel, attach: { ...channel.attach, snapshot } },
+    reconnect: async () => null,
+    usage: { env: {} },
+    logger,
+  });
+  expect(legacy.canStopRuntime).toBeUndefined();
+});
+
 test("a steer result crosses the host, and an accepted steer is never reported as failed", async () => {
   const fixture = await hostedFixture();
   const session = await fixture.client.createSession(config, { agentId: "steer" });
@@ -600,4 +832,9 @@ test("a steer result crosses the host, and an accepted steer is never reported a
   await expect(session.steerActiveTurn?.("more", steer)).rejects.toThrow(
     "The provider returned an invalid steerActiveTurn result.",
   );
+
+  // The manager asks first, so an oversized steer never falls back to replacing the turn.
+  const oversized = "x".repeat(MAX_FRAME_BYTES);
+  expect(() => session.assertPromptFits?.("more")).not.toThrow();
+  expect(() => session.assertPromptFits?.(oversized)).toThrow(SessionHostFrameTooLargeError);
 });

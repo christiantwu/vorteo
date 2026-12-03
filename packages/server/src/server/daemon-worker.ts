@@ -1,4 +1,3 @@
-import { initializePackagedClaudeCli } from "./agent/providers/claude/packaged-cli.js";
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
@@ -14,7 +13,10 @@ import { getProcessDiagnostics } from "./process-diagnostics.js";
 import { loadGovernedScheduleRuntimeFactory } from "./schedule/governed-runtime.js";
 import { createWorkerShutdown } from "./worker-shutdown.js";
 import { startWorkerWatchdog, type WorkerWatchdog } from "./worker-watchdog.js";
-import { createMaintenanceRestartChannel } from "./maintenance-restart-channel.js";
+import {
+  createMaintenanceRestartChannel,
+  handleCooperativeDrainMessage,
+} from "./maintenance-restart-channel.js";
 
 /** Graceful shutdown budget, then this much more before the watchdog kills the worker. */
 const DEFAULT_SHUTDOWN_BUDGET_MS = 10_000;
@@ -26,7 +28,6 @@ const SUPERVISOR_LOSS_GRACE_MS = 15_000;
 // Changing the title overwrites that evidence on macOS.
 const managedWorker = process.env.PASEO_MANAGED_WORKER === "1";
 delete process.env.PASEO_MANAGED_WORKER;
-initializePackagedClaudeCli(managedWorker);
 if (
   !managedWorker &&
   !process.env.VORTEO_INSTALLATION_CLIENT_CONFIG &&
@@ -377,6 +378,19 @@ async function main() {
         return;
       }
       const type = (message as { type?: unknown }).type;
+      if (type === "paseo:cooperative-drain-prepare") {
+        if (daemon)
+          void handleCooperativeDrainMessage(message, {
+            parentPid: supervisorPid,
+            currentParentPid: () => process.ppid,
+            connected: () => process.connected === true,
+            workerPid: process.pid,
+            manager: daemon.agentManager,
+            send: (reply) => process.send?.(reply),
+          }).catch((error) => logger.error({ err: error }, "Cooperative preparation refused"));
+        return;
+      }
+
       if (type === "paseo:supervisor-heartbeat") {
         lastSupervisorHeartbeatAt = Date.now();
         return;

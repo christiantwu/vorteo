@@ -1,4 +1,5 @@
 import { getProviderProbeCwd } from "../../../../utils/provider-probe-cwd.js";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,7 +15,12 @@ import {
   parseClaudeCodeVersion,
   resolveClaudeDisabledThinkingForModel,
 } from "./model-manifest.js";
-import { discoverClaudeModels } from "./model-discovery.js";
+import {
+  claudeRenewalDue,
+  discoverClaudeModels,
+  forgetClaudeModelDiscoveries,
+  settleClaudeIdleRenewals,
+} from "./model-discovery.js";
 import type { ModelInfo, Query } from "@anthropic-ai/claude-agent-sdk";
 import {
   findClaudeModel,
@@ -43,6 +49,7 @@ describe("getClaudeContextWindowMaxTokens", () => {
 const createdClaudeConfigDirs: string[] = [];
 
 afterEach(async () => {
+  forgetClaudeModelDiscoveries();
   vi.unstubAllEnvs();
   await Promise.all(
     createdClaudeConfigDirs.map((dir) => fs.rm(dir, { recursive: true, force: true })),
@@ -1164,5 +1171,196 @@ describe("Claude model discovery process", () => {
     expect(closed).toBe(true);
     expect(assertCanSpawn).toBeTypeOf("function");
     expect(() => assertCanSpawn?.()).toThrow(failure);
+  });
+
+  it("holds a failed probe back for a minute, but not a canceled one", async () => {
+    let now = 0;
+    let probes = 0;
+    const failing = () => {
+      probes += 1;
+      return {
+        supportedModels: async () => {
+          throw new Error("probe failed");
+        },
+        close: () => {},
+      };
+    };
+    const options = {
+      resolveBinary: async () => "/claude",
+      env: { CLAUDE_CONFIG_DIR: "/failing-account" },
+      now: () => now,
+    };
+    await expect(discoverClaudeModels(options, failing)).rejects.toThrow("probe failed");
+    now = 30_000;
+    await expect(discoverClaudeModels(options, failing)).rejects.toThrow("probe failed");
+    expect(probes).toBe(1);
+    now = 2 * 60_000;
+    await expect(discoverClaudeModels(options, failing)).rejects.toThrow("probe failed");
+    expect(probes).toBe(2);
+    // A client that disconnects mid-refresh cancels it; that must not block the next refresh.
+    forgetClaudeModelDiscoveries();
+    const controller = new AbortController();
+    const canceled = () => {
+      probes += 1;
+      return {
+        supportedModels: () => {
+          controller.abort(new Error("client left"));
+          return new Promise<never>(() => {});
+        },
+        close: () => {},
+      };
+    };
+    await expect(
+      discoverClaudeModels({ ...options, signal: controller.signal }, canceled),
+    ).rejects.toThrow("client left");
+    await expect(discoverClaudeModels(options, failing)).rejects.toThrow("probe failed");
+    expect(probes).toBe(4);
+  });
+
+  it("starts no probe while a full sign-in is about to renew, and reuses the last answer", async () => {
+    const advertised = [
+      { value: "fable", resolvedModel: "claude-fable-5-2", displayName: "Fable", description: "" },
+    ];
+    let now = 0;
+    let probes = 0;
+    const open = () => {
+      probes += 1;
+      return { supportedModels: async () => advertised, close: () => {} };
+    };
+    const options = {
+      resolveBinary: async () => "/claude",
+      env: { CLAUDE_CONFIG_DIR: "/renewing-account", VORTEO_CLAUDE_SIGN_IN: "full" },
+      now: () => now,
+      // The grant expires at minute 60. A killed probe inside the renewal window loses it.
+      readGrant: async () => ({
+        accessToken: "synthetic",
+        hasRefreshToken: true,
+        expiresAt: 60 * 60_000,
+        scopes: [],
+      }),
+    };
+    // With no earlier answer the guard still starts nothing and reports no models.
+    now = 55 * 60_000;
+    expect(await discoverClaudeModels(options, open)).toEqual([]);
+    expect(probes).toBe(0);
+    now = 0;
+    expect(await discoverClaudeModels(options, open)).toEqual(advertised);
+    expect(probes).toBe(1);
+    // Client reconnects force refreshes every few seconds; they share one CLI start a minute.
+    now = 30_000;
+    expect(await discoverClaudeModels({ ...options, force: true }, open)).toEqual(advertised);
+    expect(probes).toBe(1);
+    now = 2 * 60_000;
+    expect(await discoverClaudeModels({ ...options, force: true }, open)).toEqual(advertised);
+    expect(probes).toBe(2);
+    // The provider diagnostic uses the same check before it runs `claude auth status`.
+    expect(await claudeRenewalDue(options.env, { readGrant: options.readGrant, now })).toBe(false);
+    now = 55 * 60_000;
+    expect(await claudeRenewalDue(options.env, { readGrant: options.readGrant, now })).toBe(true);
+    // Even an explicit refresh must not start a CLI that could begin the renewal.
+    expect(await discoverClaudeModels({ ...options, force: true }, open)).toEqual(advertised);
+    expect(probes).toBe(2);
+  });
+
+  it("renews a sign-in that expired with nothing using it, once, apart from the refresh", async () => {
+    const advertised = [
+      { value: "fable", resolvedModel: "claude-fable-5-2", displayName: "Fable", description: "" },
+    ];
+    let now = 0;
+    let probes = 0;
+    let expiresAt = 60 * 60_000;
+    const outcomes: string[] = [];
+    // Claude Code renews an expired grant as it starts.
+    const open = () => {
+      probes += 1;
+      expiresAt = now + 8 * 60 * 60_000;
+      return { supportedModels: async () => advertised, close: () => {} };
+    };
+    const refresh = new AbortController();
+    const options = {
+      resolveBinary: async () => "/claude",
+      env: { CLAUDE_CONFIG_DIR: "/idle-account", VORTEO_CLAUDE_SIGN_IN: "full" },
+      now: () => now,
+      signal: refresh.signal,
+      onIdleRenewal: (outcome: string) => void outcomes.push(outcome),
+      readGrant: async () => ({
+        accessToken: "synthetic",
+        hasRefreshToken: true,
+        expiresAt,
+        scopes: [],
+      }),
+    };
+    // Just past expiry a session may still be renewing, so nothing starts.
+    now = 60 * 60_000 + 30_000;
+    expect(await discoverClaudeModels(options, open)).toEqual([]);
+    expect(probes).toBe(0);
+    // A minute past expiry nothing renewed it. The refresh answers at once and is then canceled;
+    // the renewal goes on without it.
+    now = 60 * 60_000 + 2 * 60_000;
+    expect(await discoverClaudeModels(options, open)).toEqual([]);
+    // A second refresh before the first renewal has started its CLI does not start another.
+    expect(await discoverClaudeModels(options, open)).toEqual([]);
+    refresh.abort(new Error("client left"));
+    await settleClaudeIdleRenewals();
+    expect(probes).toBe(1);
+    expect(outcomes).toEqual(["renewed"]);
+    // Its CLI's answer serves the next refresh, and the renewed grant needs no second renewal.
+    expect(await discoverClaudeModels({ ...options, signal: undefined }, open)).toEqual(advertised);
+    expect(probes).toBe(1);
+  });
+
+  it("leaves the renewing CLI alone while it holds the renewal lock, then lets it exit by itself", async () => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), "claude-idle-renewal-"));
+    const lock = path.join(configDir, ".oauth_refresh.lock");
+    const child = Object.assign(new EventEmitter(), {
+      exitCode: null as number | null,
+      signalCode: null,
+      kill: vi.fn(() => true),
+    });
+    let expiresAt = 0;
+    let inputEnded = false;
+    const closed = vi.fn();
+    const outcomes: string[] = [];
+    try {
+      await fs.mkdir(lock);
+      const open = ((
+        input: { prompt: AsyncIterable<unknown> },
+        context: { onChildProcess?: (process: unknown) => void },
+      ) => {
+        context.onChildProcess?.(child);
+        // The CLI exits by itself once its input ends.
+        void (async () => {
+          for await (const message of input.prompt) void message;
+          inputEnded = true;
+          child.exitCode = 0;
+          child.emit("exit", 0, null);
+        })();
+        // The token is spent and the new sign-in saved while the lock is still held.
+        expiresAt = Date.now() + 8 * 60 * 60_000;
+        return { supportedModels: async () => [], close: closed };
+      }) as unknown as Parameters<typeof discoverClaudeModels>[1];
+      const options = {
+        resolveBinary: async () => "/claude",
+        env: { CLAUDE_CONFIG_DIR: configDir, VORTEO_CLAUDE_SIGN_IN: "full" },
+        onIdleRenewal: (outcome: string) => void outcomes.push(outcome),
+        readGrant: async () => ({
+          accessToken: "synthetic",
+          hasRefreshToken: true,
+          expiresAt,
+          scopes: [],
+        }),
+      };
+      expect(await discoverClaudeModels(options, open)).toEqual([]);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(inputEnded).toBe(false);
+      expect(closed).not.toHaveBeenCalled();
+      await fs.rm(lock, { recursive: true });
+      await settleClaudeIdleRenewals();
+      expect(inputEnded).toBe(true);
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(outcomes).toEqual(["renewed"]);
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true });
+    }
   });
 });

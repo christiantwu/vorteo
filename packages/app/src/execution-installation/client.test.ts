@@ -3,9 +3,13 @@ import type {
   InstallationEnrollmentStatus,
   InstallationRecoveryAccessStatus,
 } from "@getpaseo/protocol/installation-enrollment";
-import { InstallationRouteUnavailable } from "./client";
+import { InstallationRouteUnavailable, OwnerAccessExpired } from "./client";
 import { expect, test, vi } from "vitest";
-import { InstallationClient, hasInstallationConnections } from "./client";
+import { InstallationClient, OPERATION_PROGRESS, hasInstallationConnections } from "./client";
+
+// The progress flag is requested only once the protocol defines its fields (#720), so these
+// expectations hold whichever of the interface and coordinator changes merges first.
+const PROGRESS_SUFFIX = OPERATION_PROGRESS ? "&operationProgress=1" : "";
 import type { HostProfile } from "@/types/host-connection";
 import {
   validateExecutionInstallation,
@@ -160,7 +164,8 @@ test("session-capable clients discard the password and restore verified connecti
     await client.unlock("recovery-password");
     await client.listRestarts();
     expect(calls.at(-1)).toEqual([
-      "restarts/query?sourceUpdates=1&sourceBatches=1&containerSourceUpdates=1&supervisorMaintenance=1&hostAutomaticRestarts=1&factoryRuntimeAdoption=1&engineRestart=1&engineRecovery=1&hostLauncherUpdate=1&bootEntrySwitch=1&delegatedRequests=1&restartHoldDeadline=1",
+      "restarts/query?sourceUpdates=1&sourceBatches=1&containerSourceUpdates=1&supervisorMaintenance=1&hostAutomaticRestarts=1&factoryRuntimeAdoption=1&engineRestart=1&engineRecovery=1&hostLauncherUpdate=1&bootEntrySwitch=1&delegatedRequests=1&restartHoldDeadline=1" +
+        PROGRESS_SUFFIX,
       "",
     ]);
     expect(await client.restoreSession()).toBe(true);
@@ -195,7 +200,8 @@ test("capable installation clients request extended restart details without chan
   await client.listRestarts();
   expect(calls).toEqual([
     "unlock",
-    "restarts/query?idleRestarts=1&sourceUpdates=1&sourceBatches=1&containerSourceUpdates=1&supervisorMaintenance=1&hostAutomaticRestarts=1&factoryRuntimeAdoption=1&engineRestart=1&engineRecovery=1&hostLauncherUpdate=1&bootEntrySwitch=1&delegatedRequests=1&restartHoldDeadline=1",
+    "restarts/query?idleRestarts=1&sourceUpdates=1&sourceBatches=1&containerSourceUpdates=1&supervisorMaintenance=1&hostAutomaticRestarts=1&factoryRuntimeAdoption=1&engineRestart=1&engineRecovery=1&hostLauncherUpdate=1&bootEntrySwitch=1&delegatedRequests=1&restartHoldDeadline=1" +
+      PROGRESS_SUFFIX,
   ]);
 });
 
@@ -505,7 +511,7 @@ test("maintenance queue binds installation identity and cancellation uses the re
             password: "fixture",
           })),
         };
-      if (path === "maintenance-services/query")
+      if (path === `maintenance-services/query${OPERATION_PROGRESS ? "?operationProgress=1" : ""}`)
         return {
           installationId: wrongInstallation
             ? "00000000-0000-4000-8000-000000000099"
@@ -861,4 +867,53 @@ test("a source upgrade cancel names the exact revision shown, and older coordina
   });
   available = false;
   await expect(client.sourceUpgradeStatus()).resolves.toBeNull();
+});
+
+test("an old lock's cookie deletion settles before a newer unlock, so the new session survives", async () => {
+  // A cookie-aware stand-in for the coordinator: a response's Set-Cookie applies when it settles.
+  const jar = { session: null as number | null, issued: 0 };
+  const sent: string[] = [];
+  let releaseLock: () => void = () => {};
+  const unlockReply = () => ({
+    installationId: installation.installationId,
+    connections: installation.environments.map((environment) => ({
+      ...environment,
+      password: `${environment.kind}-password`,
+    })),
+  });
+  const client = new InstallationClient(installation, {
+    request: async (path) => {
+      sent.push(path.split("?")[0]!);
+      if (path === "unlock") {
+        jar.session = ++jar.issued;
+        return unlockReply();
+      }
+      if (path === "lock") {
+        await new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        jar.session = null;
+        return {};
+      }
+      if (path.startsWith("restarts/query")) {
+        if (jar.session === null) throw new OwnerAccessExpired("No owner session");
+        return [];
+      }
+      throw new Error(`Unexpected request ${path}`);
+    },
+    register: { installExecutionEnvironments: async () => {} },
+  });
+  client.sessionsSupported = true;
+  await client.unlock("owner-password");
+  const oldLock = client.lock();
+  const newUnlock = client.unlock("owner-password");
+  await Promise.resolve();
+  // The new unlock waits for the outstanding lock instead of racing its cookie deletion.
+  expect(sent).toEqual(["unlock", "lock"]);
+  releaseLock();
+  await oldLock;
+  await newUnlock;
+  expect(sent).toEqual(["unlock", "lock", "unlock"]);
+  expect(jar.session).toBe(2);
+  await expect(client.listRestarts()).resolves.toEqual([]);
 });

@@ -29,6 +29,39 @@ export const SELF_PROBE_RELEASE = "session-host-self-probe";
 /** Free-form identity text for the audit log, never used for authorization. */
 const LabelSchema = z.string().max(200);
 
+// COMPAT(factory-managed-codex): protocol v1 peers strictly parse hello. Opt in through
+// its existing free-form release label so older peers still accept ordinary connections.
+export const FACTORY_CODEX_HELLO_SUFFIX = " [factory-managed-codex-v1]";
+// COMPAT(factory-orphan-close): keep the managed Codex suffix last for older Hosts.
+export const FACTORY_CLOSE_HELLO_SUFFIX = ` [factory-orphan-close-v1]${FACTORY_CODEX_HELLO_SUFFIX}`;
+// COMPAT(factoryPrivateAcceptance): v1 covered transport redaction only. Keep it disjoint from
+// v2, which requires native transcript custody too. Older peers still negotiate the trailing
+// managed Codex and orphan close capabilities.
+export const FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX = ` [factory-private-acceptance-native-history-v2]${FACTORY_CLOSE_HELLO_SUFFIX}`;
+export const FactoryCodexBoundarySchema = z.enum(["checkout-write", "no-tool-effects"]);
+export const FactoryCodexPlacementSchema = z
+  .object({
+    providerId: IdSchema,
+    boundary: FactoryCodexBoundarySchema,
+  })
+  .strict();
+export const FactoryManagedCodexBindingSchema = FactoryCodexPlacementSchema.extend({
+  accountKey: z.string().min(1).max(500),
+  codexHome: z.string().min(1).max(4096),
+  codexBinary: z.string().min(1).max(4096),
+}).strict();
+export type FactoryManagedCodexBinding = z.infer<typeof FactoryManagedCodexBindingSchema>;
+
+export const FactoryOrphanCloseSchema = z
+  .object({
+    hostId: IdSchema,
+    sessionId: IdSchema,
+    pauseId: z.uuid(),
+    binding: FactoryManagedCodexBindingSchema,
+  })
+  .strict();
+export type FactoryOrphanClose = z.infer<typeof FactoryOrphanCloseSchema>;
+
 export const SessionHostErrorCodeSchema = z.enum([
   /** Missing or wrong token, or a frame before hello. The host closes the connection. */
   "unauthorized",
@@ -84,6 +117,7 @@ export const SessionHostRequestSchema = z.discriminatedUnion("type", [
       sessionId: IdSchema,
       provider: IdSchema,
       config: JsonSchema,
+      factoryManagedCodex: FactoryManagedCodexBindingSchema.optional(),
     })
     .strict(),
   z
@@ -93,6 +127,7 @@ export const SessionHostRequestSchema = z.discriminatedUnion("type", [
       sessionId: IdSchema,
       /** Replays every retained event after this seq. Null attaches at the newest event. */
       afterSeq: SeqSchema.nullable(),
+      factoryManagedCodex: FactoryManagedCodexBindingSchema.optional(),
     })
     .strict(),
   z
@@ -120,6 +155,10 @@ export const SessionHostRequestSchema = z.discriminatedUnion("type", [
     .strict(),
   /** Every hosted session, so a starting worker can decide which ones to attach. */
   z.object({ type: z.literal("list"), requestId: IdSchema }).strict(),
+  FactoryOrphanCloseSchema.extend({
+    type: z.literal("closeFactoryOrphan"),
+    requestId: IdSchema,
+  }),
   /** The worker lets go of a session it attached but will not drive; the session keeps running. */
   z.object({ type: z.literal("release"), sessionId: IdSchema }).strict(),
 ]);
@@ -178,6 +217,7 @@ export const HostedSessionSummarySchema = z
     lastSeq: SeqSchema,
     /** True while some worker connection is attached. */
     attached: z.boolean(),
+    factoryCodexPlacement: FactoryCodexPlacementSchema.optional(),
     snapshot: JsonSchema,
   })
   .strict();
@@ -198,6 +238,9 @@ export const SessionHostReplySchema = z.discriminatedUnion("type", [
        * lifetime, so every worker that attaches must accept it. Rotates with each host start.
        */
       mcpToken: z.string().min(1).max(512),
+      factoryManagedCodex: z.literal(true).optional(),
+      factoryOrphanClose: z.literal(true).optional(),
+      factoryPrivateAcceptance: z.literal(true).optional(),
     })
     .strict(),
   z.object({ type: z.literal("result"), requestId: IdSchema, value: JsonSchema }).strict(),

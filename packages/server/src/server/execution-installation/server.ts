@@ -1,6 +1,10 @@
 import { ClaudeOAuthRecoveryRequestSchema } from "./accounts/claude-oauth-recovery.js";
+import { forwardLeanOwnerAction, leanOwnerSocketPath } from "../factory/lean/owner-ingress.js";
 import { InstallationManagement } from "./management.js";
-import { BrokerDeploymentRefused } from "./preview-broker-deployment-workflow.js";
+import {
+  BrokerDeploymentRefused,
+  BrokerDeploymentPersistenceUncertain,
+} from "./preview-broker-deployment-workflow.js";
 import { coordinatorDispatchStatuses } from "./coordinator-bootstrap-dispatch-status.js";
 import { localInstallationOrigin, localInstallationEnvironments } from "./local-access.js";
 import {
@@ -33,8 +37,8 @@ import {
 } from "./delegated-admission.js";
 import {
   coordinatorRestartBlocker,
+  coordinatorRestartState,
   type CoordinatorRestart,
-  type CoordinatorRestartState,
 } from "./coordinator-restart-guard.js";
 import {
   lookupWorkerLaunch,
@@ -108,6 +112,7 @@ import { ProviderPreferencesValidationError } from "../agent/provider-preference
 import type { InstallationProfiles } from "./profiles/service.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { RESTART_PROGRESS_FILE, type RestartProgressStore } from "./restart-progress.js";
 import { writePrivateFileAtomicSync } from "../private-files.js";
 import path from "node:path";
 import express, { type Request, type Response, type NextFunction } from "express";
@@ -152,6 +157,8 @@ import {
 } from "./delegation.js";
 import {
   InstallationSettingsUpdateSchema,
+  UNSET_TIME_ZONE,
+  type InstallationSettings,
   type InstallationSettingsSnapshot,
 } from "@getpaseo/protocol/installation-settings";
 import { AgentSkillSelectionSchema } from "@getpaseo/protocol/messages";
@@ -169,9 +176,12 @@ import {
 } from "./settings/service.js";
 import type { InstructionRequestEnvironment } from "@getpaseo/protocol/instruction-requests";
 import { InstructionRequestError, InstructionRequests } from "./settings/instruction-requests.js";
+import { HealthDismissalError, HealthDismissalStore } from "./health-dismissals.js";
+import type { HealthDismissalQueue } from "@getpaseo/protocol/health-dismissals";
 
 import { inspectContainerSource } from "./container-updates.js";
 import { RestartTargetSchema } from "@getpaseo/protocol/execution-installation";
+import { restoreHostReleasesAtStart } from "./host-release-retention.js";
 import { InstallationSourceUpdates } from "./source-updates.js";
 import {
   InstallationOverviewReader,
@@ -205,7 +215,13 @@ const SESSION_HOST_STATUS_CACHE_MS = 30_000;
 // COMPAT(providerRemovalOwner): added in v155, remove after legacy strict catalog clients are unsupported.
 function ownerSettingsSnapshot(
   snapshot: InstallationSettingsSnapshot,
-  client: { removalAware: boolean; projectPoliciesAware: boolean; primaryConnectionAware: boolean },
+  client: {
+    removalAware: boolean;
+    projectPoliciesAware: boolean;
+    primaryConnectionAware: boolean;
+    timeZoneAware: boolean;
+    automaticPrimaryAware: boolean;
+  },
 ) {
   const catalogs = [snapshot.settings, ...Object.values(snapshot.conflicts?.candidates ?? {})];
   for (const catalog of catalogs) {
@@ -220,8 +236,19 @@ function ownerSettingsSnapshot(
     // reject the key. Newer ones read its presence, even as null, as the coordinator's support.
     if (client.primaryConnectionAware) catalog.primaryConnection ??= null;
     else delete catalog.primaryConnection;
+    // COMPAT(timeZoneSetting): added 2026-11-13, remove after 2027-05-13. Same strict clients;
+    // newer ones read the key's presence as the coordinator's support.
+    if (client.timeZoneAware) catalog.timeZone ??= { ...UNSET_TIME_ZONE };
+    else delete catalog.timeZone;
+    if (!client.automaticPrimaryAware) withoutAutomaticPolicy(catalog);
   }
   return snapshot;
+}
+
+// COMPAT(primaryConnectionAutomatic): added 2026-11-25, remove after 2027-05-25. Older strict
+// readers reject the Automatic policy key on provider definitions.
+function withoutAutomaticPolicy(catalog: InstallationSettings) {
+  for (const provider of catalog.providerDefinitions ?? []) delete provider.policy.automaticPrimary;
 }
 
 function ownerSettingsClient(req: Request) {
@@ -229,6 +256,8 @@ function ownerSettingsClient(req: Request) {
     removalAware: req.get("X-Vorteo-Provider-Removal") === "1",
     projectPoliciesAware: req.get("X-Vorteo-Project-Policies") === "1",
     primaryConnectionAware: req.get("X-Vorteo-Primary-Connection") === "1",
+    timeZoneAware: req.get("X-Vorteo-Time-Zone") === "1",
+    automaticPrimaryAware: req.get("X-Vorteo-Automatic-Primary") === "1",
   };
 }
 
@@ -293,6 +322,39 @@ function restartHoldState(stateDir: string, initial: unknown) {
   };
 }
 
+/** main.ts passes this when the restart progress file exists but cannot be read or parsed. */
+export const RESTART_PROGRESS_UNREADABLE = Symbol("restart-progress-unreadable");
+
+/** Coordinator-private restart step history: the copy main.ts read at startup, and the writer.
+ * An unreadable copy is thrown, so the coordinator logs once and starts a fresh history. */
+function restartProgressState(stateDir: string, initial: unknown): RestartProgressStore {
+  return {
+    read: (): unknown => {
+      if (initial === RESTART_PROGRESS_UNREADABLE) throw new Error("Restart progress unreadable");
+      return initial;
+    },
+    write: (value) =>
+      writePrivateFileAtomicSync(
+        path.join(stateDir, RESTART_PROGRESS_FILE),
+        `${JSON.stringify(value)}\n`,
+      ),
+  };
+}
+
+// COMPAT(operationProgress): added 2026-11-28; only clients that send operationProgress=1 receive
+// the step, timing and requester-notice fields, kept in coordinator-private restart-progress.json.
+// Remove the gate once every owner client floor includes them.
+function withOperationProgress(
+  reply: RestartJob,
+  job: RestartJob,
+  restarts: InstallationRestarts,
+  requested: boolean,
+): RestartJob {
+  if (!requested) return reply;
+  const impact = reply.impact ? { impact: restarts.progressImpact(job, reply.impact) } : {};
+  return { ...reply, ...restarts.progressReply(job), ...impact };
+}
+
 // COMPAT(restartHoldDeadline): added 2026-11-11; only clients that send restartHoldDeadline=1
 // receive holdDeadlineExceeded, which lives in coordinator-private state, not the journal.
 function withHoldDeadline(reply: RestartJob, exceeded: boolean, requested: boolean): RestartJob {
@@ -329,6 +391,7 @@ function restartReply(
     standingDecision: _standingDecision,
     standingHold: _standingHold,
     standingInterruption: _standingInterruption,
+    cooperativeDrainPreparation: _cooperativeDrainPreparation,
     interruptionChecks: _interruptionChecks,
     standingManualApprovals: _standingManualApprovals,
     updatePreparation: _preparation,
@@ -513,6 +576,8 @@ export function createInstallationServer(
   overviewDependencies?: OverviewDependencies,
   /** The private restart hold record, read by main.ts at startup. Omitted in tests. */
   restartHolds?: unknown,
+  /** The private restart progress history, read by main.ts at startup. Omitted in tests. */
+  restartProgress?: unknown,
 ) {
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   const instructionRequests = new InstructionRequests(
@@ -529,6 +594,7 @@ export function createInstallationServer(
         )
       : null,
   };
+  restoreHostReleasesAtStart(config.sourceUpdates, logger);
   const forTarget = (target: RestartJob["target"]) => {
     const updater = updates[target];
     if (!updater)
@@ -590,12 +656,16 @@ export function createInstallationServer(
     },
     initialActivationInstance: (job) => standingRuntime.initialActivationInstance(job),
     prepareInterruption: (job) => standingRuntime.prepareInterruption(job),
+    prepareCooperativePreparation: (job) => standingRuntime.prepareCooperativePreparation(job),
+    dispatchCooperativePreparation: (job) => standingRuntime.dispatchCooperativePreparation(job),
+    observeCooperativePreparation: (job) =>
+      standingRuntime.observeCooperativePreparation(job, executor),
     observeInterruption: (job) => standingRuntime.observeInterruption(job),
     verifyDispatch: (job) => standingRuntime.verifySelection(job, executor),
     installUpdate: (job, options) =>
       forTarget(job.target).install(
         job,
-        async (target) => {
+        async (target, restartOptions) => {
           assertUpdateReadiness(target);
           if (job.standingInterruption) {
             if (!executor.restartHeld)
@@ -603,7 +673,9 @@ export function createInstallationServer(
             return executor.restartHeld(job);
           }
           // An owner approve, or an owner-delegated automatic update, replaces the service.
-          if (!job.whenIdle || options.serviceRestart) return executor.restart(target);
+          // Held and idle restarts already keep terminals; only this one is asked to.
+          if (!job.whenIdle || options.serviceRestart)
+            return executor.restart(target, restartOptions);
           if (!executor.restartWhenIdle)
             throw new RestartRequestError("Safe update admission is unavailable");
           const detail = await executor.restartWhenIdle(target);
@@ -696,7 +768,9 @@ export function createInstallationServer(
       fenced: startupFence !== undefined,
       progress: (message, fields) => logger.info(fields, message),
       finishTurnsDeadlineMs: restartHoldDeadlineMs(config),
+      afterHoldDeadline: config.restartHoldAfterDeadline,
       holdState: restartHoldState(config.stateDir, restartHolds),
+      progressState: restartProgressState(config.stateDir, restartProgress),
     },
   );
   const releaseRuntime = optionalReleaseRuntime(files, {
@@ -719,7 +793,7 @@ export function createInstallationServer(
     logger,
   });
   // One check for every coordinator restart, at request, approval and dispatch.
-  const restartState: CoordinatorRestartState = {
+  const restartState = coordinatorRestartState({
     upgradeActive: () =>
       Boolean(releaseRuntime?.upgrades?.active() ?? releaseRuntime?.sourceUpgrades?.active()),
     followDispatching: () => Boolean(releaseRuntime?.coordinatorFollow.dispatching()),
@@ -733,7 +807,7 @@ export function createInstallationServer(
       coordinatorRequests !== undefined &&
       openBootstrapRequests(coordinatorRequests.list()).length > 0,
     labUpdateActive: () => labRuntime.updates.activeLoaded() !== null,
-  };
+  });
   const restartBlocker = (self: CoordinatorRestart) =>
     coordinatorRestartBlocker(restartState, self);
   // Lab self-updates and release upgrades both replace the Host and coordinator releases.
@@ -1780,6 +1854,11 @@ export function createInstallationServer(
     if (req.query.primaryConnection !== "1") delete snapshot.settings.primaryConnection;
     // Present, even as null, so the daemon can tell this coordinator supports the setting.
     else snapshot.settings.primaryConnection ??= null;
+    // COMPAT(timeZoneSetting): added 2026-11-13, remove after 2027-05-13. Same strict readers.
+    if (req.query.timeZone !== "1") delete snapshot.settings.timeZone;
+    else snapshot.settings.timeZone ??= { ...UNSET_TIME_ZONE };
+    const automaticAware = req.query.automaticPrimary === "1";
+    if (!automaticAware) withoutAutomaticPolicy(snapshot.settings);
     res.json({
       installationId: config.public.installationId,
       serverId: environment.serverId,
@@ -1787,6 +1866,7 @@ export function createInstallationServer(
       revision: snapshot.revision,
       settings: snapshot.settings,
       installationInstructions: kind === "host" ? installationHostInstructions(config) : "",
+      ...(automaticAware ? { primaryConnectionAutomatic: true } : {}),
     });
   });
 
@@ -2405,7 +2485,13 @@ export function createInstallationServer(
       return;
     }
     const expiresAt = sessions.expiresAt(sessionToken(req), sessionOrigin(req));
-    res.json({ authenticated: expiresAt !== null, expiresAt });
+    res.json({
+      authenticated: expiresAt !== null,
+      expiresAt,
+      // Opt in because existing interfaces strictly parse the original session response.
+      ...(req.body?.factoryLeanAnswerBinding === true && { factoryLeanAnswerBinding: true }),
+      ...(req.body?.factoryLeanRecipeGrant === true && { factoryLeanRecipeGrant: true }),
+    });
   });
   app.use("/api/installation/owner", (req, res, next) => {
     void (async () => {
@@ -2434,7 +2520,9 @@ export function createInstallationServer(
     res.json({
       installationId: config.public.installationId,
       available: restarts.serviceMaintenanceAvailable(),
-      jobs: restarts.listServices().map(maintenanceServiceView),
+      jobs: restarts
+        .listServices()
+        .map((job) => maintenanceServiceView(job, _req.query.operationProgress === "1")),
     });
   });
   app.post("/api/installation/owner/maintenance-services/cancel", (req, res) => {
@@ -2469,6 +2557,31 @@ export function createInstallationServer(
     const job = restarts.decideMonitor(req.body);
     res.json(job);
     void restarts.drain().catch(() => logger.error("Monitor lifecycle journal failed"));
+  });
+  // The owner's dismissals of failed maintenance records. Owner session only: front-door.ts lists
+  // the write as owner-only, so no agent door or maintenance grant reaches it.
+  const dismissibleRecords: Record<
+    HealthDismissalQueue,
+    () => readonly { id: string; status: string; stage?: string }[]
+  > = {
+    "preview-broker": () => [...restarts.listBrokers(), ...restarts.listBrokerDeployments()],
+    "preview-monitor": () => restarts.listMonitors(),
+    "native-helper": () => restarts.listHelpers(),
+    "session-host": () => restarts.listSessionHosts(),
+    "maintenance-service": () => restarts.listServices(),
+    restart: () => restarts.list(),
+  };
+  const healthDismissals = HealthDismissalStore.open(config.stateDir, {
+    lookup: (queue, id) => dismissibleRecords[queue]().find((record) => record.id === id),
+    warn: (message) => logger.warn(message),
+  });
+  app.post("/api/installation/owner/health-dismissals/query", (_req, res, next) => {
+    void healthDismissals.then((store) => res.json(store.list()), next);
+  });
+  app.post("/api/installation/owner/health-dismissals", (req, res, next) => {
+    void healthDismissals
+      .then((store) => store.dismiss(req.body))
+      .then((dismissals) => res.json(dismissals), next);
   });
   app.post("/api/installation/owner/instruction-requests/query", (_req, res) => {
     const snapshot = settings.snapshot();
@@ -2611,6 +2724,30 @@ export function createInstallationServer(
   app.post("/api/installation/owner/settings/read", (req, res) => {
     res.json(ownerSettingsSnapshot(settings.snapshot(), ownerSettingsClient(req)));
   });
+  app.post("/api/installation/owner/factory/lean", (req, res, next) => {
+    // The common owner middleware also accepts the installation password. This route
+    // forwards only a current owner session so the Host can verify it independently.
+    const ownerSession = sessionToken(req);
+    const localOwnerOrigin = sessionOrigin(req);
+    if (!ownerSession || !sessions.expiresAt(ownerSession, localOwnerOrigin)) {
+      res.status(401).json({ error: "Unlock the installation owner session first." });
+      return;
+    }
+    const host = config.public.environments.find(({ kind }) => kind === "host");
+    const home = config.host.startupValidation?.home;
+    if (!host || !home) {
+      res.status(503).json({ error: "The managed Host owner transport is unavailable." });
+      return;
+    }
+    void forwardLeanOwnerAction({
+      socketPath: leanOwnerSocketPath(home),
+      ownerSession,
+      localOrigin: localOwnerOrigin,
+      installationId: config.public.installationId,
+      serverId: host.serverId,
+      action: req.body,
+    }).then((result) => res.status(result.status).json(result.body), next);
+  });
   app.post("/api/installation/owner/settings/plugins/resolve", (req, res, next) => {
     const input = PluginSourceResolutionInputSchema.parse(req.body);
     void resolvePluginSource(input)
@@ -2737,21 +2874,28 @@ export function createInstallationServer(
   });
   app.patch("/api/installation/owner/settings", (req, res, next) => {
     const input = InstallationSettingsUpdateSchema.parse(req.body);
-    const removalAware = req.get("X-Vorteo-Provider-Removal") === "1";
+    const client = ownerSettingsClient(req);
     const current = settings.snapshot();
     if (
-      !removalAware &&
+      !client.removalAware &&
       input.settings.providerDefinitions &&
       (input.settings.providerDefinitions.some((provider) => provider.removed !== undefined) ||
         current.settings?.providerDefinitions?.some((provider) => provider.removed))
     )
       throw new InstallationSettingsConflict(current.revision);
+    // COMPAT(primaryConnectionAutomatic): added 2026-11-25, remove after 2027-05-25. An older
+    // client never saw the Automatic switches, so replacing definitions would clear them.
+    if (
+      !client.automaticPrimaryAware &&
+      input.settings.providerDefinitions &&
+      current.settings?.providerDefinitions?.some(
+        (provider) => provider.policy.automaticPrimary !== undefined,
+      )
+    )
+      throw new InstallationSettingsConflict(current.revision);
     void settings
       .update(input)
-      .then(
-        (snapshot) => res.json(ownerSettingsSnapshot(snapshot, ownerSettingsClient(req))),
-        next,
-      );
+      .then((snapshot) => res.json(ownerSettingsSnapshot(snapshot, client)), next);
   });
   const readProfiles = (_req: Request, res: Response) => {
     const snapshot = profiles.snapshot();
@@ -2994,11 +3138,13 @@ export function createInstallationServer(
   });
   app.post("/api/installation/owner/restarts/query", (req, res) => {
     const delegation = requestedDelegation(config.stateDir, req.query.delegatedRequests === "1");
+    const operationProgress = req.query.operationProgress === "1";
     res.json(
       restarts
         .list()
-        .map((job) =>
-          withDelegation(
+        .map((job) => ({
+          job,
+          reply: withDelegation(
             restartReply(
               job,
               req.query.idleRestarts === "1",
@@ -3018,12 +3164,17 @@ export function createInstallationServer(
             job,
             delegation,
           ),
-        )
-        .map((reply) =>
-          withHoldDeadline(
-            reply,
-            restarts.holdDeadlineExceeded(reply.id),
-            req.query.restartHoldDeadline === "1",
+        }))
+        .map(({ job, reply }) =>
+          withOperationProgress(
+            withHoldDeadline(
+              reply,
+              restarts.holdDeadlineExceeded(reply.id),
+              req.query.restartHoldDeadline === "1",
+            ),
+            job,
+            restarts,
+            operationProgress,
           ),
         ),
     );
@@ -3440,7 +3591,7 @@ export function createInstallationServer(
       res.status(400).json({ error: error.message, reference: error.reference });
       return;
     }
-    if (error instanceof InstructionRequestError) {
+    if (error instanceof InstructionRequestError || error instanceof HealthDismissalError) {
       res.status(error.status).json({ error: error.message });
       return;
     }
@@ -3454,6 +3605,18 @@ export function createInstallationServer(
       error instanceof InstallationTypeStateError
     ) {
       res.status(409).json({ error: error.message });
+      return;
+    }
+    if (error instanceof BrokerDeploymentPersistenceUncertain) {
+      // Additive HTTP error details; legacy clients retain the error string.
+      res.status(503).json({
+        error: error.message,
+        code: error.code,
+        outcome: error.outcome,
+        requestId: error.requestId,
+        preparationReason: error.preparationReason,
+        persistenceReason: error.persistenceReason,
+      });
       return;
     }
     // Dev answered with a cause the owner can act on; relay it instead of a bare 500.

@@ -250,11 +250,10 @@ export function InstallationConnectionCheckSection({
                 {showReport ? "Hide report" : "Show report"}
               </Button>
             </View>
-            {feedback ? (
-              <Text accessibilityLiveRegion="polite" style={settingsStyles.rowHint}>
-                {feedback}
-              </Text>
-            ) : null}
+            {/* Mounted before its first message, so the copy result is announced. */}
+            <View accessibilityLiveRegion="polite" aria-live="polite">
+              {feedback ? <Text style={settingsStyles.rowHint}>{feedback}</Text> : null}
+            </View>
             {showReport ? (
               <Text selectable testID="connection-diagnostic-report" style={styles.address}>
                 {report}

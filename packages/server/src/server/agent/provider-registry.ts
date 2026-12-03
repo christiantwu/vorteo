@@ -40,6 +40,7 @@ import {
   type HostedSessionRouting,
 } from "../session-host/hosted-agent-client.js";
 import { CodexAppServerAgentClient } from "./providers/codex-app-server-agent.js";
+import type { FactoryManagedCodexAccount } from "./providers/codex/factory-boundary.js";
 import { CopilotACPAgentClient } from "./providers/copilot-acp-agent.js";
 import { CursorACPAgentClient } from "./providers/cursor-acp-agent.js";
 import { GenericACPAgentClient } from "./providers/generic-acp-agent.js";
@@ -108,7 +109,12 @@ export interface RegisteredProviderDefinition extends AgentProviderDefinition {
   createClient: (logger: Logger, runtimeSettings?: ProviderRuntimeSettings) => AgentClient;
 }
 
+export type ResolveFactoryManagedCodexAccount = (
+  providerId: string,
+) => Promise<FactoryManagedCodexAccount | null>;
+
 export interface BuildProviderRegistryOptions {
+  resolveFactoryManagedCodexAccount?: ResolveFactoryManagedCodexAccount;
   pluginProviders?: Record<string, RegisteredProviderDefinition>;
   runtimeSettings?: AgentProviderRuntimeSettingsMap;
   providerOverrides?: Record<string, ProviderOverride>;
@@ -123,7 +129,11 @@ export interface BuildProviderRegistryOptions {
 
 interface ProviderClientFactoryOptions extends Pick<
   BuildProviderRegistryOptions,
-  "workspaceGitService" | "managedProcesses" | "ompRuntime" | "sessionHost"
+  | "workspaceGitService"
+  | "managedProcesses"
+  | "ompRuntime"
+  | "sessionHost"
+  | "resolveFactoryManagedCodexAccount"
 > {
   openCodeBridge?: OpenCodeBridge;
   customProvider?: {
@@ -202,9 +212,14 @@ const PROVIDER_CLIENT_FACTORIES: Record<string, ProviderClientFactory> = {
       : client;
   },
   codex: (logger, runtimeSettings, options) => {
+    const resolver = options?.resolveFactoryManagedCodexAccount;
+    const factoryManagedAccount = resolver
+      ? () => resolver(options?.customProvider?.id ?? "codex")
+      : undefined;
     const client = new CodexAppServerAgentClient(logger, runtimeSettings, {
       workspaceGitService: options?.workspaceGitService,
       customProvider: options?.customProvider,
+      factoryManagedAccount,
     });
     // Durable sessions phase 2: Codex sessions run in the host too; the setting decides per session.
     return options?.sessionHost
@@ -213,6 +228,7 @@ const PROVIDER_CLIENT_FACTORIES: Record<string, ProviderClientFactory> = {
           runtimeSettings,
           routing: options.sessionHost,
           customProvider: options?.customProvider,
+          factoryManagedAccount,
         })
       : client;
   },
@@ -456,6 +472,10 @@ function forwardProviderSettling(inner: AgentSession): AgentSession["isProviderS
   return inner.isProviderSettling?.bind(inner);
 }
 
+function forwardPromptFits(inner: AgentSession): AgentSession["assertPromptFits"] {
+  return inner.assertPromptFits?.bind(inner);
+}
+
 // Every session member must cross this boundary, including optional capabilities.
 type ForwardedAgentSession = { [K in keyof Required<AgentSession>]: AgentSession[K] };
 
@@ -505,6 +525,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     },
     closeIfIdle: inner.closeIfIdle?.bind(inner),
     isDurablyHosted: inner.isDurablyHosted?.bind(inner),
+    assertPromptFits: forwardPromptFits(inner),
     detach: inner.detach?.bind(inner),
     historyApplied: inner.historyApplied?.bind(inner),
     canStopRuntime: inner.canStopRuntime?.bind(inner),
@@ -529,6 +550,20 @@ function accountClientOperations(inner: AgentClient) {
   };
 }
 
+function nativeSessionOperations(inner: AgentClient) {
+  const archive = inner.archiveNativeSession?.bind(inner);
+  const unarchive = inner.unarchiveNativeSession?.bind(inner);
+  return {
+    assertPublicHistory: inner.assertPublicHistory?.bind(inner),
+    archiveNativeSession: archive
+      ? async (handle: AgentPersistenceHandle) => archive({ ...handle, provider: inner.provider })
+      : undefined,
+    unarchiveNativeSession: unarchive
+      ? async (handle: AgentPersistenceHandle) => unarchive({ ...handle, provider: inner.provider })
+      : undefined,
+  };
+}
+
 function wrapClientProvider(
   provider: AgentProvider,
   inner: AgentClient,
@@ -540,8 +575,6 @@ function wrapClientProvider(
   const listImportableSessions = inner.listImportableSessions?.bind(inner);
   const importSession = inner.importSession?.bind(inner);
   const listFeatures = inner.listFeatures?.bind(inner);
-  const archiveNativeSession = inner.archiveNativeSession?.bind(inner);
-  const unarchiveNativeSession = inner.unarchiveNativeSession?.bind(inner);
   const configuredModelIds = [...profileModels, ...additionalModels].map((model) => model.id);
 
   return {
@@ -563,6 +596,15 @@ function wrapClientProvider(
           { ...options, configuredModelIds },
         ),
       ),
+    attachFactoryDeliverySession: inner.attachFactoryDeliverySession
+      ? async (config, launchContext) => {
+          const session = await inner.attachFactoryDeliverySession!(
+            { ...config, provider: inner.provider },
+            launchContext,
+          );
+          return session ? wrapSessionProvider(provider, session) : null;
+        }
+      : undefined,
     resumeSession: async (handle, overrides, launchContext, options) =>
       wrapSessionProvider(
         provider,
@@ -663,12 +705,7 @@ function wrapClientProvider(
           };
         }
       : undefined,
-    archiveNativeSession: archiveNativeSession
-      ? async (handle) => await archiveNativeSession({ ...handle, provider: inner.provider })
-      : undefined,
-    unarchiveNativeSession: unarchiveNativeSession
-      ? async (handle) => await unarchiveNativeSession({ ...handle, provider: inner.provider })
-      : undefined,
+    ...nativeSessionOperations(inner),
     getCatalogCacheKey: inner.getCatalogCacheKey?.bind(inner),
     isAvailable: (signal, options) => inner.isAvailable(signal, options),
     getDiagnostic: inner.getDiagnostic?.bind(inner),
@@ -822,7 +859,12 @@ function buildResolvedBuiltinProviders(
   runtimeSettings: AgentProviderRuntimeSettingsMap | undefined,
   options: Pick<
     BuildProviderRegistryOptions,
-    "workspaceGitService" | "managedProcesses" | "ompRuntime" | "openCodeBridge" | "sessionHost"
+    | "workspaceGitService"
+    | "managedProcesses"
+    | "ompRuntime"
+    | "openCodeBridge"
+    | "sessionHost"
+    | "resolveFactoryManagedCodexAccount"
   >,
   isDev: boolean,
 ): Map<string, ResolvedProvider> {
@@ -848,6 +890,7 @@ function buildResolvedBuiltinProviders(
             ompRuntime: options.ompRuntime,
             openCodeBridge: options.openCodeBridge,
             sessionHost: options.sessionHost,
+            resolveFactoryManagedCodexAccount: options.resolveFactoryManagedCodexAccount,
           }),
         contract: PROVIDER_CONTRACTS[definition.id] ?? UNSUPPORTED_PROVIDER_CONTRACT,
       }),
@@ -862,7 +905,7 @@ function addDerivedProviders(
   providerOverrides: Record<string, ProviderOverride>,
   options: Pick<
     BuildProviderRegistryOptions,
-    "managedProcesses" | "openCodeBridge" | "sessionHost"
+    "managedProcesses" | "openCodeBridge" | "sessionHost" | "resolveFactoryManagedCodexAccount"
   >,
 ): void {
   for (const [providerId, override] of Object.entries(providerOverrides)) {
@@ -961,6 +1004,7 @@ function addDerivedProviders(
           managedProcesses: options.managedProcesses,
           openCodeBridge: options.openCodeBridge,
           sessionHost: options.sessionHost,
+          resolveFactoryManagedCodexAccount: options.resolveFactoryManagedCodexAccount,
           customProvider: {
             id: providerId,
             label: override.label ?? providerId,
@@ -1016,6 +1060,7 @@ export function buildProviderRegistry(
     managedProcesses: options?.managedProcesses,
     openCodeBridge: options?.openCodeBridge,
     sessionHost: options?.sessionHost,
+    resolveFactoryManagedCodexAccount: options?.resolveFactoryManagedCodexAccount,
   };
   const resolvedProviders = buildResolvedBuiltinProviders(
     providerOverrides,

@@ -1,6 +1,10 @@
 import type { SidebarStateChange } from "@getpaseo/protocol/sidebar-state";
 import type { HeldRestart } from "@getpaseo/protocol/messages";
 import type {
+  DashboardGetScopedRequest,
+  DashboardGetScopedResponse,
+} from "@getpaseo/protocol/messages";
+import type {
   CoordinatorBootstrapPreparation,
   CoordinatorSubmissionProof,
   CoordinatorBootstrapDecision,
@@ -192,6 +196,7 @@ import type {
 import type {
   AgentConfigApply,
   AgentProfileSwitchRequestMessage,
+  AgentProfileSwitchResult,
   MutableDaemonConfig,
   MutableDaemonConfigPatch,
 } from "@getpaseo/protocol/messages";
@@ -564,6 +569,8 @@ export interface CreateAgentRequestOptions extends AgentConfigOverrides {
   workspaceId?: string;
   callerAgentId?: string;
   origin?: CreateAgentRequestMessage["origin"];
+  /** Daemon remote create only (#360 C2); the destination admits it only on a host link. */
+  forwardedGovernance?: CreateAgentRequestMessage["forwardedGovernance"];
   initialPrompt?: string;
   initialGoal?: import("@getpaseo/protocol/agent-goals").AgentGoalSetInput;
   idempotencyKey?: string;
@@ -1188,6 +1195,50 @@ export class DaemonConnectionError extends Error {
   }
 }
 
+/**
+ * A dictation failure the daemon reported, or one the client can attribute to a known cause.
+ * `reasonCode` is the daemon's stable reason when it sent one; older daemons send none.
+ */
+export class DictationStreamError extends Error {
+  readonly reasonCode?: string;
+  readonly retryable: boolean;
+  constructor(message: string, options: { reasonCode?: string; retryable?: boolean } = {}) {
+    super(message);
+    this.name = "DictationStreamError";
+    this.reasonCode = options.reasonCode;
+    this.retryable = options.retryable ?? true;
+  }
+}
+
+/** Dictation reason for a daemon that closed the socket announcing its own shutdown. */
+export const DICTATION_HOST_RESTARTING_REASON = "host_restarting";
+
+// A daemon that announced its shutdown, as opposed to a dropped network, is restarting or
+// installing an update. Its close reason reaches pending waiters as the error message.
+function toDictationWaitError(error: unknown): unknown {
+  if (
+    error instanceof DaemonConnectionError &&
+    error.code === "DAEMON_CONNECTION_LOST" &&
+    error.message === SERVER_SHUTDOWN_CLOSE_REASON
+  ) {
+    return new DictationStreamError(error.message, {
+      reasonCode: DICTATION_HOST_RESTARTING_REASON,
+    });
+  }
+  return error;
+}
+
+function toDictationStreamError(payload: {
+  error: string;
+  reasonCode?: string;
+  retryable: boolean;
+}): DictationStreamError {
+  return new DictationStreamError(payload.error, {
+    reasonCode: payload.reasonCode,
+    retryable: payload.retryable,
+  });
+}
+
 /** True when a request was sent but its reply was lost, leaving its daemon-side outcome unknown. */
 export function isRequestOutcomeUnknown(error: unknown): boolean {
   return error instanceof DaemonConnectionError && error.requestMayHaveArrived;
@@ -1278,6 +1329,9 @@ const DEFAULT_SEND_QUEUE_TIMEOUT_MS = DEFAULT_SESSION_RPC_TIMEOUT_MS;
 const DEFAULT_DICTATION_FINISH_ACCEPT_TIMEOUT_MS = DEFAULT_SESSION_RPC_TIMEOUT_MS;
 const DEFAULT_DICTATION_FINISH_FALLBACK_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_DICTATION_FINISH_TIMEOUT_GRACE_MS = 5000;
+// The daemon bounds a dictation start at 25 seconds and reports why it failed. Waiting a little
+// longer lets that typed error arrive first, while liveness checks still end a dead connection.
+const DICTATION_START_ACK_TIMEOUT_MS = 30_000;
 
 function isWaiterTimeoutError(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith("Timeout waiting for message");
@@ -3312,6 +3366,29 @@ export class DaemonClient {
     });
   }
 
+  /**
+   * Starts or restarts a managed HTTPS preview through the preview broker. Requires
+   * `server_info.features.previewRestart`. The response says only whether the daemon
+   * accepted the request; the result arrives as `preview.restart` on the script.
+   */
+  async restartWorkspaceScriptPreview(
+    workspaceId: string,
+    scriptName: string,
+    mode: "start" | "restart" | "stop" = "start",
+    requestId?: string,
+  ): Promise<
+    Extract<
+      SessionOutboundMessage,
+      { type: "workspace.script.restart_preview.response" }
+    >["payload"]
+  > {
+    return this.sendCorrelatedSessionRequest({
+      requestId,
+      message: { type: "workspace.script.restart_preview.request", workspaceId, scriptName, mode },
+      responseType: "workspace.script.restart_preview.response",
+    });
+  }
+
   async archiveWorkspace(
     workspaceId: string,
     requestId?: string,
@@ -4214,7 +4291,8 @@ export class DaemonClient {
       },
     });
     if (!payload.accepted) {
-      throw new Error(payload.error ?? "sendAgentMessage rejected");
+      const error = new Error(payload.error ?? "sendAgentMessage rejected");
+      throw payload.errorCode ? Object.assign(error, { code: payload.errorCode }) : error;
     }
     return payload.deliveryStatus ? { deliveryStatus: payload.deliveryStatus } : {};
   }
@@ -4385,6 +4463,21 @@ export class DaemonClient {
     return result.tasks;
   }
 
+  private assertChecklistWakeConditionSupport(
+    mutation: import("@getpaseo/protocol/task-checklist").ChecklistMutation,
+  ): void {
+    // COMPAT(checklistWakeConditions): added 2026-11-18; retain until the daemon floor supports conditions.
+    const writesCondition = "wakeCondition" in mutation && mutation.wakeCondition !== undefined;
+    const expectsCondition =
+      "expectedTask" in mutation && mutation.expectedTask?.wakeCondition !== undefined;
+    if (
+      (writesCondition || expectsCondition) &&
+      this.lastServerInfoMessage?.features?.checklistWakeConditions !== true
+    ) {
+      throw new Error("Update the daemon before using checklist wake conditions.");
+    }
+  }
+
   async mutateAgentChecklist(
     agentId: string,
     mutation: import("@getpaseo/protocol/task-checklist").ChecklistMutation,
@@ -4404,6 +4497,7 @@ export class DaemonClient {
     ) {
       throw new Error("Update the daemon before using Review checklist status.");
     }
+    this.assertChecklistWakeConditionSupport(mutation);
     const result =
       await this.sendNamespacedCorrelatedSessionRequest<"agent.checklist.mutate.response">({
         message: { type: "agent.checklist.mutate.request", agentId, mutation },
@@ -4411,6 +4505,34 @@ export class DaemonClient {
     if (result.error || !result.tasks)
       throw new Error(result.error ?? "Checklist update unconfirmed");
     return result.tasks;
+  }
+
+  /** Previews published in the workspace of this thread, with ratings, picks and comments. */
+  async listPreviews(
+    agentId: string,
+  ): Promise<import("@getpaseo/protocol/previews").PreviewGallery> {
+    if (this.lastServerInfoMessage?.features?.previews !== true)
+      throw new Error("Update the daemon to use Previews.");
+    const result = await this.sendNamespacedCorrelatedSessionRequest<"previews.list.response">({
+      message: { type: "previews.list.request", agentId },
+    });
+    if (result.error || !result.gallery) throw new Error(result.error ?? "Previews unavailable");
+    return result.gallery;
+  }
+
+  /** Rate, approve, pick, remove, or mint a one-time browser pairing ticket. */
+  async previewsAction(
+    action: import("@getpaseo/protocol/previews").PreviewsAction,
+    agentId: string,
+  ): Promise<{ gallery: import("@getpaseo/protocol/previews").PreviewGallery; ticket?: string }> {
+    if (this.lastServerInfoMessage?.features?.previews !== true)
+      throw new Error("Update the daemon to use Previews.");
+    const result = await this.sendNamespacedCorrelatedSessionRequest<"previews.action.response">({
+      message: { type: "previews.action.request", action, agentId },
+    });
+    if (result.error || !result.gallery)
+      throw new Error(result.error ?? "Preview change unconfirmed");
+    return { gallery: result.gallery, ...(result.ticket ? { ticket: result.ticket } : {}) };
   }
 
   async answerAgentQuestion(
@@ -5006,7 +5128,20 @@ export class DaemonClient {
    * closes the current native session and starts the target with recorded
    * context. Gated on `server_info.features.agentProfileSwitch`.
    */
-  async switchAgentProfile(agentId: string, target: AgentProfileSwitchTarget): Promise<void> {
+  async switchAgentProfile(
+    agentId: string,
+    target: AgentProfileSwitchTarget,
+  ): Promise<AgentProfileSwitchResult | undefined> {
+    const requiresPreview =
+      target.dryRun !== undefined ||
+      target.explanation !== undefined ||
+      target.sourceScope !== undefined;
+    if (
+      requiresPreview &&
+      this.lastServerInfoMessage?.features?.agentProfileSwitchPreview !== true
+    ) {
+      throw new Error("Update the host to preview or audit profile switches.");
+    }
     const requestId = this.createRequestId();
     const message = SessionInboundMessageSchema.parse({
       type: "agent.profile.switch.request",
@@ -5025,9 +5160,12 @@ export class DaemonClient {
         return msg.payload;
       },
     });
-    if (!payload.accepted) {
+    // Existing app callers ignore the return value and still need rejected switches to throw.
+    const structuredRefusal = requiresPreview && payload.result !== undefined;
+    if (!payload.accepted && !structuredRefusal) {
       throw new Error(payload.error ?? "switchAgentProfile rejected");
     }
+    return payload.result;
   }
 
   private requireHeldRestart(options: RestartServerOptions | undefined): HeldRestart | undefined {
@@ -5206,7 +5344,7 @@ export class DaemonClient {
         }
         return msg.payload;
       },
-      30000,
+      DICTATION_START_ACK_TIMEOUT_MS,
       { skipQueue: true },
     );
     const ackPromise = ack.promise.then(() => undefined);
@@ -5221,11 +5359,12 @@ export class DaemonClient {
         }
         return msg.payload;
       },
-      30000,
+      // The acknowledgement timer bounds the start; this waiter only needs to outlive it.
+      0,
       { skipQueue: true },
     );
     const errorPromise = streamError.promise.then((payload) => {
-      throw new Error(payload.error);
+      throw toDictationStreamError(payload);
     });
 
     const cleanupError = new Error("Cancelled dictation start waiter");
@@ -5237,6 +5376,8 @@ export class DaemonClient {
       });
       const response = Promise.race([ackPromise, errorPromise]);
       await Promise.race([response, sent.then(() => response)]);
+    } catch (error) {
+      throw toDictationWaitError(error);
     } finally {
       ack.cancel(cleanupError);
       streamError.cancel(cleanupError);
@@ -5303,7 +5444,7 @@ export class DaemonClient {
 
     const finalPromise = final.promise;
     const errorPromise = streamError.promise.then((payload) => {
-      throw new Error(payload.error);
+      throw toDictationStreamError(payload);
     });
     const finishAcceptedPromise = finishAccepted.promise;
 
@@ -5334,39 +5475,66 @@ export class DaemonClient {
       },
     );
 
+    // The daemon may repeat `dictation_stream_finish_accepted` while a long transcription keeps
+    // progressing; each repeat replaces the deadline. Older daemons send one, as before.
+    const acceptedPredicate = (msg: SessionOutboundMessage) =>
+      msg.type === "dictation_stream_finish_accepted" && msg.payload.dictationId === dictationId
+        ? msg.payload
+        : null;
     const waitForFinalResult = async (
-      timeoutMs: number,
+      initialTimeoutMs: number,
     ): Promise<{ dictationId: string; text: string }> => {
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        const outcome = await Promise.race([finalOutcomePromise, errorOutcomePromise]);
+      let timeoutMs = initialTimeoutMs;
+      for (;;) {
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+          const outcome = await Promise.race([finalOutcomePromise, errorOutcomePromise]);
+          if (outcome.kind === "error") {
+            throw outcome.error;
+          }
+          return outcome.payload;
+        }
+
+        let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+        const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
+          timeoutHandle = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
+        });
+        const extension = this.waitForWithCancel<DictationFinishAcceptedPayload>(
+          acceptedPredicate,
+          0,
+          { skipQueue: true },
+        );
+        const extensionPromise = extension.promise.then(
+          (payload) => ({ kind: "extended" as const, payload }),
+          () => ({ kind: "extension_cancelled" as const }),
+        );
+
+        const outcome = await Promise.race([
+          finalOutcomePromise,
+          errorOutcomePromise,
+          timeoutPromise,
+          extensionPromise,
+        ]);
+
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+        }
+        extension.cancel(cleanupError);
+
+        if (outcome.kind === "extended") {
+          timeoutMs = outcome.payload.timeoutMs + DEFAULT_DICTATION_FINISH_TIMEOUT_GRACE_MS;
+          continue;
+        }
+        if (outcome.kind === "extension_cancelled") {
+          continue;
+        }
+        if (outcome.kind === "timeout") {
+          throw new Error(`Timeout waiting for dictation finalization (${timeoutMs}ms)`);
+        }
         if (outcome.kind === "error") {
           throw outcome.error;
         }
         return outcome.payload;
       }
-
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      const timeoutPromise = new Promise<{ kind: "timeout" }>((resolve) => {
-        timeoutHandle = setTimeout(() => resolve({ kind: "timeout" }), timeoutMs);
-      });
-
-      const outcome = await Promise.race([
-        finalOutcomePromise,
-        errorOutcomePromise,
-        timeoutPromise,
-      ]);
-
-      if (timeoutHandle) {
-        clearTimeout(timeoutHandle);
-      }
-
-      if (outcome.kind === "timeout") {
-        throw new Error(`Timeout waiting for dictation finalization (${timeoutMs}ms)`);
-      }
-      if (outcome.kind === "error") {
-        throw outcome.error;
-      }
-      return outcome.payload;
     };
 
     const cleanupError = new Error("Cancelled dictation finish waiter");
@@ -5397,6 +5565,8 @@ export class DaemonClient {
       }
 
       return await waitForFinalResult(DEFAULT_DICTATION_FINISH_FALLBACK_TIMEOUT_MS);
+    } catch (error) {
+      throw toDictationWaitError(error);
     } finally {
       final.cancel(cleanupError);
       streamError.cancel(cleanupError);
@@ -6511,6 +6681,32 @@ export class DaemonClient {
     });
   }
 
+  async getDashboardMetrics(): Promise<{
+    samples: import("@getpaseo/protocol/messages").DashboardSample[];
+    error: string | null;
+    requestId: string;
+  }> {
+    if (!this.lastServerInfoMessage?.features?.dashboardMetrics) {
+      throw new Error("The host does not support dashboard metrics yet.");
+    }
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "dashboard.get_metrics.request" },
+      responseType: "dashboard.get_metrics.response",
+    });
+  }
+
+  async getDashboardScopedMetrics(
+    options: Omit<DashboardGetScopedRequest, "type" | "requestId">,
+  ): Promise<DashboardGetScopedResponse["payload"]> {
+    if (this.lastServerInfoMessage?.features?.dashboardScopedMetrics !== true) {
+      throw new Error("The host does not support scoped dashboard metrics yet.");
+    }
+    return this.sendCorrelatedSessionRequest({
+      message: { type: "dashboard.get_scoped_metrics.request", ...options },
+      responseType: "dashboard.get_scoped_metrics.response",
+    });
+  }
+
   async getDaemonStatus(options?: DaemonStatusOptions): Promise<DaemonStatusPayload> {
     if (!this.lastServerInfoMessage) throw new DaemonConnectionError("Transport not connected");
     if (this.lastServerInfoMessage?.features?.daemonStatusRpc !== true) {
@@ -7566,6 +7762,21 @@ export class DaemonClient {
    * must not contain a `Uint8Array`.
    */
   async invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown> {
+    const leanMethod = method.startsWith("factory.lean.");
+    const modeChange =
+      (method === "factory.project.enable" || method === "factory.project.configure") &&
+      typeof input === "object" &&
+      input !== null &&
+      "mode" in input &&
+      input.mode !== undefined;
+    // COMPAT(factoryLeanClient): staged on 26.11.2700. Remove the old-daemon guard after
+    // 2027-05-28 once the daemon floor supports mode negotiation; retain availability checks.
+    if (
+      pluginId === "factory" &&
+      (leanMethod || modeChange) &&
+      this.getLastServerInfoMessage()?.features?.factoryLean !== true
+    )
+      throw new Error("Lean Factory is unavailable on this daemon.");
     assertPluginWireValue(input, "input");
     const requestId = this.createRequestId();
     if (!(input instanceof Uint8Array)) {
@@ -9104,6 +9315,7 @@ function resolveAgentConfig(options: CreateAgentRequestOptions): AgentSessionCon
     clientMessageId: _clientMessageId,
     callerAgentId: _callerAgentId,
     origin: _origin,
+    forwardedGovernance: _forwardedGovernance,
     outputSchema: _outputSchema,
     attachments: _attachments,
     worktree: _worktree,

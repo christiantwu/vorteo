@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { InstallationRestartBanner } from "@/execution-installation/panel";
+import { MaintenanceSidebarRow } from "@/execution-installation/maintenance-status";
 import { SidebarSyncNotice } from "@/sidebar-state/status";
 import { SidebarGlobalCards } from "./global-cards";
 
@@ -20,6 +21,9 @@ export function SidebarStatusRows({
       {rail ? null : <SidebarGlobalCards onBeforeNavigate={onBeforeNavigate} />}
       <SidebarSyncNotice compact={rail} />
       {children}
+      {surface === "phone-settings" ? null : (
+        <MaintenanceSidebarRow rail={rail} onBeforeNavigate={onBeforeNavigate} />
+      )}
     </>
   );
 }

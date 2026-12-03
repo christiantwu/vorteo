@@ -1,4 +1,4 @@
-import { SettingsDisclosure } from "@/components/settings/disclosure";
+import { useSettingsRevealTarget } from "@/components/settings/reveal-context";
 import { useInstallationOwnerClient } from "@/execution-installation/panel";
 import {
   useInstallationUpgradeStatus,
@@ -7,7 +7,8 @@ import {
 import { supportsUpdatePolicy } from "@/execution-installation/installation-upgrades-model";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { View } from "react-native";
-import { StyleSheet } from "react-native-unistyles";
+import { useOnHealthCardReveal } from "@/execution-installation/health-cards";
+import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { Button } from "@/components/ui/button";
 import { SelectField } from "@/components/ui/select-field";
 import { SettingsStatusLine } from "@/components/settings/settings-status-line";
@@ -24,10 +25,7 @@ const channels = [
   { id: "beta", value: "beta", label: "Beta" },
 ];
 /** App and installation releases share one stable row; receipts stay behind an explicit disclosure. */
-export function SystemUpdatesRow({
-  focusedSettingId,
-  nonce,
-}: { focusedSettingId?: string | null; nonce?: number } = {}) {
+export function SystemUpdatesRow() {
   const app = useDesktopAppUpdater();
   const update = useVortonUpdate();
   const owner = useInstallationOwnerClient();
@@ -38,6 +36,18 @@ export function SystemUpdatesRow({
   const toast = useToast();
   const [expanded, setExpanded] = useState(false);
   const toggle = useCallback(() => setExpanded((value) => !value), []);
+  // The Health row for failed upgrades opens these Details, where each failure can be dismissed.
+  const expand = useCallback(() => setExpanded(true), []);
+  useOnHealthCardReveal("updates", expand);
+  const target = useSettingsRevealTarget("system.overview");
+  useEffect(() => {
+    if (
+      target.fresh &&
+      (target.settingId === "maintenance.updates.status" ||
+        target.settingId === "maintenance.updates.vorteo")
+    )
+      expand();
+  }, [target.nonce, target.fresh, target.settingId, expand]);
   const changeChannel = useCallback(
     (value: string) => {
       if (value === "stable" || value === "beta")
@@ -71,9 +81,6 @@ export function SystemUpdatesRow({
       toast.error(toErrorMessage(error));
     }
   }, [app, toast]);
-  useEffect(() => {
-    if (focusedSettingId?.startsWith("maintenance.updates.")) setExpanded(true);
-  }, [focusedSettingId, nonce]);
   const status = updateStatusText(
     update.data,
     policy ? installation.data : null,
@@ -100,31 +107,29 @@ export function SystemUpdatesRow({
         summary={status}
         actions={checkButton}
       >
-        <View style={styles.body}>
-          {!policy ? (
-            <SelectField
-              label="Release channel"
-              value={settings.releaseChannel}
-              selectedDisplay={display}
-              options={channels}
-              onChange={changeChannel}
-              placeholder="Choose channel"
-              emptyText="No channels"
-            />
-          ) : null}
-          {app.isDesktopApp ? (
-            <>
-              <SettingsStatusLine message={app.errorMessage ?? app.statusText} />
-              <Button
-                onPress={install}
-                disabled={!app.availableUpdate?.readyToInstall || app.isInstalling}
-              >
-                Update app
-              </Button>
-            </>
-          ) : null}
-          <VortonUpdatesSection />
-        </View>
+        {!policy ? (
+          <SelectField
+            label="Release channel"
+            value={settings.releaseChannel}
+            selectedDisplay={display}
+            options={channels}
+            onChange={changeChannel}
+            placeholder="Choose channel"
+            emptyText="No channels"
+          />
+        ) : null}
+        {app.isDesktopApp ? (
+          <>
+            <SettingsStatusLine message={app.errorMessage ?? app.statusText} />
+            <Button
+              onPress={install}
+              disabled={!app.availableUpdate?.readyToInstall || app.isInstalling}
+            >
+              Update app
+            </Button>
+          </>
+        ) : null}
+        <VortonUpdatesSection />
       </SettingsDisclosure>
     </View>
   );
@@ -146,7 +151,3 @@ function updateStatusText(
         : "Installation updates follow its saved channel");
   return appStatus ? `${appStatus}. ${message}` : message;
 }
-
-const styles = StyleSheet.create((theme) => ({
-  body: { padding: theme.spacing[4], gap: theme.spacing[3] },
-}));

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { LRUCache } from "lru-cache";
 import { CheckoutDiffCache } from "./checkout-diff-cache.js";
@@ -75,6 +75,23 @@ import { createWatcherLivenessCanary } from "./watcher-liveness-canary.js";
 
 const WORKSPACE_GIT_WATCH_DEBOUNCE_MS = 1_000;
 export const BACKGROUND_GIT_FETCH_INTERVAL_MS = 180_000;
+// Idle release: every repository, this often, fetches (when it has an origin) and runs the ref
+// refreshes deferred for its idle workspaces (see isWorkspaceTargetActive), whether or not a
+// sibling workspace is active. Sidebar behind counts and branch state for idle workspaces stay
+// roughly current without a `git fetch` plus a refresh of every worktree every three minutes.
+export const IDLE_BACKGROUND_GIT_FETCH_INTERVAL_MS = 1_800_000;
+// The first idle release after a repository is observed (including after a daemon restart) lands
+// at a random point in this window, which also staggers later releases across repositories.
+export const IDLE_GIT_RELEASE_STARTUP_WINDOW_MS = 300_000;
+// Idle releases running at once across the daemon. Later ones wait for the next activity check.
+export const IDLE_GIT_RELEASE_CONCURRENCY = 4;
+// Watcher events from a fetch can arrive after it returns; an idle release keeps refreshing idle
+// workspaces for this long afterwards, then releases anything deferred meanwhile.
+const IDLE_GIT_RELEASE_DRAIN_MS = 5_000;
+// How often the repository fetch timer re-evaluates activity. The check itself runs no Git; it
+// bounds how long a workspace that became active without a direct signal (an agent starting
+// while nobody is viewing it) waits for its stale fetch.
+export const BACKGROUND_GIT_FETCH_ACTIVITY_CHECK_INTERVAL_MS = 30_000;
 const FETCH_METADATA_ECHO_TTL_MS = 5_000;
 export const WORKSPACE_GIT_OBSERVATION_REENSURE_INTERVAL_MS = 60_000;
 const FORGE_PR_STATUS_POLL_FAST_INTERVAL_MS = 20_000;
@@ -88,6 +105,17 @@ const DEGRADED_GIT_POLL_INTERVAL_MS = 5_000;
 // does not. Explicit reads still force a refresh, so this only bounds background discovery of
 // changes made outside Paseo.
 const DEGRADED_GIT_POLL_MAX_INTERVAL_MS = 60_000;
+export const IDLE_WORKSPACE_GIT_POLL_INTERVAL_MS = 300_000;
+
+function isWorkspaceGitPoll(reason: string): boolean {
+  return reason === "working-tree-watch-fallback" || reason === "git-metadata-watch-fallback";
+}
+
+/** Keep virtiofs inode/ctime differences out of routine polls, without changing repo config. */
+export function withWorkspacePollStatOptions(run: RunGitCommand): RunGitCommand {
+  return (args, options) =>
+    run(["-c", "core.checkStat=minimal", "-c", "core.trustctime=false", ...args], options);
+}
 // A dependency install creates directories for minutes. Collapse the burst into
 // a couple of `git ls-files` runs rather than one per event.
 const WORKING_TREE_IGNORE_REFRESH_QUIET_MS = 300;
@@ -136,6 +164,14 @@ function mergeSets<T>(
     }
   }
   return { merged, added };
+}
+
+/** Deterministic per-repository phase, so repositories spread their idle releases apart. */
+export function getIdleGitReleasePhaseMs(repoGitRoot: string): number {
+  return (
+    createHash("sha256").update(`idle-release:${repoGitRoot}`).digest().readUInt32BE(0) %
+    IDLE_GIT_RELEASE_STARTUP_WINDOW_MS
+  );
 }
 
 export function getWorkspaceGitObservationReensurePhaseMs(cwd: string): number {
@@ -201,7 +237,7 @@ export interface WorkspaceGitRuntimeSnapshot {
 
 export interface WorkspaceGitService {
   registerWorkspace(
-    params: { cwd: string },
+    params: { cwd: string; background?: boolean },
     listener: WorkspaceGitListener,
   ): WorkspaceGitSubscription;
 
@@ -389,6 +425,8 @@ interface WorkspaceGitServiceDependencies {
   createWatcherLivenessCanary: typeof createWatcherLivenessCanary;
   workspaceFolderExists: (cwd: string) => Promise<boolean>;
   now: () => Date;
+  /** Offset of a repository's first idle release, in [0, IDLE_GIT_RELEASE_STARTUP_WINDOW_MS). */
+  getIdleGitReleasePhaseMs: (repoGitRoot: string) => number;
 }
 
 interface WorkspaceGitServiceOptions {
@@ -396,6 +434,7 @@ interface WorkspaceGitServiceOptions {
   paseoHome: string;
   worktreesRoot?: string;
   fileObserver?: FileObserver;
+  isWorkspaceActive?: (cwd: string) => boolean;
   deps?: Partial<WorkspaceGitServiceDependencies>;
 }
 
@@ -419,6 +458,8 @@ interface WorkspaceGitTarget {
   gitDirPaths: GitObservationPaths | null;
   cwd: string;
   listeners: Set<WorkspaceGitListener>;
+  foregroundListeners: Set<WorkspaceGitListener>;
+  lastStrictStatAtMs: number | null;
   workingTreeWatchTarget: WorkingTreeWatchTarget | null;
   debounceTimer: NodeJS.Timeout | null;
   pendingDebounceRequest: WorkspaceGitRefreshRequest | null;
@@ -436,6 +477,8 @@ interface WorkspaceGitTarget {
   factsPromise: Promise<CheckoutSnapshotFacts> | null;
   latestFingerprint: string | null;
   lastShellOutAtMs: number | null;
+  /** Repository metadata refresh skipped while the workspace was idle; runs when it is next active. */
+  deferredRefresh: WorkspaceGitRefreshRequest | null;
   repoGitRoot: string | null;
   observationSetupPromise: Promise<void> | null;
   observationSetupComplete: boolean;
@@ -455,6 +498,14 @@ interface RepoGitTarget {
   fallbackPollQuietTickCount: number;
   recovery: WatchRecoveryState;
   intervalId: NodeJS.Timeout | null;
+  /** Time elapsed on the activity timer since the last background fetch started. */
+  fetchAgeMs: number;
+  /** Time elapsed on the activity timer since the last idle release started. */
+  idleReleaseAgeMs: number;
+  hasOrigin: boolean;
+  /** Set during an idle release and its drain window so ref changes also refresh idle workspaces. */
+  refreshIdleWorkspaces: boolean;
+  idleReleaseDrainTimer: NodeJS.Timeout | null;
   fetchInFlight: boolean;
   bufferedFetchMetadataEvents: FileChange[];
   recentFetchRemoteRefChanges: Map<
@@ -470,6 +521,8 @@ interface RepoMetadataWorkspaceRefresh {
   structural: boolean;
   movedRemoteRefs: Set<string>;
   queueIfBusy: boolean;
+  /** The workspace's own HEAD moved, so its branch changed; an idle workspace must not wait. */
+  headMoved?: boolean;
 }
 
 interface WorkingTreeWatchTarget {
@@ -579,6 +632,7 @@ function buildDefaultWorkspaceGitServiceDeps(
     createWatcherLivenessCanary,
     workspaceFolderExists,
     now: () => new Date(),
+    getIdleGitReleasePhaseMs,
   };
 }
 
@@ -605,6 +659,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private readonly worktreesRoot: string | undefined;
   private readonly fileObserver: FileObserver;
   private readonly deps: WorkspaceGitServiceDependencies;
+  private readonly isWorkspaceActive: (cwd: string) => boolean;
   private readonly forgeResolver: ForgeResolver;
   private readonly workspaceRefreshLimit = pLimit({
     concurrency: WORKSPACE_GIT_REFRESH_CONCURRENCY,
@@ -621,6 +676,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   private readonly snapshotUpdatedListeners = new Set<WorkspaceGitSnapshotUpdatedListener>();
   private readonly workspaceTargets = new Map<string, WorkspaceGitTarget>();
   private readonly repoTargets = new Map<string, RepoGitTarget>();
+  private idleReleasesInFlight = 0;
   private readonly workingTreeWatchTargets = new Map<string, WorkingTreeWatchTarget>();
   private readonly workingTreeWatchSetups = new Map<string, Promise<WorkingTreeWatchTarget>>();
   private readonly workingTreeWatchResolutions = new Map<string, Promise<WorkingTreeWatchTarget>>();
@@ -654,6 +710,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   constructor(options: WorkspaceGitServiceOptions) {
     this.logger = options.logger.child({ module: "workspace-git-service" });
     this.paseoHome = options.paseoHome;
+    this.isWorkspaceActive = options.isWorkspaceActive ?? (() => false);
     this.worktreesRoot = options.worktreesRoot;
     this.fileObserver = options.fileObserver ?? createFileObserver();
     this.deps = resolveWorkspaceGitServiceDeps(
@@ -671,13 +728,17 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   }
 
   registerWorkspace(
-    params: { cwd: string },
+    params: { cwd: string; background?: boolean },
     listener: WorkspaceGitListener,
   ): WorkspaceGitSubscription {
     this.assertNotDisposed();
     const cwd = resolve(params.cwd);
     const target = this.ensureWorkspaceTarget(cwd);
     target.listeners.add(listener);
+    if (!params.background) {
+      target.foregroundListeners.add(listener);
+      this.noteWorkspaceMayBeActive(target);
+    }
     if (target.folderMissing) {
       void this.resumeWorkspaceIfFolderRestored(target);
     }
@@ -767,10 +828,16 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   ): Promise<WorkspaceGitRuntimeSnapshot> {
     this.assertNotDisposed();
     cwd = resolve(cwd);
-    const request = this.normalizeRefreshRequest(options, "getSnapshot");
+    let request = this.normalizeRefreshRequest(options, "getSnapshot");
     const target = this.ensureWorkspaceTarget(cwd);
-    if (!request.force && target.latestSnapshot) {
+    if (!request.force && target.latestSnapshot && !target.deferredRefresh) {
       return target.latestSnapshot;
+    }
+    // An explicit read must not return a snapshot that missed ref changes while idle. Each
+    // deferred request runs once, so this costs no more than the eager fan-out it replaces.
+    if (target.deferredRefresh) {
+      request = this.mergeRefreshRequests(target.deferredRefresh, request);
+      target.deferredRefresh = null;
     }
     if (target.folderMissing) {
       await this.resumeWorkspaceIfFolderRestored(target);
@@ -782,22 +849,24 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
   async getCheckout(cwd: string): Promise<ProjectCheckoutLitePayload> {
     this.assertNotDisposed();
     const normalizedCwd = resolve(cwd);
-    const status = await this.deps.getCheckoutStatus(normalizedCwd, {
-      paseoHome: this.paseoHome,
-      worktreesRoot: this.worktreesRoot,
-      logger: this.logger,
-    });
-    const cached = this.getCachedSnapshot(normalizedCwd);
-    if (cached && cached.git.isGit !== status.isGit) {
-      // A fresh checkout read discovered a repository transition. Keep the
-      // shared snapshot current before exposing the new project capability.
-      await this.getSnapshot(normalizedCwd, {
-        force: true,
-        includeForge: false,
-        reason: "checkout-classification-changed",
-      });
+    const facts = await this.deps.getCheckoutSnapshotFacts(
+      normalizedCwd,
+      {
+        paseoHome: this.paseoHome,
+        worktreesRoot: this.worktreesRoot,
+        logger: this.logger,
+        runGitCommand: createRunGitCommand("checkout-metadata"),
+      },
+      { metadataOnly: true },
+    );
+    const target = this.workspaceTargets.get(normalizedCwd);
+    if (target?.latestSnapshot && target.latestSnapshot.git.isGit !== facts.isGit) {
+      // Snapshot and observation reads must refresh a changed classification. Do not scan
+      // working files here: checkout identity callers never consume dirty state.
+      target.latestSnapshot = null;
+      target.latestFacts = null;
     }
-    if (!status.isGit) {
+    if (!facts.isGit) {
       return checkoutLiteFromGitSnapshot(normalizedCwd, {
         isGit: false,
         currentBranch: null,
@@ -807,19 +876,30 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         mainRepoRoot: null,
       });
     }
+    // A bare repository may select this linked worktree as its main root. Only
+    // a checkout whose Git directory is the common directory is primary; root
+    // equality alone cannot distinguish it. Both paths are already collected.
+    // Canonical paths keep filesystem aliases from looking like linked worktrees.
+    const canonicalGitDirectory = (directory: string | null) =>
+      directory ? realpath(directory).catch(() => resolve(directory)) : null;
+    const [gitDirectory, commonDirectory] = await Promise.all([
+      canonicalGitDirectory(facts.absoluteGitDir),
+      canonicalGitDirectory(facts.gitCommonDir),
+    ]);
+    const hasPrimaryGitDirectory = gitDirectory !== null && gitDirectory === commonDirectory;
+    const isMainCheckout =
+      !facts.paseoWorktree.isPaseoOwnedWorktree &&
+      hasPrimaryGitDirectory &&
+      facts.mainRepoRoot !== null &&
+      resolve(facts.mainRepoRoot) === resolve(facts.worktreeRoot);
     return checkoutLiteFromGitSnapshot(normalizedCwd, {
       isGit: true,
-      currentBranch: status.currentBranch,
-      remoteUrl: status.remoteUrl,
-      repoRoot: status.repoRoot,
-      isPaseoOwnedWorktree: status.isPaseoOwnedWorktree,
-      mainRepoRoot: status.mainRepoRoot,
+      currentBranch: facts.currentBranch,
+      remoteUrl: facts.remoteUrl,
+      repoRoot: facts.worktreeRoot,
+      isPaseoOwnedWorktree: facts.paseoWorktree.isPaseoOwnedWorktree,
+      mainRepoRoot: isMainCheckout ? null : facts.mainRepoRoot,
     });
-  }
-
-  private getCachedSnapshot(cwd: string): WorkspaceGitRuntimeSnapshot | null {
-    cwd = resolve(cwd);
-    return this.workspaceTargets.get(cwd)?.latestSnapshot ?? null;
   }
 
   async getCheckoutDiff(
@@ -999,15 +1079,20 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (target.folderMissing) {
       await this.resumeWorkspaceIfFolderRestored(target);
     }
-    await this.refreshWorkspaceTarget(target, {
-      force: false,
-      refreshStructure: true,
-      refreshWorktree: true,
-      includeForge: false,
-      reason: "refresh",
-      queueIfBusy: false,
-      movedRemoteRefs: new Set(),
-    });
+    const deferred = target.deferredRefresh;
+    target.deferredRefresh = null;
+    await this.refreshWorkspaceTarget(
+      target,
+      this.mergeRefreshRequests(deferred, {
+        force: false,
+        refreshStructure: true,
+        refreshWorktree: true,
+        includeForge: false,
+        reason: "refresh",
+        queueIfBusy: false,
+        movedRemoteRefs: new Set(),
+      }),
+    );
     this.scheduleWorkspaceObservationSetup(target);
   }
 
@@ -1059,6 +1144,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       includeForge: true,
       reason: "external-state-change",
     });
+    this.noteWorkspaceMayBeActive(target);
   }
 
   /**
@@ -1248,6 +1334,8 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       gitDirPaths: null,
       cwd,
       listeners: new Set(),
+      foregroundListeners: new Set(),
+      lastStrictStatAtMs: null,
       workingTreeWatchTarget: null,
       debounceTimer: null,
       pendingDebounceRequest: null,
@@ -1265,6 +1353,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       factsPromise: null,
       latestFingerprint: null,
       lastShellOutAtMs: null,
+      deferredRefresh: null,
       repoGitRoot: null,
       observationSetupPromise: null,
       observationSetupComplete: false,
@@ -1396,6 +1485,20 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       });
     target.factsPromise = promise;
     return promise;
+  }
+
+  /**
+   * Active means a client is viewing the workspace (a foreground listener, an open uncommitted
+   * diff watching its working tree, or a focused agent in it) or an agent in it is running or
+   * starting. Sidebar subscriptions alone are idle. Background polling, fetching and repository
+   * refresh fan-out all gate on this one predicate.
+   */
+  private isWorkspaceTargetActive(target: WorkspaceGitTarget): boolean {
+    return (
+      target.foregroundListeners.size > 0 ||
+      (this.getWorkingTreeWatchTargetForWorkspace(target)?.listeners.size ?? 0) > 0 ||
+      this.isWorkspaceActive(target.cwd)
+    );
   }
 
   private isActiveObservedWorkspaceTarget(target: WorkspaceGitTarget): boolean {
@@ -1656,6 +1759,13 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     workspaceTarget: WorkspaceGitTarget,
     request: WorkspaceGitRefreshRequest,
   ): Promise<boolean> {
+    const last = workspaceTarget.lastShellOutAtMs;
+    if (
+      !this.isWorkspaceTargetActive(workspaceTarget) &&
+      last !== null &&
+      this.deps.now().getTime() - last < IDLE_WORKSPACE_GIT_POLL_INTERVAL_MS
+    )
+      return false;
     if (await this.suspendWorkspaceIfFolderMissing(workspaceTarget)) {
       return false;
     }
@@ -1787,7 +1897,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
             refreshWorktree: true,
             includeForge: false,
             reason: "working-tree-watch-fallback",
-            queueIfBusy: true,
+            queueIfBusy: false,
             movedRemoteRefs: new Set(),
           });
           if (target.repoRoot === null && workspaceTarget.latestGit?.isGit === true) {
@@ -2324,6 +2434,15 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       fallbackPollQuietTickCount: 0,
       recovery: { attemptCount: 0, timer: null, establishedAt: null },
       intervalId: null,
+      // No fetch has run yet, so the first active check fetches at once.
+      fetchAgeMs: BACKGROUND_GIT_FETCH_INTERVAL_MS,
+      // The first idle release, which also refreshes idle sidebars after a daemon restart, lands
+      // within the startup window at this repository's phase.
+      idleReleaseAgeMs:
+        IDLE_BACKGROUND_GIT_FETCH_INTERVAL_MS - this.deps.getIdleGitReleasePhaseMs(repoGitRoot),
+      hasOrigin: false,
+      refreshIdleWorkspaces: false,
+      idleReleaseDrainTimer: null,
       fetchInFlight: false,
       bufferedFetchMetadataEvents: [],
       recentFetchRemoteRefChanges: new Map(),
@@ -2354,13 +2473,111 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (repoTarget.closed || this.repoTargets.get(repoGitRoot) !== repoTarget) {
       return;
     }
-    if (!hasOrigin) {
+    // Repositories without an origin still need the timer: their idle workspaces defer ref
+    // changes from local commits and rely on the idle release to catch up.
+    repoTarget.hasOrigin = hasOrigin;
+    repoTarget.intervalId = setInterval(() => {
+      repoTarget.fetchAgeMs += BACKGROUND_GIT_FETCH_ACTIVITY_CHECK_INTERVAL_MS;
+      repoTarget.idleReleaseAgeMs += BACKGROUND_GIT_FETCH_ACTIVITY_CHECK_INTERVAL_MS;
+      this.maybeRunRepoFetch(repoTarget);
+    }, BACKGROUND_GIT_FETCH_ACTIVITY_CHECK_INTERVAL_MS);
+    this.maybeRunRepoFetch(repoTarget);
+  }
+
+  /**
+   * Fetch on the normal interval only while a workspace of the repository is active, and run the
+   * idle release on its own clock regardless. Also releases refreshes deferred for workspaces that
+   * are now active, which is how an agent starting in an unviewed workspace catches up.
+   */
+  private maybeRunRepoFetch(repoTarget: RepoGitTarget): void {
+    if (repoTarget.closed || this.repoTargets.get(repoTarget.repoGitRoot) !== repoTarget) {
       return;
     }
-    repoTarget.intervalId = setInterval(() => {
+    let anyActive = false;
+    for (const workspaceKey of repoTarget.workspaceKeys) {
+      const workspaceTarget = this.workspaceTargets.get(workspaceKey);
+      if (workspaceTarget && this.isWorkspaceTargetActive(workspaceTarget)) {
+        anyActive = true;
+        this.flushDeferredWorkspaceRefresh(workspaceTarget);
+      }
+    }
+    if (
+      repoTarget.intervalId === null ||
+      repoTarget.fetchInFlight ||
+      repoTarget.refreshIdleWorkspaces
+    ) {
+      return;
+    }
+    if (
+      repoTarget.idleReleaseAgeMs >= IDLE_BACKGROUND_GIT_FETCH_INTERVAL_MS &&
+      this.idleReleasesInFlight < IDLE_GIT_RELEASE_CONCURRENCY
+    ) {
+      void this.runIdleRelease(repoTarget);
+      return;
+    }
+    if (
+      repoTarget.hasOrigin &&
+      anyActive &&
+      repoTarget.fetchAgeMs >= BACKGROUND_GIT_FETCH_INTERVAL_MS
+    ) {
       void this.runRepoFetch(repoTarget);
-    }, BACKGROUND_GIT_FETCH_INTERVAL_MS);
-    void this.runRepoFetch(repoTarget);
+    }
+  }
+
+  private async runIdleRelease(repoTarget: RepoGitTarget): Promise<void> {
+    this.idleReleasesInFlight += 1;
+    repoTarget.idleReleaseAgeMs = 0;
+    repoTarget.refreshIdleWorkspaces = true;
+    try {
+      if (repoTarget.hasOrigin) {
+        await this.runRepoFetch(repoTarget);
+      }
+    } finally {
+      if (repoTarget.closed) {
+        this.endIdleRelease(repoTarget);
+      } else {
+        this.flushIdleDeferredRefreshes(repoTarget);
+        repoTarget.idleReleaseDrainTimer = setTimeout(() => {
+          repoTarget.idleReleaseDrainTimer = null;
+          this.flushIdleDeferredRefreshes(repoTarget);
+          this.endIdleRelease(repoTarget);
+        }, IDLE_GIT_RELEASE_DRAIN_MS);
+      }
+    }
+  }
+
+  private endIdleRelease(repoTarget: RepoGitTarget): void {
+    if (!repoTarget.refreshIdleWorkspaces) {
+      return;
+    }
+    repoTarget.refreshIdleWorkspaces = false;
+    this.idleReleasesInFlight -= 1;
+  }
+
+  private flushIdleDeferredRefreshes(repoTarget: RepoGitTarget): void {
+    for (const workspaceKey of repoTarget.workspaceKeys) {
+      const workspaceTarget = this.workspaceTargets.get(workspaceKey);
+      if (workspaceTarget) this.flushDeferredWorkspaceRefresh(workspaceTarget);
+    }
+  }
+
+  /** A workspace may just have become active: release its deferred refresh and stale fetch. */
+  private noteWorkspaceMayBeActive(target: WorkspaceGitTarget): void {
+    const repoTarget = target.repoGitRoot ? this.repoTargets.get(target.repoGitRoot) : undefined;
+    if (repoTarget?.workspaceKeys.has(target.cwd)) {
+      this.maybeRunRepoFetch(repoTarget);
+    } else if (this.isWorkspaceTargetActive(target)) {
+      this.flushDeferredWorkspaceRefresh(target);
+    }
+  }
+
+  private flushDeferredWorkspaceRefresh(target: WorkspaceGitTarget): void {
+    const deferred = target.deferredRefresh;
+    if (!deferred) {
+      return;
+    }
+    target.deferredRefresh = null;
+    this.scheduleWorkspaceRefreshRequest(target, deferred);
   }
 
   private async startRepoMetadataObservation(
@@ -2594,7 +2811,13 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       case "ignore":
         return true;
       case "owner":
-        this.routeMainCheckoutMetadata(target, matchesRepoGitRoot, effect.refreshBase, refreshes);
+        this.routeMainCheckoutMetadata(
+          target,
+          matchesRepoGitRoot,
+          effect.refreshBase,
+          refreshes,
+          commonRelativePath === "HEAD",
+        );
         return true;
       case "ref":
         if (effect.namespace === "local") {
@@ -2656,7 +2879,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       matched = true;
       const effect = classifyGitMetadataPath("worktree", relativePath);
       if (effect.kind === "owner") {
-        this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, effect.refreshBase);
+        this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, effect.refreshBase, {
+          headMoved: relativePath.replaceAll("\\", "/") === "HEAD",
+        });
       } else if (effect.kind !== "ignore") {
         throw new Error(`Invalid ${effect.kind} effect for worktree metadata`);
       }
@@ -2669,11 +2894,12 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     matchesRepoGitRoot: (candidate: string) => boolean,
     refreshBase: boolean,
     refreshes: Map<string, RepoMetadataWorkspaceRefresh>,
+    headMoved: boolean,
   ): void {
     for (const workspaceKey of target.workspaceKeys) {
       const facts = this.workspaceTargets.get(workspaceKey)?.latestFacts;
       if (facts?.isGit && facts.absoluteGitDir && matchesRepoGitRoot(facts.absoluteGitDir)) {
-        this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, refreshBase);
+        this.addWorkspaceMetadataRefresh(refreshes, workspaceKey, refreshBase, { headMoved });
       }
     }
   }
@@ -2750,6 +2976,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       structural?: boolean;
       movedRemoteRef?: string;
       queueIfBusy?: boolean;
+      headMoved?: boolean;
     },
   ): void {
     const previous = refreshes.get(workspaceKey);
@@ -2762,6 +2989,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       structural: previous?.structural === true || options?.structural !== false,
       movedRemoteRefs,
       queueIfBusy: (previous?.queueIfBusy ?? false) || (options?.queueIfBusy ?? true),
+      headMoved: previous?.headMoved === true || options?.headMoved === true,
     });
   }
 
@@ -2775,7 +3003,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return;
     }
     const workingTreeTargets = new Set<WorkingTreeWatchTarget>();
-    const refreshes =
+    const refreshes: Map<string, RepoMetadataWorkspaceRefresh> =
       routedRefreshes ??
       new Map(
         Array.from(target.workspaceKeys, (workspaceKey) => [
@@ -2807,13 +3035,29 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
             workingTreeTargets.add(workingTreeTarget);
           }
         }
-        this.scheduleWorkspaceRefresh(workspaceTarget, {
+        const request = this.buildScheduledRefreshRequest({
           scope,
           emitUnchanged: refresh.refreshBase,
           reason,
           queueIfBusy: refresh.queueIfBusy,
           movedRemoteRefs: refresh.movedRemoteRefs,
         });
+        // One ref change (most often a fetch) would otherwise rescan every worktree of the
+        // repository. Idle workspaces keep the request and run it when next active, unless
+        // their own HEAD moved: a checkout changes the branch every list shows, and it happens
+        // once per user action rather than on every fetch.
+        if (
+          !target.refreshIdleWorkspaces &&
+          !refresh.headMoved &&
+          !this.isWorkspaceTargetActive(workspaceTarget)
+        ) {
+          workspaceTarget.deferredRefresh = this.mergeRefreshRequests(
+            workspaceTarget.deferredRefresh,
+            request,
+          );
+          continue;
+        }
+        this.scheduleWorkspaceRefreshRequest(workspaceTarget, request);
       }
     }
     for (const workingTreeTarget of workingTreeTargets) {
@@ -2854,7 +3098,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
             includeForge: false,
             emitUnchanged: true,
             reason: "git-metadata-watch-fallback",
-            queueIfBusy: true,
+            queueIfBusy: false,
             movedRemoteRefs: new Set(),
           });
         }),
@@ -2888,8 +3132,20 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (!target || target.closed || this.workspaceTargets.get(target.cwd) !== target) {
       return;
     }
+    this.scheduleWorkspaceRefreshRequest(target, this.buildScheduledRefreshRequest(options));
+  }
 
-    const request = this.buildScheduledRefreshRequest(options);
+  private scheduleWorkspaceRefreshRequest(
+    target: WorkspaceGitTarget,
+    request: WorkspaceGitRefreshRequest,
+  ): void {
+    if (target.closed || this.workspaceTargets.get(target.cwd) !== target) {
+      return;
+    }
+    if (target.deferredRefresh) {
+      request = this.mergeRefreshRequests(target.deferredRefresh, request);
+      target.deferredRefresh = null;
+    }
     target.pendingDebounceRequest = this.mergeRefreshRequests(
       target.pendingDebounceRequest,
       request,
@@ -3202,6 +3458,9 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return Promise.resolve(target.latestSnapshot ?? buildNotGitSnapshot(target.cwd));
     }
     if (target.refreshState.status === "in-flight") {
+      // Timer ticks discover state; unlike watcher events they need not queue a replay.
+      // The metadata and worktree fallback timers can fire together for one workspace.
+      if (isWorkspaceGitPoll(request.reason)) return target.refreshState.promise;
       const active = target.refreshState.request;
       const addsWork =
         (request.force && !active.force) ||
@@ -3324,6 +3583,22 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     };
   }
 
+  private createRefreshGitCommand(
+    target: WorkspaceGitTarget,
+    request: WorkspaceGitRefreshRequest,
+  ): RunGitCommand {
+    const run = createRunGitCommand(`workspace-refresh:${request.reason}`);
+    const now = this.deps.now().getTime();
+    // Watcher events and explicit reads stay strict. Verify again on the first poll
+    // after five minutes to catch equal-size edits with unchanged second-level mtime.
+    const relaxed =
+      isWorkspaceGitPoll(request.reason) &&
+      target.lastStrictStatAtMs !== null &&
+      now - target.lastStrictStatAtMs < IDLE_WORKSPACE_GIT_POLL_INTERVAL_MS;
+    if (!relaxed) target.lastStrictStatAtMs = now;
+    return relaxed ? withWorkspacePollStatOptions(run) : run;
+  }
+
   private async runWorkspaceRefreshLoop(
     target: WorkspaceGitTarget,
     initialRequest: WorkspaceGitRefreshRequest,
@@ -3343,7 +3618,6 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         });
       }
       try {
-        const runRefreshGitCommand = createRunGitCommand(`workspace-refresh:${request.reason}`);
         const admittedSnapshot = await this.workspaceRefreshLimit(() => {
           if (
             target.closed ||
@@ -3352,7 +3626,11 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
           ) {
             return null;
           }
-          return this.refreshSnapshot(target, request, runRefreshGitCommand);
+          return this.refreshSnapshot(
+            target,
+            request,
+            this.createRefreshGitCommand(target, request),
+          );
         });
         if (target.folderMissing) {
           failure = null;
@@ -3705,6 +3983,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     }
 
     target.fetchInFlight = true;
+    target.fetchAgeMs = 0;
     this.logger.debug(
       { repoGitRoot: target.repoGitRoot, cwd: target.cwd },
       "Running background git fetch",
@@ -3819,6 +4098,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     }
 
     target.listeners.delete(listener);
+    target.foregroundListeners.delete(listener);
     if (target.listeners.size > 0) {
       return;
     }
@@ -3950,6 +4230,11 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (target.intervalId) {
       clearInterval(target.intervalId);
       target.intervalId = null;
+    }
+    if (target.idleReleaseDrainTimer) {
+      clearTimeout(target.idleReleaseDrainTimer);
+      target.idleReleaseDrainTimer = null;
+      this.endIdleRelease(target);
     }
     if (target.fallbackPollTimer) {
       clearTimeout(target.fallbackPollTimer);

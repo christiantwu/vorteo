@@ -28,8 +28,8 @@ import { SidebarWorkspaceContextMenu } from "./sidebar-workspace-menu";
 import { WorkspaceStatusIndicator, isSidebarRowCalm } from "./sidebar-workspace-row-content";
 
 const ThemedMessage = withUnistyles(MessageCircle);
-const accentColor = (theme: Theme) => ({ color: theme.colors.accent });
-const talkIcon = <ThemedMessage size={12} uniProps={accentColor} />;
+const accentTextColor = (theme: Theme) => ({ color: theme.colors.accentText });
+const talkIcon = <ThemedMessage size={12} uniProps={accentTextColor} />;
 
 /** Gutter between tiles, on each side of a cell. */
 const CELL_GUTTER = 2;
@@ -63,14 +63,14 @@ export function factoryChips(
     status: role.status,
     isRole: true,
   }));
+  // Crew is the roles the Factory reports, however many, plus the owner's Standing workspaces.
+  // Before the Factory reports, its members stand in, named by their titles.
   const claimed = new Set((roles ?? []).flatMap((role) => role.workspaceId ?? []));
   for (const member of members) {
-    if (claimed.has(member.workspaceId)) continue;
-    const fallbackRole = roles
-      ? undefined
-      : PROJECT_FACTORY_ROLE_IDS.find((role) =>
-          member.name.endsWith(`:: ${fallbackFactoryRoleTitle(role)}`),
-        );
+    if (claimed.has(member.workspaceId) || (roles && !member.standing)) continue;
+    const fallbackRole = PROJECT_FACTORY_ROLE_IDS.find((role) =>
+      member.name.endsWith(`:: ${fallbackFactoryRoleTitle(role)}`),
+    );
     chips.push({
       key: member.workspaceKey,
       label: factoryShortName(member.name),
@@ -126,6 +126,7 @@ function FactoryTile({
   primary = false,
   ...props
 }: ChipSelectionProps & { chip: FactoryChip; primary?: boolean }) {
+  const touch = useVortonTouch() || isNative;
   return chip.entry ? (
     <WorkspaceChip
       chip={chip}
@@ -139,7 +140,12 @@ function FactoryTile({
   ) : (
     <View
       pointerEvents="none"
-      style={[styles.chip, primary && styles.chipPrimary, styles.chipEmpty]}
+      style={[
+        styles.chip,
+        touch && styles.chipTouch,
+        primary && styles.chipPrimary,
+        styles.chipEmpty,
+      ]}
     >
       <View style={styles.indicatorSlot} />
       <Text style={[styles.chipText, styles.chipTextMuted]} numberOfLines={1}>
@@ -395,7 +401,7 @@ const styles = StyleSheet.create((theme) => ({
   chipTextMuted: { color: theme.colors.foregroundMuted },
   chipTextPrimary: { fontSize: theme.fontSize.base, fontWeight: theme.fontWeight.medium },
   talk: { flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 },
-  talkText: { color: theme.colors.accent, fontSize: theme.fontSize.sm },
+  talkText: { color: theme.colors.accentText, fontSize: theme.fontSize.sm },
 }));
 
 /** Shared with the All Factories card, whose per-Factory chips take the same shape. */

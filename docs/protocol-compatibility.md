@@ -40,6 +40,78 @@ The app checks for the capability and either runs the feature or tells the user 
 
 Existing functionality keeps working across versions. Never gate an established request on a new enhancement: negotiate the optional enhancement at the client boundary and preserve the existing request for older hosts. Whole-turn pagination can require a capability; reading conversation history cannot.
 
+### Lean Factory discovery and owner actions
+
+The optional `server_info.features.factoryLean` flag means the daemon has native Lean read handlers
+and the built-in Factory plugin is loaded. Clients require `true` before sending Lean reads or a
+explicit Factory mode field. The SDK rejects these requests before sending them to older daemons,
+whose strict project request schemas lack the mode field. Existing Crew requests omit the field
+and continue to work.
+Password-authenticated owner connections can read Lean status, view and activity for available
+projects. The flag grants no permission and does not guarantee that a given project has a runtime.
+
+`COMPAT(factoryLeanShadow)` applies to the optional `shadow` field of the Lean view. Added after 26.11.2800. Readers must accept its absence from older daemons. Remove the compatibility handling only after the oldest supported daemon supplies observation history.
+
+A project view reports optional `readiness.ownerActions` and `readiness.deliveryActions`. Treat
+missing or false values as unavailable. The first needs a verified installation owner transport
+and current intake authority. The second needs the verified transport and a ready delivery
+delegate. A password-authenticated WebSocket can report readiness. Writes require the verified
+installation owner ingress, which rechecks the applicable authority for each request.
+
+Clients that submit revision-bound answers require `readiness.ownerAnswerRevision` and use the
+exact choice and revision from Lean status. The daemon compares that revision when saving a new
+answer and returns `stale_revision` with the current revision when it has changed. An identical
+saved answer can retry regardless of revision. Older clients may omit the revision. This is the
+`COMPAT(factoryLeanOwnerAnswerRevision)` compatibility path.
+
+Content-bound answers use the optional `answerBinding` from the escalation in Lean status.
+The interface sends it as `expectedAnswerBinding` only if the coordinator confirms support
+in the owner session query. The query opts in with `factoryLeanAnswerBinding: true`; existing
+interfaces still receive the original session response. A coordinator without support receives
+the legacy revision-bound answer. With content binding, unrelated ledger writes leave the
+answer valid. Changes to the escalation return the existing `stale_revision` response.
+
+Both compatibility guards were staged on 26.11.2700. After 2027-05-28, retire the older-daemon
+absence handling only when the supported daemon floor implements this negotiation. Preserve
+optional wire parsing and the checks for runtime availability and owner authority.
+
+Recipe enrollment uses `COMPAT(factoryLeanRecipeGrant)`. The app requires the Host's optional
+`readiness.ownerRecipeGrant` flag and requests `factoryLeanRecipeGrant: true` on the installation
+owner session. It sends the inspect request only after the coordinator confirms support. Approval
+uses the binding and previous grant ID from that inspection. Older clients receive their original
+session response. An absent capability leaves enrollment unavailable.
+
+### Account switch previews and preconditions
+
+The optional `agentProfileSwitchPreview` capability gates `dryRun`, `explanation` and
+`sourceScope` on `agent.profile.switch.request`. The client refuses requests containing any
+of these fields before transmission when the host lacks the capability. Older schemas strip
+unknown fields, so sending a preview or source precondition to an older host could execute an
+unconditional switch.
+
+`sourceScope` is a precondition, never caller authority. Its provider, directory and workspace
+must match the source checked under the switch lifecycle lock; omitted `workspaceId` means
+an unassigned thread, not any workspace. A supplied project must still contain that workspace.
+The response's optional `result` reports each outcome and any audit-write failure. Enhancement
+callers retain structured refusals; legacy callers still reject `accepted: false` responses.
+A refusal carries an optional `refusalCode`, such as `busy`, `managed`, `out-of-scope`,
+`source-changed` or `incompatible-target`. Codes are plain strings, so clients must tolerate
+codes added later.
+
+Dry runs check source eligibility and scope only, without provider callbacks or saved-history
+loading, and give no target compatibility preview. Every dry-run result has outcome `refused`
+and an optional `preview` object. `preview.sourceEligible: true` with no `refusalCode` means the
+source thread is eligible and in scope while the target account is unchecked
+(`preview.targetChecked: false`); `false` comes with a `refusalCode`. Dry-run results omit
+provider and settings fields, which describe the target only after a switch. Hosts do not
+produce `would-switch` yet; the value stays in the result schema so a later passive target
+check needs no new enum value.
+
+Only requests carrying `explanation`, which the agent tool and CLI always send, preserve the
+source's permission mode, thinking option and features, and refuse targets that cannot offer
+them, including any target in another provider family. App switches send no explanation and
+keep their earlier behaviour, including switches between provider families.
+
 ## Client capability ownership
 
 The client package advertises the protocol behavior it implements. Add each new capability to
@@ -190,6 +262,14 @@ Unused prepared work must revoke dispatch immediately and freeze through trusted
 
 Restart recovery, edit guards and deletion guards recognize unfinished governed work independently of the schedule's editable quota policy. A frozen run remains unfinished. Deletion checks run inside the schedule mutation, and admission verifies the current record before asking the driver to prepare work. Older clients may omit these optional response fields, but replacing the daemon with a policy-unaware version still requires separate installation safeguards.
 
+## Worker teams
+
+The profile editor requires both `server_info.features.workerTeams` and the installation profile snapshot's `workerTeams` flag. The coordinator advertises support only when every environment understands teams. An older editor can omit `workerProfileIds` when saving an existing profile. The coordinator preserves the prior list in that case. An empty list explicitly clears the team. The legacy `workerProfileId` field remains available.
+
+A team-aware daemon treats an explicitly empty team as a prohibition on delegation. A nonempty team also saves its first member in the legacy worker slot. On rollback, a daemon that predates worker teams reads only that slot. For an empty team the slot is blank, so the older daemon treats the profile as an ordinary agent profile.
+
+Before rolling back, stop supervisors that rely on an empty team and pause any schedules or automation that could launch or resume them. Resume those threads and launchers after the daemon advertises `workerTeams` again.
+
 ## Shared provider removal
 
 Clients require `server_info.features.installationProviderRemoval === true` from each configured environment before removing a provider from the shared catalog. The optional `removed` marker preserves identity and credentials while disabling new launches.
@@ -218,6 +298,34 @@ agent snapshots and todo timelines. The stored status and task metadata remain u
 A stale edit using the downgraded snapshot fails its existing `expectedTask` check.
 The blocked status is discretionary and independent of `blockedBy` prerequisite edges.
 
+## Checklist wake conditions
+
+The optional `wakeCondition` field describes a deadline, an explicit GitHub PR state,
+a workflow run and attempt, or named required checks on a pinned PR head SHA.
+The PR state `closed` means finished by closure or merge; `merged` requires a merge.
+Create and update mutations accept `null` to clear it; stored items omit cleared fields.
+Structural wire parsing is separate from date and target validation during mutation.
+Provider-owned tasks remain read-only.
+
+The SDK requires `features.checklistWakeConditions === true` before sending a condition,
+including explicit clearing or a condition in an update/delete `expectedTask` snapshot.
+Ordinary checklist writes retain their existing capability requirements. Old clients
+ignore the optional response field, and new clients accept its absence. A snapshot
+that omits a stored condition fails optimistic concurrency, so an older client cannot
+unknowingly edit or delete a conditioned task. Supplied conditions compare exactly.
+
+The daemon stores generations and claim receipts separately from editable task metadata.
+Serialized mutations reject non-null condition writes unless the live runtime reports
+complete monitoring support. Clearing and ordinary writes remain available. Bootstrap installs the condition monitor and shared GitHub adapter together. The advertised
+capability and mutation guard use the same live readiness callback, which refuses writes
+while monitoring is stopped or the daemon is draining. Shared wake admission preserves holds and validates exact
+claim receipts before reservation. Schema acceptance alone does not promise
+a wake. The capability reports installed monitoring support; per-target availability remains
+live daemon state, outside wire fields and editable metadata. Unavailable targets remain
+armed but regain eligibility under the existing opt-in review ladder, without resetting it.
+The first concrete unavailable reason is recorded once per generation separately from claims.
+Enable readiness and the capability only when all accepted condition kinds have evaluators.
+
 ## Thread journals
 
 Daemons advertise `features.agentJournal`. The interface gates the journal card on that capability. Journal entries travel as an optional `journal` array in existing agent snapshots; older clients ignore the field, and newer clients still accept snapshots that omit it. No new WebSocket message type is sent to older clients. The caller-bound MCP tools assign append sequence and timestamp on the server, commit before broadcasting, and deduplicate retries by entry ID. Ordinary agent snapshot writes preserve the durable journal.
@@ -233,6 +341,22 @@ Daemons advertise `features.agentQuestions`. The interface gates the Open questi
 The daemon accepts answers only from sessions whose hello declared `mobile` or `browser`, and records `answeredBy` as `<client type>:<client id>`. The client type is self-declared, so this keeps bridges, CLIs and hubs from answering by mistake but is not authentication: every password or local-credential session is the same owner principal. A saved answer is marked `answerDeliveredAt` only after its message is durably queued under a stable operation ID; loading a thread queues any answer still missing that marker, so delivery survives crashes without duplicates. Journaling the answer is best effort after delivery. Snapshots omit withdrawn questions, and the daemon keeps the newest 20 closed questions once their answers are delivered. Rolling the app back to a version without question support drops cached thread rows that contain questions; the replica cache deletes rows it cannot parse and refetches them, so no directory read fails.
 
 Daemons that validate typed questions also advertise `features.agentQuestionInputs`. Questions gain optional `input`, `recommendedOptionIds`, `answerOptionIds`, `answerNote` and `answerSource` fields, and the answer request gains optional `optionIds`, `note` and `source`. `recommendedDefault` and `answer` stay required strings, so an older client shows a typed question as free text and can still answer it in text, which the daemon accepts. The client sends the new answer fields only when the daemon advertises the capability; an older daemon would strip them anyway. A typed question's `input` is part of the ask retry identity, so reusing an ID with different options is a conflict.
+
+## Queue edit holds
+
+Daemons advertise `features.messageQueueEditHold` when `agent.queue.mutate.request` accepts the
+`hold_edit` and `release_edit` operations and queue items carry optional `editHold`
+(`holderId`, `expiresAt`, optional `heldSince`). Clients send hold operations only to capable daemons; an older
+daemon's operation schema rejects them. Older clients ignore `editHold` and never hold, so
+their editing behaves as before, but their send now on a held item is refused. A hold changes
+neither the item nor the snapshot revision, so the holder's later edit still matches and
+another client's pause or reorder is not refused; clients accept a snapshot at an equal
+revision, which is how a renewed hold reaches them. Holds
+keep no operation receipt and record no ingress evidence. An expired hold counts as absent, and
+so does one expiring more than two minutes and ten seconds ahead of the daemon's clock. The daemon refuses
+renewal 30 minutes after `heldSince` with error code `edit_hold_expired`; `heldSince` carries
+over only when the holder's previous hold lapsed less than two minutes earlier. A client's clock decides only whether it shows "Being
+edited"; the daemon decides whether the message may be edited or sent now.
 
 ## Workspace project membership at creation
 
@@ -309,6 +433,22 @@ The coordinator keeps when each finish-current-turns hold started, and whether i
 
 The optional `restartHoldDeadlineMinutes` installation setting is read by coordinators that include this change. The installation config schema is strict, so a rollback coordinator refuses a config that sets it: remove the setting before rolling back to an earlier coordinator. Leaving it unset keeps the 15-minute default and needs no preparation.
 
+## Operation progress
+
+Owner clients that send `operationProgress=1` on `restarts/query` receive optional reply-only progress fields on each restart job:
+
+- `startedAt`, `step` (a string of at most 64 characters), `stepStartedAt`, and `steps` (at most 16, oldest dropped);
+- `holdStartedAt`, `holdDeadlineAt` and `holdReleasedAt`;
+- `finishedAt`, and `requesterNotice` (only `"not-notified"`);
+- `progressReconstructed` (only `true`);
+- `waitingSince` on each `impact.agents` entry.
+
+The coordinator records steps from its own transitions and clock in its private `restart-progress.json`, never in the restart journal, so a rollback coordinator reads the journal unchanged and ignores the file. A missing or damaged file starts a fresh history and never stops a restart. A job first seen at coordinator startup, already past approval, gets `progressReconstructed: true`: its `startedAt` is omitted and the startup step's `startedAt` is `null` rather than the startup time. A pending job keeps its journaled `createdAt` as its step start and is not marked.
+
+On `maintenance-services/query`, the same flag adds `startedAt`, `step`, `stepStartedAt` and `finishedAt`. These are derived from timestamps the maintenance journal already keeps. The restart and maintenance view schemas are strict for older clients, so without the flag the replies are unchanged. The protocol package exports `OPERATION_PROGRESS_REPLY` from `execution-installation` only when both schemas define the fields; clients send the flag only when that export exists. `COMPAT(operationProgress)` marks both gates and the export; remove them once every owner client floor includes the fields.
+
+Daemons advertise `restartImpactTurnStart` and then add an optional `turnStartedAt` to each restart impact agent. The coordinator relays it only from daemons that advertise it, marked `COMPAT(restartImpactTurnStart)`. It is journaled impact data on a non-strict object, so it reaches clients with or without `operationProgress=1`; the daemon capability, not the query flag, gates it. A refused `send_agent_message_response` may carry an optional `errorCode: "restart_hold"`. The payload is not strict, so older apps keep reading only `error`.
+
 ## Unavailable-provider thread recovery
 
 The optional `agentProviderRecovery` feature advertises recovery through the existing `agent.profile.switch.request`. The client shows recovery in the load error only with this capability; older hosts retain Retry. The request shape and switch marker are unchanged, and the existing `profile_switch_timeline` client gate still applies. Older clients ignore the optional feature and continue using ordinary switching.
@@ -317,6 +457,16 @@ The optional `agentProviderRecovery` feature advertises recovery through the exi
 
 Daemons advertise optional `features.claudeSignInUpgrade` when they accept `provider.claude.upgrade_account.request`, report a setup-token account's directory through the Host upgrade-binding route, accept setup-token withdrawals for full sign-in definitions and move running setup-token sessions to full sign-in. The request and response are new namespaced messages; older daemons never receive them because the coordinator's settings reconcile calls them only on daemons that advertise the capability, and the client method refuses otherwise. Older daemons keep calling `provider.claude.create_account` with `signIn: "full"`, which refuses an existing setup-token binding, so a coordinator never upgrades an account until every environment advertises the capability. The coordinator offers the upgrade only after checking every daemon, and the app asks the coordinator rather than reading daemon features itself. No existing field changes meaning, and older apps never see the upgrade routes.
 
+Daemons advertise optional `features.codexAccountAdoption` when they serve two daemon-authenticated routes and accept two optional fields. On the Host, `/api/installation/codex/signin/lease` grants the coordinator a refresh lease of at most 30 seconds and reports whether an idle session on the account is loaded, and the binding request accepts optional `legacy: true` for an adopted legacy definition. On Dev, `/api/installation/codex/signin/legacy` pins, checks and restores an adopted legacy home, and the projection delivery accepts optional `adoption` with the pinned target; its receipt may carry optional `replacedLocally: true`. The Codex request schemas are strict, so an older daemon refuses the new fields instead of ignoring them. Adoption sends none of its fields until every environment advertises the capability. The coordinator asks for a lease before every refresh when the Host advertises the capability. A Host daemon that does not advertise it has no lease route, so the coordinator refreshes a managed account there without a lease, exactly as before the lease existed, and logs a warning; it does not stop renewing until the Host is updated. An adopted account on such a Host records a refresh failure, which the account shows, because adoption itself requires the capability. `COMPAT(codexRefreshLease)` marks the fallback; remove it once the Host daemon floor advertises `codexAccountAdoption`. The adoption record lives only in coordinator state, and older coordinators never read it. Existing managed-account deliveries and receipts are unchanged.
+
+Dev daemons advertise optional `features.codexLegacySessionHold` when they serve two additions: the `session-check` legacy operation, which takes an optional `sessionCheck` and answers `{ different, active, titles, more }`, with at most three plain titles of at most 80 characters and no IDs; and optional `adoption.sessionCheck` on the projection delivery. A `sessionCheck` is `{ nonce, sid?, authTime? }`: a base64url 32-byte nonce and two HMAC-SHA256 hex fingerprints of the Host sign-in's login session. The legacy request and adoption schemas are strict, so an older Dev refuses both; the coordinator sends them only to a Dev that advertises the capability, reading Dev's features at most once a minute for deliveries, and keeps the earlier loaded-session check for older Devs. A Dev with the capability holds its sessions inside the write unless the check shows another login, so an older coordinator, which never sends one, always gets the hold. The capability has not shipped in a release; its fields were redefined before merging. `COMPAT(codexLegacySessionHold)` marks the advertisement.
+
+Dev daemons advertise optional `features.codexLegacyPinByPath` when they identify an adopted legacy Codex home by its real path. The target's `dev` and `ino` become optional on the wire, a widening: pins still report both, coordinators keep sending the stored ones, and older Dev daemons, which require and compare them, keep doing so. Such a Dev compares only the real path for deliveries, restores and `forget-copy`, logs each device or inode change it sees, and serves two additions an older Dev refuses because the legacy request schema is strict: the `inspect` operation, which answers `{ target, signIn }`, and optional `persons` on `restore`. The coordinator sends either only to a Dev that advertises the capability, and resumes an adoption paused for a changed folder only there. A newer Dev under an older coordinator already stops refusing a folder whose inode drifted, which is the fix; the older coordinator simply never resumes a paused record by itself. The Dev writes `.vorteo-signin/definition.json` beside the older `written.json`, which it leaves in the shape older Dev daemons read strictly. `COMPAT(codexLegacyPinByPath)` marks two readers for state from the first adoption release: a home without a definition file, and a record parked for a changed folder without `parkedReason`, which the owner's confirmation recognises by its exact text but which never resumes by itself.
+
+Coordinators keep every record in `codex-signin/adoption.json` in exactly the shape the first adoption release reads strictly, so a coordinator can be rolled back to it with no preparation. Facts that release would refuse live in a sidecar, `codex-signin/adoption-extra.json`, keyed by definition ID and written atomically before `adoption.json`: `parkedReason`, `parkedFrom` (the status a folder change paused) and each copy's `person`, matched by real path and clock. Parked facts apply only to the record they were written with, by its start time and status, so a rolled-back coordinator's later changes make them stale rather than wrong. A missing or unreadable sidecar means no extra facts: no record resumes by itself, and a restore checks the saved copy's own contents. A record resumes by itself only to its `parkedFrom`, so a paused undo continues the undo. A record without `parkedFrom`, which includes every record the first adoption release parked, waits for the owner, because that shape cannot tell a paused undo from a paused adoption. Coordinators read `adoption.json` record by record and keep fields they do not know, so a record from a newer coordinator survives a downgrade and upgrade. The owner adoption view may carry optional `directionUnknown: true` for such a first-release folder-change pause; it holds no identifiers, older interfaces ignore it, and interfaces treat its absence as a known direction.
+
+Coordinators with adoption add the owner routes `adoptions`, `adopt` and `unadopt` under `/api/installation/owner/codex/signin`; see [adopting a legacy Codex account](providers.md#adopting-a-legacy-codex-account). Interfaces detect support in one place, by the `adoptions` route answering. An older coordinator, or one without Host-owned Codex sign-in, has no such route, answers 404 or its page fallback, and the control stays hidden. Interfaces read the replies leniently, so a coordinator can add fields or states; an unknown state reads as in progress. The sign-in `read` route now also answers for a legacy definition that has an adoption record, in any state; older interfaces never ask for one. No daemon route or WebSocket message changes.
+
 ### Live dev mode routes
 
 Coordinators with live dev mode add the owner routes `POST /api/installation/owner/live-dev/query` and `/change`, with schemas in `packages/protocol/src/live-dev.ts`. Interfaces detect support by the query route answering; on an older coordinator the route is unavailable and the Live development card stays hidden. Since live dev joined the installation type, `/change` sets the type (Live dev to Lab, Reliable to Stable) and `revision` is the type record's, so an older interface that still switches delivery mode keeps working. The status schema is non-strict so later fields can be added. The change schema is strict and compare-and-set on `revision`. No WebSocket message changes. The coordinator's new `/hot` upgrade handling applies only in live mode and only to the owner on the public origin; every other upgrade is refused as before.
@@ -324,3 +474,31 @@ Coordinators with live dev mode add the owner routes `POST /api/installation/own
 ## Boot page recovery link
 
 On the canonical origin, coordinators with a `recoveryOrigin` write it to the served page as `window.__VORTEO_RECOVERY_ORIGIN__`, next to the installation descriptor. It is a separate global because interfaces validate the descriptor strictly, so a new descriptor field would fail older interfaces at startup. The boot page shows Open recovery only when the global is an HTTPS origin other than the current one. Older coordinators omit it and the link stays hidden; older interfaces ignore it. `COMPAT(recoveryOriginGlobal)` marks the injection.
+
+## Account quota policy
+
+The optional `accountQuotaPolicy` key on the mutable daemon config and its patch, and the optional `accountQuotaPolicy` feature, mean the daemon stores the policy. They do not mean it enforces floors or pool membership. The wire and persisted shape checks only that the policy is an object with a numeric `version`, so a later version or a non-number entry still loads and stays readable to clients. A missing or non-number `version`, or an array or null as the policy, stops a daemon from starting, as any other invalid config entry does. A daemon reads a later version, or a version 1 policy that fails the strict version 1 shape, as unusable, and refuses a patch in any shape other than the strict, bounded version 1. Older clients ignore the key and the feature. `COMPAT(accountQuotaPolicy)` marks both.
+
+The persisted `daemon` config schema is strict, so a daemon older than this change refuses to start while the key is stored: clear it, by patching `accountQuotaPolicy: null` or removing it from `config.json`, before rolling back to an earlier daemon. A daemon with no stored policy needs no preparation.
+
+## Managed preview state and restart
+
+`server_info.features.previewStatus` means workspace script payloads may carry an optional `preview` object for a service the preview broker has reserved. It is absent when no broker publishes `preview-status.json`. Its `state`, `stopReason` and `restart.status` are strings, not enums, so a value added later cannot fail an older client's validation; clients treat an unknown value as having no detail. Show `stoppedAt` and `restartedAt` to the minute, never to the second: `restartedAt` can be up to one broker cycle (30 seconds) after the restart that stopped the preview.
+
+`preview.linkCheck` is optional and appears only beside `state: "not_responding"`, when the broker says its link rather than the server is the cause: `"unverified"` while it keeps a link whose checks time out but whose listener answers, and `"withdrawn"` once it pulled the link after them. The daemon omits `"unverified"` when its own health probe says unhealthy. The state stays `"not_responding"`, so an older app keeps its wording and its Restart, and no capability gates the field. A client treats an unknown value as absent.
+
+`stale` is judged for the broker as a whole: it is true when the broker has not published for over a minute, or its reconcile pass has visited no entry for over a minute. It is not judged per entry, because reconcile is round-robin with a 20-second budget per run and can leave one entry unvisited for minutes while working normally. `checkedAt` is an entry's last visit, not a successful check.
+
+`server_info.features.previewRestart` gates `workspace.script.restart_preview.request`. The daemon advertises it only when it has a password, and accepts the request only when the socket that sent it was admitted with that password. The kind is kept per socket, not per session: a session can hold several sockets after resumes, so a weaker credential that reuses the owner app's clientId cannot borrow the app's admission, now or after the app reconnects. Local-credential, service, plugin and password-less sessions are refused with `refusalCode: "owner_app_only"`. The response says only whether the request was accepted; the outcome arrives as `preview.restart` in `script_status_update`.
+
+What the password check proves, in plain words: the caller knew the daemon password. That keeps out tools and agents that sign in with the local credential file, service and plugin sessions, and in Dev the container's agents. It is not proof that the caller is the owner. On the Host the daemon's password file is readable by the daemon's OS user, so Host agents can learn it, and every session the Host routes to Dev arrives as password-admitted because the Host connects to Dev with Dev's password. The check is enough for this request only because it grants nothing an agent cannot already do through the preview helper. Do not reuse it for a more powerful request before caller identity is bound to authenticated authority (#525).
+
+A refusal for the restart limits uses `refusalCode: "capacity"`, separate from `"busy"`, which means this preview already has a request in flight. A client that does not know a code shows the response's `error` text. `server_info.features.previewStop` adds mode `"stop"` to that request, under the same password gate and the one-request-per-preview rule. A stop is not refused for review, an archived workspace or the start limits, and does not count toward those limits, because stopping is always safe. Outcomes in `preview.restart` carry `mode` (`"start"`, `"restart"` or `"stop"`), optional and absent from older daemons, so a client words a failed or unconfirmed stop as a stop. `server_info.features.previewStopOutcome` says the daemon fills `mode` on every outcome. A daemon released between the two advertises `previewStop` without it and reports a failed stop like a failed start, so clients send broker stops only when both are present and otherwise end the terminal as before. `previewStop` also adds `preview.origin`, the broker's reserved HTTPS origin, on every reserved service, stopped or running. A stop goes through the broker, so it records as an explicit stop. An older daemon rejects mode `"stop"`, so clients send it only with `previewStop`.
+
+In Dev, the broker channel is in the container's home and agent-writable, so the daemon reads its files with bounded, non-blocking reads that check each path with `lstat` and refuse links on every platform, including Windows, which has no `O_NOFOLLOW`, and uses the status file only for display and refusals, never to grant anything; the broker enforces its own policy on every request.
+
+## System Health dismissals
+
+Coordinators from #639 serve two owner-session routes: `POST /api/installation/owner/health-dismissals/query` lists the owner's dismissals of failed maintenance records, and `POST /api/installation/owner/health-dismissals` records one for a failed preview broker, preview monitor, native helper, session host, service maintenance or restart record. Dismissals live beside the records because the job schemas are strict, so a new field on a job would fail older interfaces reading a newer coordinator. Older coordinators answer 404, which the interface reads as "Dismiss is unavailable" and stops asking for a minute; `COMPAT(healthDismissals)` marks that read. Readers take `queue` as a string, so a newer coordinator's queues do not break an older interface. The write is owner-only: front-door.ts lists it under the owner-only operation `health-dismissal`, so no agent door or maintenance grant reaches it.
+
+The same coordinators accept the existing `acknowledge` upgrade decision for any failed upgrade, not only a finished automatic one, and report optional `acknowledgesFailures: true` on the upgrade status. The status schema is not strict and is read tolerantly, so older interfaces ignore the flag. Interfaces offer Dismiss on a failed upgrade that was not automatic only when the flag is present; `COMPAT(acknowledgesFailures)` marks that check.

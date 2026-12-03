@@ -435,18 +435,30 @@ describe("Tailscale and firewall failures", () => {
 });
 
 describe("release build", () => {
-  // The packaged Claude CLI stays a placeholder until its install hook runs after `npm ci`.
-  test("runs dependency install hooks before patching and building", async () => {
+  // Native addons (such as node-pty) need their install hooks after `npm ci --ignore-scripts`.
+  test("runs dependency install hooks before patching and building and prunes bundled SDK CLIs", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "vorteo-release-build-"));
+    const release = path.join(root, "releases", "abc");
+    const bundledSdkBinary = path.join(
+      release,
+      "node_modules",
+      "@anthropic-ai",
+      "claude-agent-sdk-darwin-arm64",
+    );
+    const sdkJs = path.join(release, "node_modules", "@anthropic-ai", "claude-agent-sdk");
     const run = fakeRunner();
     try {
+      mkdirSync(bundledSdkBinary, { recursive: true });
+      mkdirSync(sdkJs, { recursive: true });
       await buildRelease({
-        release: path.join(root, "releases", "abc"),
+        release,
         revision: "abc",
         sourceDirectory: root,
         logDir: path.join(root, "logs"),
         runCommand: run,
       });
+      expect(existsSync(bundledSdkBinary)).toBe(false);
+      expect(existsSync(sdkJs)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

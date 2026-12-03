@@ -1,9 +1,16 @@
+import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ko: TranslationResources = {
+  previewStatus: previewStatus.ko,
   projectFactory: en.projectFactory,
+  factorySetup: en.factorySetup,
+  projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
+  // Draft English until the wording is approved, then translated.
+  codexAdoption: en.codexAdoption,
+  automaticPrimary: en.automaticPrimary,
   paneFind: {
     connectionFailure: "이 채팅을 검색할 수 없습니다. 호스트 연결을 확인하고 다시 시도하세요.",
     historyChangedFailure: "검색 중에 채팅이 변경되었습니다. 다시 검색하세요.",
@@ -72,6 +79,9 @@ export const ko: TranslationResources = {
       folderOutsideWorkspace: "{{path}}은(는) 이 워크스페이스 밖에 있습니다",
       unexpectedDictationError: "받아쓰기를 처리하는 중 예기치 않은 오류가 발생했습니다.",
       hostConnectionLost: "호스트와의 연결이 끊어졌습니다. 다시 연결되면 다시 시도하세요.",
+      hostRequestTimeout: "호스트가 제시간에 응답하지 않았습니다. 연결을 확인하고 다시 시도하세요.",
+      hostRestarting:
+        "호스트가 다시 시작하거나 업데이트를 설치하는 중입니다. 다시 연결되면 다시 시도하세요.",
     },
     connectionStatus: {
       online: "온라인",
@@ -256,6 +266,9 @@ export const ko: TranslationResources = {
       implement: "구현",
       question: "어떻게 진행할까요?",
       proposedPlan: "제안된 계획",
+      questionNotFound: "대화에서 이 질문을 한 위치를 찾지 못했습니다.",
+      approvalNotFound: "대화에서 이 승인을 요청한 위치를 찾지 못했습니다.",
+      mode: "이 스레드는 {{mode}} 모드입니다.",
     },
   },
   agentPanel: {
@@ -378,10 +391,52 @@ export const ko: TranslationResources = {
       start: "음성 받아쓰기 시작",
       cancel: "받아쓰기 취소",
       retry: "받아쓰기 다시 시도",
+      saveAudio: "오디오 저장",
+      audioReady: "오디오 파일이 준비되었습니다. 오디오 저장을 다시 누르세요.",
+      preparingAudio: "오디오 파일을 준비하는 중…",
+      saveFailed: "오디오를 저장하지 못했습니다. 다시 시도하세요.",
+      truncatedNotice: "이 녹음은 끝부분이 빠졌을 수 있습니다.",
+      unsent: {
+        title: "전송하지 않은 녹음",
+        notice: "전송하지 않은 녹음: {{count}}",
+        dismiss: "지금은 숨기기",
+        overlayAction: "다른 전송하지 않은 녹음",
+        complete: "완전함",
+        partial: "일부",
+        mayBeTruncated: "끝부분이 빠졌을 수 있음",
+        memoryOnly: "이 기기에 저장되지 않음",
+        draft: "초안",
+        threadUnavailable: "스레드를 사용할 수 없음",
+        retryHere: "이 입력창에서 다시 시도",
+        busy: "먼저 현재 받아쓰기를 끝내거나 버리세요.",
+        gone: "이 녹음은 더 이상 사용할 수 없습니다.",
+        retryFailed: "이 녹음을 다시 시도할 수 없습니다. 녹음은 목록에 남아 있습니다.",
+        discard: "버리기",
+        discardConfirm: "{{date}}의 녹음({{length}})을 버릴까요? 복구할 수 없습니다.",
+        keep: "유지",
+        empty: "전송하지 않은 녹음이 없습니다.",
+      },
+      recordingKept: "녹음이 보관되어 있습니다.",
+      recordingNotSaved:
+        "이 녹음은 이 기기에 저장되지 않았습니다. 전송될 때까지 이 페이지를 열어 두거나 오디오를 저장하세요.",
+      recordingEvicted: "공간을 확보하기 위해 전송하지 않은 이전 녹음을 삭제했습니다.",
+      storageUnavailable:
+        "지금은 이 기기에 녹음을 저장할 수 없습니다. 받아쓰기가 전송될 때까지 이 페이지를 열어 두세요.",
       insert: "전사 삽입",
       insertAndSend: "전사 삽입 후 보내기",
       failed: "받아쓰기 실패: {{error}}",
       failedRetry: "받아쓰기에 실패했습니다. 다시 시도하려면 누르세요.",
+      stillTranscribing: "호스트가 긴 녹음을 아직 전사하는 중입니다. 실패하지 않았습니다.",
+      errors: {
+        speechService: "호스트의 음성 서비스가 응답하지 않았습니다. 다시 시도하세요.",
+        speechDecodeFailed:
+          "호스트의 음성 서비스가 이 녹음을 전사하지 못했습니다. 다시 시도하세요.",
+        speechNotConfigured: "호스트에 받아쓰기가 설정되어 있지 않습니다.",
+        streamLost: "호스트가 이 받아쓰기를 놓쳤습니다. 다시 시도하세요.",
+        transcriptionTimeout: "호스트의 전사 시간이 너무 오래 걸렸습니다. 다시 시도하세요.",
+        hostRestarting:
+          "호스트가 다시 시작하거나 업데이트를 설치하는 중입니다. 돌아오면 다시 시도하세요.",
+      },
     },
     question: {
       responseFailed: "응답을 보내지 못했습니다. 다시 시도해 주세요.",
@@ -2233,6 +2288,13 @@ export const ko: TranslationResources = {
     },
   },
   providerUsage: {
+    codexSignOut: {
+      action: "모든 환경에서 로그아웃",
+      title: "모든 환경에서 Codex에서 로그아웃할까요?",
+      message:
+        "Host에서 이 ChatGPT 계정을 로그아웃하고 로그인을 취소합니다. 다시 연결할 때까지 Host와 Dev 모두 사용할 수 없습니다.",
+      confirm: "모두 로그아웃",
+    },
     checkUsage: "사용량 확인",
     checkUsageHint: "모든 기기에서 {{host}}에 적용",
     off: "{{host}}의 사용량 확인이 꺼져 있습니다.",
@@ -2308,6 +2370,8 @@ export const ko: TranslationResources = {
     title: "설정",
     loading: "설정 불러오는 중...",
     groups: {
+      thisDevice: "이 기기",
+      vorteo: "Vorteo",
       app: "앱",
       host: "호스트",
     },
@@ -2930,8 +2994,8 @@ export const ko: TranslationResources = {
         },
         blockedWorkReview: {
           title: "차단된 작업 검토",
-          hint: "기본값은 꺼짐입니다. 스레드가 멈춘 뒤 최대 세 번 짧게 검토하고, 이후에는 메시지를 기다립니다.",
-          info: "차단된 작업이나 목표를 남기고 스레드가 멈추면 약 5분, 15분, 30분 간격으로 최대 세 번 차단 요인을 다시 확인하고 계속하라는 메시지를 받습니다. 그 후에는 누군가 스레드에 메시지를 보낼 때까지 검토가 멈춥니다.\n\n각 검토는 스레드의 대화를 재개합니다. 짧은 간격은 제공업체의 프롬프트 캐시를 재사용하므로 콜드 재개보다 훨씬 저렴하지만, 차단된 스레드가 많으면 여전히 누적됩니다.\n\n열린 질문을 기다리는 차단 요인은 건너뜁니다. 답변하면 스레드가 다시 시작됩니다.",
+          hint: "기본값은 꺼짐입니다. 스레드가 미완료 작업을 남기고 멈추면 짧게 검토하고, 도움이 되는 동안만 반복합니다.",
+          info: "차단되었거나 진행 중인 작업을 남기고 스레드가 멈췄는데 깨워 줄 것이 아무것도 없으면, 약 5분 뒤 미완료 작업을 확인하고 계속하라는 짧은 메시지를 받습니다. 검토가 무언가를 바꾼 경우에만 약 15분, 30분 간격으로 최대 두 번 더 이어집니다. 그 후에는 누군가 스레드에 메시지를 보낼 때까지 검토가 멈춥니다.\n\n각 검토는 스레드의 대화를 재개하므로 제공업체의 프롬프트 캐시가 식은 뒤에는 실행되지 않습니다. 스레드당 하루 최대 6회, 설치 전체로 시간당 최대 12회 검토합니다.\n\n열린 질문이나 사용자의 검토를 기다리는 항목은 건너뜁니다. 답변하면 스레드가 깨어납니다.",
         },
       },
       workspaces: {

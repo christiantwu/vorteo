@@ -24,8 +24,15 @@ import {
   assertPrimaryConnectionProjection,
   changesPrimaryConnectionCopy,
   localPrimaryConnection,
+  reconciledAutomaticMarker,
   reconciledSupportMarker,
 } from "./execution-installation/settings/primary-connection.js";
+import {
+  assertTimeZoneProjection,
+  changesTimeZone,
+  pickTimeZonePatch,
+} from "./execution-installation/settings/time-zone.js";
+
 import {
   loadPersistedConfig,
   withPersistedConfigWriter,
@@ -42,6 +49,10 @@ import {
 } from "@getpaseo/protocol/messages";
 import type { AgentSkillSelection } from "@getpaseo/protocol/messages";
 import { parseQuotaReservePolicy } from "@getpaseo/protocol/quota-reserve";
+import {
+  parseAccountQuotaPolicyPatch,
+  type AccountQuotaPolicy,
+} from "@getpaseo/protocol/account-quota-policy";
 import {
   assertProviderConfigRemoval,
   defaultProviderAccountHomes,
@@ -92,12 +103,16 @@ interface SupportedMutableConfigPatch {
   primaryConnection?: MutableDaemonConfig["primaryConnection"];
   installationPrimaryConnection?: MutableDaemonConfig["installationPrimaryConnection"];
   installationPrimaryConnectionSupported?: boolean;
+  installationPrimaryConnectionAutomatic?: boolean;
+  timeZone?: MutableDaemonConfig["timeZone"];
   agentProfiles?: MutableDaemonConfig["agentProfiles"];
   sharedProviderPreferences?: MutableDaemonConfig["sharedProviderPreferences"];
   skills?: MutableDaemonConfig["skills"];
   pluginsEnabled?: boolean;
   plugins?: MutableDaemonConfig["plugins"];
   features?: SpeechSettingsPatch;
+  /** Replaces the stored policy whole; null clears it. */
+  accountQuotaPolicy?: AccountQuotaPolicy | null;
 }
 
 function replacementProviderPreferences(patch: SupportedMutableConfigPatch) {
@@ -330,8 +345,11 @@ const RELOADABLE_PATHS = [
   "daemon.primaryConnection",
   "daemon.installationPrimaryConnection",
   "daemon.installationPrimaryConnectionSupported",
+  "daemon.installationPrimaryConnectionAutomatic",
+  "daemon.timeZone",
   "daemon.agentProfiles",
   "daemon.sharedProviderPreferences",
+  "daemon.accountQuotaPolicy",
   "app.baseUrl",
   "agents.idleRuntimeCleanup",
   "agents.blockedWorkReview",
@@ -365,8 +383,11 @@ const PERSISTED_TO_MUTABLE_PATH = new Map<string, string>([
   ["daemon.primaryConnection", "primaryConnection"],
   ["daemon.installationPrimaryConnection", "installationPrimaryConnection"],
   ["daemon.installationPrimaryConnectionSupported", "installationPrimaryConnectionSupported"],
+  ["daemon.installationPrimaryConnectionAutomatic", "installationPrimaryConnectionAutomatic"],
+  ["daemon.timeZone", "timeZone"],
   ["daemon.agentProfiles", "agentProfiles"],
   ["daemon.sharedProviderPreferences", "sharedProviderPreferences"],
+  ["daemon.accountQuotaPolicy", "accountQuotaPolicy"],
   ["app.baseUrl", "app.baseUrl"],
   ["agents.idleRuntimeCleanup", "idleRuntimeCleanup"],
   ["agents.blockedWorkReview", "blockedWorkReview"],
@@ -414,6 +435,18 @@ function compactOwnedPaths(paths: readonly string[], owners: readonly string[]):
   return Array.from(compacted).sort();
 }
 
+/** Whether a patch changes a daemon's read-only copy of a coordinator-owned setting. */
+function changesInstallationCopies(
+  current: MutableDaemonConfig,
+  patch: MutableDaemonConfigPatch,
+): boolean {
+  return (
+    changesProjectPolicies(current, patch) ||
+    changesPrimaryConnectionCopy(current, patch) ||
+    changesTimeZone(current, patch)
+  );
+}
+
 function pickProjectPolicies(patch: MutableDaemonConfigPatch): SupportedMutableConfigPatch {
   return patch.installationProjectPolicies === undefined
     ? {}
@@ -424,7 +457,10 @@ function pickProjectPolicies(patch: MutableDaemonConfigPatch): SupportedMutableC
 function pickPrimaryConnection(
   patch: Pick<
     SupportedMutableConfigPatch,
-    "primaryConnection" | "installationPrimaryConnection" | "installationPrimaryConnectionSupported"
+    | "primaryConnection"
+    | "installationPrimaryConnection"
+    | "installationPrimaryConnectionSupported"
+    | "installationPrimaryConnectionAutomatic"
   >,
 ): SupportedMutableConfigPatch {
   const picked: SupportedMutableConfigPatch = {};
@@ -433,6 +469,8 @@ function pickPrimaryConnection(
     picked.installationPrimaryConnection = patch.installationPrimaryConnection;
   if (patch.installationPrimaryConnectionSupported !== undefined)
     picked.installationPrimaryConnectionSupported = patch.installationPrimaryConnectionSupported;
+  if (patch.installationPrimaryConnectionAutomatic !== undefined)
+    picked.installationPrimaryConnectionAutomatic = patch.installationPrimaryConnectionAutomatic;
   return picked;
 }
 
@@ -495,12 +533,34 @@ function pickSupportedPatchFields(patch: MutableDaemonConfigPatch): SupportedMut
       : {}),
     ...pickProjectPolicies(patch),
     ...pickPrimaryConnection(patch),
+    ...pickTimeZonePatch(patch),
     ...(patch.agentProfiles !== undefined ? { agentProfiles: patch.agentProfiles } : {}),
     ...(patch.sharedProviderPreferences !== undefined
       ? { sharedProviderPreferences: patch.sharedProviderPreferences }
       : {}),
     ...pickPluginPatch(patch),
+    ...pickAccountQuotaPolicyPatch(patch),
   };
+}
+
+/** A stored policy is replaced whole, never merged; null removes it. */
+function replaceAccountQuotaPolicy(
+  target: { accountQuotaPolicy?: MutableDaemonConfig["accountQuotaPolicy"] },
+  patch: Pick<SupportedMutableConfigPatch, "accountQuotaPolicy">,
+): void {
+  if (patch.accountQuotaPolicy === null) delete target.accountQuotaPolicy;
+  else if (patch.accountQuotaPolicy) target.accountQuotaPolicy = patch.accountQuotaPolicy;
+}
+
+/**
+ * Account quota policy is stored, not enforced (#518). Patches are parsed into the strict,
+ * bounded version 1 shape here, before anything is merged or written, so a refused policy
+ * leaves both the file and the live config unchanged.
+ */
+function pickAccountQuotaPolicyPatch(patch: MutableDaemonConfigPatch): SupportedMutableConfigPatch {
+  const value = patch.accountQuotaPolicy;
+  if (value === undefined) return {};
+  return { accountQuotaPolicy: value === null ? null : parseAccountQuotaPolicyPatch(value) };
 }
 
 export function applyMutableProviderConfigToOverrides(
@@ -858,8 +918,7 @@ export class DaemonConfigStore {
       !binding ||
       (!changesInstallationSettings(before, parsed) &&
         !changesInstallationProviders(before, parsed) &&
-        !changesProjectPolicies(before, parsed) &&
-        !changesPrimaryConnectionCopy(before, parsed))
+        !changesInstallationCopies(before, parsed))
     )
       return this.patch(parsed);
     const admission = await this.readInstallationSettingsAuthority();
@@ -874,7 +933,8 @@ export class DaemonConfigStore {
    * Re-reads whether the coordinator owns the primary connection, so a daemon that moved back
    * to an older coordinator stops waiting for a choice it can never receive. A failed read keeps
    * the last known answer. Turning support on also takes the coordinator's choice from the same
-   * answer, so the marker never pairs with a copy older than it.
+   * answer, so the marker never pairs with a copy older than it. The Automatic marker follows the
+   * same answer.
    */
   public async refreshPrimaryConnectionSupport(): Promise<void> {
     if (!this.current.sharedProviderPreferences?.installation) return;
@@ -886,9 +946,10 @@ export class DaemonConfigStore {
     }
     if (!admission) return;
     const marker = reconciledSupportMarker(this.current, {}, admission);
-    if (marker === undefined) return;
+    const automatic = reconciledAutomaticMarker(this.current, {}, admission);
+    if (marker === undefined && automatic === undefined) return;
     this.applyPatch(
-      marker
+      marker === true || automatic === true
         ? {
             installationPrimaryConnection: localPrimaryConnection(
               admission.settings,
@@ -957,8 +1018,11 @@ export class DaemonConfigStore {
     assertInstallationSettingsProjection({ current: this.current, patch: parsed, admission });
     assertProjectPoliciesProjection({ current: this.current, patch: parsed, admission });
     assertPrimaryConnectionProjection({ current: this.current, patch: parsed, admission });
+    assertTimeZoneProjection({ current: this.current, patch: parsed, admission });
     const marker = reconciledSupportMarker(this.current, parsed, admission);
     if (marker !== undefined) parsed.installationPrimaryConnectionSupported = marker;
+    const automatic = reconciledAutomaticMarker(this.current, parsed, admission);
+    if (automatic !== undefined) parsed.installationPrimaryConnectionAutomatic = automatic;
     this.validateInstallationProjection(parsed);
     if (parsed.sharedProviderPreferences) {
       const revision = this.current.sharedProviderPreferences?.revision ?? null;
@@ -999,6 +1063,9 @@ export class DaemonConfigStore {
             ? { quotaReservePolicy: previous.quotaReservePolicy }
             : {}),
           ...(previous?.instructions !== undefined ? { instructions: previous.instructions } : {}),
+          ...(previous?.workerProfileIds !== undefined
+            ? { workerProfileIds: previous.workerProfileIds }
+            : {}),
           ...(previous?.workerProfileId !== undefined
             ? { workerProfileId: previous.workerProfileId }
             : {}),
@@ -1137,7 +1204,9 @@ export class DaemonConfigStore {
     }
     if (parsedPatch.plugins !== undefined) merged.plugins = parsedPatch.plugins;
     Object.assign(merged, pickPrimaryConnection(parsedPatch));
+    Object.assign(merged, pickTimeZonePatch(parsedPatch));
     Object.assign(merged, replacementProviderPreferences(parsedPatch));
+    replaceAccountQuotaPolicy(merged, parsedPatch);
     const next = MutableDaemonConfigSchema.parse(
       installationOwned
         ? omitProvidersFromConfig(merged, removedProviders)
@@ -1585,9 +1654,11 @@ function mergeMutableDaemonPatch(
   if (patch.installationProjectPolicies !== undefined)
     next.installationProjectPolicies = patch.installationProjectPolicies;
   Object.assign(next, pickPrimaryConnection(patch));
+  Object.assign(next, pickTimeZonePatch(patch));
   if (patch.agentProfiles !== undefined) next.agentProfiles = patch.agentProfiles;
   if (patch.sharedProviderPreferences !== undefined)
     next.sharedProviderPreferences = patch.sharedProviderPreferences;
+  replaceAccountQuotaPolicy(next, patch);
   return Object.keys(next).length > 0 ? next : undefined;
 }
 

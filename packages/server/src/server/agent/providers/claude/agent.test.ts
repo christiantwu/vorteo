@@ -1,3 +1,4 @@
+import { isPrivateAcceptanceNativeSession } from "../../private-acceptance-workspace.js";
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -13,13 +14,18 @@ import * as executableUtils from "../../../../executable-resolution/executable-r
 import { buildAgentAttentionNotificationPayload } from "@getpaseo/protocol/agent-attention-notification";
 import {
   ClaudeAgentClient,
+  CLAUDE_DANGEROUS_REMOVAL_DESCRIPTION,
+  describeClaudePermissionReason,
+  flattenPromptText,
   readClaudeCompactionSummaries,
   convertClaudeHistoryEntry,
   normalizeClaudeAskUserQuestionRequestInput,
   normalizeClaudeAskUserQuestionUpdatedInput,
+  resolveClaudeBinary,
   resolveClaudeCodeVersion,
   toClaudeSdkMcpConfig,
 } from "./agent.js";
+import type { AutoAnswerSetting } from "./auto-answer.js";
 import { createImportDescriptorScheduler } from "./import-descriptor-scheduler.js";
 import { claudeProjectDirSync } from "./project-dir.js";
 
@@ -737,6 +743,136 @@ describe("ClaudeAgentSession features", () => {
     });
     return { queryFactory, queryMock, launches };
   }
+
+  // #659 review: agent-controlled reason, path and title text is flattened and capped on the card.
+  // #659: each family of Claude Code's dangerous-removal reason (claude.exe 2.1.321). A check
+  // that could not tell the target gets the "could not rule out" sentence; a known dangerous
+  // target is never softened and keeps Claude Code's own words and path.
+  const UNRESOLVED =
+    "Claude Code's safety check stopped this command because it could not rule out that it deletes files. Bypass mode does not skip this check.";
+  const KNOWN =
+    "Claude Code's safety check stopped this command because it would remove a dangerous target. Bypass mode does not skip this check.";
+  test.each([
+    [
+      "Dangerous rm operation on statically-unresolvable target: /tmp/x/*",
+      `${UNRESOLVED} Path: /tmp/x/*`,
+    ],
+    [
+      "Dangerous rmdir operation on statically-unresolvable target: command substitution output",
+      `${UNRESOLVED} Path: command substitution output`,
+    ],
+    [
+      "Dangerous rm operation not ruled out \u2014 the shell may read this command differently than it was parsed",
+      UNRESOLVED,
+    ],
+    [
+      "Dangerous rm operation not ruled out \u2014 too many command substitutions to analyze (12)",
+      UNRESOLVED,
+    ],
+    ["This shell -c script runs rm and could not be checked", UNRESOLVED],
+    [
+      "Dangerous rm operation on critical path: /etc",
+      `${KNOWN} Dangerous rm operation on critical path: /etc`,
+    ],
+    [
+      "Dangerous rm operation on working directory or its ancestor: /Users/vtn",
+      `${KNOWN} Dangerous rm operation on working directory or its ancestor: /Users/vtn`,
+    ],
+    [
+      "Dangerous rmdir operation on possibly-empty variable path: $DIR/build (use a literal path: when the expansion is empty this removes /build)",
+      `${KNOWN} Dangerous rmdir operation on possibly-empty variable path: $DIR/build (use a literal path: when the expansion is empty this removes /build)`,
+    ],
+    [
+      "Dangerous rm operation on drive root: \\",
+      `${KNOWN} Dangerous rm operation on drive root: \\`,
+    ],
+    [
+      "Dangerous rm operation on mounted drive path: /Volumes/Backup",
+      `${KNOWN} Dangerous rm operation on mounted drive path: /Volumes/Backup`,
+    ],
+    [
+      "Dangerous rm operation on a Windows path this check cannot place: C:x",
+      `${KNOWN} Dangerous rm operation on a Windows path this check cannot place: C:x`,
+    ],
+  ])("words the removal reason %s", (decisionReason, expected) => {
+    expect(describeClaudePermissionReason({ decisionReason })).toBe(expected);
+  });
+
+  test("flattens and caps the worded permission reason", () => {
+    const longPath = `/tmp/${"a".repeat(400)}`;
+    const removal = describeClaudePermissionReason({
+      decisionReason: `Dangerous rm operation on statically-unresolvable target: ${longPath}\n/etc`,
+    });
+    expect(removal).toMatch(
+      /^Claude Code's safety check stopped this command .* Path: \/tmp\/a+…$/,
+    );
+    expect(removal).not.toContain("\n");
+    expect(removal!.length).toBeLessThan(CLAUDE_DANGEROUS_REMOVAL_DESCRIPTION.length + 220);
+    const other = describeClaudePermissionReason({
+      decisionReason: `Line one\n\n  line two ${"b".repeat(400)}`,
+    });
+    expect(other).toMatch(/^Line one line two b+…$/);
+    expect(other!.length).toBe(300);
+    expect(
+      describeClaudePermissionReason({
+        decisionReason: "A permission rule denies a command in this shell -c script",
+      }),
+    ).toBe("One of your permission rules denies a command inside this script.");
+    expect(flattenPromptText(`Claude wants to\nrun ${"c".repeat(400)}`, 300)).toMatch(
+      /^Claude wants to run c+…$/,
+    );
+  });
+
+  // #659: the SDK's options for Claude Code's dangerous-removal prompt, as measured with
+  // claude.exe 2.1.321 in Bypass mode. The card must say why it asks, not only the command.
+  test("words the reason a dangerous-removal prompt appeared", async () => {
+    const { queryFactory } = createQueryMock();
+    const session = await new ClaudeAgentClient({
+      logger,
+      queryFactory,
+      resolveBinary: async () => "/test/claude/bin",
+    }).createSession({ provider: "claude", cwd: process.cwd(), modeId: "bypassPermissions" });
+    const events: AgentStreamEvent[] = [];
+    const unsubscribe = session.subscribe((event) => events.push(event));
+    let permission: Promise<unknown> = Promise.resolve();
+
+    try {
+      await session.startTurn("run the tool");
+      const canUseTool = queryFactory.mock.calls[0]?.[0].options.canUseTool;
+      if (!canUseTool) throw new Error("Expected canUseTool callback");
+      const decisionReason =
+        "Dangerous rm operation on statically-unresolvable target: /private/tmp/probe/x/*";
+      // Closing the session rejects the unanswered request; the test only reads the event.
+      permission = canUseTool(
+        "Bash",
+        { command: "mkdir -p /tmp/probe/x && cd /tmp/probe/x && rm -rf *" },
+        {
+          signal: new AbortController().signal,
+          toolUseID: "tool-dangerous-removal",
+          requestId: "request-dangerous-removal",
+          decisionReason,
+          displayName: "Bash",
+          description: "Create probe directory and clear its contents",
+          suggestions: [],
+        },
+      ).catch(() => undefined);
+
+      const requested = events.find(
+        (event): event is Extract<AgentStreamEvent, { type: "permission_requested" }> =>
+          event.type === "permission_requested",
+      );
+      expect(requested?.request).toMatchObject({
+        kind: "tool",
+        description:
+          "Claude Code's safety check stopped this command because it could not rule out that it deletes files. Bypass mode does not skip this check. Path: /private/tmp/probe/x/*",
+        metadata: { decisionReason },
+      });
+    } finally {
+      unsubscribe();
+      await session.close();
+      await permission;
+    }
+  });
 
   test("publishes a resolution when the SDK aborts a permission callback", async () => {
     const { queryFactory } = createQueryMock();
@@ -2925,6 +3061,89 @@ describe("ClaudeAgentSession context window usage", () => {
     await session.close();
   });
 
+  test("private Acceptance omits Claude raw and projected logs without silencing the same account", async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "claude-acceptance-log-"));
+    vi.stubEnv("PASEO_HOME", home);
+    const cwd = path.join(
+      home,
+      "factory",
+      "lean",
+      "runner-workspaces",
+      "a".repeat(64),
+      `acceptance-private-1-${"b".repeat(40)}`,
+    );
+    await fs.mkdir(cwd, { recursive: true });
+    const logs: string[] = [];
+    const sink = pino({ level: "trace" }, { write: (line) => logs.push(line) });
+    const text = "Claude projected Acceptance proof";
+    const messages = [
+      { type: "system", subtype: "init", session_id: "trace-session", permissionMode: "default" },
+      {
+        type: "assistant",
+        session_id: "trace-session",
+        uuid: "assistant-id",
+        message: { id: "msg", role: "assistant", content: [{ type: "text", text }] },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        duration_ms: 1,
+        duration_api_ms: 1,
+        num_turns: 1,
+        total_cost_usd: 0,
+        result: "done",
+        usage: {},
+        permission_denials: [],
+        uuid: "trace-result",
+        session_id: "trace-session",
+      },
+    ];
+    const query = createQueryFactoryForTurns([messages]);
+    let privateNativeId: string | undefined;
+    let nativeCustodyAtLaunch: Promise<boolean> | undefined;
+    const client = new ClaudeAgentClient({
+      logger: sink,
+      resolveBinary: async () => "/test/claude/bin",
+      queryFactory(input) {
+        if (input.options?.cwd === cwd) {
+          privateNativeId = input.options.sessionId;
+          expect(privateNativeId).toMatch(/^[a-f0-9-]{36}$/u);
+          nativeCustodyAtLaunch = isPrivateAcceptanceNativeSession("claude", privateNativeId ?? "");
+        }
+        return query(input);
+      },
+    });
+    const privateSession = await client.createSession(
+      { provider: "claude", cwd },
+      { agentId: "private-adapter" },
+      { persistSession: false },
+    );
+    const ordinary = await client.createSession(
+      { provider: "claude", cwd: home },
+      { agentId: "ordinary-adapter" },
+      { persistSession: false },
+    );
+    try {
+      const events = await collectStreamEvents(privateSession);
+      expect(JSON.stringify(events)).toContain(text);
+      expect(logs.join("")).not.toContain(text);
+      expect(await nativeCustodyAtLaunch).toBe(true);
+      const reopened = new ClaudeAgentClient({ logger: sink });
+      await expect(
+        reopened.assertPublicHistory({ providerHandleId: privateNativeId ?? "" }),
+      ).rejects.toThrow("cannot be imported");
+      await collectStreamEvents(ordinary);
+      expect(logs.join("")).toContain(text);
+      expect(logs.join("")).toContain("provider.claude.event_emit");
+    } finally {
+      await privateSession.close();
+      await ordinary.close();
+      vi.unstubAllEnvs();
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("passes persistSession through to the Claude SDK query options", async () => {
     const createResultTurn = (sessionId: string) => [
       {
@@ -4296,7 +4515,11 @@ describe("ClaudeAgentSession context window usage", () => {
         type: "turn_failed",
         code: "quota_exhausted",
         error: "You've hit your session limit · resets 11am (America/Los_Angeles)",
-        usageLimit: { resetsAt: new Date(1_792_000_000_000).toISOString(), window: "five_hour" },
+        usageLimit: {
+          resetsAt: new Date(1_792_000_000_000).toISOString(),
+          window: "five_hour",
+          unproductive: true,
+        },
       }),
     );
   });
@@ -4317,7 +4540,11 @@ describe("ClaudeAgentSession context window usage", () => {
     );
 
     expect(events).toContainEqual(
-      expect.objectContaining({ type: "turn_failed", code: "quota_exhausted", usageLimit: {} }),
+      expect.objectContaining({
+        type: "turn_failed",
+        code: "quota_exhausted",
+        usageLimit: { unproductive: true },
+      }),
     );
   });
 
@@ -4609,6 +4836,159 @@ describe("Claude question permission notifications", () => {
   });
 });
 
+// #659 part B: Vorteo answers Claude Code's removal prompt itself only in Bypass mode, for an
+// unanalysable command its own scan finds no delete in, and only when the owner's setting reads
+// a clear "on". Until part B2 supplies that setting, every case here must ask.
+describe("Claude automatic answers to removal prompts", () => {
+  const UNRESOLVED =
+    "Dangerous rm operation not ruled out \u2014 too many nested command substitutions to analyze";
+  const NO_DELETE = "cd /work/app && tar -czf /work/archive/app.tgz $(git ls-files)";
+
+  async function prompt(input: {
+    setting?: AutoAnswerSetting;
+    command?: string;
+    decisionReason?: string;
+    beforeAnswer?: (session: object) => void;
+    times?: number;
+    /** Starts a new turn before each prompt, as a thread that keeps going would. */
+    newTurnEachTime?: boolean;
+  }) {
+    let session: Awaited<ReturnType<ClaudeAgentClient["createSession"]>> | null = null;
+    const setting: AutoAnswerSetting | undefined = input.setting
+      ? async () => {
+          input.beforeAnswer?.(session!);
+          return input.setting!();
+        }
+      : undefined;
+    session = await new ClaudeAgentClient({
+      logger: createTestLogger(),
+      resolveBinary: async () => "/test/claude/bin",
+      autoAnswerSetting: setting,
+    }).createSession({ provider: "claude", cwd: process.cwd(), modeId: "bypassPermissions" });
+    const events: AgentStreamEvent[] = [];
+    session.subscribe((event) => events.push(event));
+    const internal = session as unknown as {
+      handlePermissionRequest: (
+        toolName: string,
+        input: Record<string, unknown>,
+        options: Record<string, unknown>,
+      ) => Promise<unknown>;
+    };
+    const results: unknown[] = [];
+    const pending: Promise<unknown>[] = [];
+    try {
+      for (let index = 0; index < (input.times ?? 1); index += 1) {
+        if (input.newTurnEachTime) {
+          (session as unknown as { autoAnswersThisTurn: number }).autoAnswersThisTurn = 0;
+        }
+        const answer = internal
+          .handlePermissionRequest(
+            "Bash",
+            { command: input.command ?? NO_DELETE },
+            {
+              signal: new AbortController().signal,
+              toolUseID: `tool-${index}`,
+              decisionReason: input.decisionReason ?? UNRESOLVED,
+              suggestions: [
+                { type: "addRules", rules: [], behavior: "allow", destination: "session" },
+              ],
+            },
+          )
+          .catch(() => "closed");
+        pending.push(answer);
+        // An automatic answer settles at once; an asked one waits for the owner.
+        results.push(
+          await Promise.race([answer, new Promise((r) => setTimeout(() => r("asked"), 50))]),
+        );
+      }
+    } finally {
+      await session.close();
+      await Promise.all(pending);
+    }
+    const requested = events.flatMap((event) =>
+      event.type === "permission_requested" ? [event.request] : [],
+    );
+    const notes = events.flatMap((event) =>
+      event.type === "timeline" && event.item.type === "notification" ? [event.item] : [],
+    );
+    return { results, requested, notes };
+  }
+
+  test.each([
+    ["no setting source", undefined],
+    ["a setting that reads off", async () => false],
+    ["a setting that fails", async () => Promise.reject(new Error("coordinator unreachable"))],
+    ["a setting that is not a clear on", async () => "true" as unknown as boolean],
+  ])("%s asks", async (_label, setting) => {
+    const { results, requested, notes } = await prompt({ setting });
+    expect(results).toEqual(["asked"]);
+    expect(requested).toHaveLength(1);
+    expect(notes).toEqual([]);
+  });
+
+  test("with the setting on, allows each call once, applies no rule, records it, and stops at the turn bound", async () => {
+    const { results, requested, notes } = await prompt({ setting: async () => true, times: 6 });
+    expect(results).toHaveLength(6);
+    for (const result of results.slice(0, 5)) {
+      expect(result).toEqual({ behavior: "allow", updatedInput: { command: NO_DELETE } });
+    }
+    // The sixth in one turn asks, and the card says why.
+    expect(results[5]).toBe("asked");
+    expect(requested).toHaveLength(1);
+    expect(requested[0]!.description).toContain(
+      "Vorteo stopped answering automatically: 5 removal prompts were already answered in this turn.",
+    );
+    const info = notes.filter((note) => note.level === "info");
+    expect(info).toHaveLength(5);
+    expect(info[0]!.message).toBe(
+      "Approved automatically in Bypass mode: no delete command found.",
+    );
+    expect(info[0]!.details).toContain(UNRESOLVED);
+    expect(info[0]!.details).toContain(NO_DELETE);
+  });
+
+  test("new turns cannot reset the bound: 20 in 10 minutes, then it asks", async () => {
+    const { results, requested } = await prompt({
+      setting: async () => true,
+      times: 21,
+      newTurnEachTime: true,
+    });
+    expect(results.slice(0, 20).every((result) => result !== "asked")).toBe(true);
+    expect(results[20]).toBe("asked");
+    expect(requested[0]!.description).toContain("in this thread in the last 10 minutes");
+  });
+
+  test("a mode change while the setting is read asks", async () => {
+    const { results, requested } = await prompt({
+      setting: async () => true,
+      beforeAnswer: (session) => {
+        (session as { currentMode: string }).currentMode = "default";
+      },
+    });
+    expect(results).toEqual(["asked"]);
+    expect(requested).toHaveLength(1);
+  });
+
+  test.each([
+    ["rm after cd", "mkdir -p /tmp/p/x && cd /tmp/p/x && rm -rf * && ls"],
+    ["rm after a heredoc", "cat > a.mjs <<'EOF'\nconsole.log(1)\nEOF\nnode a.mjs; rm -f shots/*"],
+    ["rm in a loop", 'for d in a b; do rm -rf "/tmp/$d"; done'],
+    ["a command word from a substitution", "$(which rm) -rf build"],
+  ])("%s asks and shows the finding", async (_label, command) => {
+    const { results, requested } = await prompt({ setting: async () => true, command });
+    expect(results).toEqual(["asked"]);
+    expect(requested[0]!.metadata?.deleteFinding).toEqual(expect.any(String));
+  });
+
+  test("a known dangerous target asks", async () => {
+    const { results } = await prompt({
+      setting: async () => true,
+      decisionReason: "Dangerous rm operation on critical path: /etc",
+    });
+    expect(results).toEqual(["asked"]);
+  });
+});
+
 test("pairs Claude summaries with their original boundaries and ignores sidechains and partial lines", () => {
   const content =
     [
@@ -4845,3 +5225,31 @@ test("compaction parsing keeps later valid records after a corrupt row", () => {
     ["retained", "  Preserved summary\n"],
   ]);
 });
+
+test.runIf(process.platform !== "win32")(
+  "provider env.PATH overrides the daemon PATH when resolving claude and its version",
+  async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "claude-path-env-")));
+    const daemonDir = path.join(root, "daemon-bin");
+    const providerDir = path.join(root, "provider-bin");
+    await fs.mkdir(daemonDir, { recursive: true });
+    await fs.mkdir(providerDir, { recursive: true });
+    const daemonClaude = path.join(daemonDir, "claude");
+    const providerClaude = path.join(providerDir, "claude");
+    await fs.writeFile(daemonClaude, "#!/bin/sh\necho '2.1.280 (Claude Code)'\n", { mode: 0o755 });
+    await fs.writeFile(providerClaude, "#!/bin/sh\necho '2.1.321 (Claude Code)'\n", {
+      mode: 0o755,
+    });
+    const previousPath = process.env.PATH;
+    process.env.PATH = daemonDir;
+    try {
+      const runtimeSettings = { env: { PATH: providerDir } };
+      await expect(resolveClaudeBinary(runtimeSettings)).resolves.toBe(providerClaude);
+      await expect(resolveClaudeCodeVersion(runtimeSettings)).resolves.toBe("2.1.321");
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  },
+);

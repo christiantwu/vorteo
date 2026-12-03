@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import {
+  CreateAgentRequestMessageSchema,
   MutableDaemonConfigSchema,
   MutableDaemonConfigPatchSchema,
   UsageReportEntrySchema,
@@ -13,7 +14,55 @@ import {
   WorkspaceSetupSnapshotSchema,
   WorkspaceSetupProgressMessageSchema,
   AgentTimelineEntryPayloadSchema,
+  WorkspaceScriptPayloadSchema,
+  WorkspaceScriptRestartPreviewRequestSchema,
 } from "./messages.js";
+
+test("profile switches retain legacy replies and optional preview results", () => {
+  const request = {
+    type: "agent.profile.switch.request",
+    requestId: "switch",
+    agentId: "thread",
+    provider: "secondary",
+  };
+  expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+  const preview = {
+    ...request,
+    dryRun: true,
+    explanation: "Move paused work",
+    sourceScope: { provider: "primary", cwd: "/work" },
+  };
+  expect(SessionInboundMessageSchema.parse(preview)).toEqual(preview);
+  const response = {
+    type: "agent.profile.switch.response",
+    payload: { requestId: "switch", agentId: "thread", accepted: true, error: null },
+  };
+  expect(SessionOutboundMessageSchema.parse(response)).toEqual(response);
+  const modern = {
+    ...response,
+    payload: {
+      ...response.payload,
+      result: {
+        agentId: "thread",
+        outcome: "refused",
+        error: "Wait for the current turn",
+        refusalCode: "busy",
+        preview: { sourceEligible: false, targetChecked: false },
+      },
+    },
+  };
+  expect(SessionOutboundMessageSchema.parse(modern)).toEqual(modern);
+  const legacy = z.object({
+    type: z.literal("agent.profile.switch.response"),
+    payload: z.object({
+      requestId: z.string(),
+      agentId: z.string(),
+      accepted: z.boolean(),
+      error: z.string().nullable(),
+    }),
+  });
+  expect(legacy.parse(modern)).toEqual(response);
+});
 
 test("terminal listings accept older rows and retain new per-terminal directories", () => {
   const response = {
@@ -199,6 +248,73 @@ describe("wire schema compatibility", () => {
         },
       ],
     });
+  });
+
+  test("a preview's origin is optional on the wire", () => {
+    const script = {
+      scriptName: "web",
+      type: "service",
+      hostname: "web",
+      port: null,
+      lifecycle: "stopped",
+      health: null,
+    };
+    expect(
+      WorkspaceScriptPayloadSchema.parse({ ...script, preview: { state: "stopped" } }).preview,
+    ).toEqual({ state: "stopped" });
+    const origin = "https://preview.example.ts.net:32780";
+    expect(
+      WorkspaceScriptPayloadSchema.parse({ ...script, preview: { state: "stopped", origin } })
+        .preview?.origin,
+    ).toBe(origin);
+  });
+
+  test("a restart outcome's mode is optional, so an older outcome still parses", () => {
+    const script = {
+      scriptName: "web",
+      type: "service",
+      hostname: "web",
+      port: null,
+      lifecycle: "stopped",
+      health: null,
+    };
+    const at = "2026-11-23T12:00:00.000Z";
+    const older = { state: "stopped", restart: { status: "failed", error: null, at } };
+    expect(WorkspaceScriptPayloadSchema.parse({ ...script, preview: older }).preview).toEqual(
+      older,
+    );
+    const stop = { state: "ready", restart: { status: "failed", error: null, at, mode: "stop" } };
+    expect(
+      WorkspaceScriptPayloadSchema.parse({ ...script, preview: stop }).preview?.restart?.mode,
+    ).toBe("stop");
+  });
+
+  test("a preview stop request parses, and a request without a mode still does", () => {
+    const base = {
+      type: "workspace.script.restart_preview.request",
+      workspaceId: "wks_a",
+      scriptName: "web",
+      requestId: "r1",
+    };
+    expect(WorkspaceScriptRestartPreviewRequestSchema.parse({ ...base, mode: "stop" }).mode).toBe(
+      "stop",
+    );
+    expect(WorkspaceScriptRestartPreviewRequestSchema.parse(base).mode).toBeUndefined();
+  });
+
+  test("workspace script preview state is optional and accepts later values", () => {
+    const script = {
+      scriptName: "web",
+      type: "service",
+      hostname: "web",
+      port: 3000,
+      lifecycle: "stopped",
+      health: null,
+    };
+    expect(WorkspaceScriptPayloadSchema.parse(script).preview).toBeUndefined();
+    // A state or reason added later must not fail an older client's validation.
+    const preview = { state: "paused", stopReason: "later_reason", restart: null };
+    expect(WorkspaceScriptPayloadSchema.parse({ ...script, preview }).preview).toEqual(preview);
   });
 
   test("checklist progress and checks cross versions in both directions", () => {
@@ -651,4 +767,65 @@ test("speech config reads remain compatible with clients before features and fut
       features: { voiceMode: { stt: { provider: "future", region: "eu" } } },
     }).features?.voiceMode?.stt,
   ).toEqual({ provider: "future", region: "eu" });
+});
+
+test("account quota policy is optional and later shapes stay readable", () => {
+  const base = MutableDaemonConfigSchema.parse({
+    providers: {},
+    mcp: { enabled: true, injectIntoAgents: true },
+  });
+  expect(base.accountQuotaPolicy).toBeUndefined();
+  const current = {
+    version: 1,
+    ladder: { low: 50, someday: 5 },
+    accounts: { "installation-account/a": { pool: false, floors: { someday: 1 } } },
+  };
+  // A later daemon may store a new version or non-number entries; clients still read the config.
+  for (const accountQuotaPolicy of [
+    current,
+    { version: 2, tiers: [{ name: "normal", keep: "25%" }] },
+    { ...current, ladder: { normal: "25" } },
+  ]) {
+    const read = { ...base, accountQuotaPolicy };
+    expect(MutableDaemonConfigSchema.parse(JSON.parse(JSON.stringify(read)))).toEqual(read);
+  }
+  // An older client without the key still reads the new config.
+  const oldSchema = MutableDaemonConfigSchema.omit({ accountQuotaPolicy: true });
+  expect(oldSchema.parse({ ...base, accountQuotaPolicy: current })).toMatchObject(base);
+  expect(MutableDaemonConfigPatchSchema.parse({ accountQuotaPolicy: current })).toEqual({
+    accountQuotaPolicy: current,
+  });
+  expect(MutableDaemonConfigPatchSchema.parse({ accountQuotaPolicy: null })).toEqual({
+    accountQuotaPolicy: null,
+  });
+});
+
+test("forwarded governance on a create is optional, and an older Dev drops it (#360 C2)", () => {
+  const create = {
+    type: "create_agent_request",
+    requestId: "forwarded",
+    config: { provider: "codex", cwd: "/work" },
+    labels: { "paseo.parent-agent-id": "host-worker", "paseo.parent-server-id": "srv_host" },
+  };
+  const forwardedGovernance = {
+    supervisorAgentId: "host-coordinator",
+    serverId: "srv_host",
+    workerProfileId: "shared-profile/worker",
+  };
+  expect(SessionInboundMessageSchema.parse({ ...create, forwardedGovernance })).toMatchObject({
+    forwardedGovernance,
+  });
+  expect(SessionInboundMessageSchema.parse(create)).not.toHaveProperty("forwardedGovernance");
+  // An older receiver's schema strips the field and creates the thread unchanged.
+  const older = CreateAgentRequestMessageSchema.omit({ forwardedGovernance: true });
+  const parsed = older.parse({ ...create, forwardedGovernance });
+  expect(parsed).not.toHaveProperty("forwardedGovernance");
+  expect(parsed.labels).toEqual(create.labels);
+  // Dev advertises the capability; a Host sends the field only when it is present.
+  const info = { status: "server_info", serverId: "srv_dev", features: {} };
+  expect(
+    ServerInfoStatusPayloadSchema.parse({ ...info, features: { forwardedGovernance: true } })
+      .features?.forwardedGovernance,
+  ).toBe(true);
+  expect(ServerInfoStatusPayloadSchema.parse(info).features?.forwardedGovernance).toBeUndefined();
 });

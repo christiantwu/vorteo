@@ -10,6 +10,10 @@ import {
   type LoggedHistoryPage,
   MAX_FRAME_BYTES,
   SESSION_HOST_PROTOCOL_VERSION,
+  FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX,
+  SELF_PROBE_RELEASE,
+  type FactoryManagedCodexBinding,
+  type FactoryOrphanClose,
   SessionHostReplySchema,
   type AttachResult,
   type HelloRequest,
@@ -21,8 +25,16 @@ import {
 
 export class SessionHostClientError extends Error {
   constructor(
-    /** unavailable: nothing is listening, so no host is running. */
-    readonly code: SessionHostErrorCode | "disconnected" | "timeout" | "unavailable",
+    /**
+     * unavailable: nothing is listening, so no host is running. frame_too_large: this daemon
+     * refused one request before writing it; the connection is unaffected.
+     */
+    readonly code:
+      | SessionHostErrorCode
+      | "disconnected"
+      | "timeout"
+      | "unavailable"
+      | "frame_too_large",
     message: string,
   ) {
     super(message);
@@ -30,9 +42,48 @@ export class SessionHostClientError extends Error {
   }
 }
 
+const MEGABYTE = 1024 * 1024;
+
+/**
+ * A request whose frame would exceed the host's limit. The host closes the whole connection on an
+ * oversize frame, ending every turn on it, so the frame is refused here and never written. Only a
+ * prompt with inline images grows that large, so the message names attachments.
+ */
+export class SessionHostFrameTooLargeError extends SessionHostClientError {
+  constructor(
+    readonly frameBytes: number,
+    readonly limitBytes: number,
+  ) {
+    super(
+      "frame_too_large",
+      // Rounded up, so a frame just over the limit never reads as equal to it.
+      `These attachments are too large to send together (${Math.ceil(frameBytes / MEGABYTE)} MB; the limit is ${Math.floor(limitBytes / MEGABYTE)} MB). Send fewer or smaller images.`,
+    );
+    this.name = "SessionHostFrameTooLargeError";
+  }
+}
+
+/** The frame line for a request, refused before anything is written when it is over the limit. */
+export function serializeSessionHostFrame(request: SessionHostRequest | HelloRequest): string {
+  const line = `${JSON.stringify(request)}\n`;
+  const frameBytes = Buffer.byteLength(line);
+  if (frameBytes > MAX_FRAME_BYTES)
+    throw new SessionHostFrameTooLargeError(frameBytes, MAX_FRAME_BYTES);
+  return line;
+}
+
+export function isSessionHostFrameTooLargeError(
+  error: unknown,
+): error is SessionHostFrameTooLargeError {
+  return error instanceof SessionHostFrameTooLargeError;
+}
+
 export type HostedEventListener = (event: JsonValue, seq: number) => void;
 
 interface Greeting {
+  factoryOrphanClose?: true;
+  factoryManagedCodex?: true;
+  factoryPrivateAcceptance?: true;
   host: HostIdentity;
   mcpToken: string;
 }
@@ -64,13 +115,27 @@ export interface SessionHostClient {
   readonly host: HostIdentity;
   /** Bearer token the worker's agent tool endpoint must accept for hosted providers. */
   readonly mcpToken: string;
+  readonly factoryManagedCodex?: true;
+  readonly factoryPrivateAcceptance?: true;
   /** True once the connection has ended. */
   readonly closed: boolean;
+  closeFactoryOrphan?(input: FactoryOrphanClose): Promise<void>;
   /** Every session the host runs, so a starting worker can decide which ones to attach. */
   list(): Promise<HostedSessionSummary[]>;
-  open(input: { sessionId: string; provider: string; config: JsonValue }): Promise<HostedSession>;
+  open(input: {
+    sessionId: string;
+    provider: string;
+    config: JsonValue;
+    factoryManagedCodex?: FactoryManagedCodexBinding;
+    requirePrivateAcceptance?: true;
+  }): Promise<HostedSession>;
   /** afterSeq null attaches at the newest event, without replay. */
-  attach(input: { sessionId: string; afterSeq: number | null }): Promise<HostedSession>;
+  attach(input: {
+    sessionId: string;
+    afterSeq: number | null;
+    factoryManagedCodex?: FactoryManagedCodexBinding;
+    requirePrivateAcceptance?: true;
+  }): Promise<HostedSession>;
   /** Called once when the connection ends for any reason. */
   onClose(listener: (error: SessionHostClientError) => void): void;
   close(): void;
@@ -126,6 +191,9 @@ export async function connectSessionHost(
     socket.destroy();
     greeted?.(error);
     greeted = null;
+    // Rejecting pending calls and detaching channels below must stay in this one synchronous pass:
+    // HostedAgentSession detects a turn call cut off by the host's end because its session has
+    // already detached when the rejection reaches the caller.
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
     // Connection listeners run first, so sessions that reattach never reuse this connection.
@@ -150,7 +218,13 @@ export async function connectSessionHost(
           terminate(new SessionHostClientError("version", "Session host protocol differs."));
           return;
         }
-        greeted?.({ host: reply.host, mcpToken: reply.mcpToken });
+        greeted?.({
+          host: reply.host,
+          mcpToken: reply.mcpToken,
+          factoryManagedCodex: reply.factoryManagedCodex,
+          factoryOrphanClose: reply.factoryOrphanClose,
+          factoryPrivateAcceptance: reply.factoryPrivateAcceptance,
+        });
         greeted = null;
         return;
       case "event": {
@@ -229,9 +303,10 @@ export async function connectSessionHost(
     socket.destroy();
   });
 
+  /** Throws SessionHostFrameTooLargeError without writing, leaving the connection open. */
   function send(request: SessionHostRequest | HelloRequest): void {
     if (closeError) throw closeError;
-    socket.write(`${JSON.stringify(request)}\n`);
+    socket.write(serializeSessionHostFrame(request));
   }
 
   function call(
@@ -242,12 +317,17 @@ export async function connectSessionHost(
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {
       pending.set(requestId, { resolve, reject, onResult });
-      send(frame(requestId));
+      try {
+        send(frame(requestId));
+      } catch (error) {
+        pending.delete(requestId);
+        reject(error);
+      }
     });
   }
 
   const connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
-  const { host, mcpToken } = await new Promise<Greeting>((resolve, reject) => {
+  const greeting = await new Promise<Greeting>((resolve, reject) => {
     const timer = setTimeout(
       () =>
         terminate(new SessionHostClientError("timeout", "Session host did not answer in time.")),
@@ -263,10 +343,30 @@ export async function connectSessionHost(
         type: "hello",
         protocolVersion: SESSION_HOST_PROTOCOL_VERSION,
         token: options.token,
-        client: { pid: process.pid, ...(options.release ? { release: options.release } : {}) },
+        client: {
+          pid: process.pid,
+          release:
+            options.release === SELF_PROBE_RELEASE
+              ? options.release
+              : (options.release ?? "").slice(
+                  0,
+                  200 - FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX.length,
+                ) + FACTORY_PRIVATE_ACCEPTANCE_HELLO_SUFFIX,
+        },
       }),
     );
   });
+
+  const { host, mcpToken, factoryManagedCodex, factoryOrphanClose, factoryPrivateAcceptance } =
+    greeting;
+
+  function assertPrivateAcceptance(required: true | undefined): void {
+    if (required && !factoryPrivateAcceptance)
+      throw new SessionHostClientError(
+        "version",
+        "The session host does not support private Factory Acceptance.",
+      );
+  }
 
   function hosted(sessionId: string, channel: SessionChannel, attach: AttachResult): HostedSession {
     return {
@@ -359,6 +459,19 @@ export async function connectSessionHost(
   return {
     host,
     mcpToken,
+    factoryManagedCodex,
+    factoryPrivateAcceptance,
+    closeFactoryOrphan: factoryOrphanClose
+      ? async (input) => {
+          const value = await call((requestId) => ({
+            ...input,
+            type: "closeFactoryOrphan",
+            requestId,
+          }));
+          if (value !== null)
+            throw new SessionHostClientError("invalid_frame", "Invalid Factory close reply.");
+        }
+      : undefined,
     async list() {
       const value = await call((requestId) => ({ type: "list", requestId }));
       const parsed = SessionListSchema.safeParse(value);
@@ -369,15 +482,35 @@ export async function connectSessionHost(
     get closed() {
       return closeError !== null;
     },
-    open: ({ sessionId, provider, config }) =>
-      bind(sessionId, 0, (requestId) => ({ type: "open", requestId, sessionId, provider, config })),
-    attach: ({ sessionId, afterSeq }) =>
-      bind(sessionId, afterSeq, (requestId) => ({
+    async open({
+      sessionId,
+      provider,
+      config,
+      factoryManagedCodex: binding,
+      requirePrivateAcceptance,
+    }) {
+      assertPrivateAcceptance(requirePrivateAcceptance);
+      if (binding && !factoryManagedCodex) throw unsupportedManagedCodex();
+      return bind(sessionId, 0, (requestId) => ({
+        type: "open",
+        requestId,
+        sessionId,
+        provider,
+        config,
+        factoryManagedCodex: binding,
+      }));
+    },
+    async attach({ sessionId, afterSeq, factoryManagedCodex: binding, requirePrivateAcceptance }) {
+      assertPrivateAcceptance(requirePrivateAcceptance);
+      if (binding && !factoryManagedCodex) throw unsupportedManagedCodex();
+      return bind(sessionId, afterSeq, (requestId) => ({
         type: "attach",
         requestId,
         sessionId,
         afterSeq,
-      })),
+        factoryManagedCodex: binding,
+      }));
+    },
     onClose(listener) {
       if (closeError) listener(closeError);
       else closeListeners.push(listener);
@@ -390,6 +523,13 @@ export async function connectSessionHost(
         ),
       ),
   };
+}
+
+function unsupportedManagedCodex(): SessionHostClientError {
+  return new SessionHostClientError(
+    "version",
+    "The session host does not support confined Codex accounts.",
+  );
 }
 
 function parseLine(line: string): unknown {

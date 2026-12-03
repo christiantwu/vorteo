@@ -1,9 +1,15 @@
+import { readDashboardHistory } from "./dashboard-history.js";
+import { readDashboardScopeHistory } from "./dashboard-scope-history.js";
+import type { DashboardGetScopedRequest, DashboardSample } from "@getpaseo/protocol/messages";
+import { readNewsletterReport } from "./dashboard-newsletter-store.js";
+import { isPrivateAcceptanceWorkspace } from "./agent/private-acceptance-workspace.js";
 import { randomBytes } from "node:crypto";
 import { normalizeGitOptions } from "./worktree-session.js";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import type { UsageLimitHold } from "@getpaseo/protocol/usage-limit";
 import type { SidebarStateStore } from "./sidebar-state/store.js";
 import type { HeldRestart } from "@getpaseo/protocol/messages";
+import { previewAutomaticPrimary } from "./system-project/launch-selection.js";
 import type { MaintenanceRestartBridge } from "./maintenance-restart-channel.js";
 import {
   handleBootstrapReview,
@@ -23,6 +29,7 @@ import {
 import { browseProjectDirectories, projectDirectoryEnvironment } from "./project-directories.js";
 import { assertWorkspaceEnvironment } from "./execution-installation/settings/project-policies.js";
 import {
+  findNewProjectRejection,
   projectsFolderPolicyFor,
   ProjectsFolderError,
   toLogicalProjectsPath,
@@ -88,6 +95,7 @@ import {
   type WorkspaceScriptListRequest,
   type WorkspaceScriptStartRequest,
   type WorkspaceScriptStopRequest,
+  type WorkspaceScriptRestartPreviewRequest,
   type CloseItemsRequest,
   type DirectorySuggestionsRequest,
   type ProjectPlacementPayload,
@@ -166,7 +174,12 @@ import {
   type WorkspaceLabelService,
 } from "./workspace-labels/index.js";
 
-import { AgentManager, AgentRunCancellationError } from "./agent/agent-manager.js";
+import {
+  AgentManager,
+  AgentRunCancellationError,
+  type ProviderSubagentHistoryEvent,
+} from "./agent/agent-manager.js";
+import { isRestartHoldError } from "./agent/restart-hold.js";
 import { buildTimelinePromptIndex } from "./agent/timeline-prompt-index.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import type {
@@ -178,7 +191,27 @@ import type {
   ManagedAgent,
 } from "./agent/agent-manager.js";
 import { createAgentCommand } from "./agent/create-agent/create.js";
+import {
+  effectivePresetFencePolicy,
+  readPresetFencePolicyFile,
+  writePresetFencePolicyFile,
+} from "./agent/lead-launch/fence-policy.js";
+import type { ForwardedGovernance, PresetFencePolicy } from "@getpaseo/protocol/messages";
+import {
+  admitForwardedGovernance,
+  assertNoReservedLabels,
+  isOwnerAppClient,
+  checkPresetFence,
+  type PresetFencePath,
+  type PresetFenceRequest,
+} from "./agent/lead-launch/fence.js";
 import { switchAgentProfileCommand } from "./agent/profile-switch/command.js";
+import {
+  FACTORY_OWNER_ONLY_CODE,
+  FactoryRefusal,
+  factoryOwnerOnlyFields,
+} from "./factory/project/owner-writes.js";
+import { isLeanFactoryMethod, type LeanHandlers } from "./factory/lean/handlers.js";
 import { normalizeClientMessageId } from "./client-message-id.js";
 import { createAgentForMessage, AgentCreationRequestError } from "./agent/create-agent/requests.js";
 import { resolveCreateAgentIntent, type CreateAgentIntent } from "./agent/create-agent/intent.js";
@@ -340,7 +373,14 @@ import {
 } from "./worktree-session.js";
 import { archiveByScope, type ActiveWorkspaceRef } from "./workspace-archive-service.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
-import { SessionAuthorization, type DaemonPermission } from "./authorization/index.js";
+import { readWorkspacePreviewOrigin } from "./workspace-preview-origin.js";
+import { previewServiceKey, readPreviewBrokerStatus } from "./preview-broker-status.js";
+import { admitPreviewRestart, previewBrokerRestarter } from "./preview-broker-restart.js";
+import {
+  SessionAuthorization,
+  type DaemonPermission,
+  type SessionCredentialKind,
+} from "./authorization/index.js";
 import { TaskOwnerEvidenceStore } from "./authorization/task-owner-evidence.js";
 
 function resolveWorkspaceSetupRuntime(
@@ -367,6 +407,11 @@ type ProviderSubagentManagerEvent = Extract<
 // Clients before 0.1.45 validate providers with z.enum(["claude", "codex", "opencode"]) and reject
 // the entire session message if they encounter an unknown provider.
 const LEGACY_PROVIDER_IDS = new Set(["claude", "codex", "opencode"]);
+// AgentManager.readStoredSwitchHistory's refusal when a native session replays no history. A
+// failed saved read is retried as a TimelineHistoryRetryError with the same message.
+const UNREADABLE_TRANSCRIPT_MESSAGE = "The original transcript could not be read.";
+// Provider families whose saved transcripts can be read without resuming the thread.
+const PASSIVE_HISTORY_PROVIDER_FAMILIES = new Set(["claude", "codex"]);
 const MIN_VERSION_ALL_PROVIDERS = "0.1.45";
 const MIN_VERSION_EXPLICIT_WORKSPACE_RECOVERY = "0.1.105";
 function errorToFriendlyMessage(error: unknown): string {
@@ -637,7 +682,14 @@ export interface SessionOptions {
     subscribe(listener: (pluginId: string) => void): () => void;
     subscribeSettings?(listener: (pluginId: string, settingsId: string) => void): () => void;
     catalog(): Array<{ id: string; clientBundle: string; clientBundleHash?: string }>;
-    invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
+    supportsLeanFactoryReads?(): boolean;
+    supportsLeanFactorySetup?(): boolean;
+    invokePluginRpc(
+      pluginId: string,
+      method: string,
+      input: unknown,
+      caller?: Parameters<LeanHandlers["invokeSocket"]>[2],
+    ): Promise<unknown>;
     subscribePluginRpc(
       pluginId: string,
       method: string,
@@ -831,6 +883,20 @@ export class Session {
   setRouted(routed: boolean): void {
     this.routed = routed;
   }
+  /**
+   * Per socket, set by the WebSocket server and never from the hello: present only for a socket
+   * that is a host-link channel. Kept per socket for the reason credentialFor is (#590): a
+   * session can hold a host-link socket and an ordinary one at once. The producer server is what
+   * the opener claimed (#525).
+   */
+  private readonly sourceHostLinks = new WeakMap<object, { producerServerId: string | null }>();
+  setSourceHostLink(source: object, link: { producerServerId: string | null } | null): void {
+    if (link) this.sourceHostLinks.set(source, link);
+    else this.sourceHostLinks.delete(source);
+  }
+  hostLinkFor(source: object | undefined): { producerServerId: string | null } | null {
+    return source ? (this.sourceHostLinks.get(source) ?? null) : null;
+  }
   readonly delivery = new SessionDelivery(
     (source, message) => {
       if (!this.authorization.allowsOutbound(message)) return;
@@ -863,6 +929,8 @@ export class Session {
   private readonly authorization: SessionAuthorization;
   private readonly ownerEvidence: TaskOwnerEvidenceStore;
   private readonly principalId: string | null | undefined;
+  /** How each socket's own transport admission authenticated it; never request data. */
+  private readonly sourceCredentials = new WeakMap<object, SessionCredentialKind | null>();
   private readonly clientType: SessionOptions["clientType"];
   private appVersion: string | null;
   private clientCapabilities: ReadonlySet<ClientCapability>;
@@ -1238,6 +1306,12 @@ export class Session {
         listProviderAvailability: () => this.agentManager.listProviderAvailability(),
         listDraftFeatures: (config) => this.agentManager.listDraftFeatures(config),
         listRunningWorkerCounts: () => this.agentManager.listRunningWorkerCounts(),
+        previewAutomaticPrimary: (usage) =>
+          previewAutomaticPrimary({
+            providers: providerSnapshotManager,
+            usage,
+            settings: daemonConfigStore.get(),
+          }),
       },
       providerSnapshotManager,
       providerUsageService,
@@ -1784,6 +1858,15 @@ export class Session {
       this.clientSources.set(source, metadata);
     }
     return metadata;
+  }
+
+  /** Sidebar subscriptions do not imply that their workspaces are open or focused. */
+  public isWorkspaceGitActive(cwd: string): boolean {
+    return [...this.clientSources.values()].some(({ activity }) => {
+      if (!activity?.appVisible || !activity.focusedAgentId) return false;
+      const agent = this.agentManager.getAgent(activity.focusedAgentId);
+      return Boolean(agent && resolve(agent.cwd) === resolve(cwd));
+    });
   }
 
   public getClientActivity(source = this.delivery.currentSource): ClientActivity | null {
@@ -2541,6 +2624,20 @@ export class Session {
     return this.authorization.allowsOutbound(message);
   }
 
+  /**
+   * How the socket that sent a request was admitted. Kept per socket because a session can
+   * hold several sockets at once: a resume adds one without closing the others, so a
+   * session-wide value would let an agent's socket borrow the owner app's next password
+   * hello. Unknown sources, such as internal calls, have none.
+   */
+  credentialFor(source: object | undefined): SessionCredentialKind | null {
+    return source ? (this.sourceCredentials.get(source) ?? null) : null;
+  }
+
+  public setSourceCredential(source: object, credential: SessionCredentialKind | null): void {
+    this.sourceCredentials.set(source, credential);
+  }
+
   public setPermissions(permissions: readonly DaemonPermission[]): void {
     this.authorization.replacePermissions(permissions);
     this.connectedHostSession?.revoke();
@@ -2882,7 +2979,7 @@ export class Session {
       this.dispatchAgentObservationMessage(msg, source) ??
       this.dispatchHubExecutionMessage(msg) ??
       this.dispatchCreationMessage(msg, source) ??
-      this.dispatchAgentLifecycleMessage(msg) ??
+      this.dispatchAgentLifecycleMessage(msg, source) ??
       this.dispatchAgentConfigMessage(msg) ??
       this.dispatchCheckoutMessage(msg) ??
       this.dispatchWorkspaceLifecycleMessage(msg) ??
@@ -2891,8 +2988,8 @@ export class Session {
       this.dispatchOrchestrationSkillsMessage(msg) ??
       this.dispatchPluginDirectoryMessage(msg) ??
       this.dispatchPluginMessage(msg) ??
-      this.dispatchPluginRpcMessage(msg) ??
-      this.dispatchHostServiceMessage(msg) ??
+      this.dispatchPluginRpcMessage(msg, source) ??
+      this.dispatchHostServiceMessage(msg, source) ??
       this.dispatchMiscMessage(msg);
     if (promise) await promise;
   }
@@ -2938,9 +3035,16 @@ export class Session {
     );
   }
 
-  private dispatchHostServiceMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchHostServiceMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
+    if (msg.type === "dashboard.get_metrics.request")
+      return this.readDashboardMetrics(msg.requestId);
+    if (msg.type === "dashboard.get_scoped_metrics.request")
+      return this.readDashboardScopedMetrics(msg);
     return (
-      this.dispatchTerminalMessage(msg) ??
+      this.dispatchTerminalMessage(msg, source) ??
       this.dispatchScheduleMessage(msg) ??
       this.dispatchServicePrincipalMessage(msg) ??
       this.speechModelsSession.dispatch(msg)
@@ -3111,15 +3215,77 @@ export class Session {
     return undefined;
   }
 
-  private dispatchPluginRpcMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchPluginRpcMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     if (msg.type === "plugin.rpc.invoke.request") {
       if (!this.pluginRuntime) throw new Error("Plugin service is unavailable");
-      return this.pluginRuntime
-        .invokePluginRpc(msg.pluginId, msg.method, msg.input)
-        .then((output) => this.replyPluginRpc(msg, output));
+      if (this.refuseFactoryOwnerWrite(msg)) return Promise.resolve();
+      const invoked =
+        msg.pluginId === "factory" && isLeanFactoryMethod(msg.method)
+          ? this.pluginRuntime.invokePluginRpc(msg.pluginId, msg.method, msg.input, {
+              principalId: this.principalId,
+              credential: this.credentialFor(source),
+            })
+          : this.pluginRuntime.invokePluginRpc(msg.pluginId, msg.method, msg.input);
+      return invoked.then(
+        (output) => this.replyPluginRpc(msg, output),
+        (error: unknown) => {
+          // A coded Factory refusal is an answer, not a failure: the service logged it once.
+          if (msg.pluginId !== "factory" || !(error instanceof FactoryRefusal)) throw error;
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId: msg.requestId,
+              requestType: msg.type,
+              error: error.message,
+              code: error.code,
+            },
+          });
+        },
+      );
     }
     if (msg.type === "plugin.rpc.subscribe.request") return this.subscribePluginRpc(msg);
     return undefined;
+  }
+
+  /**
+   * Factory role holders and launch presets are the owner's (#360). A non-app client that tries
+   * to write them is refused before the service runs. The refusal is logged once, at warn, with
+   * the writer and the field names, and answered as an `rpc_error` with the code
+   * `factory_owner_only` so the caller can tell it from a failure (the optional `code` field
+   * already carries free-form codes, so older clients are unaffected). The client type is
+   * self-declared (#525); see factoryOwnerOnlyFields. Returns whether the request was refused.
+   */
+  private refuseFactoryOwnerWrite(
+    msg: Extract<SessionInboundMessage, { type: "plugin.rpc.invoke.request" }>,
+  ): boolean {
+    if (msg.pluginId !== "factory") return false;
+    const fields = factoryOwnerOnlyFields(msg.method, msg.input);
+    if (fields.length === 0 || isOwnerAppClient(this.clientType)) return false;
+    const request = (msg.input ?? {}) as { projectId?: unknown; role?: unknown };
+    this.sessionLogger.warn(
+      {
+        code: FACTORY_OWNER_ONLY_CODE,
+        writer: `${this.clientType ?? "unknown"}:${this.clientId}`,
+        method: msg.method,
+        fields,
+        projectId: typeof request.projectId === "string" ? request.projectId : null,
+        role: typeof request.role === "string" ? request.role : null,
+      },
+      "Factory setting change refused: owner app only",
+    );
+    this.emit({
+      type: "rpc_error",
+      payload: {
+        requestId: msg.requestId,
+        requestType: msg.type,
+        error: `Only the owner's app can change Factory role holders and launch presets (${fields.join(", ")}).`,
+        code: FACTORY_OWNER_ONLY_CODE,
+      },
+    });
+    return true;
   }
 
   private dispatchPluginPinnedMessage(msg: SessionInboundMessage): Promise<void> | undefined {
@@ -3495,7 +3661,10 @@ export class Session {
     }
   }
 
-  private dispatchAgentLifecycleMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchAgentLifecycleMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "fetch_agents_request":
         return this.handleFetchAgents(msg);
@@ -3522,7 +3691,7 @@ export class Session {
       case "wait_for_finish_request":
         return this.handleWaitForFinish(msg.agentId, msg.requestId, msg.timeoutMs);
       case "create_agent_request":
-        return this.handleCreateAgentRequest(msg);
+        return this.handleCreateAgentRequest(msg, source);
       case "resume_agent_request":
         return this.handleResumeAgentRequest(msg);
       case "import_agent_request":
@@ -3574,7 +3743,7 @@ export class Session {
           name: msg.name,
         }).then((account) => {
           // Usage and status now read the account's full sign-in instead of its setup token.
-          this.providerUsageService.invalidate();
+          this.providerUsageService.invalidate(account.providerId);
           void this.providerSnapshotManager
             .refreshSettingsSnapshot({ providers: [account.providerId] })
             .catch((error) => {
@@ -3640,12 +3809,7 @@ export class Session {
       case "daemon.update.request":
         return this.daemonSession.handleUpdateRequest(msg);
       case "set_daemon_config_request":
-        return this.daemonConfigStore.patchFromClient(msg.config).then((config) => {
-          return this.emit({
-            type: "set_daemon_config_response",
-            payload: { requestId: msg.requestId, config },
-          });
-        });
+        return this.setDaemonConfig(msg);
       case "read_project_config_request":
         return this.projectConfigSession.handleReadProjectConfigRequest(msg);
       case "write_project_config_request":
@@ -3955,7 +4119,10 @@ export class Session {
     }
   }
 
-  private dispatchTerminalMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+  private dispatchTerminalMessage(
+    msg: SessionInboundMessage,
+    source?: object,
+  ): Promise<void> | undefined {
     switch (msg.type) {
       case "start_workspace_script_request":
         return this.handleStartWorkspaceScriptRequest(msg);
@@ -3965,6 +4132,8 @@ export class Session {
         return this.handleWorkspaceScriptStartRequest(msg);
       case "workspace.script.stop.request":
         return this.handleWorkspaceScriptStopRequest(msg);
+      case "workspace.script.restart_preview.request":
+        return this.handleWorkspaceScriptRestartPreviewRequest(msg, source);
       default:
         return this.terminalController.dispatch(msg, this.delivery);
     }
@@ -4041,6 +4210,9 @@ export class Session {
         return this.handleChecklistRequest(msg);
       case "agent.questions.answer.request":
         return this.handleQuestionAnswerRequest(msg);
+      case "previews.list.request":
+      case "previews.action.request":
+        return this.handlePreviewsRequest(msg);
       case "agent.goal.get.request":
       case "agent.goal.set.request":
       case "agent.goal.clear.request":
@@ -4497,6 +4669,14 @@ export class Session {
       handle.provider,
       handle.sessionId,
     );
+    if (
+      records.some(
+        (record) => record.factoryPrivateAcceptance || isPrivateAcceptanceWorkspace(record.cwd),
+      )
+    )
+      throw new Error(
+        "Private Factory Acceptance cannot resume through the public session reader.",
+      );
     const matched = records.reduce<StoredAgentRecord | null>((latest, candidate) => {
       if (!latest) {
         return candidate;
@@ -4530,6 +4710,8 @@ export class Session {
     labels: Record<string, string> | undefined,
     requestId: string,
   ): Promise<void> {
+    // Only daemon code sets reserved labels; a CLI or other non-app client cannot (#360).
+    if (!isOwnerAppClient(this.clientType)) assertNoReservedLabels(labels);
     this.sessionLogger.info(
       {
         agentId,
@@ -5452,6 +5634,7 @@ export class Session {
   private createRequestedAgent(
     request: AgentCreateRequest,
     observer?: (snapshot: CreationSnapshot) => void,
+    source?: object,
   ): Promise<CreationSnapshot> {
     const { requestId, type: _type, subscribe: _subscribe, idempotencyKey, ...intent } = request;
     return this.creationService.create(
@@ -5474,6 +5657,8 @@ export class Session {
               { ...request, type: "create_agent_request" },
               id,
               onReady,
+              undefined,
+              source,
             );
           } catch (error) {
             throw new WorktreeRequestError(toWorktreeWireError(error));
@@ -5498,6 +5683,7 @@ export class Session {
       const creation = await this.createRequestedAgent(
         request,
         progress ? (snapshot) => progress.emit(this.creationUpdate(snapshot)) : undefined,
+        source,
       );
       this.emitForSource(
         {
@@ -5651,7 +5837,20 @@ export class Session {
     const logFields = { agentId, requestId, provider: msg.provider, profileId: msg.profileId };
     this.sessionLogger.info(logFields, "session: agent.profile.switch.request");
     try {
-      await switchAgentProfileCommand(
+      if (msg.callerAgentId && !msg.dryRun)
+        await this.sessionPresetFence("session_switch_agent_profile", msg.callerAgentId, {
+          kind: "change",
+          targetAgentId: agentId,
+          settings: true,
+        });
+      const actorId = this.actorPrincipalId();
+      const sourceScope = msg.sourceScope;
+      const actorLabel =
+        actorId === "owner"
+          ? undefined
+          : (await this.servicePrincipals?.list())?.find((principal) => principal.id === actorId)
+              ?.label;
+      const result = await switchAgentProfileCommand(
         {
           agentManager: this.agentManager,
           agentStorage: this.agentStorage,
@@ -5663,10 +5862,41 @@ export class Session {
             this.providerSnapshotManager.validateAgentConfiguration(selection),
         },
         msg,
+        {
+          includeResult: true,
+          actor: { kind: "principal", id: actorId, label: actorLabel },
+          // Only requests that carry a source precondition check scope.
+          validateScope: sourceScope
+            ? async (source) => {
+                if (
+                  source.provider !== sourceScope.provider ||
+                  source.cwd !== sourceScope.cwd ||
+                  source.workspaceId !== sourceScope.workspaceId
+                ) {
+                  throw new Error(
+                    "Thread no longer matches the selected source account or workspace",
+                  );
+                }
+                if (sourceScope.projectId) {
+                  const workspace = source.workspaceId
+                    ? await this.workspaceRegistry.get(source.workspaceId)
+                    : undefined;
+                  if (workspace?.projectId !== sourceScope.projectId)
+                    throw new Error("Thread no longer belongs to the selected project");
+                }
+              }
+            : undefined,
+        },
       );
       this.emit({
         type: "agent.profile.switch.response",
-        payload: { requestId, agentId, accepted: true, error: null },
+        payload: {
+          requestId,
+          agentId,
+          accepted: result.outcome !== "refused",
+          error: result.error ?? null,
+          result,
+        },
       });
     } catch (error) {
       this.sessionLogger.error({ err: error, ...logFields }, "session: agent.profile.switch error");
@@ -5695,7 +5925,10 @@ export class Session {
     }
   }
 
-  private async handleCreateAgentRequest(msg: CreateAgentRequestMessage): Promise<void> {
+  private async handleCreateAgentRequest(
+    msg: CreateAgentRequestMessage,
+    source?: object,
+  ): Promise<void> {
     try {
       this.assertMayRequestToolAccess(msg.config);
       let agent: AgentSnapshotPayload;
@@ -5703,7 +5936,11 @@ export class Session {
         if (msg.initialPrompt !== undefined) {
           throw new Error("Idempotent creation requires sending the initial prompt separately");
         }
-        const creation = await this.createRequestedAgent({ ...msg, type: "agent.create.request" });
+        const creation = await this.createRequestedAgent(
+          { ...msg, type: "agent.create.request" },
+          undefined,
+          source,
+        );
         if (creation.error || !creation.agent)
           throw new SessionRequestError(
             creation.errorCode ?? "unknown",
@@ -5730,6 +5967,7 @@ export class Session {
                 undefined,
                 undefined,
                 recordCreated,
+                source,
               );
               return created.agent.id;
             },
@@ -5742,7 +5980,7 @@ export class Session {
           }
           agent = existing;
         } else {
-          ({ agent } = await this.createSessionAgent(msg));
+          ({ agent } = await this.createSessionAgent(msg, undefined, undefined, undefined, source));
         }
       }
       this.emit({
@@ -5809,6 +6047,8 @@ export class Session {
     agentId?: string,
     onAgentReady?: (agent: AgentSnapshotPayload) => Promise<void>,
     recordCreated?: (agentId: string) => Promise<void>,
+    /** The socket that sent the request; host-link admission is decided from it alone. */
+    source?: object,
   ): Promise<CreatedAgent> {
     const {
       config,
@@ -5823,6 +6063,7 @@ export class Session {
       env,
     } = msg;
     this.assertMayRequestToolAccess(config);
+    const forwardedGovernance = this.admitForwardedGovernance(msg, source);
     this.sessionLogger.info(
       { cwd: config.cwd, provider: config.provider, worktreeName },
       `Creating agent in ${config.cwd} (${config.provider})${
@@ -5880,6 +6121,7 @@ export class Session {
         createdWorktree,
         workspacePromptTitle,
       });
+      await this.checkSessionPresetFence(msg.callerAgentId, resolvedIntent, msg.labels);
       const resolvedCwd = resolve(resolvedIntent.config.cwd);
       if (!(await this.filesystem.isDirectory(resolvedCwd))) {
         throw new Error(`Working directory does not exist or is not a directory: ${resolvedCwd}`);
@@ -5908,6 +6150,9 @@ export class Session {
           config: resolvedIntent.config,
           onCreated: async ({ agentId: registeredAgentId }) => {
             createdAgentId = registeredAgentId;
+            // Before the first prompt, so the thread's first launch is already governed.
+            if (forwardedGovernance)
+              await this.recordForwardedGovernance(registeredAgentId, forwardedGovernance);
             await recordCreated?.(registeredAgentId);
             if (initialPrompt && !msg.callerAgentId && !msg.origin) {
               await this.ownerEvidence.record({
@@ -5968,6 +6213,148 @@ export class Session {
       });
       throw error;
     }
+  }
+
+  /**
+   * Governance a Host forwarded with this create, if this session may supply it (#360 C2). A
+   * refused value is dropped and logged; the create itself proceeds unchanged.
+   */
+  private admitForwardedGovernance(
+    msg: CreateAgentRequestMessage,
+    source: object | undefined,
+  ): ForwardedGovernance | null {
+    const decision = admitForwardedGovernance({
+      governance: msg.forwardedGovernance,
+      hostLink: this.hostLinkFor(source),
+      callerAgentId: msg.callerAgentId,
+      labels: msg.labels,
+      serverId: this.serverId,
+    });
+    if (decision && "refused" in decision)
+      this.sessionLogger.warn(
+        {
+          code: "forwarded_governance",
+          reason: decision.refused,
+          clientType: this.clientType ?? null,
+          claimed: msg.forwardedGovernance,
+        },
+        "Forwarded governance ignored",
+      );
+    return decision && "admitted" in decision ? decision.admitted : null;
+  }
+
+  /**
+   * Stores admitted governance on the new thread. It only feeds the fence log, so a storage
+   * failure is logged and never fails the create it describes.
+   */
+  private async recordForwardedGovernance(
+    agentId: string,
+    governance: ForwardedGovernance,
+  ): Promise<void> {
+    try {
+      if (await this.agentStorage.recordForwardedGovernance(agentId, governance)) return;
+      this.sessionLogger.warn(
+        { code: "forwarded_governance", agentId },
+        "Forwarded governance not recorded",
+      );
+    } catch (error) {
+      this.sessionLogger.warn(
+        { code: "forwarded_governance", agentId, err: error },
+        "Forwarded governance not recorded",
+      );
+    }
+  }
+
+  /** An agent creating through the CLI is held to its worker preset like create_agent (#360). */
+  private checkSessionPresetFence(
+    callerAgentId: string | undefined,
+    resolved: { config: { profileId?: string }; intent: { parentAgentId: string | null } },
+    labels: Record<string, string> | undefined,
+  ): Promise<void> {
+    if (callerAgentId || !isOwnerAppClient(this.clientType)) assertNoReservedLabels(labels);
+    return this.sessionPresetFence("session_create_agent", callerAgentId, {
+      kind: "launch",
+      profileId: resolved.config.profileId ?? null,
+      detached: !resolved.intent.parentAgentId,
+    });
+  }
+
+  /**
+   * The preset fence for session requests that name their calling agent. The CLI names it from
+   * PASEO_AGENT_ID, so a request without one is treated as the owner's (#525).
+   */
+  private sessionPresetFence(
+    path: PresetFencePath,
+    callerAgentId: string | undefined,
+    request: PresetFenceRequest,
+  ): Promise<void> {
+    return checkPresetFence(
+      {
+        logger: this.sessionLogger,
+        getAgent: (id) => this.agentManager.getAgent(id),
+        getCached: (id) => this.agentStorage.getLoadedRecord(id),
+        getStored: (id) => this.agentStorage.get(id),
+        serverId: this.serverId,
+      },
+      path,
+      callerAgentId,
+      request,
+    );
+  }
+
+  /**
+   * `presetFence` is write-only here (#360). Only an owner app session may send it. It is saved
+   * to its own file, never config.json, and takes effect at the next daemon restart, which goes
+   * through the tracked restart approval. Every save and every refused attempt is logged with the
+   * writer, the policy in force and the stored values before and after. Other settings in the same
+   * request are applied as before.
+   */
+  private async setDaemonConfig(
+    msg: Extract<SessionInboundMessage, { type: "set_daemon_config_request" }>,
+  ): Promise<void> {
+    const { presetFence, ...rest } = msg.config;
+    if (!isOwnerAppClient(this.clientType)) {
+      if (Object.hasOwn(rest, "accountQuotaPolicy"))
+        throw new Error("Only the owner's app can change the account quota policy.");
+      const changesAutomatic = Object.values(rest.providers ?? {}).some((provider) =>
+        Object.hasOwn(provider, "automaticPrimary"),
+      );
+      const removesAutomatic = rest.removeProviders?.some(
+        (id) => this.daemonConfigStore.get().providers[id]?.automaticPrimary !== undefined,
+      );
+      // The store independently admits full installation projections against coordinator state.
+      if (changesAutomatic || removesAutomatic)
+        throw new Error("Only the owner's app can change automatic primary account eligibility.");
+    }
+    if (Object.hasOwn(msg.config, "presetFence")) await this.savePresetFence(presetFence ?? null);
+    const config =
+      Object.keys(rest).length > 0
+        ? await this.daemonConfigStore.patchFromClient(rest)
+        : this.daemonConfigStore.get();
+    this.emit({
+      type: "set_daemon_config_response",
+      payload: { requestId: msg.requestId, config },
+    });
+  }
+
+  private async savePresetFence(requested: PresetFencePolicy | null): Promise<void> {
+    const stored = await readPresetFencePolicyFile(this.paseoHome);
+    const fields = {
+      code: "preset_fence_setting",
+      writer: `${this.clientType ?? "unknown"}:${this.clientId}`,
+      inForce: effectivePresetFencePolicy() ?? null,
+      before: stored.policy ?? null,
+      requested,
+    };
+    if (!isOwnerAppClient(this.clientType)) {
+      this.sessionLogger.warn(fields, "Preset fence setting change refused");
+      throw new Error("Only the owner's app can change the preset fence setting.");
+    }
+    await writePresetFencePolicyFile(this.paseoHome, requested);
+    this.sessionLogger.info(
+      fields,
+      "Preset fence setting saved; it applies at the next daemon restart",
+    );
   }
 
   private async resolveSessionCreateAgentIntent(input: {
@@ -6056,6 +6443,15 @@ export class Session {
     );
     try {
       const matched = await this.unarchiveAgentByHandle(handle);
+      const recorded = matched?.record.persistence;
+      if (
+        !recorded ||
+        (handle.nativeHandle &&
+          handle.nativeHandle !== recorded.nativeHandle &&
+          handle.nativeHandle !== recorded.sessionId)
+      ) {
+        await this.agentManager.assertPublicNativeHistory(handle, overrides?.cwd);
+      }
       const effectiveOverrides = matched
         ? { ...buildConfigOverrides(matched.record), ...overrides }
         : overrides;
@@ -6114,6 +6510,7 @@ export class Session {
   private async handleImportAgentRequest(
     msg: Extract<SessionInboundMessage, { type: "import_agent_request" }>,
   ): Promise<void> {
+    if (!isOwnerAppClient(this.clientType)) assertNoReservedLabels(msg.labels);
     const normalized = normalizeImportAgentRequest(msg);
     if ("error" in normalized) {
       this.emit({
@@ -6426,22 +6823,16 @@ export class Session {
     const agentIds = Array.isArray(agentId) ? agentId : [agentId];
 
     try {
-      await Promise.all(
-        agentIds.map((id) =>
-          ensureAgentLoaded(id, {
-            agentManager: this.agentManager,
-            agentStorage: this.agentStorage,
-            logger: this.sessionLogger,
-          }),
-        ),
-      );
+      // Clearing attention updates an unloaded agent's record without starting its provider.
       await Promise.all(agentIds.map((id) => this.agentManager.clearAgentAttention(id)));
       if (requestId) {
         const agents = (
           await Promise.all(
             agentIds.map(async (id) => {
               const agent = this.agentManager.getAgent(id);
-              return agent ? this.buildAgentPayload(agent) : null;
+              if (agent) return this.buildAgentPayload(agent);
+              const record = await this.agentStorage.get(id);
+              return record ? this.buildStoredAgentPayload(record) : null;
             }),
           )
         ).filter((payload): payload is NonNullable<typeof payload> => payload !== null);
@@ -6677,6 +7068,55 @@ export class Session {
     }
   }
 
+  private async handlePreviewsRequest(
+    msg: Extract<
+      SessionInboundMessage,
+      { type: "previews.list.request" | "previews.action.request" }
+    >,
+  ): Promise<void> {
+    const previews = this.agentManager.previews;
+    try {
+      if (!previews) throw new Error("Previews are not available on this daemon.");
+      if (msg.type === "previews.list.request") {
+        this.emit({
+          type: "previews.list.response",
+          payload: {
+            requestId: msg.requestId,
+            // Previews belong to a workspace. A request that names no thread sees none.
+            gallery: msg.agentId
+              ? await previews.galleryFor(msg.agentId)
+              : { revision: 0, versions: [], variantSets: [] },
+            error: null,
+          },
+        });
+        return;
+      }
+      // Ratings, picks and pairing tickets are the owner's. Agent bridges, tools and hubs
+      // share the daemon credential but never speak for the owner.
+      if (this.clientType !== "mobile" && this.clientType !== "browser")
+        throw new Error("Rate and review previews from the Vorteo app.");
+      if (!msg.agentId) throw new Error("Reload Vorteo to use Previews.");
+      const { gallery, ticket } = await previews.act(msg.action, msg.agentId);
+      this.emit({
+        type: "previews.action.response",
+        payload: { requestId: msg.requestId, gallery, ...(ticket ? { ticket } : {}), error: null },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "The preview request failed.";
+      this.emit(
+        msg.type === "previews.list.request"
+          ? {
+              type: "previews.list.response",
+              payload: { requestId: msg.requestId, gallery: null, error: message },
+            }
+          : {
+              type: "previews.action.response",
+              payload: { requestId: msg.requestId, gallery: null, error: message },
+            },
+      );
+    }
+  }
+
   private async handleQuestionAnswerRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.questions.answer.request" }>,
   ): Promise<void> {
@@ -6851,7 +7291,7 @@ export class Session {
           : null;
 
       if (agent?.session?.listCommands) {
-        const commands = await agent.session.listCommands();
+        const commands = dedupeSlashCommands(await agent.session.listCommands());
         this.emit({
           type: "list_commands_response",
           payload: {
@@ -6875,7 +7315,9 @@ export class Session {
             : {}),
         };
 
-        const commands = await this.agentManager.listDraftCommands(sessionConfig);
+        const commands = dedupeSlashCommands(
+          await this.agentManager.listDraftCommands(sessionConfig),
+        );
         this.emit({
           type: "list_commands_response",
           payload: {
@@ -8877,22 +9319,10 @@ export class Session {
   private async rejectNewProjectOutsideProjectsFolder(
     cwd: string,
   ): Promise<ProjectsFolderError | null> {
-    if (!this.projectsFolder) return null;
-    const [projects, workspaces] = await Promise.all([
-      this.projectRegistry.list(),
-      this.workspaceRegistry.list(),
-    ]);
-    const paths = [
-      ...projects.map((project) => project.rootPath),
-      ...workspaces.map((workspace) => workspace.cwd),
-    ];
-    try {
-      await this.projectsFolder.assertNewProjectDirectory(cwd, { paths });
-      return null;
-    } catch (error) {
-      if (error instanceof ProjectsFolderError) return error;
-      throw error;
-    }
+    return findNewProjectRejection(this.projectsFolder, cwd, {
+      projectRegistry: this.projectRegistry,
+      workspaceRegistry: this.workspaceRegistry,
+    });
   }
 
   private async projectsFolderBrowseContext(): Promise<{
@@ -9294,6 +9724,48 @@ export class Session {
     }
   }
 
+  private async handleWorkspaceScriptRestartPreviewRequest(
+    request: WorkspaceScriptRestartPreviewRequest,
+    source?: object,
+  ): Promise<void> {
+    const { requestId, workspaceId, scriptName } = request;
+    const respond = (accepted: boolean, refusalCode: string | null, error: string | null) =>
+      this.emit({
+        type: "workspace.script.restart_preview.response",
+        payload: { requestId, workspaceId, scriptName, accepted, refusalCode, error },
+      });
+    try {
+      const restarter = previewBrokerRestarter();
+      const refusal = admitPreviewRestart({
+        credential: this.credentialFor(source),
+        restarter,
+        brokerAvailable: (await restarter?.available()) ?? false,
+        workspace: (await this.workspaceRegistry.get(workspaceId)) ?? null,
+        hasReservation: (await readWorkspacePreviewOrigin(workspaceId, scriptName)) !== null,
+        broker:
+          (await readPreviewBrokerStatus())?.services.get(
+            previewServiceKey(workspaceId, scriptName),
+          ) ?? null,
+        workspaceId,
+        scriptName,
+        requester: this.getSessionId(),
+        mode: request.mode ?? "start",
+      });
+      if (refusal || !restarter) {
+        respond(false, refusal?.code ?? "broker_unavailable", refusal?.message ?? null);
+        return;
+      }
+      await restarter.submit(workspaceId, scriptName, request.mode ?? "start", this.getSessionId());
+      respond(true, null, null);
+    } catch (error) {
+      respond(
+        false,
+        null,
+        error instanceof Error ? error.message : "Failed to restart the preview",
+      );
+    }
+  }
+
   // COMPAT(desktopEditorBridge): added in v0.1.88, remove after 2026-12-03 once old clients no longer call daemon editor RPCs.
   private async handleLegacyListAvailableEditorsRequest(
     request: Extract<SessionInboundMessage, { type: "list_available_editors_request" }>,
@@ -9686,6 +10158,50 @@ export class Session {
     }
   }
 
+  private async readDashboardMetrics(requestId: string): Promise<void> {
+    try {
+      const samples = await readDashboardHistory(this.paseoHome);
+      const latest = samples.at(-1);
+      if (latest) {
+        // Send the durable portfolio once, without multiplying it by the hourly sample count.
+        try {
+          latest.newsletter = await readNewsletterReport(this.paseoHome);
+        } catch {
+          latest.unavailable.push("Saved newsletter report could not be read.");
+        }
+      }
+      this.emit({
+        type: "dashboard.get_metrics.response",
+        payload: { requestId, samples, error: null },
+      });
+    } catch {
+      this.emit({
+        type: "dashboard.get_metrics.response",
+        payload: { requestId, samples: [], error: "Dashboard history could not be read." },
+      });
+    }
+  }
+
+  private async readDashboardScopedMetrics({
+    requestId,
+    scope,
+    hours,
+  }: DashboardGetScopedRequest): Promise<void> {
+    const signal = this.delivery.requestSignal;
+    let samples: DashboardSample[] = [];
+    let error: string | null = null;
+    try {
+      samples = await readDashboardScopeHistory({ home: this.paseoHome, scope, hours, signal });
+    } catch {
+      error = "Scoped dashboard history could not be read.";
+    }
+    if (signal.aborted) return;
+    this.emit({
+      type: "dashboard.get_scoped_metrics.response",
+      payload: { requestId, samples, error },
+    });
+  }
+
   private async handleFetchAgent(agentIdOrIdentifier: string, requestId: string): Promise<void> {
     // An unknown agent is a null agent, not an error. Errors are for empty or ambiguous identifiers.
     const resolved = await this.resolveAgentIdentifier(agentIdOrIdentifier);
@@ -9720,6 +10236,24 @@ export class Session {
     });
   }
 
+  /**
+   * True for providers in the Claude and Codex families, whose native transcripts replay in
+   * full without resuming the thread. OpenCode refuses passive reads, and plugin and ACP
+   * providers may replay nothing, which the saved path reports as an unreadable transcript.
+   */
+  private readsHistoryPassively(provider: string): boolean {
+    const { providerDefinitions } = this.providerSnapshotManager.getAgentManagerProviderState();
+    const seen = new Set<string>();
+    let current = provider;
+    while (!seen.has(current)) {
+      seen.add(current);
+      const base = providerDefinitions[current]?.derivedFromProviderId;
+      if (!base) break;
+      current = base;
+    }
+    return PASSIVE_HISTORY_PROVIDER_FAMILIES.has(current);
+  }
+
   private async fetchControlTimeline(
     agentId: string,
     options: AgentTimelineFetchOptions,
@@ -9728,9 +10262,7 @@ export class Session {
     agentPayload: AgentSnapshotPayload;
     fetchedControlTimeline: AgentTimelineFetchResult;
   }> {
-    let live = this.agentManager.getAgent(agentId);
-    const record = live ? null : await this.agentStorage.get(agentId);
-    live ??= this.agentManager.getAgent(agentId);
+    const { live, record } = await this.readControlTimelineSource(agentId);
     const registeredProviders = this.providerSnapshotManager.listRegisteredProviderIds({
       enabledOnly: true,
     });
@@ -9745,8 +10277,9 @@ export class Session {
             this.agentManager,
             agentId,
             "saved",
-            () =>
-              this.agentManager.readStoredSwitchHistory(
+            async () => {
+              const children: ProviderSubagentHistoryEvent[] = [];
+              const rows = await this.agentManager.readStoredSwitchHistory(
                 persistence ? saved : { ...saved, persistence: null },
                 persistence
                   ? this.providerSnapshotManager.readSessionHistory(persistence, {
@@ -9755,20 +10288,46 @@ export class Session {
                       cwd: saved.cwd,
                     })
                   : (async function* () {})(),
-              ),
+                (event) => children.push(event),
+              );
+              this.agentManager.restoreSavedProviderSubagents(agentId, children);
+              return rows;
+            },
             retryHistory,
           ),
-        { useRetainedTimeline: !persistence && !saved.profileSwitches?.length },
+        {
+          // A thread closed in this process (idle release, upgrade drain) still holds its complete
+          // timeline. Serving it keeps the epoch clients follow and the one the thread resumes
+          // with; a transcript read would answer in a row-hash epoch and reset every client.
+          useRetainedTimeline:
+            (!persistence && !saved.profileSwitches?.length) ||
+            this.agentManager.hasCompleteRetainedTimeline(agentId),
+        },
       );
       return { agentPayload, fetchedControlTimeline };
     };
-    if (
+    // Reading history never resumes a thread. A resumed thread stays registered with its
+    // whole history resident, so a client paging every saved thread could exhaust the heap.
+    // Sending a message or another interactive request loads it. Providers without a reliable
+    // passive history reader keep loading through the provider until they gain one.
+    const loadsForHistory =
       !live &&
-      record &&
-      (!isStoredAgentProviderAvailable(record, registeredProviders) ||
-        (!record.persistence?.sessionId && !record.profileSwitches?.length))
-    ) {
-      return fetchSaved(record);
+      record?.persistence?.sessionId &&
+      isStoredAgentProviderAvailable(record, registeredProviders) &&
+      !this.readsHistoryPassively(record.persistence.provider);
+    if (!live && record && !loadsForHistory) {
+      try {
+        return await fetchSaved(record);
+      } catch (error) {
+        // A thread created and never prompted, or whose transcript is gone, replays nothing.
+        // The saved reader refuses that so an account switch never treats a lost transcript
+        // as empty; a timeline read loads such a thread instead, as before 26.11.1600.
+        const unreadable =
+          error instanceof Error && error.message.startsWith(UNREADABLE_TRANSCRIPT_MESSAGE);
+        if (!unreadable || !isStoredAgentProviderAvailable(record, registeredProviders)) {
+          throw error;
+        }
+      }
     }
 
     const load = () =>
@@ -9790,6 +10349,16 @@ export class Session {
       agentPayload: await this.buildAgentPayload(agent),
       fetchedControlTimeline: this.agentManager.fetchTimeline(agentId, options),
     };
+  }
+
+  private async readControlTimelineSource(agentId: string) {
+    const current = this.agentManager.getAgent(agentId);
+    const record = current ? null : await this.agentStorage.get(agentId);
+    const live = current ?? this.agentManager.getAgent(agentId);
+    const cwd = live?.cwd ?? record?.cwd;
+    if (record?.factoryPrivateAcceptance || (cwd && isPrivateAcceptanceWorkspace(cwd)))
+      throw new Error("The private Factory Acceptance transcript is unavailable.");
+    return { live, record };
   }
 
   private async handleFetchAgentTimelineRequest(
@@ -10392,6 +10961,8 @@ export class Session {
           agentId: resolved.agentId,
           accepted: false,
           error: errorToFriendlyMessage(error),
+          // Additive: older apps read only `error` and keep showing the generic failure.
+          ...(isRestartHoldError(error) ? { errorCode: "restart_hold" as const } : {}),
         },
       });
     }
@@ -10922,4 +11493,15 @@ function isWorkspaceRepositoryProject(
       projectsFolderLocation(project.rootPath),
     )
   );
+}
+
+function dedupeSlashCommands<T extends { name: string }>(commands: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const unique: T[] = [];
+  for (const command of commands) {
+    if (seen.has(command.name)) continue;
+    seen.add(command.name);
+    unique.push(command);
+  }
+  return unique;
 }

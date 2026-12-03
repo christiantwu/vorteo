@@ -6,22 +6,30 @@ import type { InstallationUpgrade } from "@getpaseo/protocol/installation-upgrad
 import type { RestartJob } from "@getpaseo/protocol/execution-installation";
 import type { HostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { deriveSystemEnvironment, deriveSystemServices } from "./system-status-model";
+import { latestRestart } from "@/execution-installation/failure-review";
 
 export type InstallationSystemState = ReturnType<InstallationPanelModel["getState"]>;
 export type SystemTarget = "host" | "container-daemon";
-/** Finished requests remain in history; an old failed request must not mask a later success. */
+/**
+ * Finished requests remain in history; an old failed request must not mask a later success, and
+ * a failure the owner dismissed stops asking for attention (issue #639). The environment cards,
+ * the Health list and its badge all read this, so they agree.
+ */
 export function currentSystemRestarts(state: InstallationSystemState): RestartJob[] {
   if (!state.unlocked) return [];
   const pending = new Set(state.pendingJobs.map((job) => job.id));
   const current = state.jobs.filter(
     (job) => pending.has(job.id) || job.status === "approved" || job.status === "running",
   );
+  const dismissed = new Set(
+    (state.healthDismissals?.dismissals ?? [])
+      .filter((entry) => entry.queue === "restart")
+      .map((entry) => entry.id),
+  );
   for (const target of ["host", "container-daemon"] as const) {
     if (current.some((job) => job.target === target)) continue;
-    const latest = state.jobs
-      .filter((job) => job.target === target)
-      .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-    if (latest?.status === "failed") current.push(latest);
+    const latest = latestRestart(state.jobs.filter((job) => job.target === target));
+    if (latest?.status === "failed" && !dismissed.has(latest.id)) current.push(latest);
   }
   return current;
 }
@@ -77,9 +85,6 @@ function publicServices(summary: NonNullable<InstallationSystemState["restartSum
   ];
 }
 
-function requiresReview(job: { status: string; stage?: string }): boolean {
-  return ["pending", "failed"].includes(job.status) || job.stage === "recovery_required";
-}
 function publicAttentionCount(summary: InstallationSystemState["restartSummary"]): number {
   if (!summary) return 0;
   const services = publicServices(summary);
@@ -94,34 +99,6 @@ function publicAttentionCount(summary: InstallationSystemState["restartSummary"]
     }, 0)
   );
 }
-/** Only protected receipts while unlocked, only public summary counts while locked. */
-export function systemAttentionCount(
-  state: InstallationSystemState,
-  upgrades: readonly InstallationUpgrade[] = [],
-): number {
-  if (!state.unlocked) return publicAttentionCount(state.restartSummary);
-  const queues = [
-    currentSystemRestarts(state),
-    state.helperJobs,
-    state.brokerJobs,
-    state.monitorJobs,
-    state.serviceQueue?.jobs ?? [],
-    state.sessionHost?.jobs ?? [],
-    state.instructionRequests?.requests ?? [],
-    upgrades.filter((upgrade) => !upgrade.acknowledgedAt),
-  ];
-  const requests = queues.reduce((total, queue) => total + queue.filter(requiresReview).length, 0);
-  const blockedServices =
-    state.enrollmentStatus?.services.filter((service) => service.readiness === "blocked").length ??
-    0;
-  return (
-    requests +
-    blockedServices +
-    Number(state.enrollmentStatus?.activation === "recovery-required") +
-    Number(state.liveDev?.mode === "live" && state.liveDev.server.state === "failed")
-  );
-}
-
 export function selectSystemEnvironments(
   installation: ExecutionInstallation | null,
   hosts: readonly Pick<HostProfile, "serverId">[],

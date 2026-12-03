@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/utils/navigate-to-agent", () => ({ navigateToAgent: vi.fn() }));
 vi.mock("./card", () => ({ OpenQuestion: () => null, useQuestionAnswer: vi.fn() }));
+vi.mock("./approval-item", () => ({ ApprovalItem: () => null }));
 vi.mock("expo-router", () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock("@/runtime/host-runtime", () => ({ useHosts: () => [] }));
 vi.mock("@/stores/session-store", () => ({ useSessionStore: () => [] }));
@@ -22,6 +23,9 @@ vi.mock("@/hooks/use-archive-agent", () => ({
 vi.mock("@/execution-installation/panel", () => ({
   useInstallationOwnerClient: () => ({}),
   InstallationRestartBanner: () => null,
+}));
+vi.mock("@/execution-installation/maintenance-status", () => ({
+  MaintenanceSidebarRow: () => null,
 }));
 vi.mock("@/sidebar-state/status", () => ({ SidebarSyncNotice: () => null }));
 vi.mock("@/utils/confirm-dialog", () => ({ confirmDialog: mocks.confirm }));

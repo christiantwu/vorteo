@@ -57,7 +57,7 @@ Review every substantive change since the previous published release. Consolidat
 
 Installations read the notes when they offer an update. The first paragraph is the outcome summary shown in the owner's update question, so make it stand alone. Add a `## Security` section when the release fixes a vulnerability; it marks the question as a security fix. When Factory charters change, add a `## Factory charter changes` section with one bullet per changed charter, naming the role, so Builds can tell which customized roles are affected.
 
-Prepare a concise, human-readable summary before tagging and pass it through `--notes-file`. Release notes must never contain an AI-generated prefix or authorship disclaimer. This is an explicit exception to the attribution rule for other external posts. The publisher strips legacy prefixes. Beta and stable promotion of the same commit use one public GitHub Release page: promotion changes that page to the stable tag and clears its prerelease status, preserving its assets. Never publish duplicate beta and stable pages for one version. Immutable channel tags remain intact. No automatic engineering-log fallback is permitted.
+Prepare a concise, human-readable summary before tagging and pass it through `--notes-file`. Release notes must never contain an AI-generated prefix or authorship disclaimer. This is an explicit exception to the attribution rule for other external posts. The publisher strips either exact leading attribution line, `(AI Generated)` or legacy `(AI Generated).`, followed by an empty line using LF or CRLF. Consecutive valid leading headers are stripped too. It refuses remaining leading attribution lookalikes or standalone attribution lines elsewhere in the notes. Ordinary inline prose remains unchanged. Beta and stable promotion of the same commit use one public GitHub Release page: promotion changes that page to the stable tag and clears its prerelease status, preserving its assets. Never publish duplicate beta and stable pages for one version. Immutable channel tags remain intact. No automatic engineering-log fallback is permitted.
 
 The initial baseline covers custom behavior through `0.9.0-beta.2.vorton.40`; it is a cumulative summary, not a claim that every feature first shipped in that commit.
 
@@ -127,6 +127,14 @@ Four upgrade jobs install release 26.11.103, the first installer release, and 26
 The drivers live in [`scripts/release/e2e/`](../scripts/release/e2e/); the `CONTRACT` block in `install-e2e.mjs` holds every assumption about the installer. When user systemd does not run on the runner, the Linux job falls back to `VORTEO_SERVICE_MANAGER=process` and says so in the job summary.
 
 [`scripts/release/latest.mjs`](../scripts/release/latest.mjs) resolves the release an installer or in-app upgrade installs: the newest `release-<version>` tag for stable, or the newest tag of either kind for beta, in calendar order, honoring `VORTEO_VERSION` (a tag name such as `release-26.10.3001` or a version such as `26.10.3001`). It exits 2 when no release exists.
+
+<a id="heavy-legs-before-stable"></a>
+
+### Read the heavy tests before stable
+
+Install tests prove the installer. They do not run the server end-to-end tests or the browser suite, and ordinary pull request CI skips those heavy jobs. Before promoting a beta to stable, dispatch the [CI](../.github/workflows/ci.yml) workflow manually on the prepared release commit (`gh workflow run ci.yml --ref <release branch>`); a manual dispatch runs the heavy jobs. Compare every failing job, test by test, with the same jobs on the previous stable release's run. Promote only when `server-tests (ubuntu-latest)` passes and every failure that is not on the previous release's list is explained in the release record. Rerun a job once to tell an intermittent failure from a real one; a failure that recurs blocks stable.
+
+Release 26.11.1601 skipped this step. Its tag run was the first to execute those tests, after stable was published, and it showed a history regression that 26.11.1700 then repaired.
 
 <a id="install-address"></a>
 

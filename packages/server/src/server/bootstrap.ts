@@ -1,9 +1,22 @@
+import { parseGitHubRemoteUrl } from "@getpaseo/protocol/git-remote";
+import {
+  createDashboardCollector,
+  summarizeDashboard,
+  summarizeDashboardScopes,
+} from "./dashboard-history.js";
+import { collectDashboardSources } from "./dashboard-sources.js";
+import { createNewsletterAudienceCollector } from "./dashboard-newsletter-audience.js";
+import { createDashboardIntervalUsage } from "./dashboard-usage.js";
 import { loadPersistedConfig } from "./persisted-config.js";
+import { RestartHoldError } from "./agent/restart-hold.js";
 import { BlockedTaskReviewService } from "./agent/task-checklist/review-service.js";
+import { ChecklistWakeService } from "./agent/task-checklist/wake-service.js";
+import { AccountQuotaGate } from "./agent/usage-limit/account-quota-gate.js";
 import {
   readingFromProviderUsage,
   UsageLimitResumeService,
 } from "./agent/usage-limit/resume-service.js";
+import { usageForLaunchModel } from "./agent/account-pool/model-windows.js";
 import {
   createConfiguredBootstrapReview,
   deferBootstrapReview,
@@ -24,6 +37,8 @@ import {
 } from "./agent/finish-subscriptions/index.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { PluginRegistries } from "@getpaseo/protocol/plugin-registry";
+import { effectiveTimeZoneName } from "@getpaseo/protocol/installation-settings";
+import { daemonTimeZone } from "./execution-installation/settings/time-zone.js";
 import { describeHookWorkspace } from "./plugins/lifecycle/index.js";
 import express from "express";
 import { createServer as createHTTPServer, type IncomingMessage, type ServerResponse } from "http";
@@ -32,6 +47,7 @@ import { open, rm, stat } from "fs/promises";
 import { randomUUID } from "node:crypto";
 import { getHostName } from "./host-name.js";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Logger } from "pino";
 import { z } from "zod";
 import { createBranchChangeRouteHandler } from "./script-route-branch-handler.js";
@@ -145,7 +161,7 @@ export async function fanOutReconciledWorkspaceUpdates(input: {
 import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import { createWorkspaceLabelService } from "./workspace-labels/index.js";
-import { createGitHubService } from "../services/github-service.js";
+import { createGitHubService, supportsGitHubChecklistWake } from "../services/github-service.js";
 import { createPaseoWorktree as createRegisteredPaseoWorktree } from "./paseo-worktree-service.js";
 import { createWorkspaceProvisioningService } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import { createPaseoWorktreeWorkflow } from "./worktree-session.js";
@@ -165,12 +181,12 @@ import { ProviderUsageService } from "../services/quota-fetcher/service.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer, serveStatelessAgentMcpRequest } from "./agent/mcp-server.js";
 import {
-  createPaseoToolCatalog,
+  createNativePaseoToolCatalog,
   createPaseoAgentToolManifest,
   type PaseoToolHostDependencies,
 } from "./agent/tools/paseo-tools.js";
 import type { PaseoToolRuntimeContext } from "./agent/tools/types.js";
-import { createAgentProviderRuntime } from "./agent/provider-runtime.js";
+import { createAgentProviderRuntime, factoryAccountRouting } from "./agent/provider-runtime.js";
 import { createSessionHostConnector } from "./session-host/connector.js";
 import type { HostedSessionRouting } from "./session-host/hosted-agent-client.js";
 import { sessionHostPaths } from "./session-host/host-files.js";
@@ -179,13 +195,38 @@ import { createAppliedSeqStore } from "./session-host/applied-store.js";
 import { loadAdoptedAgents, planHostedStartup } from "./session-host/boot-attach.js";
 import { startHostedIdleRelease } from "./session-host/idle-release.js";
 import { startIdleSessionRelease } from "./agent/idle-release.js";
-import { ensureAgentLoaded } from "./agent/agent-loading.js";
+import { ensureAgentLoaded, ensureUnarchivedAgentLoaded } from "./agent/agent-loading.js";
+import { createPreviewsRouter } from "./previews/routes.js";
+import { PreviewsService } from "./previews/service.js";
+import { PreviewStore } from "./previews/store.js";
+import { renderThumbnail } from "./previews/thumbnail.js";
 import { formatSystemNotificationPrompt } from "./agent/agent-messages/index.js";
 import { startAgentRun } from "./agent/agent-prompt.js";
 import { switchAgentProfileCommand } from "./agent/profile-switch/command.js";
 import { ProjectFactoryService } from "./factory/project/service.js";
 import { createFactoryHomeClient } from "./execution-installation/factory-home.js";
 import { daemonFactoryAccounts } from "./factory/project/account-choice.js";
+import {
+  createHostedDeliveryRetention,
+  initializeRunnerProvenance,
+} from "./factory/lean/runner-provenance.js";
+import { createFactoryOrphanRetention } from "./factory/lean/pause.js";
+import { createLeanBootstrap, type LeanBootstrapDependencies } from "./factory/lean/bootstrap.js";
+import { startManagedLeanOwnerBridge } from "./factory/lean/owner-ingress.js";
+import { readProjectPreviews } from "./factory/lean/project-previews.js";
+import { createNativeDeliveryProvider } from "./factory/lean/delivery-native.js";
+import {
+  createManagedHostBuilderPublication,
+  loadStandaloneBuilderPublication,
+} from "./factory/lean/builder-provisioning.js";
+import { createLeanHandlers } from "./factory/lean/handlers.js";
+import { pickWorkerAccount } from "./agent/account-pool/worker-account.js";
+import { resolveProviderType } from "@getpaseo/protocol/provider-preferences";
+import {
+  loadNativeGateBootstrap,
+  loadNativeArtifactTopology,
+  loadNativePrivatePlanPeer,
+} from "./factory/lean/machines/native-gate-bootstrap.js";
 import { profileProvider, resolveDefaultLaunch } from "./system-project/launch-selection.js";
 import type { SessionHostConnector } from "./session-host/connector.js";
 import { bootstrapWorkspaceRegistries } from "./workspace-registry-bootstrap.js";
@@ -201,7 +242,12 @@ import {
   FileBackedWorkspaceRegistry,
   type WorkspaceArchiveContext,
 } from "./workspace-registry.js";
-import { setActiveProjectsFolder } from "./projects-folder.js";
+import {
+  findNewProjectRejection,
+  projectsFolderPolicyFor,
+  setActiveProjectsFolder,
+} from "./projects-folder.js";
+import { isDaemonStateDirectory } from "./agent/tools/workspace-ownership.js";
 import { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { ScheduleService } from "./schedule/service.js";
 import { QuotaSchedulePreflight } from "./schedule/quota-preflight.js";
@@ -257,12 +303,26 @@ import type {
 import { type PersistedConfig } from "./persisted-config.js";
 import { createServiceProxySubsystem, type ServiceProxySubsystem } from "./service-proxy.js";
 import { releaseWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
+import { getCurrentBranch } from "../utils/checkout-git.js";
+import {
+  createSurvivingServicesWriter,
+  readSurvivorWorkspaces,
+  relinkWorkspaceScripts,
+  SURVIVING_SERVICES_FILE,
+  type SurvivingService,
+} from "./workspace-script-relink.js";
 import { ScriptHealthMonitor } from "./script-health-monitor.js";
 import { createScriptStatusEmitter } from "./script-status-projection.js";
+import { installPreviewBrokerRestarter, PreviewBrokerRestarter } from "./preview-broker-restart.js";
+import { watchPreviewBrokerStatus } from "./preview-broker-status.js";
 import { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
 import { createWorkspaceScriptsService } from "./session/workspace-scripts/workspace-scripts-service.js";
 import { assertWorkspaceAutomationAllowedForWorkspace } from "./workspace-automation-gate.js";
-import { spawnWorkspaceScript } from "./worktree-bootstrap.js";
+import {
+  readSurvivorScript,
+  restoreSurvivingService,
+  spawnWorkspaceScript,
+} from "./worktree-bootstrap.js";
 import {
   createManagedProcessRegistry,
   createSystemManagedProcessTable,
@@ -284,8 +344,10 @@ import { workspaceIdsOnCheckout } from "./workspace-directory.js";
 import { configureGitProcessPolicy } from "../utils/run-git-command.js";
 import { resolveGitProcessPolicy } from "../utils/git-process-scheduler.js";
 import { resolveFirstAgentPromptTitle } from "./agent/create-agent-title.js";
+import { loadStartupPresetFencePolicy } from "./agent/lead-launch/fence-policy.js";
 import {
   createAgentCommand,
+  startConfirmedLeadLaunch,
   type CreateAgentCommandDependencies,
 } from "./agent/create-agent/create.js";
 import { archiveAgentCommand, cancelAgentRunCommand } from "./agent/lifecycle-command.js";
@@ -306,6 +368,9 @@ import { BuiltinPluginLoader } from "./plugins/builtin/index.js";
 import { ManagedPluginSources } from "./plugins/managed-source.js";
 
 const MCP_DEBUG_BATCH_LIMIT = 10;
+// Startup waits at most this long to re-link services that survived the previous daemon.
+const SURVIVING_SERVICES_RELINK_DEADLINE_MS = 3_000;
+const STUCK_INITIALIZING_AGENT_LOG_MS = 600_000;
 const MCP_DEBUG_SECRET = "[redacted]";
 const DOWNLOAD_OPEN_FLAGS =
   process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW;
@@ -488,11 +553,14 @@ export interface PaseoDaemonConfig {
   terminalProfiles?: TerminalProfile[];
   agentProfiles?: AgentProfile[];
   sharedProviderPreferences?: MutableDaemonConfig["sharedProviderPreferences"];
+  accountQuotaPolicy?: MutableDaemonConfig["accountQuotaPolicy"];
   installationResourceBindings?: MutableDaemonConfig["installationResourceBindings"];
   installationProjectPolicies?: MutableDaemonConfig["installationProjectPolicies"];
   primaryConnection?: MutableDaemonConfig["primaryConnection"];
   installationPrimaryConnection?: MutableDaemonConfig["installationPrimaryConnection"];
   installationPrimaryConnectionSupported?: boolean;
+  installationPrimaryConnectionAutomatic?: boolean;
+  timeZone?: MutableDaemonConfig["timeZone"];
   skillSelection?: AgentSkillSelection;
   pluginsEnabled?: boolean;
   /** Seeds the Vorteo System project at startup. Defaults on; test daemons turn it off. */
@@ -573,8 +641,10 @@ export interface PaseoDaemon {
 }
 
 export interface PaseoDaemonDependencies {
+  collectDashboardSources?: typeof collectDashboardSources;
   createGovernedScheduleRuntime?: CreateGovernedScheduleRuntime;
   builtinPlugins?: BuiltinPluginLoader;
+  createLeanGitHub?: LeanBootstrapDependencies["createGitHub"];
   hubRelationshipRemote?: HubRelationshipRemote;
   hubRelationshipClock?: HubRelationshipClock;
   hubRelationshipRetryPolicy?: HubRelationshipRetryPolicy;
@@ -675,11 +745,14 @@ function createInitialMutableDaemonConfig(config: ResolvedDaemonSettings): Mutab
     plugins: config.plugins ?? {},
     skills: { selection: config.skillSelection },
     sharedProviderPreferences: config.sharedProviderPreferences,
+    accountQuotaPolicy: config.accountQuotaPolicy,
     installationResourceBindings: config.installationResourceBindings,
     installationProjectPolicies: config.installationProjectPolicies,
     primaryConnection: config.primaryConnection,
     installationPrimaryConnection: config.installationPrimaryConnection,
     installationPrimaryConnectionSupported: config.installationPrimaryConnectionSupported,
+    installationPrimaryConnectionAutomatic: config.installationPrimaryConnectionAutomatic,
+    timeZone: daemonTimeZone(config.timeZone),
   };
 
   if (config.terminalProfiles !== undefined) {
@@ -742,6 +815,33 @@ async function migrateMovedCheckouts(config: PaseoDaemonConfig, logger: Logger):
   });
 }
 
+async function loadFactoryMachineBootstrap(
+  input: Omit<Parameters<typeof loadNativeGateBootstrap>[0], "environment" | "runningRuntime"> & {
+    factoryHome: ReturnType<typeof createFactoryHomeClient>;
+  },
+) {
+  const native = {
+    ...input,
+    environment: input.factoryHome?.environment,
+    runningRuntime: fileURLToPath(new URL("../../../../../", import.meta.url)),
+  };
+  const [gate, privatePlanPeer] = await Promise.all([
+    loadNativeGateBootstrap(native),
+    loadNativePrivatePlanPeer(native),
+  ]);
+  let artifactTopology: ReturnType<typeof loadNativeArtifactTopology> | undefined;
+  return {
+    ...gate,
+    privatePlanPeer,
+    async authorizeArtifactDirectory(directory: string) {
+      const pending = (artifactTopology ??= loadNativeArtifactTopology(native));
+      const verify = await pending.catch(() => undefined);
+      if (!verify && artifactTopology === pending) artifactTopology = undefined;
+      return verify ? verify(directory) : false;
+    },
+  };
+}
+
 export async function createPaseoDaemon(
   config: PaseoDaemonConfig,
   rootLogger: Logger,
@@ -802,8 +902,42 @@ export async function createPaseoDaemon(
     logger,
   });
   let projectFactoryService: ProjectFactoryService | null = null;
+  let leanFactory: ReturnType<typeof createLeanBootstrap> | null = null;
+  let leanOwnerBridge: Awaited<ReturnType<typeof startManagedLeanOwnerBridge>> | null = null;
+  let startingLeanOwnerBridge: Promise<void> | undefined;
+  const leanHandlers = createLeanHandlers(
+    (projectId) => leanFactory?.runtime(projectId) ?? null,
+    undefined,
+    {
+      readShadow: async (projectId) => (await leanFactory?.readShadow(projectId)) ?? null,
+      ownerIngressReady: async () => (await leanOwnerBridge?.ready()) === true,
+      delivery: (projectId) => leanFactory?.delivery(projectId) ?? null,
+      recipeGrantSupported: () => leanFactory?.recipeGrantSupported === true,
+      inspectRecipeGrant: (projectId) =>
+        leanFactory?.inspectRecipeGrant(projectId) ??
+        Promise.resolve({ refused: "Recipe approval is unavailable." }),
+      approveRecipeGrant: (input, verifyOwner) =>
+        leanFactory?.approveRecipeGrant(input, verifyOwner) ??
+        Promise.resolve({ refused: "Recipe approval is unavailable." }),
+      readReleaseRecipe: async (projectId) => leanFactory?.readReleaseRecipe(projectId),
+      async readViewDetails(projectId) {
+        if (!workspaceRegistry) return null;
+        return { previews: await readProjectPreviews(projectId, workspaceRegistry) };
+      },
+      async readSetupConfig(projectId) {
+        if (!leanFactory) throw new Error("Factory setup is unavailable.");
+        return leanFactory.readSetupConfig(projectId);
+      },
+      async proposeSetupConfig(input, verifyOwner) {
+        if (!leanFactory) throw new Error("Factory setup is unavailable.");
+        return leanFactory.proposeSetupConfig(input, verifyOwner);
+      },
+    },
+  );
   const pluginRuntime: PluginService = new PluginService(logger, daemonConfigStore, daemonVersion, {
     factoryProject: () => projectFactoryService,
+    factoryLean: leanHandlers,
+    factoryLeanSetupAvailable: () => leanFactory !== null,
     usageAgents: {
       hasAgent: (id) => agentManager.getAgent(id) !== null,
       usageSession: (id) => agentManager.usageSession(id),
@@ -884,21 +1018,34 @@ export async function createPaseoDaemon(
   });
   let wsServer: VoiceAssistantWebSocketServer | null = null;
   let serviceProxyListenTarget: ListenTarget | null = null;
+  const emitScriptStatus = createScriptStatusEmitter({
+    sessions: () =>
+      wsServer?.listSessions().map((session) => ({
+        emit: (message) => session.emitServerMessage(message),
+      })) ?? [],
+    serviceProxy,
+    runtimeStore: scriptRuntimeStore,
+    daemonPort: () => (boundListenTarget?.type === "tcp" ? boundListenTarget.port : null),
+    resolveWorkspaceDirectory: async (workspaceId) =>
+      (await workspaceRegistry?.get(workspaceId))?.cwd ?? null,
+    logger,
+    serviceProxyPublicBaseUrl,
+    resolveHealth: (hostname) => scriptHealthMonitor.getHealthForHostname(hostname),
+  });
   const scriptHealthMonitor = new ScriptHealthMonitor({
     serviceProxy,
-    onChange: createScriptStatusEmitter({
-      sessions: () =>
-        wsServer?.listSessions().map((session) => ({
-          emit: (message) => session.emitServerMessage(message),
-        })) ?? [],
-      serviceProxy,
-      runtimeStore: scriptRuntimeStore,
-      daemonPort: () => (boundListenTarget?.type === "tcp" ? boundListenTarget.port : null),
-      resolveWorkspaceDirectory: async (workspaceId) =>
-        (await workspaceRegistry?.get(workspaceId))?.cwd ?? null,
+    onChange: emitScriptStatus,
+  });
+  // Managed preview state reaches clients when the broker reports a change or a
+  // restart this daemon submitted moves on, not only when a health probe changes.
+  installPreviewBrokerRestarter(
+    new PreviewBrokerRestarter({
       logger,
-      serviceProxyPublicBaseUrl,
+      onChange: (workspaceId) => void emitScriptStatus(workspaceId),
     }),
+  );
+  const stopPreviewBrokerWatch = watchPreviewBrokerStatus({
+    onWorkspaceChanged: (workspaceId) => void emitScriptStatus(workspaceId),
   });
   const handleBranchChange = createBranchChangeRouteHandler({
     serviceProxy,
@@ -969,6 +1116,34 @@ export async function createPaseoDaemon(
     createTerminalActivityRouteHandler(terminalManager),
   );
 
+  // Previews gallery: review pages, frozen snapshots and owner annotations. Mounted ahead
+  // of daemon auth because every route authenticates itself; see previews/routes.ts.
+  const previews = new PreviewsService({
+    store: new PreviewStore(path.join(config.paseoHome, "previews")),
+    deliver: async (agentId, messageId, text) => {
+      await ensureUnarchivedAgentLoaded(agentId, { agentManager, agentStorage, logger });
+      await agentManager.queueOwnerMessage(agentId, messageId, text);
+    },
+    describeAgent: (agentId) => {
+      const agent = agentManager.getAgent(agentId);
+      if (!agent) return null;
+      return {
+        ...(agent.config.title ? { title: agent.config.title } : {}),
+        ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
+      };
+    },
+    onChanged: (revision) =>
+      wsServer?.broadcast({
+        type: "session",
+        message: { type: "previews.changed", payload: { revision } },
+      }),
+    renderThumbnail,
+    loopbackBaseUrl: () =>
+      boundListenTarget?.type === "tcp" ? `http://127.0.0.1:${boundListenTarget.port}` : null,
+    warn: (context, message) => logger.warn(context, message),
+  });
+  app.use("/api/previews", createPreviewsRouter(previews));
+
   // Serve the bundled browser web UI when enabled. Mounted after service-proxy
   // classification and host/CORS handling, but before daemon bearer auth, so
   // static app files load without the daemon password while API/WebSocket calls
@@ -984,9 +1159,15 @@ export async function createPaseoDaemon(
   );
 
   app.use(express.json());
-  mountInstallationAccountConsumers(app, {
+  // Called only for requests after startup, once the agent manager exists.
+  const providerInUse = (providerId: string) => agentManager.isProviderInUse(providerId);
+  const accountSessionHooks = mountInstallationAccountConsumers(app, {
     paseoHome: config.paseoHome,
     store: daemonConfigStore,
+    providerSessionActivity: (providerId) => agentManager.providerSessionActivity(providerId),
+    providerBusyTitles: (providerId) => agentManager.providerBusyTitles(providerId),
+    providerInUse,
+    logger,
     onApplied: (providerId) => {
       void providerSnapshotManager
         .refreshSettingsSnapshot({ providers: [providerId] })
@@ -1089,6 +1270,8 @@ export async function createPaseoDaemon(
   const agentStorage = new AgentStorage(config.agentStoragePath, logger);
   // Before any registry parses a path, so alias paths load and store in logical form.
   setActiveProjectsFolder(config.projectsFolder);
+  // The same Projects folder rule the add project request applies to agent-registered projects.
+  const newProjectPolicy = projectsFolderPolicyFor(config.projectsFolder);
   const projectRegistry = new FileBackedProjectRegistry(
     path.join(config.paseoHome, "projects", "projects.json"),
     logger,
@@ -1119,10 +1302,46 @@ export async function createPaseoDaemon(
     workspaceRegistry,
   });
   const github = createGitHubService();
+  // Working directories of running or starting agents, computed once per synchronous pass: one
+  // workspace git activity check asks this for every workspace of a repository.
+  let activeAgentCwds: Set<string> | null = null;
+  const stuckInitializingAgentIds = new Set<string>();
+  const getActiveAgentCwds = (): Set<string> => {
+    if (activeAgentCwds) return activeAgentCwds;
+    const cwds = new Set<string>();
+    const nowMs = Date.now();
+    for (const agent of agentManager.listAgents()) {
+      if (agent.lifecycle !== "running" && agent.lifecycle !== "initializing") {
+        stuckInitializingAgentIds.delete(agent.id);
+        continue;
+      }
+      cwds.add(path.resolve(agent.cwd));
+      // An agent stuck initializing keeps its repository on the frequent background fetch.
+      if (
+        agent.lifecycle === "initializing" &&
+        nowMs - agent.updatedAt.getTime() > STUCK_INITIALIZING_AGENT_LOG_MS &&
+        !stuckInitializingAgentIds.has(agent.id)
+      ) {
+        stuckInitializingAgentIds.add(agent.id);
+        logger.warn(
+          { agentId: agent.id, cwd: agent.cwd, initializingSince: agent.updatedAt.toISOString() },
+          "Agent has been initializing for over 10 minutes; its repository stays on the active git fetch schedule",
+        );
+      }
+    }
+    activeAgentCwds = cwds;
+    queueMicrotask(() => {
+      activeAgentCwds = null;
+    });
+    return cwds;
+  };
   const workspaceGitService = new WorkspaceGitServiceImpl({
     logger,
     paseoHome: config.paseoHome,
     worktreesRoot: config.worktreesRoot,
+    isWorkspaceActive: (cwd) =>
+      getActiveAgentCwds().has(cwd) ||
+      (wsServer?.listSessions().some((session) => session.isWorkspaceGitActive(cwd)) ?? false),
     deps: {
       forgeOverrides: { github },
     },
@@ -1155,10 +1374,12 @@ export async function createPaseoDaemon(
   });
   const { connector: sessionHostConnector, routing: sessionHostRouting } =
     createDurableSessionsRouting({ paseoHome: config.paseoHome, logger, release: daemonVersion });
+  const factoryHome = createFactoryHomeClient(process.env.VORTEO_INSTALLATION_CLIENT_CONFIG);
   const agentProviderRuntime = await createAgentProviderRuntime({
     paseoHome: config.paseoHome,
     logger,
     snapshotManager: {
+      ...factoryAccountRouting(factoryHome, daemonConfigStore, config.paseoHome, serverId),
       sessionHost: sessionHostRouting,
       refreshTimeoutMs: config.providerCatalogRefreshTimeoutMs,
       runtimeSettings: config.agentProviderSettings,
@@ -1202,12 +1423,14 @@ export async function createPaseoDaemon(
     providerDefinitions: initialAgentManagerState.providerDefinitions,
     registry: agentStorage,
     appendSystemPrompt: config.appendSystemPrompt,
+    ownerTimeZone: effectiveTimeZoneName(config.timeZone),
     onWorkspaceStateMayHaveChanged: ({ cwd }) => {
       workspaceGitService.onWorkspaceStateMayHaveChanged(cwd);
     },
     mcpAuthToken: agentMcpAuthToken,
     resolvePaseoToolPolicy: (provider) =>
       resolvePaseoToolPolicy(provider, daemonConfigStore.get().providers),
+    holdProviderStart: (provider) => accountSessionHooks.holdProviderStart(provider),
     logger,
   });
   const syncPluginProviders = () => {
@@ -1229,16 +1452,62 @@ export async function createPaseoDaemon(
     agentStorage,
   );
   await agentStorage.initialize();
+  const openLeanFactory = await initializeRunnerProvenance(
+    config.paseoHome,
+    agentStorage,
+    agentManager,
+    archiveWorkspaceRegistry,
+    logger,
+  ).then(
+    () => createLeanBootstrap,
+    (err: unknown) => {
+      agentManager.setFactoryHostRunnerLookup(async () => null);
+      logger.warn({ err }, "Lean Factory disabled because runner provenance recovery failed");
+      return () => null;
+    },
+  );
   const reserveRecoveryStops = await reconcileQuotaReserveStartup(agentStorage);
   logger.info({ reserveRecoveryStops }, "Quota reserve startup reconciliation completed");
+  const staleQuotaPausesReleased = await agentManager.releaseStaleQuotaPauses();
+  logger.info(
+    { staleQuotaPausesReleased },
+    "Released quota pauses on accounts that are not limited",
+  );
   const providerUsageService = new ProviderUsageService({
     logger,
     getProviderConfigs: () => daemonConfigStore.get().providers,
     historyFile: path.join(config.paseoHome, "provider-usage-history.json"),
   });
   providerUsageService.startHistorySampling();
-  agentManager.setUsageLimitObserver((provider, stop) => {
+  let notifyScheduleQuotaRecovered: ((provider: string) => void) | null = null;
+  const accountQuotaGate = new AccountQuotaGate({
+    readCachedUsage: async (options) => {
+      if (options?.forceRefresh) {
+        return providerUsageService.listUsage({ forceRefresh: true });
+      }
+      return (
+        providerUsageService.peekCachedUsage() ?? {
+          fetchedAt: new Date().toISOString(),
+          providers: [],
+        }
+      );
+    },
+    readHeldThreads: (provider) => agentManager.readHeldThreadsForProvider(provider),
+    resolveProviderType: (provider) => agentManager.resolveProviderType(provider),
+    onQueueWake: (agentId) => agentManager.wakeMessageQueue(agentId),
+    onProviderRecovered: (provider) => {
+      notifyScheduleQuotaRecovered?.(provider);
+    },
+  });
+  agentManager.setAccountQuotaGate(
+    accountQuotaGate,
+    (provider) =>
+      daemonConfigStore.get().providers?.[provider]?.autoResumeAfterUsageLimit !== false,
+  );
+  agentManager.setUsageLimitObserver((provider, stop, model) => {
     providerUsageService.recordUsageLimitStop(provider, stop);
+    providerUsageService.invalidate(provider);
+    accountQuotaGate.recordLiveStop(provider, stop, model);
   });
   const quotaReservePolling = new QuotaReservePolling({
     agentManager,
@@ -1313,6 +1582,46 @@ export async function createPaseoDaemon(
     scriptRuntimeStore.removeForWorkspace(workspaceId);
     releaseWorkspaceServicePortPlan(workspaceId);
   };
+  await relinkSurvivingWorkspaceServices();
+
+  // Services whose terminals outlived the previous daemon get their script state back before
+  // this one listens, so nothing (the app, the preview broker) sees them as stopped. Bounded:
+  // past the deadline the daemon starts and those services show as stopped. The record of
+  // running services is written only after the old one has been read.
+  async function relinkSurvivingWorkspaceServices(): Promise<void> {
+    const recordPath = path.join(config.paseoHome, SURVIVING_SERVICES_FILE);
+    await relinkWorkspaceScripts({
+      recordPath,
+      terminals: terminalManager,
+      readWorkspaces: () => readSurvivorWorkspaces(archiveWorkspaceRegistry),
+      readScript: readSurvivorScript,
+      readBranch: (cwd) => getCurrentBranch(cwd),
+      restore: (decision) =>
+        restoreSurvivingService({
+          decision,
+          serviceProxy,
+          serviceProxyPublicBaseUrl,
+          runtimeStore: scriptRuntimeStore,
+          logger,
+          onLifecycleChanged: () => void emitScriptStatus(decision.launch.workspaceId),
+        }),
+      stopTerminal: (terminalId) => terminalManager.killTerminalAndWait(terminalId),
+      deadlineMs: SURVIVING_SERVICES_RELINK_DEADLINE_MS,
+      logger,
+    }).catch((error: unknown) => {
+      logger.warn({ err: error }, "Workspace service re-link failed; continuing startup");
+    });
+    const writeRecord = createSurvivingServicesWriter({ recordPath, logger });
+    scriptRuntimeStore.persistRunningServices((running) => {
+      const services: SurvivingService[] = [];
+      for (const entry of running) {
+        const worker = terminalManager.workerIdentityOf(entry.terminalId);
+        if (!worker) continue;
+        services.push({ terminalId: entry.terminalId, launchNonce: entry.launchNonce, worker });
+      }
+      writeRecord(services);
+    });
+  }
   const workspaceReconciliation = new WorkspaceReconciliationService({
     serverId,
     projectRegistry,
@@ -1523,6 +1832,30 @@ export async function createPaseoDaemon(
   };
 
   const createAgentCommandDependencies: CreateAgentCommandDependencies = {
+    pickTeamWorkerAccount: async ({ worker, launchModel, requestedProvider, avoidProvider }) => {
+      const settings = daemonConfigStore.get();
+      const [ready, usage, limits] = await Promise.all([
+        providerSnapshotManager.listProviders({ wait: false }),
+        providerUsageService
+          .listUsage({ forceRefresh: false })
+          .catch(() => ({ fetchedAt: "", providers: [] })),
+        agentManager.usageLimitsByProvider(),
+      ]);
+      return pickWorkerAccount({
+        settings,
+        ready: requestedProvider
+          ? ready.filter((entry) => entry.provider === requestedProvider)
+          : ready,
+        usage,
+        providerType: resolveProviderType(worker.provider, settings.providers ?? {}),
+        defaultProvider: worker.provider,
+        launchModel,
+        avoidProvider,
+        usageLimitedUntilByProvider: Object.fromEntries(limits),
+        priority: "normal",
+        nowMs: Date.now(),
+      });
+    },
     getAgentProfiles: () => daemonConfigStore.get().agentProfiles ?? [],
     getSharedProviderConfig: () => daemonConfigStore.get(),
     validateSharedConfiguration: (selection) =>
@@ -1539,6 +1872,14 @@ export async function createPaseoDaemon(
   };
   const createAgent = (input: Parameters<typeof createAgentCommand>[1]) =>
     createAgentCommand(createAgentCommandDependencies, input);
+  // Owner-confirmed lead launches (#360) start through the same create path, which re-checks
+  // the claimed record and the binding before registering the thread.
+  agentManager.setLeadLauncher((confirmed, record) =>
+    startConfirmedLeadLaunch(createAgentCommandDependencies, confirmed, record),
+  );
+  agentManager.startLeadLaunchExpiry();
+  // The preset fence policy is read once and fixed for this process (#360); see fence-policy.ts.
+  await loadStartupPresetFencePolicy(config.paseoHome, logger);
   const archiveWorkspaceByIdExternal = (workspaceId: string, requestId: string) =>
     archiveByScope(
       {
@@ -1733,6 +2074,8 @@ export async function createPaseoDaemon(
   const scheduleService = new ScheduleService({
     canStartWork: () => !agentManager.isRestartDraining(),
     quotaRunner: quotaPreflight,
+    checkAccountQuota: ({ provider, model }) => agentManager.isAccountQuotaAllowed(provider, model),
+    isAgentQueueWaiting: (agentId) => agentManager.hasPendingQueuedMessages(agentId),
     paseoHome: config.paseoHome,
     logger,
     agentManager,
@@ -1742,12 +2085,70 @@ export async function createPaseoDaemon(
     createPaseoWorktreeWorkspace: createSchedulePaseoWorktreeExternal,
     archiveWorkspace: archiveScheduleWorkspaceExternal,
   });
+  notifyScheduleQuotaRecovered = (provider) => scheduleService.notifyQuotaRecovered(provider);
+  let checklistMonitoring = false;
+  const checklistReady = () => checklistMonitoring && !agentManager.isRestartDraining();
+  const checklistWakes = new ChecklistWakeService({
+    agentManager,
+    agentStorage,
+    logger,
+    serverId,
+    ready: () => agentManager.supportsChecklistWakeConditions(),
+    github: {
+      async subscribe(input) {
+        const forge = await workspaceGitService.resolveForge(input.cwd);
+        if (forge?.forge !== "github" || !supportsGitHubChecklistWake(forge.service)) {
+          throw new Error("GitHub wake observation is unavailable for this workspace");
+        }
+        const subscription = await forge.service.subscribeChecklistWake(input);
+        return {
+          ...subscription,
+          async isCurrentSource() {
+            const current = await workspaceGitService.resolveForge(input.cwd);
+            return current?.forge === "github" && current.service === forge.service;
+          },
+        };
+      },
+    },
+    captureFactoryAuthority: async () => {
+      if (!projectFactoryService) throw new Error("Factory pause authority is unavailable");
+      return projectFactoryService.captureWakeAuthority();
+    },
+  });
+  agentManager.setChecklistWakeConditionsReadiness(checklistReady);
+  const monitorAvailable = checklistWakes.isMonitoring.bind(checklistWakes);
+  agentManager.setChecklistWakeMonitorAvailability(monitorAvailable);
   const blockedTaskReviews = new BlockedTaskReviewService({
+    monitorAvailable,
     agentManager,
     agentStorage,
     logger,
     // Read on every scan so the host setting applies without a restart.
     enabled: () => daemonConfigStore.get().blockedWorkReview === true,
+    pausedFactoryProjects: async () => {
+      const list = await projectFactoryService?.list();
+      return new Set(
+        (list?.projects ?? [])
+          .filter((project) => project.paused || project.drain)
+          .map((project) => project.projectId),
+      );
+    },
+    // Only a run that will really happen within a day counts as a wake: a schedule held for
+    // quota may never fire, and a weekly one would hide a stalled thread for a week.
+    scheduledWakes: async () => {
+      const horizon = Date.now() + 24 * 60 * 60_000;
+      return new Set(
+        (await scheduleService.list()).flatMap((schedule) =>
+          schedule.status === "active" &&
+          schedule.quotaState?.state !== "held" &&
+          schedule.nextRunAt &&
+          Date.parse(schedule.nextRunAt) <= horizon &&
+          schedule.target.type === "agent"
+            ? [schedule.target.agentId]
+            : [],
+        ),
+      );
+    },
   });
   const usageLimitResumes = new UsageLimitResumeService({
     agentManager,
@@ -1755,13 +2156,21 @@ export async function createPaseoDaemon(
     logger,
     autoResumeEnabled: (provider) =>
       daemonConfigStore.get().providers?.[provider]?.autoResumeAfterUsageLimit !== false,
-    readUsage: async (provider) => {
+    readUsage: async (provider, model) => {
       const usage = await providerUsageService.listUsage({ forceRefresh: true });
-      return readingFromProviderUsage(
-        usage.providers.find((entry) => entry.providerId === provider),
-        Date.now(),
-      );
+      const entry = usage.providers.find((candidate) => candidate.providerId === provider);
+      const scoped = entry
+        ? usageForLaunchModel(entry, agentManager.resolveProviderType(provider), model)
+        : undefined;
+      return readingFromProviderUsage(scoped, Date.now());
     },
+    onProviderRecovered: (provider, model) => {
+      accountQuotaGate.clearLiveStop(provider, model, { recordCompletion: true });
+      providerUsageService.invalidate(provider);
+      void accountQuotaGate.recheckWaitingAgents(provider);
+      notifyScheduleQuotaRecovered?.(provider);
+    },
+    recheckWaitingQueues: () => accountQuotaGate.recheckWaitingAgents(),
   });
   quotaReservePolling.start();
   // Hosted sessions still running a turn are attached and registered for adoption before any
@@ -1770,6 +2179,19 @@ export async function createPaseoDaemon(
     routing: sessionHostRouting,
     agents: agentStorage,
     logger,
+    isPrivateAcceptance: (agentId) => agentManager.isPrivateFactoryAcceptance(agentId),
+    retainHostedDelivery: createHostedDeliveryRetention(
+      config.paseoHome,
+      serverId,
+      workspaceRegistry,
+      agentStorage,
+      factoryHome,
+    ),
+    retainFactoryOrphan: createFactoryOrphanRetention(
+      config.paseoHome,
+      workspaceRegistry,
+      factoryHome,
+    ),
   }).catch((error: unknown) => {
     logger.warn(
       { err: error, adoptions: sessionHostRouting.adoptions.size },
@@ -1777,9 +2199,10 @@ export async function createPaseoDaemon(
     );
     return null;
   });
-  // A hosted session that ends with its host continues the way a restart would.
-  sessionHostRouting.onSessionLost = (agentId) => {
-    void agentManager.continueAfterHostedSessionLoss(agentId);
+  // A hosted session that ends with its host continues the way a restart would when it had a turn
+  // or background work in progress; an idle one is released and reopens on demand.
+  sessionHostRouting.onSessionLost = (agentId, loss, reason) => {
+    void agentManager.continueAfterHostedSessionLoss(agentId, loss, reason);
   };
   const hostedIdleRelease = startIdleReleaseForUpgrade(
     config.paseoHome,
@@ -1801,24 +2224,221 @@ export async function createPaseoDaemon(
     }
   });
   logger.info({ elapsed: elapsed() }, "Schedule service initialized");
-  // A standalone daemon's one-time primary connection choice; installations choose centrally.
-  const adoptPrimaryConnection = async (primary: MutableDaemonConfig["primaryConnection"]) => {
-    // Never overwrite a choice the owner made while the launch was being resolved.
-    daemonConfigStore.patch((current) =>
-      current.primaryConnection === undefined ? { primaryConnection: primary } : {},
-    );
-  };
   const factoryHosts = () => {
     if (!wsServer) throw new Error("Daemon is not accepting host operations");
     return wsServer.toolHosts();
   };
+  const factoryAccounts = daemonFactoryAccounts({
+    providers: providerSnapshotManager,
+    readUsage: (options) => providerUsageService.listUsage(options),
+    getSettings: () => daemonConfigStore.get(),
+    hosts: factoryHosts,
+    serverId,
+    readInstallationSettings: () => daemonConfigStore.readInstallationSettingsAuthority(),
+  });
+  async function enqueueFactoryMessage(agentId: string, message: string, messageId: string) {
+    const stored = await agentStorage.get(agentId);
+    if (!stored || stored.archivedAt) return false;
+    const agent = await ensureUnarchivedAgentLoaded(agentId, {
+      agentManager,
+      agentStorage,
+      logger,
+    });
+    const rows = await agentManager.getTimelineRows(agent.id);
+    if (
+      rows.some(({ item }) => item.type === "user_message" && item.clientMessageId === messageId)
+    ) {
+      return true;
+    }
+    if (agentManager.hasInFlightRun(agent.id) || agent.pendingPermissions.size > 0) return false;
+    const hold = agent.config.usageLimitHold;
+    if (hold && !hold.releasedAt) return false;
+    await startAgentRun(agentManager, agent.id, formatSystemNotificationPrompt(message), logger, {
+      runOptions: { origin: "agent", clientMessageId: messageId },
+    });
+    return true;
+  }
+  async function openFactoryPublishers() {
+    const standaloneBuilderPublication = await loadStandaloneBuilderPublication({
+      paseoHome: config.paseoHome,
+      standalone:
+        !process.env.VORTEO_INSTALLATION_CLIENT_CONFIG &&
+        !daemonConfigStore.get().sharedProviderPreferences?.installation,
+    }).catch((err: unknown) => {
+      logger.warn({ err }, "Standalone Factory Builder publication is unavailable");
+      return null;
+    });
+    const managedBuilderPublication = createManagedHostBuilderPublication({
+      paseoHome: config.paseoHome,
+      identity: factoryHome ? { environment: factoryHome.environment, serverId } : null,
+    });
+    return {
+      standaloneBuilderPublication,
+      managedBuilderPublication,
+      builderPublication: standaloneBuilderPublication?.forProject,
+    };
+  }
+  const { standaloneBuilderPublication, managedBuilderPublication, builderPublication } =
+    await openFactoryPublishers();
+
+  let factoryShutdown: Promise<void> | undefined;
+  function stopFactory(step?: (label: string) => void): Promise<void> {
+    const settle = (label: string, close: () => Promise<void> | undefined) =>
+      withTimeout({
+        promise: Promise.resolve().then(close),
+        timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+        label,
+      }).catch((err: unknown) => {
+        logger.warn({ err, label }, "Factory shutdown stage did not finish");
+      });
+    return (factoryShutdown ??= (async () => {
+      step?.("Lean Factory");
+      await settle("Lean Factory owner bridge close", async () => {
+        await startingLeanOwnerBridge;
+        const bridge = leanOwnerBridge;
+        leanOwnerBridge = null;
+        await bridge?.close();
+      });
+      await settle("Lean Factory shutdown", () => leanFactory?.shutdown());
+      step?.("Factory Builder publishers");
+      await Promise.all([
+        settle("standalone Factory Builder publisher close", () =>
+          standaloneBuilderPublication?.close(),
+        ),
+        settle("managed Factory Builder publisher close", managedBuilderPublication.close),
+      ]);
+    })());
+  }
+  const machineHost = await loadFactoryMachineBootstrap({
+    factoryHome,
+    paseoHome: config.paseoHome,
+    clientConfigFile: process.env.VORTEO_INSTALLATION_CLIENT_CONFIG,
+    serverId,
+    logger,
+  });
+  async function openLeanOwnerBridge() {
+    if (factoryShutdown) return;
+    const clientConfigFile = process.env.VORTEO_INSTALLATION_CLIENT_CONFIG;
+    if (factoryHome?.environment !== "host" || !clientConfigFile) return;
+    try {
+      leanOwnerBridge = await startManagedLeanOwnerBridge({
+        clientConfigFile,
+        paseoHome: config.paseoHome,
+        serverId,
+        handlers: leanHandlers,
+        async verifyAuthority(scope) {
+          const authority = await daemonConfigStore.readInstallationSettingsAuthority();
+          return (
+            authority?.environment === "host" &&
+            authority.installationId === scope.installationId &&
+            authority.serverId === scope.serverId
+          );
+        },
+      });
+      if (factoryShutdown) {
+        const bridge = leanOwnerBridge;
+        leanOwnerBridge = null;
+        await bridge.close();
+      }
+    } catch (err) {
+      logger.warn({ err }, "Lean Factory verified owner actions are unavailable");
+    }
+  }
+  leanFactory = openLeanFactory({
+    createGitHub: dependencies.createLeanGitHub,
+    async hasFactoryWorkspaces() {
+      return (await archiveWorkspaceRegistry.list()).some(
+        (workspace) => workspace.factoryMembership,
+      );
+    },
+    async setupRepository(root) {
+      const { remoteUrl } = await workspaceGitService.getCheckout(root);
+      return remoteUrl ? (parseGitHubRemoteUrl(remoteUrl)?.repo ?? null) : null;
+    },
+    pauseSessions: sessionHostRouting,
+    delivery: createNativeDeliveryProvider({
+      paseoHome: config.paseoHome,
+      projects: projectRegistry,
+      authorizeArtifactDirectory: machineHost.authorizeArtifactDirectory,
+      canRun: () => !agentManager.isRestartDraining(),
+      async isManagedHost() {
+        if (factoryHome?.environment !== "host") return false;
+        const authority = await daemonConfigStore.readInstallationSettingsAuthority();
+        return authority?.environment === "host" && authority.serverId === serverId;
+      },
+      async notifyOwner(payload) {
+        if (config.pushNotificationSender) return config.pushNotificationSender.send(payload);
+        if (!wsServer) throw new Error("The installation push sender is not available.");
+        await wsServer.sendPushNotification(payload);
+      },
+      unavailable(projectId, reason) {
+        logger.warn({ projectId, reason }, "Lean Factory native delivery unavailable");
+      },
+    }),
+    builderPublication,
+    managedBuilderPublication: managedBuilderPublication.forProject,
+    paseoHome: config.paseoHome,
+    serverId,
+    logger,
+    settings: () => daemonConfigStore.get(),
+    readAuthority: () => daemonConfigStore.readInstallationSettingsAuthority(),
+    readRecipeAuthority: () => daemonConfigStore.readInstallationSettingsAuthority(),
+    factoryAccounts,
+    providerSnapshot: () => providerSnapshotManager.listProviders({ wait: false }),
+    ...machineHost,
+    readUsage: (options) => providerUsageService.listUsage(options),
+    runner: {
+      agentManager,
+      agentStorage,
+      createAgent,
+      logger,
+    },
+    get localEnvironment() {
+      return factoryHome?.environment;
+    },
+    async ensureConversation(projectId, kind) {
+      return projectFactoryService?.ensureLeanConversation(projectId, kind);
+    },
+    enqueueConversation: enqueueFactoryMessage,
+    workspace: {
+      projects: projectRegistry,
+      workspaces: workspaceRegistry,
+      onWorkspaceChanged: (workspaceId) => void emitWorkspaceUpdatesExternal([workspaceId]),
+    },
+    operations: {
+      questions: {
+        readQuestions: (agentId) => agentManager.readQuestions(agentId),
+        async mutateQuestions(agentId, mutation) {
+          await ensureUnarchivedAgentLoaded(agentId, { agentManager, agentStorage, logger });
+          return agentManager.mutateQuestions(agentId, mutation);
+        },
+      },
+      push: {
+        async send(payload) {
+          if (config.pushNotificationSender) return config.pushNotificationSender.send(payload);
+          if (!wsServer) throw new Error("The installation push sender is not available.");
+          await wsServer.sendPushNotification(payload);
+        },
+      },
+    },
+    async enqueue(runner, message, messageId) {
+      if (runner.serverId !== null) return false;
+      return enqueueFactoryMessage(runner.agentId, message, messageId);
+    },
+  });
   projectFactoryService = new ProjectFactoryService({
     paseoHome: config.paseoHome,
     serverId,
-    home: createFactoryHomeClient(process.env.VORTEO_INSTALLATION_CLIENT_CONFIG),
+    home: factoryHome,
     projects: projectRegistry,
     workspaces: workspaceRegistry,
     agentStorage,
+    get lean() {
+      return leanFactory?.mode;
+    },
+    async canOpenLeanConversation(projectId, repository) {
+      return (await leanFactory?.canOpenConversation(projectId, repository)) === true;
+    },
     createAgent,
     createWorkspace: async (input) => {
       const workspace = await workspaceProvisioning.createWorkspaceForDirectory(
@@ -1850,7 +2470,7 @@ export async function createPaseoDaemon(
         switchAgentProfileCommand(
           { ...createAgentCommandDependencies, providerSnapshotManager },
           { agentId, provider: launch.provider, profileId: launch.profileId, reason: "manual" },
-          { standingInstructions },
+          { standingInstructions, expectedQuotaModel: launch.expectedQuotaModel },
         ),
     },
     defaultLaunch: () =>
@@ -1858,26 +2478,15 @@ export async function createPaseoDaemon(
         providers: providerSnapshotManager,
         readUsage: (options) => providerUsageService.listUsage(options),
         getSettings: () => daemonConfigStore.get(),
-        adoptPrimary: adoptPrimaryConnection,
         refreshSupport: () => daemonConfigStore.refreshPrimaryConnectionSupport(),
       }),
     profileProvider: (profileId) => profileProvider(profileId, daemonConfigStore.get()),
-    accounts: daemonFactoryAccounts({
-      providers: providerSnapshotManager,
-      readUsage: (options) => providerUsageService.listUsage(options),
-      getSettings: () => daemonConfigStore.get(),
-      hosts: factoryHosts,
-      serverId,
-      readInstallationSettings: () => daemonConfigStore.readInstallationSettingsAuthority(),
-    }),
+    accounts: factoryAccounts,
     hosts: factoryHosts,
     schedules: scheduleService,
     onWorkspacesChanged: (workspaceIds) => void emitWorkspaceUpdatesExternal(workspaceIds),
     logger,
   });
-  void projectFactoryService
-    .start()
-    .catch((error) => logger.warn({ err: error }, "Per-project Factory did not start"));
   let optimizerAgent: { stop: () => void } | null = null;
   const startOptimizerSeeding = (environment: SystemEnvironment) =>
     startOptimizerAgent({
@@ -1888,7 +2497,6 @@ export async function createPaseoDaemon(
       providers: providerSnapshotManager,
       readUsage: (options) => providerUsageService.listUsage(options),
       getSettings: () => daemonConfigStore.get(),
-      adoptPrimary: adoptPrimaryConnection,
       refreshSupport: () => daemonConfigStore.refreshPrimaryConnectionSupport(),
       // Any settings change, such as a newly connected account or a new default profile.
       onSettingsChange: (handler) => daemonConfigStore.onChange(() => handler()),
@@ -1900,6 +2508,36 @@ export async function createPaseoDaemon(
     if (optimizerAgent === null) optimizerAgent = startOptimizerSeeding(environment);
   };
   logger.info({ elapsed: elapsed() }, "Loading persisted agent registry");
+  const measureInterval = createDashboardIntervalUsage();
+  const readDashboardSources = dependencies.collectDashboardSources ?? collectDashboardSources;
+  const newsletterAudience = createNewsletterAudienceCollector({ paseoHome: config.paseoHome });
+  const dashboard = createDashboardCollector(
+    config.paseoHome,
+    async (_signal, at, lastRecordedAt) => {
+      const [projects, workspaces, agents] = await Promise.all([
+        projectRegistry.list(),
+        archiveWorkspaceRegistry.list(),
+        agentStorage.list(),
+      ]);
+      return {
+        values: {
+          ...summarizeDashboard(projects, workspaces, agents),
+          ...measureInterval(agents, at, lastRecordedAt),
+        },
+        scopes: summarizeDashboardScopes(workspaces, agents),
+      };
+    },
+    logger,
+    async (home, now, values, signal) =>
+      readDashboardSources(
+        home,
+        now,
+        values,
+        signal,
+        await projectRegistry.list(),
+        newsletterAudience,
+      ),
+  );
   const persistedRecords = await agentStorage.list();
   logger.info(
     { elapsed: elapsed() },
@@ -1917,23 +2555,30 @@ export async function createPaseoDaemon(
     serverId,
     logger,
     waitForRestartHoldRelease: (signal) => agentManager.waitForRestartHoldRelease(signal),
+    // A creator that stops watching a child no longer counts as able to answer its approvals.
+    onWatchesChanged: (childAgentId) => agentManager.refreshCreatorWatch(childAgentId),
     messages: () => {
       if (!wsServer) throw new Error("Daemon is not accepting agent messages");
       return wsServer.agentMessages;
     },
+    // A quota-latched caller is still active: its notifications wait for the latch to clear
+    // instead of being dropped, so a supervisor learns what finished while it was paused.
     callerIsActive: async (agentId) => {
       const record = await agentStorage.get(agentId);
-      return record
-        ? !record.archivedAt &&
-            !record.config?.quotaPausedAt &&
-            !agentManager.getAgent(agentId)?.config.quotaPausedAt
-        : Boolean(agentManager.getAgent(agentId)) &&
-            !agentManager.getAgent(agentId)?.config.quotaPausedAt;
+      return record ? !record.archivedAt : Boolean(agentManager.getAgent(agentId));
     },
+    callerIsHeld: async (agentId) =>
+      Boolean(
+        agentManager.getAgent(agentId)?.config.quotaPausedAt ??
+        (await agentStorage.get(agentId))?.config?.quotaPausedAt,
+      ),
     ...createFinishObservation({
       agentManager,
       agentStorage,
       waitForResume: restartRecovery.waitForResume,
+      // A hosted turn still running at startup is reported live once adopted, never from the
+      // closed status the previous worker stored at shutdown.
+      pendingAdoption: (agentId) => sessionHostRouting.adoptions.has(agentId),
       serverId,
       logger,
       messages: () => {
@@ -1946,6 +2591,10 @@ export async function createPaseoDaemon(
       },
     }),
   });
+
+  agentManager.setCreatorWatchProbe((creatorAgentId, childAgentId) =>
+    finishSubscriptions.isWatchedBy(creatorAgentId, childAgentId),
+  );
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
@@ -2001,6 +2650,20 @@ export async function createPaseoDaemon(
       await emitWorkspaceUpdatesExternal([workspace.workspaceId]);
       return workspace;
     },
+    registerProjectForDirectory: async (cwd) => {
+      // Whatever the Projects folder policy says, the daemon's own state is never a project.
+      if (isDaemonStateDirectory(cwd, config.paseoHome)) {
+        throw new Error(
+          `${cwd} holds or contains this daemon's own state, so it cannot become a project. Pass projectId to file it under an existing project.`,
+        );
+      }
+      const rejection = await findNewProjectRejection(newProjectPolicy, cwd, {
+        projectRegistry,
+        workspaceRegistry,
+      });
+      if (rejection) throw rejection;
+      return workspaceProvisioning.findOrCreateProjectForDirectory(cwd);
+    },
     workspaceScripts: createWorkspaceScriptsService({
       serviceProxy,
       scriptRuntimeStore,
@@ -2023,6 +2686,7 @@ export async function createPaseoDaemon(
     markWorkspaceArchiving: markWorkspaceArchivingExternal,
     clearWorkspaceArchiving: clearWorkspaceArchivingExternal,
     ensureWorkspaceForCreate: createAgentCommandDependencies.ensureWorkspaceForCreate,
+    pickTeamWorkerAccount: createAgentCommandDependencies.pickTeamWorkerAccount,
     createPaseoWorktree: createAgentCommandDependencies.createPaseoWorktree,
     browserToolsEnabled: browserToolsPolicy.isEnabled(),
     browserToolsBroker,
@@ -2039,12 +2703,14 @@ export async function createPaseoDaemon(
     logger,
   });
   const createAgentToolCatalog = (runtime: PaseoToolRuntimeContext) =>
-    createPaseoToolCatalog(createAgentToolHostDependencies(runtime));
+    createNativePaseoToolCatalog(createAgentToolHostDependencies(runtime), leanHandlers);
   const setAgentProviderToolsEnabled = (enabled: boolean) => {
     agentProviderRuntime.setPaseoToolCatalog(
       enabled ? createPaseoAgentToolManifest(createAgentToolHostDependencies({})) : null,
     );
   };
+  // Agent tools and client sessions reach the Previews gallery through the manager.
+  agentManager.previews = previews;
   agentManager.setPaseoToolCatalogFactory(createAgentToolCatalog);
   agentManager.setPaseoToolsEnabled(config.mcpInjectIntoAgents !== false);
   setAgentProviderToolsEnabled(config.mcpEnabled !== false && config.mcpInjectIntoAgents !== false);
@@ -2160,7 +2826,9 @@ export async function createPaseoDaemon(
 
   logger.info({ elapsed: elapsed() }, "Bootstrap complete, ready to start listening");
 
+  let dashboardStopRequested = false;
   const start = async () => {
+    dashboardStopRequested = false;
     let mainStarted = false;
     try {
       localCredential = await writeLocalCredential(config.paseoHome);
@@ -2209,6 +2877,11 @@ export async function createPaseoDaemon(
             });
             daemonConfigStore.onFieldChange("appendSystemPrompt", (value) => {
               agentManager.setAppendSystemPrompt(typeof value === "string" ? value : "");
+            });
+            daemonConfigStore.onFieldChange("timeZone", () => {
+              agentManager.setOwnerTimeZone(
+                effectiveTimeZoneName(daemonConfigStore.get().timeZone),
+              );
             });
             const relayEnabled = config.relayEnabled ?? false;
             const relayEndpoint = config.relayEndpoint ?? "relay.paseo.sh:443";
@@ -2324,7 +2997,15 @@ export async function createPaseoDaemon(
             providerSnapshotManager.settlePluginProviders();
             restartRecovery.resumePending();
             await finishSubscriptions.start();
+            startingLeanOwnerBridge = openLeanOwnerBridge();
+            await startingLeanOwnerBridge;
+            leanFactory?.activate();
+            checklistMonitoring = true;
+            checklistWakes.start();
             wsServer.beginAcceptingConnections();
+            void projectFactoryService
+              ?.start()
+              .catch((error) => logger.warn({ err: error }, "Per-project Factory did not start"));
             const relaySecurityLogger = logger.child({ module: "relay-security" });
             relayRuntime = createRelayRuntime({
               config: {
@@ -2398,7 +3079,7 @@ export async function createPaseoDaemon(
           .get(agentId)
           .then((record) =>
             record?.lastStatus === "running" && !record.archivedAt
-              ? agentManager.continueAfterHostedSessionLoss(agentId)
+              ? agentManager.continueAfterHostedSessionLoss(agentId, "turn", "recorded_running")
               : undefined,
           )
           .catch((error: unknown) =>
@@ -2410,11 +3091,15 @@ export async function createPaseoDaemon(
       // model loading doesn't block the server from accepting connections.
       speechService.start();
       scriptHealthMonitor.start();
+      if (!dashboardStopRequested) dashboard.start();
       blockedTaskReviews.start();
       usageLimitResumes.start();
       // After listening, so the first Optimizer agent never delays startup.
       void systemSeeded.then(activateOptimizerAgent);
     } catch (error) {
+      await dashboard.stop();
+      checklistMonitoring = false;
+      checklistWakes.stop();
       blockedTaskReviews.stop();
       usageLimitResumes.stop();
       idleSessionRelease.stop();
@@ -2424,6 +3109,8 @@ export async function createPaseoDaemon(
       quotaPreflight.stop();
       wsServer?.prepareForShutdown();
       agentManager.prepareForShutdown();
+      projectFactoryService?.stop();
+      await stopFactory();
       await scheduleService.stop().catch(() => undefined);
       const governedFailures: unknown[] = [];
       try {
@@ -2461,12 +3148,19 @@ export async function createPaseoDaemon(
   };
 
   /** onStep names each awaited stage, so a stalled shutdown reports where it stopped. */
-  const stop = async (options?: { onStep?: (step: string) => void; keepTerminals?: boolean }) => {
-    const step = options?.onStep ?? (() => {});
+  const stop = async (
+    options: { onStep?: (step: string) => void; keepTerminals?: boolean } = {},
+  ) => {
+    // A pending start can finish after shutdown has begun.
+    dashboardStopRequested = true;
+    const dashboardStopped = dashboard.stop();
+    const step = options.onStep ?? (() => {});
     optimizerAgent?.stop();
     projectFactoryService?.stop();
     // A stopped daemon never starts it later, even if seeding settles now.
     optimizerAgent = { stop: () => {} };
+    checklistMonitoring = false;
+    checklistWakes.stop();
     blockedTaskReviews.stop();
     usageLimitResumes.stop();
     quotaPreflight.stop();
@@ -2475,7 +3169,13 @@ export async function createPaseoDaemon(
     agentManager.prepareForShutdown();
     // Revoke remote execution authority before asynchronous fork teardown.
     step("hub relationships");
-    await hubRelationships.stop();
+    try {
+      await hubRelationships.stop();
+    } finally {
+      await stopFactory(step);
+      step("dashboard sampling");
+      await dashboardStopped;
+    }
     step("schedules");
     await scheduleService.stop().catch(() => undefined);
     const governedFailures: unknown[] = [];
@@ -2491,7 +3191,7 @@ export async function createPaseoDaemon(
     }
     step("governor observations");
     await governorObservations.stop();
-    const keepTerminals = options?.keepTerminals === true;
+    const keepTerminals = options.keepTerminals === true;
     let terminalShutdownError: unknown = null;
     localCredential = null;
     step("local credential");
@@ -2503,6 +3203,8 @@ export async function createPaseoDaemon(
     unsubscribePluginProviders();
     workspaceReconciliation.dispose();
     scriptHealthMonitor.stop();
+    stopPreviewBrokerWatch();
+    installPreviewBrokerRestarter(null);
     step("quota reserve polling");
     await quotaReservePolling.stop();
     await providerUsageService.stopHistorySampling();
@@ -2521,6 +3223,11 @@ export async function createPaseoDaemon(
     await idleRuntimeCleanup.close();
     // Freeze both ingress and registration before taking the agent closure snapshot.
     wsServer?.prepareForShutdown();
+    // A finish notification still waiting for its coordinator's turn is refused as a restart hold
+    // while its subscription runs, so the subscription stores the outcome and the restarted daemon
+    // delivers it once. Let the refusals reach their handlers before observers stop.
+    wsServer?.agentMessages.refuseReplayable(new RestartHoldError());
+    await new Promise<void>((resolve) => setImmediate(resolve));
     await finishSubscriptions.close();
     await wsServer?.agentMessages.close();
     agentManager.prepareForShutdown();
@@ -2533,12 +3240,30 @@ export async function createPaseoDaemon(
       label: "drain plugin lifecycle events",
     }).catch((error) => logger.warn({ err: error }, "Plugin lifecycle events did not finish"));
     step("flush agents");
-    await agentManager.flushForShutdown().catch(() => undefined);
+    let shutdownFlushTimedOut = false;
+    await withTimeout({
+      promise: agentManager.flushForShutdown(),
+      timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+      label: "flush agent shutdown tasks",
+    }).catch((error) => {
+      shutdownFlushTimedOut = true;
+      logger.warn({ err: error }, "Agent shutdown tasks did not finish before provider shutdown");
+    });
     detachAgentStoragePersistence();
     step("agent storage");
     await agentStorage.flush().catch(() => undefined);
     step("provider runtime");
     await agentProviderRuntime.shutdown();
+    if (shutdownFlushTimedOut) {
+      await withTimeout({
+        promise: agentManager.flushForShutdown(),
+        timeoutMs: AGENT_CLOSE_TIMEOUT_MS,
+        label: "flush agent shutdown tasks after provider shutdown",
+      }).catch((error) =>
+        logger.warn({ err: error }, "Agent shutdown tasks did not finish after provider shutdown"),
+      );
+      await agentStorage.flush().catch(() => undefined);
+    }
     // Closing the connection never waits on the host and leaves its sessions running.
     sessionHostConnector.close();
     step("plugins");

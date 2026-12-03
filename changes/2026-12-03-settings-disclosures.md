@@ -1,8 +1,8 @@
 ### Fixes
 
-- Expandable settings show their state and group related controls under their heading.
-- Install progress and important sidebar notices stay visible in Settings. The install row fits its contents and opens the full status.
+- Settings show up and down carets beside expandable sections and group the controls under their heading.
+- Sidebar install notices fit their contents and open the full installation status from View status.
 
 ## Maintenance review
 
-Adapted the shared disclosure, install row and status navigation to the Lab settings interface and its existing owner locks.
+Shared settings disclosures preserve search reveals, health jumps and nested row layouts. The README and installation guide describe the independent sidebar install row.

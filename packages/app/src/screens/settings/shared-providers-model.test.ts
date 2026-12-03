@@ -1,8 +1,12 @@
 import { expect, test } from "vitest";
 import type { InstallationProvider } from "@getpaseo/protocol/installation-provider";
 import {
+  awaitingFirstConnection,
+  connectionsNeedingSignIn,
   groupInstallationProviders,
+  providerFamilyGroup,
   providersNeedingAttention,
+  type SignInSource,
   type ProviderDetectionSource,
 } from "./shared-providers-model";
 
@@ -114,6 +118,77 @@ test("detection is unknown while a snapshot loads, and off by default meanwhile"
   expect([checking.enabled, checking.installed]).toEqual([false, null]);
 });
 
+test("a saved family choice stays reversible through disable, reload, restoration and re-enable", () => {
+  const definition: InstallationProvider = {
+    ...builtin("codex"),
+    accountId: "work",
+    policy: { label: "Work", order: 3 },
+  };
+  const untouched = builtin("pi");
+  function familyState(saved: InstallationProvider, status: string | undefined) {
+    const families = groupInstallationProviders(
+      [saved, untouched],
+      "active",
+      detection(status === undefined ? undefined : { codex: status, pi: "unavailable" }),
+    );
+    return families.map((family) => ({
+      id: family.id,
+      enabled: family.enabled,
+      installed: family.installed,
+      controllable: family.controllable,
+      group: providerFamilyGroup(family),
+    }));
+  }
+  const available = {
+    id: "pi",
+    enabled: false,
+    installed: false,
+    controllable: false,
+    group: "available",
+  };
+  expect(familyState(definition, "ready")).toEqual([
+    { id: "codex", enabled: true, installed: true, controllable: true, group: "on" },
+    available,
+  ]);
+  const disabled = { ...definition, policy: { ...definition.policy, enabled: false } };
+  const off = { id: "codex", enabled: false, installed: false, controllable: true, group: "off" };
+  expect(familyState(disabled, "unavailable")).toEqual([off, available]);
+  // Recompute from saved definitions with no in-memory history of the ready snapshot.
+  expect(familyState(structuredClone(disabled), "unavailable")).toEqual([off, available]);
+  expect(familyState(disabled, undefined)[0]).toEqual({ ...off, installed: null });
+  const removed = { ...disabled, removed: true };
+  expect(familyState(removed, "unavailable")).toEqual([available]);
+  const restored = { ...structuredClone(removed), removed: false };
+  expect(familyState(restored, "unavailable")).toEqual([off, available]);
+  const [family] = groupInstallationProviders(
+    [restored],
+    "active",
+    detection({ codex: "unavailable" }),
+  );
+  expect(family.accounts[0].definitions).toEqual([restored]);
+  expect(restored.bindings).toEqual(definition.bindings);
+  expect(restored.accountId).toBe(definition.accountId);
+  expect(restored.policy).toEqual({ ...definition.policy, enabled: false });
+  // Missing bindings do not erase a saved choice or prove installation.
+  expect(familyState({ ...restored, bindings: {} }, "ready")).toEqual([off, available]);
+  expect(familyState({ ...definition, bindings: {} }, "ready")[0]).toMatchObject({
+    installed: false,
+    controllable: false,
+    group: "available",
+  });
+  const enabled = { ...restored, policy: { ...restored.policy, enabled: true } };
+  for (const [status, installed] of [
+    ["unavailable", false],
+    ["loading", null],
+    ["ready", true],
+  ] as const) {
+    expect(familyState(structuredClone(enabled), status)).toEqual([
+      { id: "codex", enabled: true, installed, controllable: true, group: "on" },
+      available,
+    ]);
+  }
+});
+
 test("needs attention skips failing providers that are off by default", () => {
   const entries = [
     // Missing CLI that the owner never enabled: not attention.
@@ -182,4 +257,69 @@ test("plugin family names do not depend on account order", () => {
   ]) {
     expect(groupInstallationProviders(definitions)[0].name).toBe("Custom CLI");
   }
+});
+
+test("reconnect walks expired connections on Host and leaves first connections to their row", () => {
+  const families = groupInstallationProviders(
+    [
+      {
+        id: "account/work",
+        providerType: "codex",
+        accountId: "work",
+        bindings: { host: "codex-work", dev: "codex-work" },
+        policy: { label: "Work", enabled: true },
+      },
+      {
+        id: "account/home",
+        providerType: "codex",
+        accountId: "home",
+        bindings: { host: "codex-home" },
+        policy: { label: "Home", enabled: true },
+      },
+      {
+        id: "claude/default",
+        providerType: "claude",
+        bindings: { host: "claude" },
+        policy: { enabled: true },
+      },
+    ],
+    "active",
+    [{ serverId: "host", kind: "host", entries: [{ provider: "codex-work", status: "ready" }] }],
+  );
+  const sources: SignInSource[] = [
+    {
+      serverId: "dev",
+      kind: "container",
+      providers: { "codex-work": { extends: "codex" } } as SignInSource["providers"],
+      entries: [],
+      usage: [],
+    },
+    {
+      serverId: "host",
+      kind: "host",
+      providers: {
+        "codex-work": { extends: "codex" },
+        "codex-home": { extends: "codex" },
+        claude: {},
+      } as SignInSource["providers"],
+      entries: [{ provider: "claude", status: "error", enabled: true }],
+      usage: [
+        {
+          providerId: "codex-work",
+          authRecovery: { method: "device_code", instructions: "" },
+        },
+        { providerId: "codex-home", status: "available" },
+      ] as unknown as SignInSource["usage"],
+    },
+  ];
+  // Sign-in runs on Host even when Dev is listed first.
+  expect(connectionsNeedingSignIn(families, sources)).toMatchObject([
+    { accountId: "account/work", serverId: "host", action: "Reconnect", name: "Work" },
+    { accountId: "default/claude", action: "Connect" },
+  ]);
+  const claude = families.find((family) => family.id === "claude")!;
+  claude.installed = true;
+  expect(awaitingFirstConnection(claude, sources)).toMatchObject({ action: "Connect" });
+  // Without a snapshot yet, a Claude connection is not called signed out.
+  expect(awaitingFirstConnection(claude, [{ ...sources[1]!, entries: undefined }])).toBeNull();
 });

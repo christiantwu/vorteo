@@ -4,10 +4,1050 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
-- Removed the recurring worktree setup notice. Optional setup commands remain in Project Settings.
+- Projects can allow an enrolled secondary Host to build trusted ready issues while the primary is offline. Sensitive plans still require approval, and the primary reviews the published changes.
+- After provider reconnection succeeds, Done is the primary action.
 
-- Show a project's Factory in the sidebar even before it has a workspace.
-- After a provider reconnects, Done is the primary action.
+## 26.12.200 - 2026-12-02
+
+### Factory updates
+
+- The managed Codex launcher recognizes the verified macOS build. Pausing a live Lean project can recover an existing lease after verifying the exact GitHub comment and its author.
+
+### Fixes
+
+- Fetch OpenCode model and agent catalogs without loading the Paseo session bridge plugin, avoiding plugin dependency installation during catalog refresh. Session servers retain the bridge and user OpenCode configuration remains intact. Forced catalog refresh also retires the session generation so subsequent sessions pick up provider and configuration changes. Cold bridge session creation gets a bounded two-minute allowance while plugin dependencies are absent; warm and undecorated sessions retain the thirty-second budget.
+- Allow workspace pane remount browser tests three minutes so cold OpenCode bridge startup can finish within its existing two-minute budget.
+- Wait for the workspace sidebar save to settle before measuring Command Center file search layout stability.
+- Defer reattachment of local Lean Factory `lead` Builders during `runtime.recover()` when their lease was released by `pause-all`, keeping `builderIngress` closed until normal re-claim re-acquires the lease and `verifyPausedLeadContinuity` (plus `verifyBuilderRestore` immediately before ingress registration) proves continuity of the original claim attempt, runner, branch head, private plan, and go approval before reattaching and consuming the saved reply once.
+- Isolate per-issue `runtime.recover()` failures in `createLeanBootstrap` so one issue that cannot recover detaches cleanly and logs a warning without stalling recovery and reconciliation of other issues.
+- Accept a standalone `FACTORY BUILDER PLAN` or `FACTORY BUILDER READY` line after summary prose (including CRLF line endings) in `builder-runtime.ts`, scanning line offsets directly so UTF-8 payload byte limits apply to the exact unnormalized slice and failing closed on any repeated or mixed structured header lines, trailing text after the JSON payload, or oversized payloads.
+- Record created live Lean Factory lease comment identities in `recordLiveIssueComment` so live projects pause and release leases cleanly without failing `cleanupPending`.
+- Strictly resolve pre-existing unrecorded held live lease comments during `releasePausedLease` by verifying the trusted authenticated GitHub author, exact issue URL, exact active lease body, and uniqueness (failing closed on missing, mismatched, ambiguous, or rehearsal-sentinel entries).
+- Discover the fixed macOS ChatGPT Codex binary path independently in `findDefaultCodexBinary` and accept exact verified Codex build `0.169.0-alpha.11.1` alongside `0.162.1` for confined Lean Factory sessions.
+- Lean Factory can verify submitted Git changes on Windows using an isolated, empty global Git configuration.
+- Moved the mobile maintenance status bar below the top mobile toolbar (`CompactHeader` and mobile `ScreenHeader`) and styled it with the active theme's workspace backdrop, accent tint, hairline dividers, and overdue warning tint, while surfacing `past deadline` in both the mobile bar and sidebar row when a turn hold passes its deadline.
+- Fixed the mobile draft composer layout where pre-submit draft tabs reserved 40% of the viewport for an empty conversation stream and fixed-height inline profile controls pushed the message input below the bottom of the screen. Draft tabs now use full available viewport height before submission and shrink the inline environment, account, and profile chooser ahead of the message input on short mobile viewports.
+- Prevented Antigravity turns sleeping on one-shot `schedule` timers from blocking installation updates indefinitely: `schedule` timers no longer keep a settled turn open, ACP steering can now wake an in-flight prompt sleeping solely on non-qualifying timer tools so restart-drain warnings reach the agent, and `AgentManager` records a visible timeline warning when a provider declines restart-drain steering.
+- The Lean delivery tests use platform-appropriate custody checks and a consistent Git executable. Archived Claude session fixtures include their working directories. The plugin WebSocket test supplies its fixture token reader through daemon startup.
+- The modeled cost total now says it covers all recorded threads. A selected range shows the cost observed during that range, and partial totals say how many environments or hours reported.
+- Counters titled today show as unavailable once their latest sample is from an earlier UTC day.
+- Remove the pinned `@anthropic-ai/claude-code` dependency from `@getpaseo/server` and drop managed packaged-CLI enforcement so daemons, the installation coordinator, and the durable session host resolve `claude` from `PATH` (including `~/.local/bin` fallback directories) like every other provider.
+- Reuse `servicePath` in `scripts/install-execution-host.mjs` so legacy macOS Host daemon and coordinator launchd jobs include `~/.local/bin` and the owner's `PATH`.
+- Unpin `PASEO_CLAUDE_PACKAGE` in `docker/base/Dockerfile` so new Dev images install current Claude Code instead of a stale `2.1.246` pin.
+- Prune `@anthropic-ai/claude-agent-sdk`'s unused ~220 MB bundled per-platform `claude` binaries in installer release builds and Dev Docker images/releases, matching `packages/desktop/scripts/after-pack.js`.
+- Paused automatic queued delivery when an account or scoped model bucket hits quota, requeued unproductive quota refusals before tool progress to the front of the queue without false delivery errors (refusing at the 100-item capacity cap rather than exceeding `QueueSnapshotSchema`), allowed explicit **Send now** overrides, and cleared interrupted `error` lifecycles on auto-resume, **Send now**, account switch, or post-reset queue drain recovery (including opted-out, exhausted-retry, or auto-resume-disabled threads).
+- Matched queue history reconciliation against each submission's active `clientMessageId` so retried queue messages never overwrite earlier rejected attempts.
+- Preserved overdue `nextRunAt` on quota-held heartbeats and schedules (clearing stale quota holds on pause, resume, or cadence/config updates) so missed ticks run one coalesced catch-up turn after recovery, staggered behind queued user messages; stopped blocked-work reviews from claiming rungs or spending cap slots on pre-turn quota blocks while releasing cap slots if a started review stops on quota.
+- Used live in-memory agent `usageLimitHold` state over stale cached storage records while async snapshot persistence catches up during queue admission, hold resumption, resume action handling, and quota team pause reconciliation.
+- Cold and stale agent directory syncs now paginate in 15-agent pages instead of requesting an unpaginated full-directory snapshot frame, preventing oversized responses from blocking WebSocket heartbeats and causing reconnect loops over Wi-Fi.
+- Tapping the sidebar sync retry button now shows an immediate spinner, reconnects an offline sidebar host (bypassing probe backoff) before retrying sync, and reports the outcome.
+- Flattened the `update_questions` and `update_checklist` MCP input schemas so Antigravity and other providers with strict function-declaration schemas load both tools cleanly while preserving strict Zod validation inside both handlers.
+- Added concise phase-transition progress narration guidance to daemon-owned launch instructions and documented live MCP verification requirements for provider integrations in `docs/providers.md`.
+- When a private follow-ups read finds the owner session expired, the panel clears the findings at once and Unlock appears, even while another owner action is running, and unlocking again reloads them.
+- Managed Dev refuses Lean Factory activation before saving a repository claim that would block the Host.
+- The app loads the Lean setup contract from shared source. Spanish and Simplified Chinese now include the Lean setup and overview text.
+- The CLI registers the Factory machine identity command without loading the daemon.
+- Lean Factory holds Host delivery when a settings-only change edits the release recipe or its list of recipe files. Moving the repository baseline cannot bypass the history check.
+- Lean Factory verifies the private Host directory behind a Delivery artifact link and holds an unfinished release if that directory cannot be verified after a restart.
+- Factory keeps pause cleanup pending while it lacks authority to release an owned issue lease.
+- Hosted startup reserves managed orphans for operator recovery when their saved Factory launch and original Host can be verified.
+- The session Host saves Factory close evidence when a provider stops successfully on a graceful shutdown retry.
+- The session Host retries saving Factory runner close evidence during graceful shutdown.
+- Revoke Hub execution authority before awaiting Factory shutdown so a pending create cannot register an owned agent after shutdown begins.
+- Configure managed account resolution inside the provider runtime, keeping generic daemon startup independent of individual providers.
+- Factory and worker teams can select a Claude account for a preset when only another model family has exhausted its quota. Shared limits and account holds still apply. An exhausted limit that names both a model and a surface stays binding regardless of report order.
+- The Factory turn-on and turn-off confirmation opens in production builds. The React Compiler had cached its first empty render, so choosing Turn on Lean Factory… closed the menu and showed nothing.
+- The confirmation suggests the repository from the project's folder on the server it targets. Before, it used the folder on the app's own local daemon, so a Host project opened from an app whose local daemon is Dev sent a blank path, and the Host answered with its own working directory's remote. A blank folder now makes no lookup and leaves the field for manual entry.
+- Recognize private Factory runner paths on Windows after a restart when a saved path uses different letter case.
+- Keep the daemon and ordinary agents available when Lean Factory cannot recover its runner identities. Log the failure and disable Lean for that daemon process.
+- Factory reports pending runner cleanup on paused projects and retains the drain when stopping fails.
+- Share one GitHub write allowance between Lean Factory API mutations and Git pushes. Offline machines retain their share, and writes wait for verified viewer and roster information.
+- Continue draining or resuming the other Factory projects when one Lean project cannot stop or resume. The affected project stays paused and retains its drain for retry.
+- Attempt runner cleanup even after a stop error and retain the lease if a launched runner’s stop cannot be verified.
+- Keep the owner view and rehearsal loop available when the observation history cannot be read or written.
+- Factory can retry paused runner cleanup after losing the close reply, a failed close ledger write, or failing to release the issue lease.
+- A manual Factory pause survives failed cleanup and keeps the project paused when the installation resumes.
+- Saved Antigravity profiles using legacy model effort suffixes (such as `gemini-4-neon-xhigh`) now resolve cleanly to the base catalog model for display and preserve their Antigravity legacy suffix-implied effort when no separate reasoning level is stored, while keeping explicit thinking choices authoritative, leaving non-Antigravity aliases untouched, and hiding the empty Thinking selector on `Orchestrator (Neon)` and other fixed-budget models (unless a stale saved level needs resetting to `Model default`).
+- Composer slash-command loading now deduplicates colliding command and skill names on both the daemon and app boundaries so Antigravity built-in commands no longer trigger duplicate key errors alongside same-named local skills.
+- Switching between wide and compact layouts, opening Settings on a phone, or moving between workspaces no longer reloads the page you are on: the composer, its draft and a plugin's open page stay as they were (#720).
+
+### Maintenance
+
+- Integrated the repaired Lean Factory candidate with quota safety, provider discovery and mobile update monitoring.
+- Cover pause refusal for an owned lease during a Factory dry run.
+- Run the installer tests on pull requests that change installer code or the installer CI job.
+- Distinguish image IDs from manifest digests and report the exit code or signal when container inspection fails.
+- Factory rechecks a Host runner's permitted mode when the daemon retries a mode change after reconnecting a stale provider session.
+- During review rehearsal, Factory may create only the assigned issue branch at the base commit recorded in its pending claim.
+- The installer inventory reports container binds, volumes, tmpfs, network mode and published ports.
+- The lean Factory reconcile loop can take a labeled issue through a pinned merge in a simulated repository. The merge gate requires checks, review and acceptance on the same commit and verifies the recorded approval before completing an interrupted merge.
+- Added lean Factory adapters for GitHub intake, isolated worktrees, review decisions and deadline alerts. A private scratch issue passed the intake trust check. A same-account review requires a fresh session and recorded reasons each alternative account was unavailable.
+- The lean Factory merged a private scratch pull request after a hosted check, independent review and separate Lead acceptance on the same commit. The Builder needed one-time permissions to commit, push and open the pull request.
+- Added Factory adapters for a fixed primary, signed issue claims and single-use heavy batch receipts. The claim ref can change hands without moving a pull request's reviewed commit.
+- A development daemon claimed a private scratch issue, opened a Builder and resumed that Builder after a daemon restart. The plan reader now accepts a closing paragraph after the planned files.
+- Added the lean Factory mode's frozen contracts: the daemon-side types and ports every lean workstream builds against, the `.github/vorteo-factory.json` configuration schema with its release recipe, release and activity records, and the `factory.lean.*` RPC definitions. Nothing serves or calls them yet, so behavior is unchanged.
+- Enrolled Host installations can claim issues while intake, acceptance, merge and delivery remain with the primary.
+- Factory can start and recover a confined Host Builder using the selected installation account. A revoked account or an unsafe provider configuration prevents the session from opening. Host delivery uses the project's private checkout and records release evidence in daemon state.
+- Added the Lean Factory delivery executor: a daemon state machine that ships betas, promotions and rollbacks from the accepted commit's recipe without opening an agent session. Each run works through the release number report, the recipe's gates for its tier, the deploy step and the verify step, with a receipt for each. A failed gate stops the run before anything deploys. It survives a daemon restart in any state and never repeats a deploy on its own; a step whose outcome was lost waits for the owner to verify, rerun or abandon it. A promotion needs the owner's recorded approval of that exact beta, and Host steps need the merge gate's record for that commit. Release values reach commands only as environment variables, and step output stays out of the ledger. A failed beta is recorded as a failed release event, delivered releases carry their gate results, and callers can supply release notes before the deploy, which otherwise lists the batch's pull request titles. Nothing calls it yet, so behaviour is unchanged.
+- Each deploy is bracketed by the default branch's head before and after. Every commit that landed in between must touch only the recipe's declared release records, or the run fails verification and names the offending commits. After verification, Factory commits only the rows its release tools appended to those records. It pushes them fast-forward only and records the commit on the delivery receipt. The daemon prepares a delivery worktree from a private object pool in its own home, named by the settings, with links beside it that must point at exactly their configured directories. It builds the pool in a staging folder and renames it into place, talks only to the project's origin, never runs Git in the owner's checkout, and refuses any existing path or link it did not create. It detaches at the commit to run, installs dependencies only for betas and only when the lockfile changed, and tags betas locally when the recipe names a prefix. When the recipe declares its frozen artifacts, the daemon reads each one itself, executing nothing and following no symlink. It hashes every file and records every symlink by name and target, along with where the artifact's dependency link resolves and that directory's installed lockfile. A beta records this at verification. Every promotion and rollback compares it before deploying and again at verification, and is refused when the evidence is missing, the bytes changed or the dependencies changed. The digest is an unambiguous list of typed entries that includes empty directories. Special files are refused, every file is read only through a handle that is the inode the listing saw, and a directory replaced during the read refuses the evidence. Dependency evidence counts only when the link resolves to the Factory's own delivery checkout. Dependencies are detected, not frozen. A beta is also refused when its next version or release number already exists in the release tools' local records but not on the origin. The daemon records when it attempted the beta notice before handing it to the sender. A project may declare tag patterns to import and publish. The checkout imports matching origin tags without ever overwriting a local one. After a verified production promotion it publishes exactly the matching tags the release tool created during that run, atomically and without force. It never publishes milestone tags or moves a tag, and a refused push leaves the release delivered with the reason recorded. An owner pause cancels any beta that has not deployed and has nothing running.
+- Added Host and Dev container step adapters. Each runs a step in its own session with output in a private file, so a deploy keeps running if the daemon stops. They record the process id and never signal it, and run only in a checkout verified to be at the commit the run prepared. Promotions and rollbacks prepare at the current default branch, which needs its own merge gate record.
+- Mira's draft settings install dependencies with `npm ci --ignore-scripts`, after a disposable trial showed its typecheck, core tests and wrangler dry runs pass without install scripts.
+- Added a draft Lean Factory configuration for Mira that wraps its existing ship and rollback tools and verifies releases the way Mira's release tool does.
+- The standalone Lean Factory can publish a Builder's approved file changes to its issue branch and open its pull request. The daemon checks the expected branch head and records the publication so it can recover an interrupted attempt.
+- The fixed primary uses the worker account picker. When the Builder and Reviewer use the same provider, Builder starts must leave ten percentage points of quota above the usual floor.
+
+### Improved
+
+- Flattened `respond_to_permission.response` into a union-free flat MCP input schema with `Object.hasOwn`-guarded cross-variant field stripping and canonical `AgentPermissionResponseSchema.safeParse` validation, eliminating the last `oneOf` in the `paseo` MCP catalog.
+- Removed top-level nullable `anyOf` unions from `update_checklist` (`mutation` and `mutations`) while still accepting `null` for omitted fields and rejecting unknown keys, and trimmed duplicated prose and verbose field labels so `update_checklist` drops from `6,683 B` to `3,136 B` and loads in full-catalog Antigravity sessions.
+- Trimmed duplicated system-prompt prose and repeated boilerplate across `update_questions`, `append_journal`, `get_checklist`, `update_thread_goal`, `pause_goal`, `publish_preview`, `get_preview_feedback`, all 17 `browser_*` tools, `create_workspace`, `switch_agent_profile`, `create_agent`, `request_lead_launch`, `read_task_owner_evidence`, and `list_profiles`, reducing serialized MCP tool description overhead across the 77-tool catalog by 52.3% (`20,242 B` to `9,657 B`) and total serialized catalog size by 19.3% (`59,065 B` to `47,684 B`) without altering wire schemas or security rules.
+- Added full-catalog MCP schema invariants (`type === "object"`, zero `oneOf`, nullable-only `anyOf`, `< 4,096 B` UTF-8 serialized per tool) and regression tests for `respond_to_permission` and `update_checklist` in `mcp-server.test.ts`.
+
+### Improvements
+
+- Review deliveries, clicks and complaints across newsletter issues. Select an issue for its own report and see eligible audience counts by interest and signup site.
+- See how many Mira room joins came through a tagged campaign link during the UTC day. Distinct anonymous browser counts appear when the source data is complete.
+- The Dashboard groups every collected metric by project. One toolbar filters by project, environment, time range and metric name, and a single line collects sources that need attention. Searching "newsletter" finds the Terran Almanac portfolio.
+- The dashboard opens with installation totals. Expand the details to explore charts by execution environment, workspace or thread.
+- The installation dashboard can collect aggregate delivery and engagement metrics for a configured Brevo campaign. Missing metrics appear as gaps.
+- Dashboard filters now sit in the page header as compact dropdowns beside the search field and stay in place while the dashboard scrolls. When the page is too narrow to hold them beside the title, including on phones, they sit in a fixed row under it.
+- While a restart or update runs, the bottom of the sidebar, and on phones a line above the page, says what is happening, how long it has run and whether your messages are held; it opens Settings, System at the operation (#720).
+- Settings, System shows each running operation's step, elapsed time, what a turn hold waits for and whether it is overdue, and Health no longer says "All good" while your messages are held (#720).
+- A message sent while a turn runs now says it is queued and sends when the turn finishes, and the Queue card opens so you can edit it or send it now (#720).
+- A message the daemon refuses during a restart hold now says it was not sent because of the update, names what the hold waits for, keeps your draft and links to the progress; other send failures are unchanged (#720).
+- Keep recent rehearsal decisions readable after restart and scope lease comments to their assigned issue.
+- Pause verified local issue runners and release confirmed leases. Recheck the selected project mode and repository settings before resuming.
+- Factory owners can generate a project signing key, inspect its public identity and rotate it after enrolling the replacement.
+- Factory can exchange signed heavy test results through GitHub without changing a pull request's head.
+
+### Features
+
+- The dashboard opens with workflow totals across environments, shows which environments reported, and keeps shared and campaign metrics labeled by data source.
+- Added structured Antigravity ACP quota refusal classification and reset-duration parsing alongside `antigravityModelGroup` tagging (`gemini` and `third_party`) so exhausted Antigravity model buckets block only matching models while `orchestrator` and unknown models check conservatively across all buckets.
+- Added `AccountQuotaGate` to track live quota stops, unreleased thread holds, and non-blocking cached telemetry via `peekCachedUsage()` across queued user messages, schedules and heartbeats, blocked-work reviews, and checklist condition wakes.
+- Updated held-thread UI and queue headers to display `Waiting for quota`, include waiting queued message counts in the quota notice, and offer **Switch account** when in-thread profile switching is supported.
+- When Lean Factory's private Acceptance session accepts a reviewed commit, it can keep one short private follow-up about an unrelated finding. The installation owner reads it in the Lean overview's Private follow-ups panel after unlocking installation owner controls on the Host. The push, sent only to devices registered for push notifications, names no finding, and nothing is filed publicly.
+- Installation owners can inspect a Lean delivery recipe and approve its exact revision and protected files from the project's Releases screen. Intentional recipe changes require a new review.
+- Owners can approve a recipe change after another commit lands, including a change to an already declared executable release script. Intervening code still requires its own merge evidence.
+- Owner apps that ask can now see what a Host or Dev restart is doing and for how long: its step (awaiting approval, waiting to start, preparing the update, waiting for idle agents, holding for running turns, restarting, and the result), when it started and finished, when the hold closed admission and was released, when its deadline falls, and how long each blocking thread has held it, with that thread's current turn start. Coordinator and supervisor maintenance report their start, step and finish too.
+- A message the app sends while a restart hold refuses it now carries a `restart_hold` code, so the composer can say why.
+- When a hold an agent requested passes its deadline, the job says the requesting agent was not notified. Nothing is sent into its thread.
+- See production, release history, and open managed previews in the Lean Factory overview. Confirm promotion or rollback of a specific release from the managed Host.
+- Run `vorteo factory setup` from a GitHub checkout to register the project and see which owner approval is next. Rerun it after merging the repository policy or turning on Lean Factory.
+- The project menu offers Turn on Lean Factory for a project on this installation's Host when the Host supports it and Factory is off for that project; a project saved off in Lean offers only that action. It names the project, the Host and the GitHub repository, says that Builders start only when the repository's Factory settings place runners on the Host and then run repository code on the Host Mac as its daemon's user, not on the device showing the page, and turns Lean on only after you confirm. Afterwards the menu shows whether Lean Factory is on or paused, with Pause, Resume and Turn off beside it. Dev projects keep the ordinary Turn on Factory, a daemon the desktop app runs offers Lean with copy naming that computer, and any other app opened outside the installation says Lean must be turned on from it.
+- Account selection reports the quota and capacity evidence for each candidate. Callers can require a measured account, reserve quota for later work or prefer a reviewer on a different account from its builder.
+
+## Unreleased - 2026-11-29
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-29
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-29
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-29
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-29
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-29
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-28
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## 26.11.2800 - 2026-11-28
+
+### Maintenance
+
+- Prepare release 26.11.2800 with the approval escalation timer repair and four browser test corrections, preserving the beta-only 26.11.2700 entry.
+- The shared queue browser test for a media edit after another device's change follows the edit hold and the superseded edit recovery.
+- The queue recovery browser test follows the current recovery path for an edit whose message left the queue.
+- The account recovery browser test now presses Retry after restoring a missing transcript and verifies that switching accounts preserves the conversation.
+- The Host version browser spec opens Diagnostics in Host details before reading the version, since #665 folded transport, version, process and commits into Diagnostics until asked for (#656).
+
+### Fixes
+
+- A pending approval now always reaches the owner after the escalation bound. When the escalation timer fired while the system clock still read a little short of the bound, the approval was skipped and, with no timer left, stayed unescalated until something else changed in its thread, so a waiting thread's approval could miss the owner's Open questions (#646).
+
+## 26.11.2700 - 2026-11-27
+
+### Maintenance
+
+- Prepare release 26.11.2700 with Antigravity ACP integration, dictation recovery tools, worker teams, Factory intake safeguards and branch refresh repairs.
+
+### Maintenance
+
+- A workspace Git service test no longer fails at random when its first idle repository refresh lands just after a regular fetch.
+- The usage sources integration test checks each field of the legacy provider usage response exactly, instead of the whole object, so the optional `automaticPrimary` field added in #669 no longer fails it.
+- Prepared an inactive `factory-review` commit status for the Factory's independent review (#311, part of #252). It decides success only for an approval of a pull request's exact head from that issue's reviewer on a known account its lead and worker do not use, posts idempotently and refuses without writing when the App credential is missing or malformed. Nothing calls it yet, no GitHub App exists and no status is posted.
+- The preview broker and monitor review browser tests open In progress for approved and running requests, and History for a succeeded result, now that only requests waiting on the owner stay open (#656).
+- The broker and monitor review browser tests open In progress only for approved and running requests and check each card's section, so a waiting card filed under In progress fails (#656).
+- The health dismissal store test makes a save fail with a store directory that is a regular file. A read-only directory did not, because the atomic writer restores the directory's permissions first (#639).
+- The names on decided-request lines are constants, so the settings catalog coverage test does not read them as settings rows (#656).
+- Request card status badges no longer read as settings rows in the catalog coverage test.
+- Cover System Health's Fix targets and counting rule: a browser case per request card checks that each Health row's Fix lands on its card with an enabled control at phone width, a case table checks which failures still count, and the Health list test checks that a locked card asks to unlock and drops the Fix on cancel (#639).
+- Moved the Host Codex refresh lease from the previous change out of the generic server bootstrap: the installation account consumers now create it from a provider-neutral session activity callback and return a neutral start hold to the agent manager. The bootstrap names no provider again, as its architecture test requires, and the circular type inference that broke the `tsc` server build is gone. No behavior change (#563).
+- Narrowed the Host Codex refresh lease from the previous change before release: an idle loaded Host session no longer blocks coordinator refreshes, which would have left Dev's projection to expire. The lease now refuses only while a session starts or runs a turn, and the coordinator leaves the token's last ten minutes to a loaded session. Codex starts before the lease, and a refresh is stopped before the lease ends (#563).
+- Added the coordinator machinery to adopt a legacy Codex account in place (#563, slice 1). Dev keeps its binding, `CODEX_HOME` and thread history; the coordinator projects the Host's access-only grant into that home, and the Host becomes its only refresh writer. Nothing can start an adoption yet: `adopt` and `unadopt` are runtime methods with no owner route, daemon RPC, tool or CLI. The owner selected Codex 1, 2 and 3 on November 24, 2026; Codex 1 is adopted alone first and Codex 3 waits for the owner's confirmation.
+- Adoption verifies the Host from its `auth.json` alone and starts no Codex process, refuses while a Dev session uses the account, pins the Dev home by real path, device and inode with no symbolic links, and refuses two bindings that share one directory. The Dev writer replaces only a same-account sign-in or a projection it wrote itself, re-sends the projection every reconcile and reports when it replaced a Dev refresh, and saves the replaced sign-in for un-adopt under the `codexAdoptionRetention` rule (default `until-unadopt`).
+- Un-adopt withdraws only its own projection and restores the saved sign-in untested, marked as possibly needing a new sign-in. It never runs `codex logout`. A manual Dev rebind cancels an adoption without touching the home; a changed home stops deliveries until the owner confirms again.
+- The coordinator now refreshes a Host Codex account only under a lease from the Host daemon, refused while a session on that account is starting or running a turn and ended by the daemon after 30 seconds. New sessions on the account wait for the lease, never longer than that; turns on loaded sessions are not held. With an idle session loaded, the coordinator leaves the token's last ten minutes to it. Codex starts before the lease is taken, and a refresh that outruns the lease is stopped and counted as skipped. Without a lease it projects what the Host's own Codex wrote. Daemons advertise `codexAccountAdoption`.
+- The Codex sign-out control, which runs `codex logout` on the Host and so revokes the sign-in everywhere, is labelled "Sign out on every environment" and asks for confirmation.
+- Legacy Codex adoption follow-ups before release (#563):
+  - Dev's saved sign-in is deleted on schedule in every adoption state, also after a cancel, a failure or a changed Dev folder. Before, retention ran only while an account stayed adopted, so a stopped adoption kept the copy forever.
+  - Un-adopting a cancelled, failed or confirmation-pending adoption records that Dev's earlier sign-in was not put back, so the app can say so.
+  - Re-sending the Host's copy to Dev, which repairs a Dev refresh that overwrote it, keeps running while Host refreshes fail, without spending refresh retries.
+- Review fixes for legacy Codex adoption before release (#563):
+  - A Dev sign-in is replaced only when it names the same person as the Host's, not just the same ChatGPT workspace. Codex's account ID is the workspace, which every member of a Team workspace shares. Host verification refuses a sign-in that names no person. This also applies to managed Codex homes.
+  - The coordinator reads the Host's credential file before it starts Codex for a refresh. With six minutes or less left on the access token, when Codex could refresh on its own as soon as it is asked anything, it starts Codex only under the Host lease, or not at all.
+  - Dev's shared-folder and idle checks now resolve every Codex provider's home the way a launch does, so the built-in Codex provider's default `~/.codex`, Dev's own `CODEX_HOME` and homes inherited through `extends` count. Before, only providers with their own `CODEX_HOME` counted, so adoption could write into a folder another provider's running session was using.
+  - Against a Host daemon from before the refresh lease, which has no lease route, the coordinator refreshes managed Codex accounts without a lease as it did before, and logs a warning. Previously it would silently have stopped renewing them until the Host was updated. An adopted account on such a Host records a visible refresh failure.
+  - Dev's saved copy of the sign-in an adoption replaced is deleted 7 days after the adoption is proven, and 30 days after the first copy regardless, by default. This is the owner's rule; before, the default kept it until un-adopt.
+  - A first copy Dev refuses fails the adoption and now also stops its refresher, which had kept trying to renew the account and recording a failure on every check.
+- Owner routes `adoptions`, `adopt` and `unadopt` under `/api/installation/owner/codex/signin` list legacy Codex accounts with whether they can be adopted, and start or end one adoption at a time. Replies carry no account ID, email, token, provider ID or Dev path, and refusals answer 409 with their plain reason. Dev's daemon routes still cannot start an adoption.
+- The Codex sign-in read keeps answering for a legacy account in every adoption state, so a failure or cancellation while the dialog polls no longer breaks it. Sign-in, refresh and delivery checks are unchanged.
+- A Host re-sign-in as a different person, from the app or a shell, no longer reaches an adopted Dev account. Setup records a one-way digest of the verified workspace and person, every copy sent to Dev must match it, and a mismatch waits for the owner to confirm, which checks Dev's sessions and folder again.
+- When a switch fails because of the Host's own sign-in for that account (signed out, cannot renew, not a ChatGPT sign-in, or no named user), the section offers "Sign in on the Host". It opens that account's Host device-code sign-in, already started, from either environment's dialog. After a successful sign-in the section reads the account again and offers Try again, which still asks for confirmation.
+- Confirming an adoption again no longer restarts the 30-day limit on Dev's saved sign-in, also when the confirmation fails and is retried, and the message about a different person says that stopping later still puts back the original Dev sign-in.
+- A change of Host person can only go through on the different-person confirmation, also after a failed retry, and the original person signing back in is not treated as a different one.
+- Each Dev folder an account was switched into keeps its own backup clock, so a backup saved in a second folder after a re-switch is also deleted at its 30-day cap. Undo stops tracking a folder's backup only when it actually put that backup back.
+- A failure inside the adoption section renders nothing and is logged, so the Codex sign-in panel always keeps working.
+- When the saved sign-in on Dev cannot be deleted after the 30-day cap, the account says so with the reason.
+- Recovery reads that fail while Host refreshes are failing no longer count as failures, so they cannot push the next scheduled refresh further out. This applies to Claude accounts too.
+- Refusal reasons the owner reads now say what to do or wait for, without internal terms.
+- The browser demo adds a legacy Codex account whose adoption walks the real states.
+- The Unistyles lifecycle browser test reads the stylesheet after an unmount on the next animation frame instead of exactly two microtasks later. Batched stylesheet rebuilds (#609) drop a removed rule one microtask later, which left the old read with no margin; a frame is what a user would observe.
+- A unit test counts stylesheet rebuilds per emitted theme change and fails without the batching, including when a subscriber throws.
+- The re-link test's "unreadable registry" case puts a directory where the registry file was, so the read fails on every platform. It used chmod 0o000, which on Windows only sets the read-only flag and leaves the file readable, and which root can read anyway (#587).
+- The launcher gives each service terminal a launch marker (workspace, script, port, route project slug and branch, script config hash, random nonce) that the terminal worker keeps and lists on adoption; terminal creation from the app and agents cannot set it. The daemon keeps an owner-only record of running services, `workspace-script-terminals.json`, holding only terminal ids, nonces and worker identities. A recorded service is re-linked or stopped only when the worker proves the launch. It is stopped only when the workspace registry read cleanly and reports the workspace archived or absent; a registry read or parse failure stops nothing. A re-linked route keeps its hostname: the branch comes from git as at launch, or from the launch when git cannot say within a second. Startup waits at most 3 seconds. Stop takes a service out of the record before killing it (#587).
+- The preview broker, with restore-after-restart on, accepts a running service after a daemon restart when it is the terminal and backend it last verified; it still requires the same listener process and still refuses any other running service (#587).
+- The preview broker records why it stopped a preview: an explicit stop, its server ending under the same daemon worker, a daemon restart with the restart time, a configuration or process change, or an unavailable workspace. A restart is named only when the new daemon worker started within one broker cycle (30 seconds) of the last verification under the old one; otherwise no cause is recorded. Each broker run writes every reservation's state to `preview-status.json` in the owner-only preview channel, with the time it was published and when each entry was last rechecked. Errors in it are the broker's fixed messages or an exception type name. Nothing shows these yet (#586).
+- A preview restart outcome, `preview.restart`, now names the request it belongs to in an optional `mode` field (`"start"`, `"restart"` or `"stop"`), so the app can say a stop failed instead of showing a failed start (#586).
+- Stopping a preview through the broker is no longer refused because the preview needs review, its workspace is archived or three starts are already running. Stopping is always safe, and before this the owner could be unable to stop anything for about two and a half minutes. A stop still needs the daemon password and waits for any request already running for that preview (#586).
+- When two previews claim the same reserved origin, in one workspace or across workspaces, the daemon leaves that origin out of `preview.origin` for every claimant, so a forged or stale reservation file cannot make a Previews gallery link match the wrong preview. A running preview's working link still comes from its own file, so a duplicate costs only the gallery match. The requesting workspace's files are read fresh, and other workspaces come from an index rebuilt at most once per 5 second status poll, or sooner when a file is added or removed, with one shared read of at most 128 files. When the directory holds more files than that or cannot be listed, no origin is matchable (#586).
+- The daemon advertises `previewStopOutcome` beside `previewStop`, saying every preview restart outcome names its mode. Apps send broker stops only with both, because a daemon released between the two reports a failed stop like a failed start (#586).
+- Behind `previewStop`, the scripts menu's Stop for a reserved preview goes through the preview broker so the stop records as explicit; otherwise it ends the terminal as before.
+- Behind the new `previewStop` capability, `workspace.script.restart_preview.request` accepts mode `"stop"`: the daemon asks the preview broker to stop the preview, under the same password check, refusals and concurrency limits as a start, so an owner's stop records as an explicit stop. Every reserved service's `preview` now carries `origin`, the broker's reserved HTTPS origin, stopped or running, so the Previews gallery can match a stopped preview's link. A refusal for the restart limits now has its own code, `capacity`, apart from `busy` for a preview already in flight (#586).
+- The bounded reader for the preview broker's files checks each path with `lstat` first and refuses links, junctions and anything that is not a regular file on every platform, then confirms the opened file is the one it checked. Windows has no `O_NOFOLLOW`, so a link there was followed before. This matches the preset fence policy reader (#595).
+- Workspace script status carries an optional `preview` state for services the preview broker has reserved: ready, not responding, starting or stopped, with the broker's recorded cause and times and whether the state is stale. The daemon re-sends script status when the broker's published state changes (#586).
+- New `workspace.script.restart_preview.request`, gated by `previewRestart`, starts or restarts a managed preview through the broker so its link stays the same. Only sessions that signed in with the daemon password may use it; the local credential, service, plugin and password-less sessions are refused. The client SDK adds `restartWorkspaceScriptPreview`. The app does not use it yet (#586).
+- Sessions record how they were admitted (password, local credential, service, plugin or no password configured), from transport admission only, per socket, so a socket that resumes the owner app's session keeps its own weaker kind.
+- The broker's reservation, status and receipt files are read with bounded, non-blocking reads that refuse links and anything but a regular file, so a FIFO or device planted in Dev's agent-writable channel cannot stall the daemon. The reservation lookup is no longer synchronous.
+- When a Host agent creates a thread on a connected Dev, the Host now sends who governs the caller: the nearest supervisor with a worker preset, its server and that preset. Dev stores it once on the new thread's record, which no snapshot, import, label edit or later create can set, clear or replace, and the preset fence reads it before the parent label. A Dev worker's launch off that preset is now logged as `preset-required` with `governance: forwarded` and the supervisor's server, instead of `parent-remote`. Still report-only; nothing with a remote parent is refused (#360).
+- Dev decides from the socket that sent the create, not the session: a session can hold a host-link socket and an ordinary one at once, and only the host-link socket's creates may carry governance. A failure to store it is logged and never fails the create (#360).
+- Dev accepts the value only from a session that arrived through a host-link channel, with no calling agent, naming another server that matches both the link's producer and the new thread's parent label. Anything else is dropped with a "Forwarded governance ignored" warning and the create proceeds unchanged. Daemons that store it advertise `forwardedGovernance`; the Host sends it only to those. Older Dev daemons strip the field and keep logging `parent-remote` (#360).
+- Test that forwarded governance survives the `agent.create.request` path the Host actually uses, from a host-link socket through the creation service to admission. Dropping the sending socket at any hop now fails the test (#360).
+- The preset fence reports why a parent chain cannot be followed (`parent-remote`, `parent-unresolved`, `cycle`, `depth-limit`), reports permission-mode changes separately as `mode-change`, tags Factory role chains `factory-role-unverified` without exempting them, and covers `paseo agent switch-profile` when the CLI names its calling agent (#360).
+- `paseo.lead-launch-id`, `paseo.lead-requested-by` and `vorteo.factory-role` can no longer be set by agent tool calls or by session requests from non-app clients; only daemon code sets them (#360).
+- The terminal worker test for a worker from a newer Paseo now waits for that worker's process to disappear after a closing stop, instead of checking once. This brings in upstream Paseo's fix (#9290) for a test that failed once in CI (#624).
+- The Dev image installs Codex 0.167.2 instead of 0.153.4, matching the version Builds installed in Dev on November 23, so a rebuilt image does not ship an older CLI. Which Codex the Dev daemon runs is set by its configured provider command, not by the image.
+- The app test run no longer hangs after every test passes. Vitest shuts down the browser tests' fixture server before it closes Chromium, and the server waited for connections Chromium still held, so the job sat silent until its 30 minute CI limit (#609). The fixture now ends held responses and closes those connections.
+- Agent paths that could start or reshape a coordinator's threads outside its worker preset, from the coordinator or any thread beneath it, including while the coordinator is idle or closed (local, remote and CLI creates, `update_agent`, `set_agent_mode`, `send_agent_prompt` with a mode, `switch_agent_profile` and agent schedule tools) now log "Preset fence would refuse" with the path, reason and thread IDs. Nothing is refused yet; enforcement follows a day of installed logs (#360).
+
+### Features
+
+- Installation owners can choose worker presets from several providers for a supervisor. The daemon chooses a permitted account using each account's lowest remaining quota window and the owner's quota floors. The supervisor can reopen a worker from its saved history after a provider reports a usage limit.
+- Settings > System shows only what waits on the owner (#656). In Host and Dev Details, approvals the owner must give, failures that still count and recoveries to reconcile stay open with their one action. Work in progress folds into "In progress (N)", unattended maintenance into "Maintenance", finished requests from every queue into "History (N)", and transport, version, process and commits into "Diagnostics". A Fix or deep link still opens the section that holds its card.
+- A restart that another agent handles, or that the installation's recorded policy will approve, shows one plain line ("Being handled by …", "Preparing; it will be approved automatically") with its reason behind Show reason, and no Approve button. Without recorded policy fields a request waits on the owner and Approve shows.
+- Open Dashboard above All Factories to see hourly project, workspace and usage measurements, with optional GitHub, Brevo and Syn3h reporting.
+- System threads no longer wait for you to choose a primary connection (#657). Automatic is now the default: the Optimizer and Factory start on the ready, signed-in account with the most usage left, and stay on it while it can run them. A connection you choose is never overridden. Providers shows which account Automatic uses now in each environment, the owner can keep each connection out of Automatic, and Health shows one row only when no account can run system threads.
+- System Health offers Dismiss on every failed record that still counts: preview broker, preview monitor, native helper, session host and service maintenance requests, and failed Vorteo upgrades, including ones that were not automatic. A dismissed failure stops counting and stays in its card marked Dismissed. When Fix lands on a failed record, keyboard focus goes to its Dismiss (#639).
+- The coordinator records the owner's dismissals beside the records, behind owner-only routes that no agent door or maintenance grant reaches, and accepts Dismiss for any failed release upgrade, advertised as `acknowledgesFailures`. Older coordinators answer without these, and the interface then offers no Dismiss on those records (#639).
+- The owner can adopt a legacy Codex account from its connection dialog, so Dev uses the Host's sign-in while keeping its history (#563, slice 2). The dialog shows the adoption's progress, a pending synchronization until Dev confirms, a failure or confirmation request with its reason, and an un-adopt control that never signs the Host out and says whether Dev's earlier sign-in was put back. The switch asks for confirmation first, because it replaces Dev's own sign-in. Once adopted, the dialog signs in on the Host, which repairs Dev too. The wording is provisional until the owner confirms it.
+- A workspace service, such as a managed preview, whose terminal survives a daemon restart is re-linked to its script before the new daemon listens. It keeps showing as running, Stop works, and its port, proxy route and health check come back. This applies to restarts that already keep terminals: crash restarts, Dev installs, Host installs that wait for idle, and held restarts. Host installs that replace the daemon immediately still close terminals, so their previews still stop until a later change (#587).
+- In the scripts menu, a preview stop that fails or can't be confirmed now says so as a stop, with the broker's message when it is short plain text, and points to Stop to try again. Before, it would have read as a failed start (#586).
+- A preview whose link the broker has withdrawn while its server is still running says "Link withdrawn, but the server is still running." instead of "Stopped", on wide and phone menus. When the broker's report is old, the line states both knowns: "Server is running. Link last known withdrawn, checked at 7:31 PM." (#586).
+- A refused preview start says which limit applies: this preview is already starting or stopping, or several previews are. A stop in progress reads "Stopping the preview." (#586).
+- Preview status in the scripts menu and on the Previews gallery is now translated into Arabic, Chinese, French, Japanese, Korean, Portuguese, Russian and Spanish, following each language's existing terms for host, workspace and preview. The translations are machine-written and not yet reviewed by native speakers (#586).
+- The scripts menu shows a managed preview's state in one plain line under its name: running, starting, not responding, or stopped with the time and, when the broker recorded it, why (a Vorteo restart, a settings change or another program taking its place). Times are local and to the minute. When the broker's state is old, the line says only what was last known and when it was checked. Start and Restart for these previews go through the preview broker, so the link stays the same, and Restart on a running preview asks first. Previews waiting for a link repair, in an archived workspace or already starting offer no Start (#586).
+- Live-link tiles on the Previews gallery now show their preview's state, such as Stopped, Starting, Not responding or Link withdrawn, as a small badge over the thumbnail. An old report shows a dimmed badge, and a running preview whose report is old reads "Not current". Opening the tile shows the same sentence and button as the scripts menu: Start, Try again, Restart with its confirmation, or Stop (#586).
+- The preset fence now has an owner setting, `presetFence`, with `report` (the default) or `enforce`, and per-path exceptions that keep logging. Only the owner's app can save it. It is kept in its own file, `preset-fence.json`, not `config.json`, and is read once at the next daemon restart. This release never enforces: a stored `enforce` is kept but logged at warn and treated as report until a later release enables it. The daemon logs the policy in force and where it came from at startup, and warns when a stored policy is unusable, names an unknown path, or is not a small regular file (#360).
+- An unanswered lead launch request now closes after 24 hours. Its card shows "Expired: no choice within 24 hours, so nothing was started.", and the coordinator is told to ask again (#360).
+- A Host source update on a macOS Host now keeps managed previews running. The coordinator asks the Host daemon to shut down keeping its terminals, instead of replacing its service with a signal that closes them, and the new daemon re-links each preview before it listens. It does this only when both the new release and the one it would fall back to re-link surviving services; otherwise, when the running daemon did not answer before the restart, on a Linux Host, and whenever the request fails, the install replaces the service as before and records why in its receipt (#587).
+- The Factory stage controls in the app now include where issue agents run, Dev or This host (#360). Choosing This host asks for confirmation first, because the project's code then runs on this host, and the picker shows why Dev is unavailable when it is. It is hidden on daemons that do not report the setting.
+- A thread that wears the project's Foreman label while no Foreman is recorded, which is what a lost Factory state file leaves, offers Make this thread the Foreman in its tab menu. It asks for confirmation and turns on Factory with that thread adopted as the Foreman.
+- An Unsent recordings list shows dictation recordings no composer is showing, including ones from an earlier page load and partial ones, with their date, length, whether they are complete and which thread they belong to. Each can be retried in the current composer, saved as audio or discarded. The list opens from a quiet line above the composer, which can be hidden for the session, and from a failed dictation.
+- A coordinator bound to a worker preset can ask for a lead thread on another preset with `request_lead_launch`. The daemon stores the exact launch, asks the owner on the coordinator's thread and starts the lead only when the owner picks an option in the app; a retried or simultaneous click, any edit to the preset, or a withdrawn question starts nothing, while an unrelated settings save does not block it. The card shows an excerpt of the lead's first task, what each preset allows, and recommends no option (#360).
+- A failed dictation offers Save audio, which saves the recording as a WAV file without deleting it: through the share sheet on iPhone and the installed web app, as a download in other browsers, and through the share sheet in the native app. The file is prepared while the failure shows, so the press opens the share sheet at once; if saving fails, a notice says so. Save audio always saves the recording of the thread on screen, and recordings over 20 minutes are prepared when pressed, with the button waiting and a notice while that runs; when the file is ready the notice asks for a second press, since the first press can no longer open the share sheet.
+
+### Fixes
+
+- Worker placement reuses cached quota readings and skips accounts under an active usage hold, including aliases. Team presets retain their first worker on rollback. An explicitly empty team disables delegation on a daemon that supports teams.
+- Agent sessions admitted before a restart hold can finish registering and join the drain. The published configuration schema includes worker team membership.
+- Worker team supervisors keep their assigned preset when a worker, peer or supervisor requests a switch. A legacy coordinator switching itself off an exhausted account now receives `supervisor-profile-switch`. The owner can switch the coordinator from the app.
+- Direct edits to quota thresholds and automatic account eligibility use the same app controls as preset fence settings.
+- When Claude rate-limits a usage check, the saved reading keeps the time it was fetched.
+- Team workers keep their creator's permission notifications when the daemon records their supervisor.
+- The sidebar's Dashboard row and All Factories block now use the same calm text and icon colors as the Pinned and project rows, and line up with them, including inside a project (#672).
+- The All Factories block highlights as one surface on hover, and opens the Factories page from anywhere on it. Its color bar and "Queue snapshot" line are gone; the title and two count lines remain (#672).
+- The settings sidebar spaces its "This device" and "Vorteo" group labels evenly. The band above "This device" was the lock control's empty space for an unlock error; the sidebar now makes that room only when an error appears, and every group label gets the same space above it (#671).
+- When you edit a queued message that has already been sent, the Queue card now says so, with the time it was sent when the conversation shows it, and offers **Send my edit as a new message** or **Discard my edit**. Before, it said only that the change was kept locally and offered no way to send it. The card also says when the message had started sending, was removed in another window or was changed in another window. A queued message can still be sent while you are editing it; holding it is planned.
+- A queued message that is open for editing is no longer sent while you edit it. The daemon holds it, and the messages queued behind it, until you save or cancel the edit, for at most two minutes after the editor last checks in, so a closed window cannot block the queue for long. A hold renews for at most 30 minutes; after that the message sends as written once the current hold ends, and the editor shows "This message has been held for editing for 30 minutes, so it will send as written in about 2 minutes. Save your edit now to change it." Other windows show "Being edited" on the message, and the host refuses their edit or send now with "This message is being edited in another window." On an older host that cannot hold messages, opening the editor first warns "This message may be sent as it is while you edit it."
+- The project menu and project settings no longer pick a project's first environment when it is offline. A project such as Syn3h that the paused Dev container lists first now opens its settings and offers Turn on Factory on the Host (#682).
+- When no environment can edit a project, its settings say which environment is offline, or that no online environment has the project's folder, and the project menu says why Factory is unavailable in place of leaving it out.
+- Refreshing a workspace right after switching its branch shows the new branch, and so does the state shown after a branch switch, create, rename, discard, stash, commit, merge, pull, push or pull request action. It could keep the old one when the refresh arrived while the daemon was still reading the workspace, for example just after the project was opened. Refs #675.
+- A workspace no one is viewing shows its new branch right after a checkout or branch switch, in the sidebar and the command center, instead of keeping the old branch for up to 30 minutes. Refs #675.
+- The daemon no longer runs `git fetch` every three minutes for every repository a client lists. A repository fetches on that interval only while one of its workspaces is viewed or has a running or starting agent. A stale repository fetches as soon as a workspace becomes active (#675).
+- A fetch or other ref change refreshes only active workspaces of the repository. Every 30 minutes each repository fetches and refreshes its idle workspaces, even while a sibling workspace is active, so an idle workspace's sidebar status can lag by up to 30 minutes. The first of these comes within five minutes of the daemon starting, staggered per repository, and at most four run at once (#675).
+- The daemon logs when an agent has been initializing for over ten minutes, since that keeps its repository on the frequent fetch (#675).
+- Factory issue workspaces, including those in Dev, now list under the Factory that owns their issue instead of in the project's ordinary list. A running issue's Runners row opens its workspace, and issue workspaces with nothing running sit in a folded Idle group, each row showing its issue number, title and workspace status. An issue with several workspaces, such as a respawned repair worker, lists all of them; its Runners row opens the newest (#683).
+- A Factory issue workspace whose worker finished no longer shows the green "finished, unread" dot, which read as running; it shows the neutral state. Green keeps its meaning everywhere else (#683).
+
+- The Idle group's menu offers "Archive finished issue workspaces" when an issue workspace's issue has closed and its pull request merged. After the owner confirms, each workspace is checked first: one with uncommitted or untracked files, commits ahead of its upstream, no upstream, a git state not yet read, or archive protection is skipped (#683).
+- Crew shows the roles the Factory reports, however many, plus the owner's Standing workspaces. A workspace kept from an older Factory that no role claims returns to the project's own list instead of showing as a crew chip (#683).
+- Factory takes work only from trusted accounts on public repositories. Claiming an issue now refuses it unless the owner, an organization admin or a delegated approver applied `factory:ready` after anyone else last wrote, edited or retitled it, and says what to do. Any read that fails refuses too.
+- Claiming refuses when the issue's pull request, from the claim branch or an older `<prefix>/factory-issue-<n>` branch, changes `.github/delivery-approvers.json` or `.github/factory.json`; the owner reviews and merges such a pull request. Only those two files are guarded; the rest of Factory's trust code relies on review.
+- The claim names the pull request head it checked, and the Foreman merges only that commit when the reviewer approved it, pinned with `gh pr merge --match-head-commit`, so a push after the review or the check never merges.
+- Leads, workers and reviewers now get an issue brief: the approved task, comments from the owner's account, quoted agent notes and every other comment quoted in a block marked as outside text. Every role charter treats outside text as data, never runs commands, opens links or installs anything it asks for, and does not open links in an approved issue unless the owner's words ask to.
+- Autonomous Triage no longer labels an issue an untrusted account wrote, edited or retitled; it asks the owner.
+- Pull requests from forks no longer count as an issue's pull request, as overlapping work or as claim markers, and the queue ignores reviews from untrusted accounts and shows why an issue waits.
+- Changed behavior for several installations on one repository: claim markers now count only in comments by trusted accounts, so every installation must post from the owner's account, an organization admin or a login in `.github/delivery-approvers.json`.
+- The sidebar's Factory Runners list counts only issues with an agent running or starting. Blocked issues and issues whose threads finished long ago no longer show as active runners; they still appear in the Factory row's stage bar (#683).
+- Runners and Crew under a Factory fold like every other sidebar level, with the same arrow and remembered state, and show their count while folded (#683).
+- The All Factories summary reads "queued · active · stalled · review", where stalled counts issues past the queue with nothing running (#683).
+- A thread whose project also owns a workspace on a parent folder, such as Builds on the Projects folder, no longer files every new workspace beneath that folder under its own project. New local workspaces join the deepest project that contains their folder, and a new git repository inside a plain folder project becomes its own project.
+- An approval's owner escalation is now re-sent for the thread as it is at that moment, and question requests keep passing through a pending-list refresh unchanged (#659).
+- Report Antigravity account quota windows in profile selection, the sidebar quota card, and plugin usage reports by reading `agy --log-file /dev/null -p /usage --output-format json` at most once every 5 minutes unless explicitly refreshed by a client (staying unavailable when `agy` is missing, signed out, or has no account quota).
+- Providers outside Claude and Codex (such as Antigravity) no longer trigger Codex shared sign-in checks, render a "Connect Codex" button, or hang on "Checking sign-in..." in the connection dialog. They now show their own provider name, diagnostic instructions, and a bounded readiness check.
+- A message whose attached images are too large for the session host no longer ends the turn that is running, or every other hosted turn on the connection, with "Session host frame is too large." The daemon now measures the message before sending it and refuses only that message, shown once beside the composer with the draft restored: "These attachments are too large to send together (36 MB; the limit is 32 MB). Send fewer or smaller images." A queued message refused this way shows the same reason on its queue item and waits for you instead of being retried.
+- The Codex switch check now compares login sessions rather than current refresh tokens, so Dev holding a stale copy of the Host's sign-in is still treated as the Host's own and held while it is replaced. Dev makes the decision inside the write from fingerprints the coordinator sends with each delivery, and the separate comparison request and its flag are gone (#658).
+- Switching a legacy Codex account on Dev to the Host's sign-in is no longer refused because an idle, failing or running Dev thread has the account loaded. The coordinator now checks whether Dev actually holds a copy of the Host's grant, with a single-use keyed hash that keeps neither token. Only then does a running Dev thread block the switch, and the reply names it by title (#658).
+- When Dev does hold the Host's own grant, Dev pauses new sessions on that account while it replaces the sign-in, and refuses while a thread is running a turn. An older Dev keeps the earlier rule. Dev advertises the new `codexLegacySessionHold` capability (#658).
+- Large images are now made smaller when you attach them, so ordinary screenshots fit in a message. Images picked, pasted or dropped into the composer, or added to a queued message, are scaled to at most 2,576 pixels on the long edge and 3 MiB each. Transparent images stay PNG; others become JPEG when that is smaller. Small images, GIFs and other files are unchanged.
+- A request the owner decides in Settings > System stays in view as one line, with its status and then its result, until they leave the page, instead of folding into In progress as soon as they tap. Its full card stays in its section (#656).
+- The sidebar badge and the Health list no longer count a pending restart that another agent is handling or that recorded policy will approve, matching the Host card and Details (#656).
+- "Coordinator maintenance is unavailable" no longer appears as a red error with internal phase and class codes. It reads as one muted line in Maintenance that says the reason is not known yet and that restarts and updates still work.
+- A failed coordinator status refresh reads "Status could not be refreshed. Retrying." It turns red only after three failures in a row, saying the Host is not answering and retries by itself.
+- Host's Diagnostics show the installed commit from the upgrade status when unattended maintenance does not report one; Dev omits the line instead of saying Unknown.
+- A permission card for a removal Claude Code knows is dangerous no longer says it "could not rule out" deleting files. A critical path, the working directory or an ancestor, a possibly-empty variable path, a drive root, a mounted drive or an unplaceable Windows path now reads "Claude Code's safety check stopped this command because it would remove a dangerous target." followed by Claude Code's own reason and path. The "could not rule out" sentence stays for removals whose target the check could not tell (#659).
+- A Claude tool permission card now says why it appeared and which mode the thread is in. When Claude Code's dangerous-removal safety check stops a command, even in Bypass mode, the card reads "Claude Code's safety check stopped this command because it could not rule out that it deletes files. Bypass mode does not skip this check." with the path it names. A prompt forced by one of the owner's own ask rules says so, and a permission rule that denies a command inside a shell -c script says that; any other prompt shows Claude Code's own reason. Reason, path and title text is flattened to one line and capped. "This thread is in Bypass mode." (or the thread's mode) appears beside it (#659).
+- "Open" on a question in the sidebar's Open questions card now lands on that question: the thread opens with its Open questions card expanded and the question highlighted, and the conversation scrolls to where it was asked, loading older history when needed. Each question has its own Open. When the place cannot be found, the thread says "Couldn't find where this question was asked in the conversation." instead of showing the latest message (#660).
+- CI's dependency signature audit no longer fails a pull request when npm's attestations endpoint briefly answers with a non-JSON body. The `lint` job runs the same pinned `npm@11.19.1 audit signatures` through a small script that retries only a registry fetch or parse error, up to three attempts with a 5 and 15 second backoff. Every attempt audits with a fresh, empty npm cache, so it fetches from the registry: npm caches attestation responses for a year and CI restores the npm cache between runs. A package that fails verification still fails the step on the first report, and any other error fails at once (#646).
+- A failed upgrade is hidden only when it was offered by the update check or installed automatically, both of which only move forward, and the installed release is strictly newer than its target. A failure to the installed release itself, and an owner-requested upgrade that may have been a rollback, stay visible (#639).
+- After a jump lands, the settings page lets go as soon as the reader moves the page in any way it did not, such as dragging the scrollbar or momentum scrolling (#639).
+- "System needs attention" lands the System Health heading at the top of the page, and keeps it there while rows above it finish loading. After any jump the reader starts, the page re-measures its target as layout changes and corrects the scroll until layout is quiet, the reader scrolls, types or moves focus, or four seconds pass (#639).
+- The Host and Dev cards, the Health list, its badge and the Updates card no longer report a failed upgrade to a release the installation has already moved past, however it got there (#639).
+- An optional feature left off, such as unattended maintenance that was never activated, paused or revoked, no longer shows "System services: Needs attention" (#639).
+- The coordinator starts with no dismissals when its dismissal file cannot be read, instead of stopping, and sets a damaged file aside (#639).
+- A failed restart can be dismissed from System Health like the other failed records, so the Health badge can reach zero (#639).
+- A record that needs recovery cannot be dismissed: the coordinator refuses it and the interface does not offer Dismiss on it (#639).
+- A dismissal the coordinator could not save no longer shows as dismissed until the next restart (#639).
+- After the owner dismisses a failed restart, the Host or Dev card stops reporting that the latest restart failed, so the card, the Health list and its badge agree (#639).
+- Each dismissal write saves the list as it stands when the write runs, so a dismissal whose own save failed does not reappear after a restart (#639).
+- Restarts are ordered by parsed time when choosing the one Dismiss applies to (#639).
+- CI's dependency signature audit no longer fails on runners in one GitHub region. The desktop packaging tool electron-builder moves from 26.18.0 to the 26.18.1 patch release, which moves electron-publish off the 26.18.0 version whose attestations a network edge was answering with "OK" instead of JSON (#646).
+- A failed Dismiss now reads "Could not dismiss this. Refresh and try again.", so it no longer looks like a Dismiss button label (#639).
+- Dashboard sampling cancels as soon as daemon shutdown begins. Shutdown and startup failure cleanup wait for any dashboard write already in progress.
+- An adopted legacy Codex account that Dev paused only because its folder changed now resumes by itself on an updated Dev, after Dev pins the same path again and, when needed, confirms no Dev session uses the account. One paused because the Host signed in as a different person still waits for the owner (#647).
+- Saved Dev sign-in backups keep one clock per folder path, so a recreated folder is still cleaned up 30 days after the first switch, and a ninth folder is refused with a plain reason instead of losing track of an older backup (#647).
+- The coordinator reads adoption records one by one and keeps fields it does not know. A record it cannot read is kept, still guards its folder, and the account shows "This account's saved switch record could not be read, so nothing is changed. Update Vorteo, or ask for help if this stays." (#647).
+- Stopping the Host's sign-in for an adopted legacy Codex account no longer turns back into an adoption when Dev pauses it for a changed folder: a paused record resumes only to the status it paused, so the undo continues. Records the earlier release paused, which cannot tell the two apart, wait for the owner (#647).
+- Confirming a changed Dev folder no longer waits for Dev sessions to stop when Dev already held the Host's sign-in in that folder; every other check still runs, and a different person still asks first (#647).
+- The coordinator keeps the new adoption facts in a separate file, so rolling it back to the earlier release needs no preparation. When another account's saved switch record cannot be read, the reason now says so (#647).
+- Dev now knows an adopted legacy Codex folder by its real path, so inode numbers that drift on Dev's virtiofs mount no longer stop the Host's sign-in from reaching it, and the saved backup there can still be deleted on time. Each drift is logged. Dev advertises the new `codexLegacyPinByPath` capability (#647).
+- An adopted folder's projection now counts as Vorteo's only for the account it was written for, so another account's folder moved into place is replaced only when it holds a sign-in of the same person. The `.vorteo-signin` folder must be a real folder, and Dev restores a saved sign-in only for a person the coordinator names (#647).
+- On an adopted legacy Codex account that Dev paused for a changed folder, "Stop using the Host's sign-in" now withdraws the Host's sign-in and puts Dev's own back when the folder is still there, and confirming a paused stop is refused because it finishes by itself. A pause from the earlier release, which cannot say whether it was switching or stopping, offers both actions instead of "Confirm and try again" (#647).
+- A Health Fix started while locked now waits for the unlocked rows to load before following the row for its card, instead of being dropped when access unlocks a moment before the queues arrive (#639).
+- System Health's Fix buttons open the card that resolves each row instead of scrolling to the top of a pane. Fix expands the Host, Dev or Updates Details holding the card, scrolls it into view and focuses its first enabled control. A pending restart opens its Restart sheet. Rows whose card needs owner access ask to unlock first; cancelling leaves the page unchanged (#639).
+- Health no longer counts a failed broker, monitor, helper, service, session host, restart or upgrade request once a later request for the same service succeeded, or once the owner dismissed it. The failure that is the latest state of its service keeps counting. Superseded failures stay visible in their card, marked Superseded (#639).
+- A pending agent instruction change written against older instructions is marked Stale, does not count on Health and offers only Reject (#639).
+- The Updates card no longer shows a dismissed upgrade result beside the current status, and lists each failed upgrade that still counts with its detail and, for automatic upgrades, Dismiss (#639).
+- Host, Dev and Updates Details grow with the Settings page instead of scrolling inside a fixed-height box, so a jump to a card inside them lands on it on phones (#639).
+- A failed session host install, remove or restart keeps counting on Health until the same operation succeeds; a successful restart no longer hides a failed install (#639).
+- A Health Fix opens its card once. A Fix whose card was not there, such as a restart that finished meanwhile, no longer opens the Restart sheet later when another request arrives. After an unlock, Fix follows the unlocked row for the same card, so a Dev restart opens Dev's sheet (#639).
+- Health compares request times as times, so a record with fractional seconds orders correctly against one without (#639).
+- A Factory page opened before its host connects says it is loading instead of "Factory unavailable". The plugin catalog sync treated a host that had not yet reported its features as one without plugins, so a cold start against a slow or unreachable host marked the catalog settled with no Factory plugin until the connection completed (#637). The catalog now stays loading until the host first reports whether it supports plugins.
+- Crossing the compact width, switching theme or light and dark, or changing an interface font no longer freezes the web interface for seconds. Unistyles 3.2.4 rebuilt its whole stylesheet once for every component it restyled, so each of those changes cost the component count times the stylesheet size. The patched library now rebuilds the sheet once after all components restyle, still synchronously, and folds the removals of unused styles into one rebuild per task. In a production export on Settings > Appearance, one breakpoint crossing dropped from 7.0 to 7.6 seconds of main-thread work to 0.9 to 1.4 seconds on the same machine (#609).
+- The wide scripts menu now scrolls within the window. With many scripts, or previews that each show a status line, it ran past the bottom of the window and the wheel scrolled the panel behind it, so the last rows could not be reached. This predates the preview status work, which made it worse (#586).
+- When several workspace services survive a daemon restart, the daemon reads their scripts and git branches at the same time instead of one after another, so three or more services in slow checkouts no longer use up the 3 second startup limit and leave every service unlinked (#587).
+- A bare `paseo-preview status` on the Host answers at once from the broker's published summary. It used to send one broker request for each reserved preview, one after another, which took minutes and printed nothing until it finished. The summary carries no link: agents get a verified link to share only from `start`, `restart` or a named `status SCRIPT --workspace ID`, and the preview skill and agent instructions now say so. A missing, truncated or unknown-version summary falls back to asking the broker.
+- A preview that stops because Vorteo restarts is more often shown as stopped by the restart, instead of as a changed process or a stop with no cause. On Nov 23 at 6:35 PM, the broker recorded one preview, stopped while it was being checked, as a changed process, and missed another by 0.19 seconds (#587).
+- On phones, a running preview whose stop is in progress, failed or unconfirmed now shows that line under its name instead of a plain "Running", so a failed stop is visible without opening the row (#586).
+- In the scripts menu, Stop and Restart stay disabled while the broker is still starting or stopping that preview, not only until the request is sent; a second press would only be refused (#586).
+- A preview whose link was withdrawn while its server still runs no longer shows a green, healthy mark beside "Link withdrawn"; it shows the plain running mark (#586).
+- A broker message quoted after "Couldn't start:" or "Couldn't stop:" now ends with a period when it has none, so the sentence ends (#586).
+- The app sends a preview stop through the broker only when the daemon also advertises `previewStopOutcome`, so a daemon released before outcomes named their mode can never show a failed stop as "Couldn't start". Otherwise Stop ends the terminal as before (#586).
+- The out-of-date badge on the Previews gallery now plainly means "not up to date" in Spanish, Portuguese, French, Japanese, Korean and Arabic. The earlier words could read as "latest status", the opposite of what the badge says. Korean's out-of-date sentences now say "last confirmed state" to match (#586).
+- A terminal stop that is still being sent holds only its own preview's buttons in the scripts menu and the gallery, as a broker request already did (#586).
+- A Previews gallery badge for a start or stop that could not be confirmed now reads "Unconfirmed" instead of "Starting" or "Stopping", which claimed what nobody knows, matching the opened tile's "Couldn't confirm" line (#586).
+- A Previews gallery badge for an old preview report stays readable: it drops the state's colour instead of fading, which made it unreadable on phones in the light theme (#586).
+- On the Previews gallery, a badge from an out-of-date preview report now reads "Last known" for every state except an unavailable workspace, so it never passes for current; the opened tile carries the last known state. Before, a stale "Stopped" looked exactly like a current one (#586).
+- The opened tile's button waits while a start or stop for that preview is still being sent or still with the broker, as the scripts menu does (#586).
+- One preview's pending request no longer briefly disables Stop and Restart on every other row of the scripts menu (#586).
+- A preview's link on the Host no longer drops for 10 to 30 seconds when the broker happens to check while the daemon restarts. If the preview's server is still the same process and answering, the link stays up for up to a minute while the daemon comes back. The first check afterwards must find the same service and server, so a preview that did not survive the restart is still withdrawn at once. A Stop pressed while the daemon is restarting is now carried out once it is back (#587).
+- The Host's preview broker no longer withdraws a healthy preview's link because its own checks time out under load. While the preview's server is the same process, still listening and accepting connections, the link stays up for up to 10 minutes of timed-out checks, and the status says checks are delayed. After that, the link is withdrawn with its own status, `withdrawn`, and returns by itself with the first check that succeeds (#358).
+- Stopping a preview whose workspace is archived now stops its server. Before, the broker withdrew the link and recorded the stop, then failed while checking the workspace, so the server kept running and the stop was reported as failed. If the daemon no longer knows the workspace at all, the link is still withdrawn and the result says the service could not be found to stop (#586).
+- On Windows, a symbolic link at the preset fence policy file was followed instead of refused, so a link to a missing file looked like no policy at all. The daemon now checks the path itself before opening it and refuses a link or junction on every platform (#360).
+- Agent chats render again. The Make this thread the Foreman hook (#360, #625) selected a new object from the session store on every render, so every thread tab re-rendered until React stopped with "Maximum update depth exceeded" and the app showed its error screen instead of the chat. The hook now selects only the thread's project, folder, Foreman label value and archived state, compared shallowly, so an agent update that leaves those unchanged no longer re-renders its tab.
+- A dictation closed before any audio arrived no longer leaves an empty stored recording behind.
+- A recording handed over before the microphone finished stopping now says it may be missing its end.
+- Discarding from an Unsent recordings list that another tab has since changed no longer deletes a recording that tab is retrying.
+- A Retry from the list that hits a storage error now says so and leaves the recording listed instead of hiding it until the tab closes.
+- The sidebar's Open questions card and All Factories summary no longer redraw on every streamed update from any thread, which made the interface slower while agents were working.
+- A queued message that a restart left unconfirmed no longer reopens its closed thread every minute. Vorteo now checks it against the thread's saved history without starting the agent. If the message still cannot be confirmed after 15 minutes, it shows in the thread's queue as "delivery could not be confirmed", with Retry and Discard, because it may already have arrived. Nothing is sent or deleted automatically.
+- The Host stops closing and reopening the same idle thread every minute while a session-host update waits, and stops retrying cleanup of a thread whose provider session went stale every minute. Each now waits 5 minutes, doubling to an hour, until the thread is used again.
+- A thread no longer stops showing new messages after its history was read while the Host had the thread closed. That read hands the app a different version of the history than the live stream, and the app used to drop every new event without asking to catch up, so the thread looked frozen until Reload agent. The app now asks the Host for the current history and resumes live updates. A burst of mismatched events asks once, and if the mismatch persists the app asks again at most every 30 seconds instead of fetching on every event.
+- A failed dictation says its recording is kept only once every part of it is on this device; when device storage failed, or writes have not landed after 10 seconds, it says the recording is not saved and the page should stay open until it is sent.
+- A notice appears once when this device cannot store recordings, and when an older unsent recording is removed to free space.
+- Starting dictation waits for the microphone to finish stopping, so a new recording cannot overlap the end of the previous one, and closing the composer during the microphone permission prompt no longer leaves the microphone on.
+- Dictation state now belongs to one thread for its whole life: switching threads closes the composer's dictation and opens a fresh one, so one thread's unsent recording can never show, send or save in another. A recording left unsent is offered back when its thread opens again, from the device or, when the device could not store it, from memory for as long as the page is open.
+- A recording's Host is updated when a draft switches Host before sending, so removing a Host deletes exactly the recordings sent to it, including audio held only in memory.
+- A microphone stop that never finishes no longer blocks dictation: after five seconds a new recording starts anyway and a closing composer hands its recording over. Audio held in memory shares the 128 MB storage budget, and the owner is told when the oldest is removed; a recording just handed over is never the one removed.
+- Reading the history of a thread the Host closed while idle now returns the same timeline the thread had while running, so open apps keep their place instead of reloading the whole thread. These reads also skip re-reading the thread's transcript, which took seconds on long threads after a reconnect.
+- A Claude subscription account that nothing on the Host is using no longer stays expired until its next use. Claude Code renews a sign-in only when a session starts or makes a request, so an idle account expired after eight hours and its copy in Dev reported "Claude is not connected" until someone used the account on the Host; on one installation that lasted about 42 hours. The daemon now renews a full sign-in about a minute after it expires unrenewed, by starting one Claude Code process with no prompt and letting it finish.
+- Agents that create a local workspace in a folder outside their own project no longer file it under their project. The workspace joins the project that contains the folder, or the folder becomes a new project.
+
+### Tests
+
+- Update `usage-sources.e2e.test.ts` to expect the built-in Antigravity entry in `provider.usage.list` alongside the other built-in usage providers.
+
+### Tooling
+
+- Lint now refuses relative imports with a `.js` extension in code the app bundles, and any relative value import in shared plugin files. Both broke the web bundle while every existing check passed: Metro cannot resolve `./x.js` for a `.ts` file, Vitest can, and shared plugin files are also loaded by the daemon's Node runtime, which needs the extension.
+
+### Improvements
+
+- Antigravity now runs over the official `agy acp` Agent Client Protocol integration backported from upstream Paseo (`#9396`, `#9467`, `#10193`, `#10310`, `#10379`, `#10383`, `#10428`, `#10469`, `#10524`, `#10992`, `#11047`). Antigravity threads now receive Vorteo's built-in MCP server (checklists, Open Questions, journals, subagent tools, browser tools), interactive permission modes (`Full access`, `Default`, `Accept edits`, `Plan`), conversation history replay across restarts, per-model thinking levels, inline skill suggestions, polished tool call details, background-tool turn handling, SSH sign-in diagnostics, and automatic session reopening after an unexpected idle exit.
+- Provider CLI discovery on macOS and Linux now checks common per-user bin folders (`~/.local/bin`, `~/bin`, `~/.cargo/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) when a command is missing from the daemon's `PATH`, while keeping explicit `PATH` entries and configured overrides first. Missing CLI diagnostics now list the command name, searched folders, and how to set `agents.providers.<id>.command` in `config.json`.
+- The connection dialog for a legacy Codex account that can switch now leads with "Use the Host's sign-in" as its one primary action. Dev's own sign-in follows as a quiet "Sign in on Dev" option instead of a second large sign-in block. A refusal that names running Dev threads is shown in full (#658).
+- A thread stopped on an approval that no supervising thread will answer now shows in the sidebar's Open questions card: "<thread> is stopped until you answer.", the thread's mode, its working directory, the reason, and the command. Accept appears only once the whole command has been on screen, because it fit in its box or the box was scrolled to its end; the button shows the command's line count. Until then the card offers Open thread, which lands on the approval. Deny is one tap. Plan, mode and other approvals show with Open thread only, since their choices live in the thread. An approval unanswered for 3 minutes reaches the owner whoever created the thread, even when another approval of the same thread was answered meanwhile. The card shows hidden and control characters in a command as visible escapes, quotes the thread's title, and offers only Open thread for commands over 200 lines. When Vorteo's own scan found a delete in the command, the card says so on a "Deletes:" line. The card's count reads "N open questions and approvals across all threads" (#659).
+- Dashboard records observed hourly usage changes and separates Factory queue stages, merges and linked closures. Phone navigation works across sidebar views, and charts preserve missing observations.
+- Each daemon now preserves recoverable observations from damaged dashboard history and cancels outstanding source reads during shutdown.
+- The Factory overview's scope selector now lists Sample Factory, its own page of sample data where every control is off and changes nothing. The Live and Sample switch is gone, and All Factories always shows live data (#638).
+- Each live Factory has a settings gear at the top right. It opens that Factory's settings: where its home is, the models for each issue stage and where issue agents run, each role's model and instructions, and the role assignments. These moved there from the overview's "Models & roles" disclosure. State, Pause, Resume and Planning stay on the overview. The owner-only lock from #360 still applies to every change.
+- The Factory's model pickers open on whichever side of their button has room. When neither side fits the whole picker, they open on the larger side, shortened to its space, so the Activate button stays inside the window in short windows.
+- A Factory page whose host is offline now says the plugin host is offline, as other plugin pages do, instead of loading until the host reconnects.
+- Agents can pass `newProject: true` to `create_workspace` to register a local folder as its own project.
+
+### Changes
+
+- Vorteo can now decide, for a Claude thread in Bypass mode, whether Claude Code's removal prompt for a command it could not analyse is safe to answer by itself: its own scan must find no delete command, and the prompt must come from the removal check alone. The answer stays off until the owner's setting arrives in a later change, so every such prompt still asks (#659).
+- When the scan does find a delete, the permission request records what it found; the approval card from #667 shows it on a "Deletes:" line.
+- Thread notifications can carry collapsible details, used for the record of an automatic answer.
+
+### Fixed
+
+- A preview whose link checks are delayed no longer reads "not responding" with a Restart button. The scripts menu says it is running with its link up, and the Previews gallery badges it Unconfirmed, so Restart is not offered on a preview that still works (#616).
+- A preview whose link the broker withdrew after its checks kept timing out now says the link comes back by itself when a check finishes, and offers Restart only for when it does not.
+
+### Security
+
+- Only the owner's app can now name which thread holds a Factory role or change the presets Factory launches (#360). `factory.project.enable` with `adopt`, and `factory.project.configure` when it sets a role's provider or profile, the planner, worker or reviewer profile, or where issue agents run, are refused for the CLI and any other non-app client. Each refusal is answered with an `rpc_error` whose code is `factory_owner_only`, so callers can tell it from a failure, and logged once at warn with the writer, method, field names, project and role. Enable without `adopt`, `configure` with only `planning`, `status set` and every other Factory call behave as before.
+- Factory no longer adopts a thread as the Foreman because it wears the Foreman's role label. If the Factory state file is lost, enabling Factory again reuses the other labelled role threads but creates a new Foreman, and logs the labelled thread it passed over so the owner can archive it.
+- Limitation: the client type is self-declared (#525), so this stops agent tools, the CLI and accidents, not a process holding the daemon credential that claims to be the app. The app has no control for where issue agents run, so `--issue-agents` can no longer be changed until it gains one; the current setting is kept.
+- Turning on Factory no longer creates a second Foreman when the state file was lost but the old Foreman still runs. It refuses with the code `factory_foreman_unadopted` and changes nothing, so the owner can adopt that thread from the app or archive it.
+
+- The app's connection probe for a host reached through another host now declares itself as the app, like every other app connection. It declared itself as the CLI, and when it became the active connection the owner's owner-only writes on that host were refused.
+
+### Documentation
+
+- The terminal worker guide, the instance continuity guide and the preview skill now say which restarts keep running previews and which close them, that a supervisor started before keep-terminals support closes terminals on every worker restart, and that worker changes reach a long-lived worker only through a protocol bump (#587).
+
+## 26.11.2100 - 2026-11-21
+
+### Maintenance
+
+- Prepare release 26.11.2100, a stable release centred on dictation reliability: local speech worker recovery, recordings kept on the device until transcribed, and accurate failure messages.
+- App unit tests now run upstream Paseo's stream-smoothness report test, which no CI job collected because the app Vitest config excluded all of `e2e/`. The exclusions now cover only `e2e/browser/`, where the Playwright specs live, and the unit project names this one file. No other file is collected (#445).
+- Agent-initiated `create_agent`, `set_agent_mode`, `update_agent` (each applied mode or feature change), `switch_agent_profile`, `send_agent_prompt` with `sessionMode` (after the queued batch dispatches), `create_schedule`, `update_schedule` (only when the target changes), `run_schedule_once`, `resume_schedule` and `create_agent` on a connected host now log what the supervisor access ceiling would refuse, without refusing, changing or delaying anything (#530). Each non-allowed evaluation writes one bounded warning, "Access ceiling would refuse", with the operation, the agent, schedule or server IDs, provider IDs and modes, the comparator's reason and escalation codes, the daemon-asserted inputs and whether the refusal holds even with every assertion in the child's favour. An agent changing itself is logged as "Access ceiling self-escalation" when it becomes unattended, leaves the table, changes from an unmapped state, rises a tier, or moves from owner-gated writes into unprompted writes or machine review or between those two. Every answer by one agent to another agent's permission prompt is logged at info with the behaviour, the count of persistent permission updates, and the requester's mode before and after the answer with a changed flag. Owner actions from the app and top-level sessions are not evaluated, and comparator or logger failures are caught and logged once with a fixed code.
+- Added the supervisor access table and a pure comparator for #518 slice 1. It sorts each provider's permission modes into read-only, attended and unattended tiers and decides whether a supervisor may start a child, covering permission tier, Codex read scope, machine-reviewed children, unprompted writes, owner-only Chrome, environment, directory scope and tool access. A child counts as unattended when its supervisor answers its prompts, when it loads configuration the supervisor can write, or when its mode is not authoritative; the daemon must assert those three facts from its own state. Unknown or unverified mappings are reported as unmapped, never allowed. Nothing calls it yet, so behaviour is unchanged.
+- Daemons can store an optional account quota policy: per-account pool membership and the share of quota each priority must leave unused. Nothing enforces it yet; launches, account choice, switches and pauses behave as before. Daemons that store it advertise `accountQuotaPolicy`.
+- Added a pure floor evaluator that reports whether an account is above or below its floor for a priority, unmeasured, limited or unresolved. Nothing calls it yet.
+- Rolling back to a daemon older than this change requires clearing a stored `accountQuotaPolicy` first, because the older daemon refuses to start with it.
+- Make the Host release reference-file test hold on Linux: the Chrome wrapper and the LaunchAgent text search run on every platform, real property list parsing is checked with plutil on macOS and as a refusal elsewhere.
+- Skip the Host release cleanup suites on Windows, where the cleanup never runs.
+- Let the two packaged provider settings waits accept a newer snapshot only when the full written catalog is retained and every fixture environment has applied that snapshot without pending work or errors.
+- Open the matching environment exceptions dialog before checking directory bindings and provider availability in two packaged installation cases. Restore Dev before the directory screenshot and verify the Host provider switch changes from checked to unchecked.
+- Repair the packaged directory plugin test to check the exact validation message and Save state within the creation dialog, reload and open Manage plugins after creation so prior tests cannot change catalog access, follow the directory action to the Host route and verify its dialog opens, then edit each environment directory through its settings dialog. Reopen the Plugins catalog after returning to settings before checking both running states.
+
+- Scope environment edit triggers to the visible settings page and exceptions toggles to their target dialog so retained hidden routes cannot match.
+- Give the packaged shared-account removal case a temporary runtime on its generated Codex binding in each isolated daemon. Restore prior effective argv after success or failure and verify the generated bindings settle without a ready runtime, scope connection controls to visible Settings and named dialogs, and check the exact stale revision refusal and disabled restoration.
+- Reject duplicate managed definitions in the existing settings convergence test.
+- Persist daemon-owned checklist wake generations and claim receipts across snapshots and reloads. Reject stale observations, cancel generations on task changes and preserve eligibility after a refused claim.
+- Refuse non-null wake-condition writes from every daemon mutation caller until the complete monitor is ready. Runtime monitoring and admission remain disabled and unadvertised.
+- Prepare daemon condition scanning with local deadline checks, typed GitHub subscriptions, coalesced admission and stale subscription cleanup. Preserve Factory pause and drain suppression through local parent addresses, record unresolved Factory authority once per generation without spending its claim, and reject observations after a working-directory change.
+- Exclude conditioned tasks from timed reviews without changing ordinary, mixed or goal-only review behavior. Keep runtime readiness disabled until production GitHub monitoring is installed.
+- Define optional checklist wake-condition schemas, semantic mutation validation and explicit clearing. Gate SDK condition writes and expected snapshots on daemon support while preserving ordinary checklist writes. Runtime monitoring and admission remain pending; the capability is not advertised.
+- Share blocked-review admission locks and hold checks with condition wakes. Recheck native goals and exact durable receipts before reserving a run, release refused claims, and keep condition wakes independent of review ladder counters.
+- Keep wake-condition readiness disabled until monitoring and all accepted GitHub conditions are supported.
+- Replace broker and monitor review checks for the old reserved status-line height with accessible error alert and dismissal checks. Preserve approval, access and clipping coverage.
+- Repair the packaged provider-family case to use the Mock switch name, scope connection actions, and wait for accepted removal, disabled restoration and cleanup across both environments.
+
+- Handle primary-connection disable confirmation, preserve the original primary selection during cleanup, and scope restoration to the named dialog at both widths. Assert persisted rename and removal confirmation, and retain test failures alongside cleanup failures.
+
+- Prepare the environment Codex bindings with the isolated catalog fixture in both daemons, reorder while Mock and Codex are enabled, and restore each recorded command and discovery state. With the #495 fix merged, verify disabled Mock settings and discovery in both environments and re-enable through the visible off-group switch before connection actions. Disable and disabled restoration both require a visible, unchecked switch; re-enable checks the accepted save and convergence before continuing. Packaged acceptance of this combined change remains pending.
+
+- Verify keyboard reordering through pickup state and persisted order in both browser projects. Before dropping, wait for the Codex target announcement inside Mock’s sortable context so the other group cannot match. This synchronizes the target transition without sleeps; packaged verification remains pending.
+- Document that the heavy server and browser tests are run and read on the release commit before a beta is promoted to stable.
+- Added a shared installation setup-guide completion helper for fresh browser contexts; #217 / PR #303 owns the packaged fixture wiring after this helper reaches main. This PR does not change the packaged suite.
+- Exposed the existing guide storage reader and writer through an injected backend factory, retaining the AsyncStorage singleton and all current callers.
+- Vorteo vendors Vorton 26.11.1700's theme reference, which adopts Vorteo's brighter focus rings in Midas, Ember and Neon. Starship light's focus ring changes to Vorton's #0a5fbd, raising its worst-surface contrast from 3.82:1 to 4.83:1. The drift check now compares focus rings in all six themes, and every compared color matches with no declared exceptions.
+- Merge current main, including the Nov 16 release, into the restart-safe finish notification branch before delivery.
+- Keep stored finish outcomes small: only the fields the notice uses and the response it shows.
+- Vorteo vendors Vorton 26.11.1503's theme reference. It makes the focus ring the opaque accent in Scriptorium, Midas, Ember and Neon and sets Neon's control accent to #8b5cf6. Every compared color still matches with no declared exceptions, and no Vorteo color changed.
+- Document when `hostReleaseKeepNewest` may be set and that the startup restore of set-aside Host releases relies on atomic renames rather than a lock.
+- Navigate the second page directly to General settings and open the owner unlock prompt in three packaged plugin and skill recovery cases before entering and submitting the fixture password. Open personal skill availability through the environment exceptions dialog and verify it remains checked after reauthentication, before retrying the denied edit. Preserve access denial, retained drafts and files, and shared catalog projection assertions.
+- Register the shared setup-guide completion helper on each packaged test's fresh browser context before any page loads, so first loads, reloads and recovery pages on desktop and phone open Settings without the setup guide covering it. Individual cases are unchanged.
+- On phone, where Settings opens on a detail page without the sidebar lock control, the shared owner unlock helper taps a locked card's Unlock button to open the same password sheet. The shared skill catalog case inspects `run.sh` and `SKILL.md` through their current accessible names.
+
+### Fixes
+
+- Local dictation no longer stalls behind its own transcription. The on-device recognizer used to decode inside each audio message on the speech worker's only thread, so on a busy machine every later message and every new dictation start waited for that decode, and timed out after 30 seconds. Decoding now runs off the worker's main thread, one segment at a time, with finished segments transcribed before live previews. The worker keeps answering while a decode takes a minute or more.
+- Live previews use at most a third of the recognizer's time and are skipped while a recording is replayed faster than real time, so a retried long recording only pays for its final transcription.
+- Dictation sessions report progress (segments decoded, segments and audio still pending) after each segment and every 5 seconds while a segment decodes, so the dictation manager can keep waiting while work continues. Other local speech requests fail only after the worker has sent nothing for 60 seconds, and such a silent worker is replaced.
+- A dictation or voice start on an unresponsive local speech worker replaces that worker and retries once, instead of reusing it for every later start. Starts wait at most 8 seconds on a warm worker and 20 seconds for the first start after a worker or model loads, and the whole start, retry included, finishes within 28 seconds, before the app's own 30 second wait. A worker serving other sessions is never replaced for a slow start unless it has been silent for 60 seconds. A session created after its start gave up is closed instead of leaking.
+- Whisper models no longer drop audio beyond 30 seconds in one segment. A longer segment, which happens when dictation auto-commit is disabled or set above 30 seconds, is split at its quietest moment before the window and transcribed in full.
+- A recognizer decode that never finishes no longer hides behind progress reports. Each decode is bounded at four times its audio length, and never less than two minutes. Past that, progress stops, the session fails with `speech_worker_timeout`, and the worker exits so the next dictation gets a fresh one.
+- Local speech failures carry stable codes for the error display: `speech_worker_timeout`, `speech_worker_exited`, `speech_unavailable`, and `speech_decode_failed` for errors the recognizer reports during a session. Messages are unchanged.
+- Dictation never throws away a recording when sending fails. A timed-out start keeps recording, and any failure while audio exists offers Retry and Discard instead of returning to idle. Starting again while an unsent recording exists brings its Retry and Discard back rather than clearing it.
+- Dictation audio is kept on the device until its transcript is confirmed, so a reload, an app kill, a Host restart or leaving the thread no longer loses it. The composer offers the recording back with Retry and Discard. Storage is capped at 128 MB, about 50 minutes of audio, and 14 days, removing the oldest recordings first.
+- Retry resends the whole recording on a new stream, paced by the Host's acknowledgements. A Retry pressed while disconnected now waits and resends once the connection returns instead of failing without reaching the Host. A start that times out is cancelled on the Host.
+- Dictation failures say what actually happened: the Host's speech service did not respond, the transcription took too long, dictation is not set up, or the Host is restarting or installing an update. A slow speech service no longer reads as a lost connection.
+- Long recordings no longer fail on a fixed timer while the Host's speech service is still working through them, and the dictation overlay says the Host is still transcribing.
+- Anywhere in the app, a request the Host did not answer in time says so and suggests checking the connection, instead of claiming the connection was lost.
+- Cancelling dictation by Escape, the voice button or during upload keeps the recording and offers Retry and Discard. Pressing the Cancel dictation button discards a capture shorter than 5 seconds at once and keeps a longer one the same way. Otherwise only Discard, or a non-empty transcript being applied, deletes stored audio.
+- An empty final transcript keeps the recording and offers Retry instead of ending silently; a partial transcript is no longer used in its place.
+- Retry first cancels any stream the Host may still be transcribing, so a slow finish cannot run two transcriptions of the same recording.
+- Pressing Enter in a hidden text field no longer sends a draft while dictation audio is waiting.
+- A failed storage write is retried, and a recording missing a segment is never offered back as whole. Storage stays on for later recordings.
+- A second browser tab no longer takes over a recording the first tab owns. A composer reused for another thread keeps each thread's audio separate, including the last second of audio that arrives after the switch even when several threads' audio is held in memory or the device cannot store it, and a new dictation waits for the previous thread's microphone to stop, then checks again that no unsent audio arrived before it starts.
+- Removing a host deletes the dictation recordings made against it.
+- Stopping the microphone twice at once, as when the composer closes during dictation, no longer stores the last second of audio, or the whole recording in MediaRecorder mode, twice.
+- Dictation recordings in a new-agent draft stay attached to that draft when it switches between Host and Dev before the agent exists.
+- Private previews on a busy Host no longer lose their link when a broker check times out. The broker keeps a verified route through up to two timeouts within 90 seconds while it confirms in place, without starting a subprocess, that the same listener process still listens on the preview's loopback port. Any other failure still withdraws the route at once.
+- A preview whose process exits during that wait is withdrawn but stays requested, so restart recovery and the next clean check still bring it back.
+- A preview withdrawn after timeouts now says so and comes back on the next successful check, instead of reporting that its mapping removal needs administrator review. A removal that times out after a definite failure keeps that failure as the reason and is retried next cycle.
+- The broker reads Tailscale's published routes once per cycle for stopped previews, instead of once per stopped preview.
+- Report-only access ceiling logging can no longer change a tool's result. Every reporting hook now runs inside one guard that catches thrown errors and rejected promises, including the reading of its own arguments. Before this, a schedule target that reporting could not serialise could turn a successful schedule create, update, run or resume into a tool error while the change stood, and a malformed permission answer could leave an unhandled rejection (#530).
+- A supervisor moved to another account of the same provider can start workers again. The worker account in a preset is now a default: a worker launch that names the configured preset may run on the preset's account or on the supervisor's current account of the same provider type. Another provider type, a third account and a different preset are still refused.
+- `switch_agent_profile` accepts `account/model` as its target, the form `create_agent` uses, so an agent can choose the model when it switches a thread. The whole value was previously treated as an account name, so the switch was refused as a different provider.
+- Refused worker launches and refused account switches are now written to the daemon log with the caller, the requested account and preset, and a refusal code.
+- Refusal log lines for worker launches and account switches can no longer replace the refusal, grow with the request or carry error text: a failing logger is ignored, every string is cut to 200 characters and only a refusal code is recorded. The switch tool's `provider` is limited to 256 characters.
+- Coordinator restarts no longer cut a running Host release cleanup: settings changes, coordinator follow updates and custom domain changes are refused while one runs, and release upgrades and lab self-updates wait for it, at most 30 minutes. A cleanup that a restart does cut is marked interrupted at the next coordinator start, with what it removed and what it left.
+- Heavy-job priority: only a low waiter ages, into normal after 20 minutes at its original arrival time, so normal work from old and new copies of the script stays first come, first served. A high waiter no longer goes ahead of a caller on the oldest queue protocol that may be about to start. `--priority=<value>` is accepted; a repeated or malformed `--priority` exits 2. `status` marks a priority the script could not have written as unverified.
+- The machine turn line now reports whether it is open to screen readers on web, and the browser test for scheduled heartbeat turns opens the line before looking for the heartbeat row.
+- Isolate traffic observers from send outcomes, compact connection and burst logs, retain open-client continuity and keep sampling budgets per collector.
+- Replace counter permutations with a shorter server fan-out and observer-failure check, and document UTC rollover and prior-day capture cadence.
+
+- Classify direct sockets by their HTTP attachment context so traffic observation supports existing socket adapters and test doubles without a concrete WebSocket constructor.
+- Show live restart hold details in installation controls and history, including the option to keep waiting at an ask-mode deadline.
+- Preserve failed hold-release reasons and distinguish them from the restart outcome. A confirmed retry keeps the earlier failure without repeating the restart.
+- Store fixed hold-release failure categories instead of untrusted diagnostic text, including safe projections of recovered receipts. Preserve cancelled outcomes when their holds are released.
+- Preserve bounded, allowlisted diagnostics for unreadable Factory assignments, distinguishing subprocess, HTTP, response and content failures while keeping both assigned roles off. Killed with SIGTERM alone does not establish timeout.
+- Generate ordinary pull request bodies with the canonical attribution header and accept both exact current and legacy headers in recorded Factory reviews.
+- Strip consecutive valid leading attribution headers from public release summaries and refuse remaining attribution. Restart explanations preserve malformed authored text.
+- Bind recorded Factory verdicts to the first non-empty line after the header so quoted approvals cannot override findings.
+- Keep a submenu open when its row is tapped on a touch screen. A tap's pointer enter and leave were read as hover, so the flyout closed a moment after it opened; a tap inside an open flyout closed it the same way. Mouse and pen hover are unchanged.
+- Host release cleanup keeps a set-aside copy beside a recreated job folder whenever anything names that job, because after a crash the copy may hold the real release.
+- Host release cleanup has a switch, the `hostReleaseCleanup` coordinator setting, and defaults to a dry run: after each Host install it records which old releases it would remove and why every other release stays, and removes nothing until the setting is `on`.
+- Repair the packaged Claude management case to open the fixture account's connection action and check the shared sign-in panel at desktop and phone widths. Preserve owner unlock, disconnected state and zero authorization starts; preserve removed catalog entries and the primary connection, restore isolated settings after partial setup or assertion failures and wait for Host and Dev convergence.
+
+- Retry fixture setup and cleanup once after a settings revision conflict, rebuilding the update from a fresh snapshot and preserving concurrent changes. Report HTTP status, known settings error messages and reasons, and plain owner-access refusals without exposing arbitrary response content. A packaged run confirmed a first-load time-zone write raced fixture creation; repaired packaged acceptance remains pending.
+- Keep disabled and restored provider families visible with their unchecked enable switch, saved details and reorder controls after snapshot refresh or reload. Saved choices remain editable without claiming that a runtime is installed; untouched missing runtimes stay under Available to install.
+- Coordinator account-only switches carry the source's configured model, or its recorded runtime model when the configured choice is unset, through validation, creation and storage. Explicit request models override named target-profile models, which override that source fallback. Unloaded threads use persisted runtime data.
+- Carrying an unselected runtime model pins it explicitly, so the thread stops following future provider-default model changes. Unset thinking remains unset and uses that model's default; effective permission mode and feature values still carry over. A missing feature still refuses even when its preserved value is false.
+- A source with neither a configured nor a recorded runtime model refuses with `incompatible-target` and asks the caller to load the source or choose a model or model-bearing profile. Frozen profiles and catalog defaults are not substitutes. Legacy records and incomplete catalog/runtime observations can leave the model unknown; frequency is unmeasured. App switching and source-only dry runs retain their behavior.
+- Coordinator account switches keep unset thinking unset and preserve explicit thinking choices instead of runtime observations. Known effective permission modes and features carry over; unknown modes still refuse when the target advertises selectable modes.
+- Cross-family targets and unsupported explicit settings return `incompatible-target` before ordinary mode admission, without replacing the source session. App switching and source-only dry runs keep their existing behavior.
+- Keep healthy monitoring available during bounded GitHub refreshes and refresh source identity before expiry, including while admission backs off. Satisfaction still expires independently; failures and missed polls restore review eligibility. A merged prerequisite on a PR closed without merge is unavailable.
+
+- Exempt only blocked tasks with current unspent generations and live monitoring from timed review. Missing dependencies or stale observations restore eligibility under the existing opt-in ladder; a separate durable receipt records the first unavailable reason without spending a wake claim.
+
+- Require a shared GitHub observation to start after each subscriber arms, including when both events share a clock timestamp. A closed PR prerequisite accepts closure or merge.
+- Check stored holds before loading a provider runtime and back off refused generations for two minutes without spending their claims.
+- Document that an unlabeled cross-server child can wake while its remote Factory parent is paused.
+- Declare disabled checklist wake readiness in existing strict WebSocket fixtures so capability advertisement preserves handshake, reconnect and browser-tool test coverage.
+- Restore a persistent, dismissible error alert for failed native helper actions. Show the sanitized client error's first line beside Host controls without repeating it in Dev details or the status line.
+- Normalize slow EC2 Ubuntu archive entries inside the CI runner's explicitly referenced local mirror list. Preserve healthy entries, order, comments and metadata while retaining the existing installation and recovery limits.
+- Bound CI website browser installation to two attempts within 12 minutes, normalize the observed slow EC2 Ubuntu archive route, and report dependency and browser phase timings. Preserve Chromium, WebKit and their OS dependencies; require lock release and bounded dpkg recovery before retrying interrupted dependency installation.
+- Target the named paseo switch in the Choose skills dialog in the packaged skill-selection test. Preserve the existing owner-expiry and draft-retention assertions.
+- Preserve effective permission mode, thinking and feature values when a coordinator switches a thread's account. Refuse incompatible targets, including other provider families, before replacing the source session. App switches are unchanged.
+- Gate dry runs and source preconditions so older daemons cannot turn them into real switches.
+- Preserve concurrent lifecycle writes when recording broker consumer preparation failures. Retry validation once against a fresh reservation only while the request remains unchanged.
+- Return retained failed requests and report uncertain failure persistence with the request identity and status command. Keep fresh preparation and reporting reads separate from evaluated coordinator state so stale owner decisions and dispatch refuse before effects.
+- Stall review counts a heartbeat or schedule as a wake only when its next run is within a day and it is not held for quota.
+- Stall review leaves a thread alone when its unfinished items are only in progress and an active heartbeat or schedule will wake it.
+- A stall review that failed before its prompt was sent no longer counts toward the daily and hourly caps.
+- The stall review log line drops its cost field, which always read zero, and the cap skip line now logs the thread's daily count.
+- When the session host ends, the daemon log now says why each hosted agent was released or continued: a turn in flight, a pending permission, a turn call cut off, reported background work, no cached background work answer, nothing in progress, or a recorded running state at startup.
+- A lead whose worker's hosted session cannot be reopened after a daemon restart now gets one notice saying so, instead of waiting forever.
+- A worker that finished while the daemon was restarting is reported finished once its session is adopted.
+- A finished result that was waiting for a paused lead or a restart hold is delivered after a restart, instead of a not-running notice.
+- Opening a closed thread that needed attention no longer starts its provider just to clear the attention marker; the stored record is updated instead, and the thread loads on its first prompt.
+- Vorteo no longer ends a full sign-in Claude account's Claude Code process in the middle of a sign-in renewal when the renewal finishes within two and a half seconds. Claude Code holds a lock while it renews, and a process stopped inside that time can discard the renewed sign-in and sign the account out. Session close, idle cleanup, session host shutdown, a restarted query and Vorteo's short internal sessions now wait for that lock first. This path had not been seen to cause a sign-out.
+- Clearing or marking attention on a closed thread can no longer overwrite a resume that is loading the same thread, or leave the loaded thread showing the old attention state.
+- Host release cleanup can no longer delete a release in use when two cleanups, or a cleanup and a coordinator start, overlap; it reads binary and UTF-16 LaunchAgents property lists; and it stops instead of deleting when a reference cannot be read.
+- Host release cleanup keeps the releases the served interface, Chrome native host wrappers, LaunchAgents and recent release links use, puts back releases a dead cleanup left set aside, and never deletes through a folder swapped for a link.
+- Host release cleanup puts back every release that came into use in one pass before deleting anything, and deletes under a `.deleting` name that is never restored, so neither a slow nor an interrupted cleanup can hide a release in use or bring back a half-deleted one.
+- A lead waiting on a worker no longer hears "was closed" when the daemon restarts or an idle release closes the worker's runtime. A hosted worker still running its turn reports its real outcome after the restart, once.
+- A worker left stopped by a restart sends its lead one not-running notice and keeps the finish notification armed, so the lead still hears when the worker next finishes.
+- A finished worker's runtime can be released while its notification waits for a quota-paused lead.
+- The Dev container's preview broker can accept a reviewed tailnet access scope change on the same node with `install-https-broker.py --accept-access-scope`, like the native broker. Before, a device joining or leaving the tailnet left the Dev broker refusing every preview with "Tailnet access scope changed" and no supported way to recover.
+- Preview broker consumer deployment records that every broker channel was intact at the end of its maintenance window, and recovery checks that record before confirming a deployment.
+- Preview broker deployment checks a framework Python image's protection before reading it, so a pipe or oversized file at that path refuses promptly instead of hanging preparation. Refused preparation messages shown in installation controls and the log no longer carry terminal escape sequences or control characters.
+- Old Host release folders are removed again after an install, and never while something uses them. Cleanup keeps the selected and previous releases, the newest three, every release a running daemon, session host or provider process executes from, and every release a preview broker deployment plan or the broker configuration names. Each install's `retention.json` lists what was removed, kept or skipped.
+
+### Improvements
+
+- Agents can update their thread checklist in one call: `update_checklist` accepts `mutations`, a list of up to 20 changes that apply in order as one all-or-nothing write. Every rule of a single change still applies to each one, a failure applies none of them and names the failing change, and the Tasks card receives one update per batch. Single `mutation` calls are unchanged (#359).
+- Add bounded, client-scoped full-frame repeat fingerprints and sampled content-repeat estimates for provider snapshots and timeline traffic, with unknown coverage, input budgets and one disable constant.
+- Document daily capture across process epochs, observation limits and the nontrivial log volume of capped diagnostic output.
+- Add bounded outbound payload attempt-byte accounting by message family, connection and transport, with reconnect windows and repeated process-local day totals.
+- Separate logical promise outcomes from physical plaintext frame observations and document unknown admission, routing layers and receipt limits.
+- Monitor explicit GitHub PR states, workflow attempts and named checks on a pinned head through the shared authenticated adapter, with bounded polling and host budget pauses.
+- Enable checklist wake readiness only with the complete monitor lifecycle; stale observations, stop and drain cannot authorize new condition wakes. Read-only Factory authority and parent-chain checks refuse pauses or ownership changes during admission.
+
+### Features
+
+- The heavy-job queue orders waiters by a declared priority, then arrival: `run --priority low|normal|high` or `VORTEO_HEAVY_PRIORITY`. A waiter moves up one class per 20 minutes waited, at most to high. A running job is never displaced, and `status` shows each job's priority and its source.
+- Machine turns in a thread collapse to one muted line: agent messages, finished and closed agent notifications, system rows and background task notifications show the sender, kind, time and first words, adjacent ones share a line with a count, and pressing the line shows the rows as before. Your own messages, question answers included, keep full weight, as do errors, permission requests, failed or running calls and the first row of a thread. The Full chat display shows every row as before. Display only; what the model receives is unchanged.
+- Add the local account-switch tool and CLI command for individual threads or explicit workspace/project batches, with per-thread outcomes and refusal codes. A dry run checks only each source thread's eligibility and scope; it does not check the target account.
+- Record the requesting caller and reason after a committed switch, and report audit failures without hiding the completed switch.
+- Add the account-switch tool to the shared timeline presentation catalog.
+- Keep provider discovery and saved-history loading off the dry-run path. Dry-run results report whether the source thread is eligible and omit target settings.
+- Serialize settings changes with account switches so queued permission restrictions reach the replacement session.
+
+## Unreleased - 2026-11-22
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-22
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-22
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-21
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-21
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-20
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-20
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-20
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-20
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-20
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-19
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-19
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-19
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-18
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-18
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-17
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-17
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## 26.11.1700 - 2026-11-17
+
+### Fixes
+
+- Opening an unloaded thread shows its history again instead of "The original transcript could not be read." Since 26.11.1600, every unloaded thread was read from saved history without loading, and a thread whose provider replays no saved history got that error: a completed plugin-provider thread after its plugin reloads, a thread on another provider without history replay, or a Claude thread that was never prompted or whose transcript is gone.
+- Only Claude and Codex threads keep the memory protection from 26.11.1600: opening them reads saved history without loading the thread. Threads on every other provider with a saved session, including OpenCode, plugin and ACP providers, load through their provider again and stay in memory until archived, as before 26.11.1600. A Claude thread whose transcript is empty or missing also loads, which costs little because it has little or no history. A Codex thread whose saved history read fails still shows that read error.
+
+### Maintenance
+
+- Prepare release 26.11.1700, which replaces 26.11.1601 as the stable release.
+
+## Unreleased - 2026-11-17
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## 26.11.1601 - 2026-11-16
+
+### Fixes
+
+- Opening an unloaded OpenCode thread shows its history again. Since 26.11.1600, timeline reads served saved history without resuming the thread, and OpenCode has no way to read saved history passively, so these threads showed an error instead, which after a daemon restart meant every OpenCode thread. OpenCode-family threads load through their provider to show history, as before; Claude and Codex threads keep reading saved history without resuming.
+
+### Maintenance
+
+- Prepare release 26.11.1601, which replaces 26.11.1600 as the stable candidate.
+
+## Unreleased - 2026-11-17
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## 26.11.1600 - 2026-11-16
+
+### Fixes
+
+- Preserve linked workspace classification when a bare repository selects that checkout as its main worktree.
+- Report missing archived local checkouts correctly even when an older metadata projection persisted them as worktrees.
+- Keep ordinary repository checkouts classified as local workspaces during metadata-only discovery, creation and reconciliation, preserving missing-directory recovery behavior.
+- Count workspace rows rather than their drag wrapper buttons in grouped-project browser checks.
+- Skip stall reviews for role threads of a Factory project the owner has paused or drained.
+- Count a review as progress only when it starts a new background watcher, not when one was already running.
+- A background watcher no longer dies silently when the daemon restarts beside a running session host. Startup used to close every idle hosted session, ending any background shell, monitor or subagent meant to wake the thread; a session whose provider reports such work is now kept, with no prompt.
+- A thread that started a watcher in its last turn, or whose prompt was in flight, is no longer treated as idle when the session host ends before the daemon could check it.
+- No user-visible change.
+- A daemon restart beside a slow or wedged session host no longer stalls startup while it checks idle hosted sessions for background work. Checks run eight at a time with a 20-second limit on the checks together; a session still unanswered at the limit is kept, with no prompt. The limit covers only these checks, not listing, attaching or closing sessions.
+- A session host restart no longer wakes dormant threads. Before, every loaded hosted thread got a new provider process and a "continue the work in progress" prompt, so idle threads ran turns, could hit an exhausted account's usage limit and held gigabytes of provider processes. Now only a thread with a turn or permission in flight continues; an idle thread whose background shells, monitors or subagents stopped with the host gets one prompt to check them; every other thread stays closed until it is needed.
+- Keep owner attention after a restart hold deadline when its policy is omitted. Automatic interruption requires an explicit `auto` setting and the existing authenticated preparation checks.
+- A supervisor paused at a usage limit now receives finish notifications from workers that completed during the pause once the pause clears, instead of losing them.
+- Agents are no longer told a message was not delivered when only the run start was slow after the provider received it.
+- Restarting the daemon no longer releases a quota pause while the same account's usage-limit stop is still waiting, including Codex stops without a reset time.
+- A usage limit on one account no longer pauses worker-team members on other accounts. The supervisor and workers with quota left keep running; the supervisor cannot start a new worker on the limited account.
+- Agents now learn when a message to a paused thread is refused: at send time when the pause is already known, or as an errored notification when a queued message is refused at delivery.
+- Daemon start releases quota pauses left on accounts that are not limited.
+- Keep previews inside the workspace that published them. The Previews card opens on this thread and can widen only to this workspace; the daemon no longer sends a card, an owner action or an agent's feedback request anything from another workspace.
+- Keep the daemon CLI path in the native preview broker's pins exactly as given. Resolving it through the release link pinned one release, so a reinstall after any Host update was refused as a changed identity.
+- Ask for Codex reconnection when authentication setup or turn-start RPCs refuse a refresh, even while the old access token still answers usage requests. A refusal from an older sign-in cannot mark a completed reconnect as rejected.
+- The Claude provider diagnostic no longer risks signing a subscription account out. It runs `claude auth status` with a five second limit, and close to the sign-in's expiry that command could begin renewing the sign-in and be stopped midway. Inside the last ten minutes before expiry, and after it, the diagnostic now reports that the sign-in was not checked instead of running the command.
+- Vorteo starts far fewer Claude Code processes to list models. Every client reconnect forced a fresh model list, which on a busy installation started a process per account every five seconds. A forced refresh now reuses an answer less than a minute old, and a failed check is not retried within a minute.
+- Identify created checklist tasks by their new Vorteo ID so native task ordering cannot cause creation results or metadata checks to select another task.
+- A preview broker consumer deployment for brokers that were already serving requests now completes instead of ending in "Deployment remains unresolved". After restoring the brokers it no longer expects their ledger and request files to stand still, and recovery can confirm such a run from its evidence.
+- Preview broker consumer deployment works when its pinned Python is a Homebrew or python.org framework install. Preparation previously always refused with "Consumer preparation refused", because the framework launcher re-executes a different binary that the coordinator's process custody check would not accept. A refused preparation now shows its real reason in installation controls and the installation log.
+- Avoid scanning tracked files during workspace reconciliation and checkout discovery when only repository roots, branch, remote and worktree ownership are needed.
+- Stop the main workspace pane rerendering while the Explorer is dragged. The header's "new terminal from profile" action was rebuilt on every workspace render, which rebuilt the header and the pane with it.
+- Never run a stall review on a cold prompt cache. A slot missed by more than 15 minutes is forfeited, so turning the setting on no longer reviews threads that stopped days ago.
+- End a thread's review ladder as soon as a review leaves its checklist unchanged.
+- Cap reviews at 6 per thread per day and 12 per hour for the installation, and log each review's account, tokens and outcome.
+- Reuse successful background skill catalog settlement for one minute, reducing repeated directory scans while other shared settings continue reconciling every five seconds.
+- Attach the Previews service to the agent manager at startup, so the publish and feedback tools and the Previews feature flag are present on a running daemon.
+- Restrict Previews thumbnail rendering to one snapshot's own files in a sandboxed browser process, and stop rendering live links, so a published address cannot make the daemon read an internal service into an image.
+- Copy snapshot files through descriptors opened without following links, refuse hard-linked files and directories that leave the published tree, and enforce the size limit on bytes actually read.
+- Send feedback written in a frame embedded in a live preview only after confirmation on a top-level page that cannot be framed.
+- Compare the full origin on Previews posts and compare version ids in constant time.
+- Tie feedback on a live preview to the exact version the owner reviewed. The comment frame, the confirmation page and the daemon carry that version, and a send is refused when the address has been published again since.
+- Copy snapshots in a separate process that walks the published tree by working directory and opens files by bare name without following links, so a tree rewritten during the copy cannot redirect it.
+- Read the Previews version row style inside the stylesheet, not at module load, and add the Previews icon to one test's local icon mock.
+- Switch the preview broker to another Tailscale node while holding the broker's lock, after verifying the old node against its pinned identity, and remove reservations that name the old hostname.
+- Allow the Previews comment frame and pairing page to follow only the exact origins the broker reserved, with no hostname-wide allowance.
+- Refuse a previews node directory, state directory or socket that is not owned by the current user and private.
+- Refuse a preview broker directory that is not owned by the current user with mode 0700, before writing files or taking the lock.
+- Recognize the previews node's login agent by the canonical path of its binary, so removal works when the binary was given through a link.
+- Refuse a published path that is itself a link, verify each directory step of a snapshot copy by device and inode, and stop a copy that exceeds its entry, depth or 60 second budget.
+- Let the preview broker move to a dedicated node after that node has joined the tailnet. The move verifies the old node's identity and that it publishes none of the broker's ports, and no longer requires its access scope to be unchanged.
+- Add a reviewed way to accept a changed tailnet access scope on the same node: `--accept-access-scope` on the native broker installer prints the grants added and removed, each source and destination with its device name, ports and protocols, and keeps the reserved origins of running previews.
+- Keep a hosted agent's background shells, monitors and subagents alive while a session host upgrade is pending. Idle release used to close a quiet hosted session after five minutes even when a watcher was about to wake it, so the thread stopped silently until another message arrived. A thread holding a long watcher now holds the host upgrade until the watcher ends.
+- Hosted sessions that never ran a turn since their provider process started stay releasable. Claude and Codex report that they cannot stop before their first turn, so sessions opened only for reading would otherwise have held every host upgrade and escaped idle cleanup.
+- Keep routine Host watch checks on worktree metadata; require an explicit investigation flag for expensive file scans.
+- Share a finite, capped deadline across discovery and Host and Dev probes, and report missing paths and failed probes as unknown.
+- Main CI's server tests pass again: a Factory account-choice test now names a primary connection. Since the primary connection change, a standalone daemon launches only with a chosen primary connection, and the test still assumed the earlier first-usable-provider rule.
+- Reuse unchanged skill package inventory summaries during repeated shared-settings checks. Invalidation compares recursive path, type, size, timestamp and inode metadata, including receipts and executable modes, so nested edits and package replacement refresh the inventory without reopening unchanged package contents.
+- Keep skill mutation, detail, export and launch validation uncached. Inventory discovery still checks for additions and removals; cached summaries are bounded and do not authorize changes.
+- Keep sidebar-only workspaces off the active Git fallback cadence. Focused workspaces, open checkout views and running agents retain active polling; idle workspaces refresh at most once per five minutes unless a watcher event or explicit request arrives.
+- Share overlapping fallback polls and use minimal stat checks for routine polls on shared filesystems. Watcher events, explicit reads and a five-minute verification stay strict, limiting stale status from same-size edits with unchanged whole-second modification times. Read-only Git commands retain disabled optional index writes; untracked caching remains unchanged.
+- Keep checklist tool responses compact so large stored records do not overwhelm agent context. Limit new or patched task metadata to 8 KiB and retain full detail reads by task ID.
+- The model list check no longer signs Claude subscription accounts out. Vorteo starts a short Claude Code process to list an account's models and stops it as soon as it answers. Close to the sign-in's eight hour expiry that process also began renewing the sign-in, and stopping it midway discarded the renewed sign-in and signed the account out. Vorteo now skips the check in the last ten minutes before expiry and after it, and reuses the last answer. An ordinary catalog refresh also reuses a fresh answer for ten minutes; a forced refresh still starts a process.
+- An account whose access has expired but which can still renew is no longer reported as signed out. Its next agent session starts and renews the sign-in.
+- Check release identity and installed source containment before taking upgrade snapshots, so refused updates do not consume backup space or evict rollback points. Repeat checks after backup and retain source updater validation before installation.
+- Apply the same tree-containment rule to installer and tracked Host release prechecks, allowing local integration histories whose changes are already present in the release.
+- Report a busy button, or one kept focusable while disabled, as disabled to screen readers. The framework overwrote the flag, so "Check for updates" read as enabled during a check.
+- Stop demo mode sending every fresh page load outside Settings to the welcome screen. The simulated installation treated the demo hosts as connections still to register.
+- Name a settings row button by its visible text, then its row, without repeating itself: "Discard" on "Discard title changes" reads as "Discard title changes".
+- Keep the System needs attention button working where no query client is mounted. It read provider and update rows through a hook that required one and failed without it.
+- Allow release updates after tracked Host source merges when a clean merge preserves exactly the release tree. Refuse installed changes missing from the release and retain the installed prerequisite in the staged bundle.
+- Pass the signing-in account to shared sign-in routing in the redesigned provider sign-in panel, so older Codex accounts reconnect through their own daemon after the Settings redesign.
+- Reconnecting an older Codex account now signs it in. With Host-owned Codex sign-in on, every Codex reconnect went to the installation coordinator, which only signs in accounts the installation created, so older accounts never got a new sign-in. Those accounts now sign in through their own daemon, which writes the account's sign-in where its agents read it.
+- Settings shows a Codex account as needing reconnection once Codex reports that it could not refresh the stored sign-in. Previously the access token kept answering usage reads, so the account looked connected while every new agent failed.
+- Jump links keep working after System needs attention or a drill-in page: each page now finds only its own elements.
+- System no longer leaves an empty band at the bottom of the page or under the Host card.
+- Section headers stay on one line.
+- Locked settings no longer leave Health on Checking forever.
+- Removed controls that did nothing: the sidebar History, Schedules and Usage switches, usage window pins, the Usage modal, the unused profile editor and the hidden Show setup again row.
+- On phones, the dictation recording panel now reaches the screen's left, right and bottom edges, including the area under the home indicator, and fades in at its top instead of meeting the cards above with a hard edge.
+- Two-line thread titles in the phone toolbar sit level with the toolbar buttons instead of slightly low.
+- Spinners the user is waiting on, such as Send, stopping an agent and dictation that is transcribing, spin at upstream Paseo's original speed with a heavier ring. Background status spinners keep their calm tempo.
+- Phone recording backgrounds refresh their edge measurements after keyboard visibility and browser visual viewport changes.
+- Clarify that prominent action spinners use the faster 750ms cycle on every platform; passive indicators retain the 2700ms cycle.
+- The Host watch quotes every worktree path inside Dev, bounds Dev's pass with a time limit there too, counts a worktree whose history cannot be read as unchecked, and handles an empty or contended lock file.
+- The Host watch counts every open file of the Docker VM, including the descriptors lsof prints truncated as `*<digits>`, which are most of them under pressure.
+- Install the `vorteo` command on existing Host installations during a normal update, including the first update from a coordinator that predates the command. An unrelated `vorteo` is left alone, and the update explains how to add the command's folder to PATH instead of editing a shell profile.
+- Permit Chromium to chroot inside its user namespace without adding container capabilities. The Dev seccomp profile is generated from pinned upstream plus six documented exceptions and verified in full. Applying it requires container recreation.
+- Settings pages that locked when owner access expired now unlock again within a few seconds after you unlock on another page or tab. The page asks the server to confirm the session; it never trusts another page's word for it.
+- A shared plugin you were adding or updating stays open, with its reviewed source, while Settings is temporarily locked, so you can save it after unlocking.
+- Cooperative interruption now checks the current standing grant after manual finish approval. Paused or revoked authority blocks reservation and dispatch.
+- Preview broker consumer deployment now accepts brokers that are already serving requests, such as after an operator repinned their channel when a reboot renumbered the disk. It stops them first, takes its preservation baseline once they have stopped, and restarts the original brokers if it aborts before replacing any file. Each broker's admission mode is part of the approved plan, and the approval explains that running brokers restart on the new code and serve requests immediately.
+- Approved updates can restart automatically after the current-turn deadline when their retained enrollment explicitly covers the installed native cooperative phase. Durable continuation, matching hold and actual idle settlement remain required. Automatic restart must be explicitly enabled; omission keeps the owner prompt. System records completion after saved work is released to continue.
+- One environment no longer deletes another environment's worktree metadata. Vorteo locks the worktrees it creates, archive and recovery forget only their own worktree's registration instead of pruning the whole repository, and a new worktree never reuses a path another environment registered.
+
+### Fixed
+
+- Markdown links and notes are readable in Starship light and Scriptorium. They now use the accent text color, which reaches 4.5:1 on every working surface; the dark themes look the same as before.
+- Accent-coloured text is readable in every theme. Links, the Talk action on factory cards, the selected Profile model label, the welcome screen link and the update success label now use an accent text color that reaches 4.5:1 on every working surface: the brighter accent in Starship dark, Midas, Ember and Neon, the accent itself in Starship light, and a darker brown in Scriptorium. Accent buttons, borders, focus rings and icons are unchanged.
+
+### Maintenance
+
+- Prepare release 26.11.1600 from the source installed on the owner installation since November 14.
+- Vorteo vendors Vorton 26.11.1500's theme reference, which adopts Scriptorium's accent #86684a. Every mapped color now matches Vorton, and the drift check declares no exceptions while still failing on any undeclared difference.
+- Vendor Vorton's generated theme reference from commit e8e7980 with its source commit and SHA-256, and add a sync script that copies it from a local Vorton checkout.
+- The theme test now fails when a Vorteo palette color drifts from the Vorton reference, when a declared exception no longer differs, or when the vendored file is edited by hand. Neon and Scriptorium accents are declared owner-approved exceptions; 30 other differences (raised surfaces, accent text on Midas, Ember and Neon, and the shared status and destructive colors) are listed as undecided pending the owner.
+- Re-vendor Vorton's theme reference from commit 98955e4, where Vorton adopted Vorteo's status family, a separate destructive role, the raised surfaces and black accent text in Midas, Ember and Neon. The theme test now maps Vorteo's destructive color to Vorton's destructive role, and all 30 undecided differences are gone; only the owner-kept Scriptorium and Neon accents remain declared.
+- Move the stored review claim tests inside the review window now that late slots are forfeited.
+- The Vorton theme drift check no longer declares a Neon accent exception; the Scriptorium accent is the only remaining one.
+- Merge the remaining Nov 12 Host batch onto the installed Settings redesign, retaining account-scoped Codex sign-in, restart safeguards, broker admission and installer command support.
+- Fix the Codex concurrent reconnect test for the asynchronous sign-in read that now precedes connecting. The test waits for the reconnect spawn, gives a second caller time to start a duplicate, then checks that exactly one reconnect ran.
+- Vorteo :: Builds now installs ready work immediately, without asking the owner. Quiet windows exclude only themselves, and leads that schedule their next step for a later day are asked to start now.
+- Merge current main into the remaining Nov 12 Host batch before review, retaining the installed Settings code and the separate Codex start-refusal correction.
+- The theme test checks accent text contrast on all four working surfaces in all six themes. The Vorton drift check is unchanged.
+- Refresh the reviewed worktree environment ownership fix against current main.
+- Refresh the reviewed Time Machine exclusions for regenerable folders against current main.
+- Log the end of the Previews thumbnail renderer's error output instead of the start, so a failed browser launch records its reason and not only its arguments.
+- Add the Previews card's icons to the app's browser-test icon stub, so browser-mode tests that load the task cards import cleanly.
+- Add daily browser-to-Host network path checks to installation maintenance, with bounded Tailscale diagnostics and guidance for nearby devices that remain relayed.
+- Require known-peer filtering before diagnostic output and redacted network maintenance reports. Reuse daily checks and unchanged relay investigations.
+- Refresh Host watch after the Time Machine consolidation reached main.
+- Keep Host watch compatible with the latest System health documentation.
+- Refresh Host watch against current main while preserving its read-only reporting behavior.
+- Update session Git observer assertions to require background registration for workspace-list observation. Both workspace update and checkout status delivery retain coverage.
+- Model Darwin's canonical system Python in Host custody test fixtures so Linux runners do not substitute their symlinked interpreter. Production canonical-path and ownership checks remain unchanged.
+- Worktree registration cleanup resolves link paths before trusting them, so a link that walks out of a repository's worktrees folder is never taken for a registration, and relative registration links still match their worktree.
+- Repair two Factory account choice tests whose daemon settings chose no primary connection, so the pick for a stage without a profile never ranked any account.
+- Correct the restart test to expect blocking when a target loses support for its recorded continuation.
+- `scripts/worktree-locks.mjs` locks existing Vorteo worktrees in every Vorteo layout and, with `--unlock`, removes only Vorteo's locks before a downgrade. Worktree cleanup lifts Vorteo's lock only for the worktree it removes.
+
+### Improvements
+
+- Move the star rating onto each Previews tile, over the bottom left of its thumbnail. With a mouse the five stars appear when the tile is hovered and light up to the star under the pointer; a saved rating stays visible as a small chip. On a touch screen, tapping the chip opens the stars and tapping the tile still opens the preview.
+- Say under a Previews tile without a picture why it has none: a live page, a PDF, or no thumbnail on this environment.
+- Show the Previews card immediately after Open questions and before the task checklist.
+- Time Machine skips dependency installs inside task artifacts, at the owner's request, without excluding the evidence, screenshots or checkout source stored there.
+- Settings is denser on desktop, its sidebar is narrower, and Back and search share one short row.
+- Settings search is a combobox with announced results, and every jump from the sidebar, search or a Fix button moves keyboard focus to its target.
+- Host, Dev and Updates in System are each one compact row.
+- Pane headers no longer repeat "This device" beside every group.
+- Turning off Check usage hides the sidebar footer meter for that host and stops its polling.
+- Shared controls expose selected, expanded, checked and busy state on web; dialogs are named; the segmented control is a radio group; the off switch has a border; text fields link their label, hint and error.
+- Starship's light accent is #0a5fbd, with white text on it.
+- A read-only Host check reports file-table pressure (system, the Docker VM process and Dev's cached shared-folder inodes), task worktrees with uncommitted or unpushed work older than a day, and whether the latest completed Time Machine backup contains the precious folders. Hourly upkeep can alert on it.
+- The Host watch's stale-worktree check also covers worktrees only Dev can see, such as those on Dev's worktree volume, by reading them inside Dev.
+- Time Machine skips dependency installs, build output and Host releases without crawling the disk: new task worktrees exclude their `node_modules`, `dist` and `build` folders when dependencies install, the installer excludes each release revision it builds, and an upkeep command re-applies exclusions to named folders in seconds. Installation safety snapshots are excluded too, at the owner's request, because they copy state Time Machine already backs up. Source and project files stay backed up.
+
+### Changed
+
+- Neon's accent is now violet (#8b5cf6) instead of blue, matching Vorton. Buttons, switches, selected borders, links and accent tints in Neon follow it; black text on the accent measures 4.96:1. The lighter violet focus ring and the theme preview are unchanged.
+
+### Features
+
+- Review threads that stop with work left in progress, not only blocked work, when nothing else will wake them. Threads with live background work or a running subagent are left alone.
+- Settings > General > Installation has a Time zone row. Automatic follows the browser of the owner device that opened Vorteo most recently; a searchable list of zones overrides it. The choice is shared by the installation and reaches the Host and Dev.
+- Agents learn the owner's time zone. Each launch adds one line naming it with the current abbreviation, and the list hosts tool returns it.
+- Serve previews on a dedicated hostname. The native preview broker can publish through a second Tailscale node with its own state and socket, installed as a login agent, and the Previews comment frame and pairing page follow each reserved preview origin by name.
+- Add a Previews gallery. Agents publish web pages, slide decks, images, PDFs and live preview links as frozen versions with thumbnails; you rate them, pick between options with a reason, approve a version and compare versions from a Previews card under the conversation.
+- Add browser review. Open a version in your browser, pick an element or region and comment; the comment reaches the authoring thread with the version and location, and agents read all feedback with `get_preview_feedback`.
+- Add an injecting reverse proxy that puts the review toolbar on live previews without changing the preview broker, with live reload passed through.
+- System opens with a Health list: one row per problem, with its current status and a Fix button that jumps to the control that resolves it, or one quiet All good row. The sidebar's System needs attention button counts the same rows and lands on the list.
+- Settings has two groups under ruled headings. This device holds Interface, which now includes the former Notifications & privacy panes. Vorteo holds General, Providers, Agents, Voice, Projects & integrations and System, and Environments is now a group inside System. Old addresses still open the right place.
+- Each environment is one row whose Edit button opens its full settings in a dialog, with environment exceptions in a collapsed group.
+- The owner lock is a Locked and Unlocked radio group at the top of the Settings sidebar.
+- Providers are flattened into one card with Move up and Move down buttons. A provider whose only connection is signed out shows Connect beside its switch, and Reconnect N expired walks through every expired connection.
+- The connect and reconnect dialog keeps one status line that changes in place, puts links and codes in copy fields, and never shifts between steps.
+- Lists longer than five items collapse into a summary row with a Manage dialog.
+- Device groups such as Theme, Fonts, Layout, Chat, Sending, Editor, Terminal, Files and Open location have their own Reset button.
+- Rarely used controls sit in one collapsed Advanced group per section; searches and jumps open it.
+- The installation name saves on Enter or when the field loses focus.
+- Data saving is automatic from the browser's signals. The startup screen's Enable data saver is the only manual override, and Follow browser in Settings > Interface > Fonts clears it.
+- The browser demo simulates a Demo Lab installation, so installation-wide settings show sample data.
+
+### Known limitations
+
+- A daemon without an installation has no Time zone control, so its agents get no time zone line.
+- Factory role schedules and the Optimizer review still use the daemon's own zone, which is UTC in Dev.
+- The System needs attention button counts provider, primary connection and update rows only after Health has rendered once in a session.
+- The single Connect shortcut covers Claude and Codex account types.
+- The daemon still answers the provider usage list while usage is off.
+- End-to-end specs were updated by reading the code and were not run for this change.
+- Extra-muted text in Midas, Scriptorium and Ember, and the accent as small text in Midas and Ember, remain below the contrast the accessibility audit asks for.
+
+### Factory charter changes
+
+- Mechanic: the system project gains shared daily connectivity checks; other projects are unchanged. Existing project additions retain the normal charter review gate.
+- Mechanic: clarify pre-output privacy filtering and daily evidence reuse in system installation guidance.
+
+## Unreleased - 2026-11-15
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Fixed
+
+- The Nova bridge no longer pages a thread's whole history when it first sees the thread or after a daemon restart. It reads the newest rows, reports a gap when that window cannot cover the change, and skips threads that have not changed. On the M2 these full-history reads drove the daemon out of memory.
+- The Nova bridge reports a gap after re-anchoring only when rows were actually skipped. Its bounded reads cut how many threads it reads, but until the separate daemon fix lands, one newest-page read still makes the daemon load that thread's full history.
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+- Keep the daemon inside its memory limit for long threads that switch accounts. Each switch now stores only its own new history as a streamed segment instead of a full copy, existing copies migrate on first read without deleting any of them, and a thread replays at most its newest 48 MB of retained history.
+- Opening or paging an unloaded thread reads its saved history without resuming it, so a client that pages every thread no longer keeps them all in memory. Saved reads run two at a time.
+- Give the production daemon worker a heap limit of a quarter of usable memory, capped at 12 GB, when that exceeds Node's default. A 64 GB Host gets 12 GB instead of about 4 GB; smaller machines and the packaged desktop app keep the default, and a heap flag in `NODE_OPTIONS` or the supervisor's arguments still wins.
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-14
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-13
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-13
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-13
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-13
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
 
 ## 26.11.1200 - 2026-11-12
 
@@ -139,6 +1179,12 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ### Maintenance
 
+- Combine 2 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-11
+
+### Maintenance
+
 - Combine 1 source contributions; retain their release notes below
 
 ## Unreleased - 2026-11-11
@@ -147,54 +1193,25 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 - Combine 1 source contributions; retain their release notes below
 
-## 26.11.902 - 2026-11-09
-
-Hourly blocked-work reviews, which reread whole conversations and could spend a large share of a weekly Claude limit, are now off by default. When an owner turns them back on in Settings, a blocked thread gets at most three reviews, at 5, 15 and 30 minutes, inside the prompt cache window, then none until someone writes to it. This release also brings Lab live development, Claude reset visibility, and phone, tablet and queue refinements.
-
-### Fixes
-
-- Keep tablet workspace tabs at the standard height while retaining the workspace name.
-- Keep Send distinct from the separate Queue action on touch tablets, including drafts with images.
-- Bring conversation content eight pixels closer to the composer edges and allow tablet column resizing to the available boundary.
-- Give expanded context charts the same evenly segmented capacity ring as collapsed tiles, retaining category colors and adding a blue, violet and green sweep when only totals are available.
-- Round Settings search and Back controls to the surrounding panel radius, match their hit-area height, and right-align the search field at its placeholder width.
-- Reduce the shared phone toolbar height and balance collapsed detail tiles across rows without counting hidden cards.
-- Expand phone Files, Changes and pull request details in place with the other conversation cards.
-- Keep fullscreen editing in the existing editor, with actions along the bottom and profile and browser controls hidden.
-- Use matching gaps between composer actions and detail tiles, center the empty phone placeholder, and keep recording at a fixed height.
-- Route the phone right-edge opener to Settings and give Settings its own return-to-workspace swipe, while keeping an open sidebar's close gesture separate.
-- When the installer refuses a release that would drop a commit a source upgrade installed, it now advises fixing forward on main and source-upgrading again, keeping snapshot restores for damaged state.
-- When the installer will not take over a source upgrade, it says why, such as a Host build still running, and how to clear it.
-- A `--source` checkout that lacks the installed commit now gets a clear error suggesting a fetch of main, instead of a false report that the release drops the commit.
-- Start live development on installations whose main address is a custom domain, using their private `.ts.net` address for the dev server.
-- Give card and sidebar section headers, including Open questions and Quota, the same quiet hover fill and 8px corners as the workspace rows.
-- Match small sidebar row actions (the project add button and the workspace menu trigger) to the row's kebab hover.
-- Align the conversation resize bar with the message field's right edge; read-only threads keep it on the column edge.
-- Dragging the docked Explorer's edge no longer rewrites the app's shared stylesheet on every frame, so resizing stays smooth.
-- Show free Claude limit resets, such as Fable resets, in the account picker by identifying Claude usage and reset requests as the installed Claude Code CLI.
-- Label Claude resets from the limits they clear. A reset for one model's weekly limit, such as Fable, no longer reads as a 5-hour session reset or as clearing the overall weekly limit.
-- Show the selected account's available resets in the composer's profile button caption.
-
-### Live tweaks
-
-- Remove the extra space above the Queue card's connection error by making its Retry action compact.
-- Show only the warning icon for System attention in the collapsed sidebar, with the message in a tooltip.
-
-### Features
-
-- Make Lab the single switch for live development: choosing Lab serves your browser from the live checkout with hot reload and enables lab self-updates, and Stable serves the published interface. The separate Delivery mode switch is replaced by a read-only Live development status.
+## Unreleased - 2026-11-11
 
 ### Maintenance
 
-- Log each change in Claude's reset eligibility per account, without grant identifiers or labels, to confirm what Claude returns.
-- Separate bounded browser restart prerequisites from the restart behavior budget, and give the fixture ownership of acquired resources through teardown.
+- Combine 1 source contributions; retain their release notes below
 
-### Changes
+## Unreleased - 2026-11-11
 
-- Blocked-work review is now off by default. Each review resumes the thread's whole conversation, so a few blocked threads could use a large share of a weekly provider limit. Turn it back on in Settings, System, **Review blocked work**; the change applies without a restart.
-- When blocked-work review is turned on, a stopped thread now gets at most three reviews, about 5, 15 and 30 minutes apart, then waits until someone messages it. The short gaps reuse the provider's prompt cache, so each review costs a fraction of the old hourly review, which reread the whole conversation every hour indefinitely. Blockers waiting on an open question are skipped, and the setting is renamed **Review blocked work**.
+### Maintenance
 
-## Unreleased - 2026-11-10
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-11
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-11
 
 ### Maintenance
 
@@ -286,12 +1303,6 @@ Hourly blocked-work reviews, which reread whole conversations and could spend a 
 
 - Combine 1 source contributions; retain their release notes below
 
-## Unreleased - 2026-11-10
-
-### Maintenance
-
-- Combine 1 source contributions; retain their release notes below
-
 ## Unreleased - 2026-11-09
 
 ### Fixes
@@ -305,6 +1316,12 @@ Hourly blocked-work reviews, which reread whole conversations and could spend a 
 ### Improvements
 
 - The working indicator beside a running turn is now a 3x3 dot grid whose dots twinkle independently, flicking on and fading smoothly back down.
+
+## Unreleased - 2026-11-09
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
 
 ## 26.11.901 - 2026-11-09
 
@@ -12873,3 +13890,62 @@ This baseline summarizes custom features and fixes present through this version,
 - Expand General connection diagnostics with independent health HTTP, WebSocket handshake, cross-origin response and enforced browser content-policy evidence. Keep hidden DNS, TLS, VPN and device-permission failures explicitly unknown.
 - Compare saved app addresses and authentication with the installation endpoints; include device network hints, exposed local-network permission and interface source in a copyable report without credentials or storage contents.
 - Provide one-click browser error pages and a selectable report when clipboard access fails. Validate real HTTP, WebSocket, cross-origin failure and responsive rendering without daemon changes.
+
+## 26.11.902 - 2026-11-09
+
+Hourly blocked-work reviews, which reread whole conversations and could spend a large share of a weekly Claude limit, are now off by default. When an owner turns them back on in Settings, a blocked thread gets at most three reviews, at 5, 15 and 30 minutes, inside the prompt cache window, then none until someone writes to it. This release also brings Lab live development, Claude reset visibility, and phone, tablet and queue refinements.
+
+### Fixes
+
+- Keep tablet workspace tabs at the standard height while retaining the workspace name.
+- Keep Send distinct from the separate Queue action on touch tablets, including drafts with images.
+- Bring conversation content eight pixels closer to the composer edges and allow tablet column resizing to the available boundary.
+- Give expanded context charts the same evenly segmented capacity ring as collapsed tiles, retaining category colors and adding a blue, violet and green sweep when only totals are available.
+- Round Settings search and Back controls to the surrounding panel radius, match their hit-area height, and right-align the search field at its placeholder width.
+- Reduce the shared phone toolbar height and balance collapsed detail tiles across rows without counting hidden cards.
+- Expand phone Files, Changes and pull request details in place with the other conversation cards.
+- Keep fullscreen editing in the existing editor, with actions along the bottom and profile and browser controls hidden.
+- Use matching gaps between composer actions and detail tiles, center the empty phone placeholder, and keep recording at a fixed height.
+- Route the phone right-edge opener to Settings and give Settings its own return-to-workspace swipe, while keeping an open sidebar's close gesture separate.
+- When the installer refuses a release that would drop a commit a source upgrade installed, it now advises fixing forward on main and source-upgrading again, keeping snapshot restores for damaged state.
+- When the installer will not take over a source upgrade, it says why, such as a Host build still running, and how to clear it.
+- A `--source` checkout that lacks the installed commit now gets a clear error suggesting a fetch of main, instead of a false report that the release drops the commit.
+- Start live development on installations whose main address is a custom domain, using their private `.ts.net` address for the dev server.
+- Give card and sidebar section headers, including Open questions and Quota, the same quiet hover fill and 8px corners as the workspace rows.
+- Match small sidebar row actions (the project add button and the workspace menu trigger) to the row's kebab hover.
+- Align the conversation resize bar with the message field's right edge; read-only threads keep it on the column edge.
+- Dragging the docked Explorer's edge no longer rewrites the app's shared stylesheet on every frame, so resizing stays smooth.
+- Show free Claude limit resets, such as Fable resets, in the account picker by identifying Claude usage and reset requests as the installed Claude Code CLI.
+- Label Claude resets from the limits they clear. A reset for one model's weekly limit, such as Fable, no longer reads as a 5-hour session reset or as clearing the overall weekly limit.
+- Show the selected account's available resets in the composer's profile button caption.
+
+### Live tweaks
+
+- Remove the extra space above the Queue card's connection error by making its Retry action compact.
+- Show only the warning icon for System attention in the collapsed sidebar, with the message in a tooltip.
+
+### Features
+
+- Make Lab the single switch for live development: choosing Lab serves your browser from the live checkout with hot reload and enables lab self-updates, and Stable serves the published interface. The separate Delivery mode switch is replaced by a read-only Live development status.
+
+### Maintenance
+
+- Log each change in Claude's reset eligibility per account, without grant identifiers or labels, to confirm what Claude returns.
+- Separate bounded browser restart prerequisites from the restart behavior budget, and give the fixture ownership of acquired resources through teardown.
+
+### Changes
+
+- Blocked-work review is now off by default. Each review resumes the thread's whole conversation, so a few blocked threads could use a large share of a weekly provider limit. Turn it back on in Settings, System, **Review blocked work**; the change applies without a restart.
+- When blocked-work review is turned on, a stopped thread now gets at most three reviews, about 5, 15 and 30 minutes apart, then waits until someone messages it. The short gaps reuse the provider's prompt cache, so each review costs a fraction of the old hourly review, which reread the whole conversation every hour indefinitely. Blockers waiting on an open question are skipped, and the setting is renamed **Review blocked work**.
+
+## Unreleased - 2026-11-10
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below
+
+## Unreleased - 2026-11-10
+
+### Maintenance
+
+- Combine 1 source contributions; retain their release notes below

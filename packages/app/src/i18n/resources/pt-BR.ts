@@ -1,9 +1,46 @@
+import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ptBR: TranslationResources = {
-  projectFactory: en.projectFactory,
+  previewStatus: previewStatus["pt-BR"],
+  projectFactory: {
+    ...en.projectFactory,
+    releases: {
+      ...en.projectFactory.releases,
+      recipeGrant: {
+        title: "Receita de entrega",
+        hint: "Factory só entrega uma receita que o proprietário aprovou em um commit exato.",
+        review: "Revisar a receita de entrega",
+        reading: "Lendo a receita…",
+        enrollTitle: "Aprovar a receita de entrega",
+        rebaselineTitle: "Aprovar a receita de entrega alterada",
+        replaces: "Substitui a receita aprovada {{id}}",
+        repository: "{{repository}} em {{branch}}",
+        commit: "Commit {{sha}}",
+        primary: "Entrega a partir de {{primary}}",
+        recipeDigest: "Resumo da receita {{digest}}",
+        checkoutDigest: "Resumo do checkout {{digest}}",
+        files: "Arquivos protegidos",
+        noFiles:
+          "Esta receita não declara arquivos. A aprovação cobre apenas a receita em linha acima; os scripts que ela executa não ficam fixados.",
+        file: "{{path}} · modo {{mode}} · {{sha}}",
+        recipe: "Receita executável",
+        approve: "Aprovar esta receita",
+        approving: "Aprovando…",
+        approved: "Receita de entrega aprovada.",
+        expired: "O acesso de proprietário expirou. Desbloqueie e revise a receita novamente.",
+        unavailable: "Factory não confirmou esta receita. Revise-a novamente antes de aprovar.",
+        unsupported: "Atualize o coordenador para revisar receitas de entrega aqui.",
+      },
+    },
+  },
+  factorySetup: en.factorySetup,
+  projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
+  // Draft English until the wording is approved, then translated.
+  codexAdoption: en.codexAdoption,
+  automaticPrimary: en.automaticPrimary,
   paneFind: {
     connectionFailure:
       "Não foi possível pesquisar nesta conversa. Verifique a conexão com o host e tente novamente.",
@@ -73,6 +110,9 @@ export const ptBR: TranslationResources = {
       folderOutsideWorkspace: "{{path}} está fora deste workspace",
       unexpectedDictationError: "Ocorreu um erro inesperado ao processar o ditado.",
       hostConnectionLost: "Conexão com o host perdida. Tente novamente quando reconectar.",
+      hostRequestTimeout: "O host não respondeu a tempo. Verifique a conexão e tente novamente.",
+      hostRestarting:
+        "O host está reiniciando ou instalando uma atualização. Tente novamente quando ele reconectar.",
     },
     connectionStatus: {
       online: "Online",
@@ -257,6 +297,10 @@ export const ptBR: TranslationResources = {
       implement: "Implementar",
       question: "Como você quer prosseguir?",
       proposedPlan: "Plano proposto",
+      questionNotFound: "Não foi possível encontrar onde esta pergunta foi feita na conversa.",
+      approvalNotFound:
+        "Não foi possível encontrar onde esta aprovação foi solicitada na conversa.",
+      mode: "Esta conversa está no modo {{mode}}.",
     },
   },
   agentPanel: {
@@ -381,10 +425,53 @@ export const ptBR: TranslationResources = {
       start: "Iniciar ditado por voz",
       cancel: "Cancelar ditado",
       retry: "Tentar ditado novamente",
+      saveAudio: "Salvar áudio",
+      audioReady: "O arquivo de áudio está pronto. Toque em Salvar áudio de novo.",
+      preparingAudio: "Preparando o arquivo de áudio…",
+      saveFailed: "Não foi possível salvar o áudio. Tente novamente.",
+      truncatedNotice: "O final desta gravação pode estar faltando.",
+      unsent: {
+        title: "Gravações não enviadas",
+        notice: "Gravações não enviadas: {{count}}",
+        dismiss: "Ocultar por enquanto",
+        overlayAction: "Outras gravações não enviadas",
+        complete: "Completa",
+        partial: "Parcial",
+        mayBeTruncated: "O final pode estar faltando",
+        memoryOnly: "Não salva neste dispositivo",
+        draft: "Rascunho",
+        threadUnavailable: "Conversa indisponível",
+        retryHere: "Tentar de novo neste editor",
+        busy: "Conclua ou descarte primeiro o ditado atual.",
+        gone: "Esta gravação não está mais disponível.",
+        retryFailed: "Não foi possível tentar esta gravação novamente. Ela continua na lista.",
+        discard: "Descartar",
+        discardConfirm:
+          "Descartar a gravação de {{date}} ({{length}})? Ela não poderá ser recuperada.",
+        keep: "Manter",
+        empty: "Nenhuma gravação não enviada.",
+      },
+      recordingKept: "Sua gravação foi mantida.",
+      recordingNotSaved:
+        "Esta gravação não está salva neste dispositivo. Mantenha esta página aberta até ela ser enviada, ou salve o áudio.",
+      recordingEvicted: "Uma gravação antiga não enviada foi removida para liberar espaço.",
+      storageUnavailable:
+        "Este dispositivo não consegue salvar gravações agora. Mantenha esta página aberta até o ditado ser enviado.",
       insert: "Inserir transcrição",
       insertAndSend: "Inserir transcrição e enviar",
       failed: "Falha no ditado: {{error}}",
       failedRetry: "Falha no ditado. Toque para tentar novamente.",
+      stillTranscribing: "O host ainda está transcrevendo uma gravação longa. Não houve falha.",
+      errors: {
+        speechService: "O serviço de voz do host não respondeu. Tente novamente.",
+        speechDecodeFailed:
+          "O serviço de voz do host não conseguiu transcrever esta gravação. Tente novamente.",
+        speechNotConfigured: "O ditado não está configurado no host.",
+        streamLost: "O host perdeu este ditado. Tente novamente.",
+        transcriptionTimeout: "O host demorou demais para transcrever. Tente novamente.",
+        hostRestarting:
+          "O host está reiniciando ou instalando uma atualização. Tente novamente quando ele voltar.",
+      },
     },
     question: {
       responseFailed: "Não foi possível enviar sua resposta. Tente novamente.",
@@ -2253,6 +2340,13 @@ export const ptBR: TranslationResources = {
     },
   },
   providerUsage: {
+    codexSignOut: {
+      action: "Sair em todos os ambientes",
+      title: "Sair do Codex em todos os ambientes?",
+      message:
+        "Isso desconecta o Host desta conta do ChatGPT e revoga o login, então Host e Dev perdem o acesso até você conectar de novo.",
+      confirm: "Sair em todos",
+    },
     checkUsage: "Consultar uso",
     checkUsageHint: "Aplica-se a {{host}} em todos os dispositivos",
     off: "O uso está desativado em {{host}}.",
@@ -2328,6 +2422,8 @@ export const ptBR: TranslationResources = {
     title: "Configurações",
     loading: "Carregando configurações...",
     groups: {
+      thisDevice: "Este dispositivo",
+      vorteo: "Vorteo",
       app: "App",
       host: "Host",
     },
@@ -2954,8 +3050,8 @@ export const ptBR: TranslationResources = {
         },
         blockedWorkReview: {
           title: "Revisar trabalho bloqueado",
-          hint: "Desativado por padrão. Até três revisões curtas depois que um tópico para; então ele espera uma mensagem.",
-          info: "Quando um tópico para com uma tarefa ou objetivo bloqueado, ele recebe até três mensagens, cerca de 5, 15 e 30 minutos depois, para reavaliar seus bloqueios e continuar. Depois as revisões param até alguém enviar uma mensagem ao tópico.\n\nCada revisão retoma a conversa do tópico. Os intervalos curtos reaproveitam o cache de prompts do provedor e custam bem menos que uma retomada a frio, mas muitos tópicos bloqueados ainda somam.\n\nBloqueios que aguardam uma pergunta aberta são ignorados; sua resposta reativa o tópico.",
+          hint: "Desativado por padrão. Uma revisão curta depois que um tópico para com trabalho inacabado, repetida só enquanto ajudar.",
+          info: "Quando um tópico para com uma tarefa bloqueada ou em andamento e nada programado para despertá-lo, ele recebe uma mensagem curta cerca de 5 minutos depois para verificar o trabalho inacabado e continuar. Até mais duas podem vir, com cerca de 15 e 30 minutos de intervalo, mas só enquanto uma revisão mudar algo. Depois as revisões param até alguém enviar uma mensagem ao tópico.\n\nCada revisão retoma a conversa do tópico, então nenhuma é executada depois que o cache de prompts do provedor esfria. Um tópico recebe no máximo 6 revisões por dia e a instalação, no máximo 12 por hora.\n\nItens que aguardam uma pergunta aberta ou a sua revisão são ignorados; sua resposta reativa o tópico.",
         },
       },
       workspaces: {

@@ -1,15 +1,24 @@
+import {
+  AUTO_ANSWER_TURN_LIMIT,
+  AUTO_ANSWER_WINDOW_LIMIT,
+  AUTO_ANSWER_WINDOW_MS,
+  evaluateAutoAnswer,
+  readAutoAnswerSetting,
+  type AutoAnswerSetting,
+  type AutoAnswerVerdict,
+} from "./auto-answer.js";
 import { getProviderProbeCwd } from "../../../../utils/provider-probe-cwd.js";
+import {
+  isPrivateAcceptanceNativeSession,
+  isPrivateAcceptanceWorkspace,
+  privateAcceptanceLogger,
+  protectAcceptanceNativeSession,
+} from "../../private-acceptance-workspace.js";
 import { verifySkillSnapshot } from "../../../orchestration-skills/internal/policy.js";
 import { ClaudeSetupTokenLoginSession } from "./setup-token-login.js";
 import { ClaudeLoginSession } from "./login.js";
 import { CLAUDE_SIGN_IN_ENV, claudeSignInMode } from "./sign-in-mode.js";
 import { ClaudeResetCreditSession, noteClaudeCodeVersion } from "./reset-credits.js";
-import {
-  isPackagedClaudeCommand,
-  managedClaudeCli,
-  PACKAGED_CLAUDE_VERSION,
-  packagedClaudeCliManaged,
-} from "./packaged-cli.js";
 import {
   claudeKeychainAccount,
   claudeKeychainServiceForConfigDir,
@@ -24,6 +33,12 @@ import {
 import { requireClaudeAuthentication } from "./authentication.js";
 import { setImmediate } from "node:timers/promises";
 import { ClaudeRuntimeSafety } from "./runtime-safety.js";
+import {
+  factoryReviewOptions,
+  verifyFactoryReviewCheckout,
+  verifyFactoryReviewHandshake,
+  verifyFactoryReviewInit,
+} from "./factory-review.js";
 import { validateProviderOptions } from "../../provider-options.js";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -113,7 +128,11 @@ import {
   type ClaudeProviderOptions,
 } from "./options.js";
 import { renderPromptAttachmentAsText } from "../../prompt-attachments.js";
-import { discoverClaudeModels } from "./model-discovery.js";
+import {
+  claudeRenewalDue,
+  discoverClaudeModels,
+  settleClaudeIdleRenewals,
+} from "./model-discovery.js";
 import { claudeQuery, type ClaudeOptions, type ClaudeQueryFactory } from "./query.js";
 import {
   findSteeredMessageParent,
@@ -128,6 +147,7 @@ import {
   acquireClaudeStartSlot,
   claudeDebugLogFile,
   claudeProviderSettling,
+  waitForClaudeRenewal,
 } from "./account-starts.js";
 import { THINKING_APPLIES_NEXT_TURN_NOTICE } from "../../provider-notices.js";
 import {
@@ -601,6 +621,8 @@ interface ClaudeAgentClientOptions {
   /** Claude Code's version for the executable one launch uses; null when it cannot be told. */
   resolveBinaryVersion?: (executable: string) => Promise<string | null>;
   rewindSdk?: ClaudeRewindSdk;
+  /** The owner's setting for answering removal prompts in Bypass mode; absent means ask (#659). */
+  autoAnswerSetting?: AutoAnswerSetting;
 }
 
 type ClaudeImportDescriptorResult =
@@ -619,6 +641,7 @@ interface ClaudeAgentSessionOptions {
   resolveBinary: () => Promise<string>;
   resolveBinaryVersion: (executable: string) => Promise<string | null>;
   rewindSdk?: ClaudeRewindSdk;
+  autoAnswerSetting?: AutoAnswerSetting;
 }
 
 type ClaudeThinkingEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -1292,6 +1315,85 @@ function resolvePermissionKind(
 // whole question object, so the notification reads as JSON. Summarize the first
 // question the same way the OMP and Pi providers do for their ask_user
 // permissions.
+// Claude Code's dangerous-removal safety check, which prompts even in Bypass mode, gives its
+// reason in these forms (claude.exe 2.1.321, measured through the SDK's canUseTool options; no
+// structured field names the check). This loose match only words the card. Never use it to
+// decide a permission: a decision needs its own fully anchored, per-phrasing match.
+// The check could not tell what the removal targets: an unresolvable target, a command it
+// could not fully analyse, or a shell -c script it could not read.
+const CLAUDE_REMOVAL_UNRESOLVED_DISPLAY_REASON =
+  /^(?:Dangerous (?:rm|rmdir) operation (?:on statically-unresolvable target: |not ruled out \u2014 )|This shell -c script runs rm and could not be checked$)/;
+// The check knows the target and it is dangerous: a critical path, the working directory or an
+// ancestor, a variable that may be empty, a drive root, a mounted drive or an unplaceable path.
+const CLAUDE_REMOVAL_KNOWN_TARGET_DISPLAY_REASON =
+  /^Dangerous (?:rm|rmdir) operation on (?:critical path|working directory or its ancestor|possibly-empty variable path|drive root|mounted drive path|a Windows path this check cannot place)\b/;
+const CLAUDE_SHELL_SCRIPT_DENY_REASON =
+  /^A permission rule denies a command in this shell -c script$/;
+const CLAUDE_REASON_TARGET = /\btarget: ([\s\S]+)$/;
+// eslint-disable-next-line no-control-regex -- the CLI's reason may carry ANSI escapes
+const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const MAX_REASON_LENGTH = 300;
+const MAX_PATH_LENGTH = 200;
+
+export const CLAUDE_DANGEROUS_REMOVAL_DESCRIPTION =
+  "Claude Code's safety check stopped this command because it could not rule out that it deletes files. Bypass mode does not skip this check.";
+export const CLAUDE_KNOWN_REMOVAL_DESCRIPTION =
+  "Claude Code's safety check stopped this command because it would remove a dangerous target. Bypass mode does not skip this check.";
+export const CLAUDE_ASK_RULE_DESCRIPTION =
+  "One of your permission rules asks before this command runs.";
+export const CLAUDE_SHELL_SCRIPT_DENY_DESCRIPTION =
+  "One of your permission rules denies a command inside this script.";
+
+/**
+ * Agent-controlled text for the card: escapes removed, every whitespace run one space, and at
+ * most `max` characters with an ellipsis.
+ */
+export function flattenPromptText(text: string, max: number): string {
+  const flat = text.replace(ANSI_ESCAPE, "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+}
+
+/** The owner-readable reason a Claude tool permission prompt appeared, or undefined. */
+/** The card's text: the worded reason, after why an automatic answer stopped, if it did. */
+function describePrompt(reason: string | undefined, stopped: unknown): { description?: string } {
+  const parts = [typeof stopped === "string" ? stopped : undefined, reason].filter(Boolean);
+  return parts.length ? { description: parts.join(" ") } : {};
+}
+
+/** Why the prompt appeared, kept for the record. The card shows the worded reason. */
+function recordPromptReason(
+  metadata: AgentMetadata,
+  options: { decisionReason?: string; blockedPath?: string; matchedAskRule?: object },
+): void {
+  if (options.decisionReason) metadata.decisionReason = options.decisionReason;
+  if (options.blockedPath) metadata.blockedPath = options.blockedPath;
+  if (options.matchedAskRule) metadata.matchedAskRule = { ...options.matchedAskRule };
+}
+
+export function describeClaudePermissionReason(options: {
+  decisionReason?: string;
+  blockedPath?: string;
+  matchedAskRule?: unknown;
+}): string | undefined {
+  if (options.matchedAskRule) return CLAUDE_ASK_RULE_DESCRIPTION;
+  const reason = options.decisionReason?.replace(ANSI_ESCAPE, "").trim();
+  if (!reason) return undefined;
+  if (CLAUDE_SHELL_SCRIPT_DENY_REASON.test(reason)) return CLAUDE_SHELL_SCRIPT_DENY_DESCRIPTION;
+  // A known dangerous target is never softened: Claude Code's own words, path included.
+  if (CLAUDE_REMOVAL_KNOWN_TARGET_DISPLAY_REASON.test(reason)) {
+    return `${CLAUDE_KNOWN_REMOVAL_DESCRIPTION} ${flattenPromptText(reason, MAX_REASON_LENGTH)}`;
+  }
+  if (!CLAUDE_REMOVAL_UNRESOLVED_DISPLAY_REASON.test(reason)) {
+    return flattenPromptText(reason, MAX_REASON_LENGTH);
+  }
+  // The path comes from the agent's command, so it is flattened and capped like the reason.
+  const target = options.blockedPath ?? CLAUDE_REASON_TARGET.exec(reason)?.[1];
+  const shown = target ? flattenPromptText(target, MAX_PATH_LENGTH) : "";
+  return shown
+    ? `${CLAUDE_DANGEROUS_REMOVAL_DESCRIPTION} Path: ${shown}`
+    : CLAUDE_DANGEROUS_REMOVAL_DESCRIPTION;
+}
+
 function buildClaudeQuestionPermissionSummary(
   toolName: string,
   input: AgentMetadata,
@@ -1741,6 +1843,7 @@ export class ClaudeAgentClient implements AgentClient {
   private readonly logger: Logger;
   private readonly runtimeSettings?: ProviderRuntimeSettings;
   private readonly queryFactory?: ClaudeQueryFactory;
+  private readonly autoAnswerSetting?: AutoAnswerSetting;
   private readonly resolveBinary: () => Promise<string>;
   private readonly resolveVersion: (signal?: AbortSignal) => Promise<string>;
   private readonly resolveBinaryVersion: (executable: string) => Promise<string | null>;
@@ -1761,6 +1864,7 @@ export class ClaudeAgentClient implements AgentClient {
     this.logger = options.logger.child({ module: "agent", provider: "claude" });
     this.runtimeSettings = options.runtimeSettings;
     this.queryFactory = options.queryFactory;
+    this.autoAnswerSetting = options.autoAnswerSetting;
     this.resolveBinary = options.resolveBinary ?? (() => resolveClaudeBinary(this.runtimeSettings));
     this.resolveVersion =
       options.resolveVersion ??
@@ -1792,6 +1896,7 @@ export class ClaudeAgentClient implements AgentClient {
       resolveBinary: this.resolveBinary,
       resolveBinaryVersion: this.resolveBinaryVersion,
       rewindSdk: this.rewindSdk,
+      autoAnswerSetting: this.autoAnswerSetting,
     });
   }
 
@@ -1810,6 +1915,12 @@ export class ClaudeAgentClient implements AgentClient {
       provider: "claude",
       cwd: merged.cwd,
     };
+    if (!isPrivateAcceptanceWorkspace(mergedConfig.cwd)) {
+      for (const id of new Set([handle.sessionId, handle.nativeHandle])) {
+        if (id && (await isPrivateAcceptanceNativeSession("claude", id)))
+          throw new Error("Private Factory Acceptance sessions cannot be imported.");
+      }
+    }
     const claudeConfig = this.assertConfig(mergedConfig);
     const session = new ClaudeAgentSession(claudeConfig, {
       defaults: this.defaults,
@@ -1822,6 +1933,7 @@ export class ClaudeAgentClient implements AgentClient {
       resolveBinary: this.resolveBinary,
       resolveBinaryVersion: this.resolveBinaryVersion,
       rewindSdk: this.rewindSdk,
+      autoAnswerSetting: this.autoAnswerSetting,
     });
     await session.ensureHistoryReady();
     return session;
@@ -1833,13 +1945,13 @@ export class ClaudeAgentClient implements AgentClient {
   }
 
   async fetchCatalog(
-    _options: FetchCatalogOptions,
+    options: FetchCatalogOptions,
     context?: ProviderRefreshContext,
   ): Promise<ProviderCatalog> {
     const lifetime = this.shutdownController.signal;
     const signal = context ? AbortSignal.any([context.signal, lifetime]) : lifetime;
     signal.throwIfAborted();
-    const refresh = this.refreshCatalog(signal, context);
+    const refresh = this.refreshCatalog(signal, context, options.force);
     this.catalogRefreshes.add(refresh);
     try {
       return await refresh;
@@ -1851,8 +1963,10 @@ export class ClaudeAgentClient implements AgentClient {
   private async refreshCatalog(
     signal: AbortSignal,
     context?: ProviderRefreshContext,
+    force = false,
   ): Promise<ProviderCatalog> {
-    // Claude exposes a global catalog here; cwd/force are intentionally irrelevant.
+    // Claude exposes a global catalog here; cwd is irrelevant, and force only skips the reuse of
+    // a recent discovery answer.
     let claudeCodeVersion: string | undefined;
     try {
       claudeCodeVersion = await runProviderRefreshActivity(context, "version", () =>
@@ -1873,6 +1987,13 @@ export class ClaudeAgentClient implements AgentClient {
           runtimeSettings: this.runtimeSettings,
           env,
           signal,
+          force,
+          lifetime: this.shutdownController.signal,
+          onIdleRenewal: (outcome, error) => {
+            // The account had expired with nothing using it; see renewIdleClaudeAccount.
+            const log = outcome === "renewed" ? "info" : "warn";
+            this.logger[log]({ outcome, err: error }, "Idle Claude sign-in renewal finished");
+          },
         }),
       );
       discoveredModelIds = new Set(
@@ -1970,6 +2091,8 @@ export class ClaudeAgentClient implements AgentClient {
     signal: AbortSignal,
   ): Promise<ClaudeImportDescriptorResult> {
     signal.throwIfAborted();
+    if (await isPrivateAcceptanceNativeSession("claude", path.basename(candidate.path, ".jsonl")))
+      return { type: "parsed", descriptor: null };
     const cached = this.importDescriptorCache.get(candidate.cacheKey);
     if (cached) return { type: "parsed", descriptor: structuredClone(cached) };
 
@@ -1986,6 +2109,11 @@ export class ClaudeAgentClient implements AgentClient {
       return { type: "unreadable", error };
     }
     if (descriptor) {
+      if (
+        isPrivateAcceptanceWorkspace(descriptor.cwd) ||
+        (await isPrivateAcceptanceNativeSession("claude", descriptor.providerHandleId))
+      )
+        return { type: "parsed", descriptor: null };
       const current = await fsPromises.stat(candidate.path).catch((error: unknown) => {
         if (!isExpectedClaudeImportFileError(error)) throw error;
         return null;
@@ -1999,14 +2127,13 @@ export class ClaudeAgentClient implements AgentClient {
   }
 
   async importSession(input: ImportProviderSessionInput, context: ImportProviderSessionContext) {
-    // Carry a `/rename` onto the imported agent so the name chosen in the CLI
-    // survives the import. Only an explicit rename counts: agents are named
-    // after their first prompt line since #1563, so adopting the generated
-    // `ai-title` here would put that LLM summary back.
+    const configDir = claudeConfigDir(this.buildProviderEnv(context.launchContext?.env));
+    await this.assertPublicHistory(input, context.launchContext?.env);
+    // Carry a /rename onto the imported agent without leaking the import preview.
     const renamedTitle = await readClaudeRenamedSessionTitle({
       cwd: input.cwd,
       sessionId: input.providerHandleId,
-      configDir: claudeConfigDir(this.buildProviderEnv(context.launchContext?.env)),
+      configDir,
     });
     return importSessionFromPersistence({
       provider: "claude",
@@ -2015,6 +2142,30 @@ export class ClaudeAgentClient implements AgentClient {
       resumeSession: this.resumeSession.bind(this),
       ...(renamedTitle ? { config: { title: renamedTitle } } : {}),
     });
+  }
+
+  async assertPublicHistory(
+    input: { cwd?: string; providerHandleId: string },
+    launchEnv?: Record<string, string>,
+  ): Promise<void> {
+    if (await isPrivateAcceptanceNativeSession("claude", input.providerHandleId))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
+    const configDir = claudeConfigDir(this.buildProviderEnv(launchEnv));
+    const transcript = await claudeTranscriptPath({
+      cwd: input.cwd,
+      sessionId: input.providerHandleId,
+      configDir,
+    });
+    if (!(await transcriptExists(transcript))) return;
+    const signal = AbortSignal.timeout(15_000);
+    const descriptor = await parseClaudeSessionDescriptor(transcript, new Date(0), signal, {
+      expectedSessionId: input.providerHandleId,
+    }).catch((error: unknown) => {
+      if (!signal.aborted && !isExpectedClaudeImportFileError(error)) throw error;
+      return null;
+    });
+    if (descriptor && isPrivateAcceptanceWorkspace(descriptor.cwd))
+      throw new Error("Private Factory Acceptance sessions cannot be imported.");
   }
 
   /**
@@ -2035,10 +2186,7 @@ export class ClaudeAgentClient implements AgentClient {
   async openAccountLoginSession() {
     if (process.env.VORTEO_INSTALLATION_CLIENT_CONFIG)
       throw new Error("Connect Claude through the installation subscription controls.");
-    const launch = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: "claude",
-    });
+    const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
     const available = await checkProviderLaunchAvailable(launch);
     if (!available.resolvedPath)
       throw new Error("Install Claude Code on this host before signing in.");
@@ -2078,13 +2226,12 @@ export class ClaudeAgentClient implements AgentClient {
   async shutdown(): Promise<void> {
     this.shutdownController.abort();
     await Promise.allSettled([...this.availabilityProbes, ...this.catalogRefreshes]);
+    // An idle renewal ends its CLI itself once the lifetime ends; leave only after it has.
+    await settleClaudeIdleRenewals();
   }
 
   private async checkAvailability(signal: AbortSignal): Promise<boolean> {
-    const launch = await resolveProviderLaunch({
-      commandConfig: this.runtimeSettings?.command,
-      defaultBinary: "claude",
-    });
+    const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
     signal.throwIfAborted();
     const availability = await checkProviderLaunchAvailable(launch);
     // Executable resolution can still be running when shutdown starts.
@@ -2101,18 +2248,19 @@ export class ClaudeAgentClient implements AgentClient {
 
   async getDiagnostic(): Promise<{ diagnostic: string }> {
     try {
-      const launch = await resolveProviderLaunch({
-        commandConfig: this.runtimeSettings?.command,
-        defaultBinary: "claude",
-      });
+      const launch = await resolveClaudeProviderLaunch(this.runtimeSettings);
       const availability = await checkProviderLaunchAvailable(launch);
-      const setupToken = await readClaudeSetupToken(
-        createProviderEnv({ runtimeSettings: this.runtimeSettings }),
-      );
+      const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
+      const setupToken = await readClaudeSetupToken(env);
       let auth: string | null = null;
       if (setupToken)
         auth =
           "Installation subscription credential saved. Account email is not exposed by setup-token.";
+      // `claude auth status` is stopped after five seconds. Near expiry it could begin the
+      // sign-in renewal and be stopped midway, which loses the renewed sign-in.
+      else if (await claudeRenewalDue(env))
+        auth =
+          "Not checked: this sign-in is due for renewal, which happens when its next session starts.";
       else if (availability.available)
         auth = await resolveClaudeAuth(launch, availability, this.runtimeSettings);
 
@@ -2171,11 +2319,21 @@ async function readClaudeAccessToken(configDir: string): Promise<string | null> 
   }
 }
 
-async function resolveClaudeBinary(runtimeSettings?: ProviderRuntimeSettings): Promise<string> {
-  const launch = await resolveProviderLaunch({
+async function resolveClaudeProviderLaunch(
+  runtimeSettings?: ProviderRuntimeSettings,
+): Promise<ResolvedProviderLaunch> {
+  return resolveProviderLaunch({
     commandConfig: runtimeSettings?.command,
     defaultBinary: "claude",
+    env: createProviderEnv({ runtimeSettings }),
+    includeFallbackDirs: runtimeSettings?.env?.PATH === undefined,
   });
+}
+
+export async function resolveClaudeBinary(
+  runtimeSettings?: ProviderRuntimeSettings,
+): Promise<string> {
+  const launch = await resolveClaudeProviderLaunch(runtimeSettings);
   const availability = await checkProviderLaunchAvailable(launch);
   if (availability.available) {
     return availability.resolvedPath ?? launch.command;
@@ -2197,7 +2355,6 @@ export async function claudeExecutableVersion(
   executable: string,
   runtimeSettings?: ProviderRuntimeSettings,
 ): Promise<string | null> {
-  if (isPackagedClaudeCommand(executable)) return PACKAGED_CLAUDE_VERSION;
   let file: string;
   try {
     const info = await promises.stat(executable);
@@ -2248,25 +2405,15 @@ async function assertClaudeModelRunsOn(
   );
 }
 
-export type ClaudeCliSelection =
-  | { source: "release"; executable: string; version: string }
-  | { source: "path"; executable: string | null; version: string | null }
-  | { source: "release-unavailable"; error: string };
+export interface ClaudeCliSelection {
+  source: "path";
+  executable: string | null;
+  version: string | null;
+}
 
-/**
- * Which Claude Code this process launches by default. A process that should use the release's
- * validated CLI and cannot reports the failure instead of quietly running whatever is on PATH.
- */
+/** Which Claude Code executable this process resolves from PATH by default. */
 export async function describeDefaultClaudeCli(): Promise<ClaudeCliSelection> {
-  if (packagedClaudeCliManaged()) {
-    try {
-      const executable = await managedClaudeCli();
-      if (executable) return { source: "release", executable, version: PACKAGED_CLAUDE_VERSION };
-    } catch (error) {
-      return { source: "release-unavailable", error: String(error) };
-    }
-  }
-  const launch = await resolveProviderLaunch({ defaultBinary: "claude" });
+  const launch = await resolveClaudeProviderLaunch();
   const { resolvedPath } = await checkProviderLaunchAvailable(launch);
   return {
     source: "path",
@@ -2280,10 +2427,7 @@ export async function resolveClaudeCodeVersion(
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
-  const launch = await resolveProviderLaunch({
-    commandConfig: runtimeSettings?.command,
-    defaultBinary: "claude",
-  });
+  const launch = await resolveClaudeProviderLaunch(runtimeSettings);
   signal?.throwIfAborted();
   const availability = await checkProviderLaunchAvailable(launch);
   signal?.throwIfAborted();
@@ -2658,9 +2802,11 @@ class ClaudeAgentSession implements AgentSession {
   private readonly persistSession?: boolean;
   private readonly logger: Logger;
   private readonly queryFactory?: ClaudeQueryFactory;
+  private readonly autoAnswerSetting?: AutoAnswerSetting;
   private readonly resolveBinary: () => Promise<string>;
   private readonly resolveBinaryVersion: (executable: string) => Promise<string | null>;
   private query: Query | null = null;
+  private reviewHandshake: Promise<void> | null = null;
   private readonly runtimeSafety = new ClaudeRuntimeSafety();
   private processingSdkMessages = 0;
   private harnessEnvironment: Record<string, string>;
@@ -2685,6 +2831,10 @@ class ClaudeAgentSession implements AgentSession {
   private claudeSessionId: string | null;
   private persistence: AgentPersistenceHandle | null;
   private currentMode: PermissionMode;
+  /** Automatic answers to removal prompts in the current turn, so a loop shows (#659). */
+  private autoAnswersThisTurn = 0;
+  // When this thread's automatic answers happened, for the rolling bound; survives turns.
+  private autoAnswerTimes: number[] = [];
   private planResumeMode: PermissionMode | null = null;
   private availableModes: AgentMode[] = DEFAULT_MODES;
   private toolUseCache = new Map<string, ToolUseCacheEntry>();
@@ -2765,6 +2915,7 @@ class ClaudeAgentSession implements AgentSession {
   private mainTurnInFlight = false;
   private foregroundHasVisibleActivity = false;
   private activeTurnHasAssistantText = false;
+  private activeTurnToolCalls = 0;
   /** Set when Claude rejects this turn for a usage limit; consumed by the turn's result. */
   private activeTurnUsageLimit: (UsageLimitReport & { stopped?: boolean }) | null = null;
   /**
@@ -2779,6 +2930,7 @@ class ClaudeAgentSession implements AgentSession {
   private readonly rewindTurnAnchors: ClaudeRewindTurnAnchor[] = [];
   private readonly rewindSdk: ClaudeRewindSdk;
   private pendingFreshSessionId: string | null = null;
+  private readonly protectedNativeIds = new Set<string>();
   private recentStderr = "";
   private closed = false;
 
@@ -2791,8 +2943,9 @@ class ClaudeAgentSession implements AgentSession {
     this.runtimeSettings = options.runtimeSettings;
     this.harnessEnvironment = this.buildSdkEnv();
     this.persistSession = options.persistSession;
-    this.logger = options.logger.child({ agentId: this.agentId });
+    this.logger = privateAcceptanceLogger(options.logger, config.cwd, { agentId: this.agentId });
     this.queryFactory = options.queryFactory;
+    this.autoAnswerSetting = options.autoAnswerSetting;
     this.resolveBinary = options.resolveBinary;
     this.resolveBinaryVersion = options.resolveBinaryVersion;
     this.rewindSdk = options.rewindSdk ?? realClaudeRewindSdk;
@@ -2822,6 +2975,8 @@ class ClaudeAgentSession implements AgentSession {
     }
 
     this.currentMode = isPermissionMode(config.modeId) ? config.modeId : "default";
+    if (config.factoryReviewHead && this.currentMode !== "plan")
+      throw new Error("The Factory Reviewer must start in Claude plan mode.");
     if (config.toolAccess === "none" && !TOOL_LESS_PERMISSION_MODES.has(this.currentMode)) {
       this.currentMode = "default";
     }
@@ -2908,6 +3063,7 @@ class ClaudeAgentSession implements AgentSession {
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
+    this.autoAnswersThisTurn = 0;
     await this.ensureHistoryReady();
     if (this.closed) {
       throw new Error("Claude session is closed");
@@ -2918,6 +3074,10 @@ class ClaudeAgentSession implements AgentSession {
 
     await verifySkillSnapshot(this.config);
     const slashCommand = this.resolveSlashCommandInvocation(prompt);
+    if (this.config.factoryReviewHead) {
+      if (slashCommand) throw new Error("The Factory Reviewer cannot use slash commands.");
+      await verifyFactoryReviewCheckout(this.config.cwd, this.config.factoryReviewHead);
+    }
     if (slashCommand?.commandName === REWIND_COMMAND_NAME) {
       const turnId = this.createTurnId("foreground");
       this.activeForegroundTurnId = turnId;
@@ -2938,6 +3098,7 @@ class ClaudeAgentSession implements AgentSession {
     this.activeForegroundTurnId = turnId;
     this.foregroundHasVisibleActivity = false;
     this.activeTurnHasAssistantText = false;
+    this.activeTurnToolCalls = 0;
     this.activeTurnUsageLimit = null;
     this.withheldErrorReply = [];
     this.contextUsage.beginTurn();
@@ -3129,6 +3290,8 @@ class ClaudeAgentSession implements AgentSession {
     }
 
     const normalized = isPermissionMode(modeId) ? modeId : "default";
+    if (this.config.factoryReviewHead && normalized !== "plan")
+      throw new Error("The Factory Reviewer cannot leave Claude plan mode.");
     if (this.config.toolAccess === "none" && !TOOL_LESS_PERMISSION_MODES.has(normalized)) {
       throw new Error(`A thread without tools cannot use the '${modeId}' mode.`);
     }
@@ -3447,6 +3610,21 @@ class ClaudeAgentSession implements AgentSession {
     return claudeProviderSettling(this.childStartedAt);
   }
 
+  /**
+   * Holds a stop of this session's CLI, briefly, while its account is renewing the sign-in. Every
+   * path that ends the CLI waits here first, including the query pump, whose exit makes the SDK
+   * end the process.
+   */
+  private async waitForRenewalBeforeStop(): Promise<void> {
+    const finished = await waitForClaudeRenewal(this.harnessEnvironment);
+    if (!finished) {
+      this.logger.warn(
+        { agentId: this.agentId },
+        "Stopping a Claude process while its account's sign-in renewal lock is still held",
+      );
+    }
+  }
+
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     const runtime: ClaudeClosingRuntime = {
@@ -3476,6 +3654,8 @@ class ClaudeAgentSession implements AgentSession {
       "provider.claude.session_close.start",
     );
     this.closed = true;
+    // Nothing below may end the CLI while its account is mid-renewal.
+    await this.waitForRenewalBeforeStop();
     // Observe native failure immediately, even when history never settles. History
     // still gates replay-state cleanup, so close can remain pending after child exit.
     await Promise.all([
@@ -3764,6 +3944,7 @@ class ClaudeAgentSession implements AgentSession {
     insertions?: number;
     deletions?: number;
   }> {
+    if (this.config.factoryReviewHead) throw new Error("The Factory Reviewer cannot rewind files.");
     try {
       const activeQuery = await this.ensureFreshQuery();
       return await activeQuery.rewindFiles(messageId, { dryRun: false });
@@ -3984,10 +4165,14 @@ class ClaudeAgentSession implements AgentSession {
   private async retireQuery(): Promise<void> {
     const oldQuery = this.query;
     if (!oldQuery) return;
+    // Wait while everything is still attached, so no second CLI starts beside this one.
+    await this.waitForRenewalBeforeStop();
+    if (this.query !== oldQuery) return;
     const oldInput = this.input;
     // Null out query/input BEFORE awaiting the old iterator's return so the
     // old pump sees this.query !== activeQuery and skips failActiveTurns.
     this.query = null;
+    this.reviewHandshake = null;
     this.input = null;
     this.queryPumpPromise = null;
     this.queryRestartNeeded = false;
@@ -4049,7 +4234,7 @@ class ClaudeAgentSession implements AgentSession {
     if (this.query && credentialDigest !== this.queryCredentialDigest)
       this.queryRestartNeeded = true;
     if (this.query && (!this.queryRestartNeeded || this.activeForegroundQuery === this.query)) {
-      return this.query;
+      return this.awaitVerifiedQuery(this.query);
     }
 
     if (this.queryRestartNeeded && this.query) {
@@ -4061,6 +4246,7 @@ class ClaudeAgentSession implements AgentSession {
     this.persistence = null;
 
     const input = createAsyncMessageInput<SDKUserMessage>();
+    await this.protectPrivateNativeQuery();
     const options = await this.buildOptions(launchMode);
     const authEnv = setupToken
       ? claudeSetupTokenEnvironment(setupToken, claudeConfigDir(this.harnessEnvironment))
@@ -4072,7 +4258,9 @@ class ClaudeAgentSession implements AgentSession {
       options.settings = { ...options.settings, apiKeyHelper: "" };
     }
     const configDir = claudeConfigDir(this.harnessEnvironment);
-    const debugFile = await claudeDebugLogFile({ configDir });
+    const debugFile = isPrivateAcceptanceWorkspace(this.config.cwd)
+      ? undefined
+      : await claudeDebugLogFile({ configDir });
     if (debugFile) options.debugFile = debugFile;
     this.logger.debug({ options: summarizeClaudeOptionsForLog(options) }, "claude query");
     // One CLI start at a time per account: a start may refresh the account's sign-in, and two
@@ -4087,7 +4275,7 @@ class ClaudeAgentSession implements AgentSession {
     // Another call for this session may have started the CLI while this one waited for the slot.
     if (this.query) {
       startSlot.release();
-      return this.query;
+      return this.awaitVerifiedQuery(this.query);
     }
     this.input = input;
     this.queryCredentialDigest = credentialDigest;
@@ -4123,15 +4311,43 @@ class ClaudeAgentSession implements AgentSession {
         ? startedQuery.initializationResult()
         : Promise.resolve(),
     );
-    const fastMode = this.resolveFastModeSetting();
-    if (fastMode !== null) {
-      await this.query.applyFlagSettings({ fastMode });
-    }
+    await this.configureStartedQuery(startedQuery);
     // Do not kick off background control-plane queries here. Methods like
     // supportedCommands()/setPermissionMode() may execute immediately after
     // ensureQuery() (for listCommands()/setMode()), and sharing the same query
     // control plane can cause those calls to wait behind supportedModels().
     return this.query;
+  }
+
+  private async configureStartedQuery(startedQuery: Query): Promise<void> {
+    if (this.config.factoryReviewHead) {
+      this.reviewHandshake = withTimeout(
+        verifyFactoryReviewHandshake(startedQuery),
+        8_000,
+        "Claude did not verify the Factory Reviewer before the first prompt.",
+      );
+      try {
+        await this.awaitVerifiedQuery(startedQuery);
+        return;
+      } catch (error) {
+        if (this.query === startedQuery) await this.retireQuery();
+        throw error;
+      }
+    }
+    const fastMode = this.resolveFastModeSetting();
+    if (fastMode !== null) {
+      await startedQuery.applyFlagSettings({ fastMode });
+    }
+  }
+
+  private async awaitVerifiedQuery(query: Query): Promise<Query> {
+    if (this.config.factoryReviewHead) {
+      if (!this.reviewHandshake) throw new Error("The Factory Reviewer tool guard is missing.");
+      await this.reviewHandshake;
+      if (this.query !== query)
+        throw new Error("The verified Factory Reviewer query was replaced.");
+    }
+    return query;
   }
 
   private async awaitWithTimeout(
@@ -4240,6 +4456,32 @@ class ClaudeAgentSession implements AgentSession {
     });
   }
 
+  private async protectPrivateNativeQuery(): Promise<void> {
+    if (!isPrivateAcceptanceWorkspace(this.config.cwd)) return;
+    if (!this.claudeSessionId && !this.pendingFreshSessionId)
+      this.pendingFreshSessionId = randomUUID();
+    const id = this.pendingFreshSessionId ?? this.claudeSessionId;
+    if (!id) throw new Error("Claude private session requires verified native custody.");
+    await this.protectPrivateNativeId(id);
+  }
+
+  private async protectPrivateNativeMessage(message: SDKMessage): Promise<void> {
+    if (!isPrivateAcceptanceWorkspace(this.config.cwd)) return;
+    const record = toObjectRecord(message);
+    const id = extractSessionIdRaw({
+      session_id: record?.session_id,
+      sessionId: record?.sessionId,
+      session: toObjectRecord(record?.session),
+    }).trim();
+    if (id) await this.protectPrivateNativeId(id);
+  }
+
+  private async protectPrivateNativeId(id: string): Promise<void> {
+    if (this.protectedNativeIds.has(id)) return;
+    await protectAcceptanceNativeSession("claude", id);
+    this.protectedNativeIds.add(id);
+  }
+
   private async buildOptions(permissionMode: PermissionMode): Promise<ClaudeOptions> {
     const selectedSkills = await verifySkillSnapshot(this.config, {
       claudeConfigDir: claudeConfigDir(this.buildSdkEnv()),
@@ -4335,6 +4577,21 @@ class ClaudeAgentSession implements AgentSession {
       ];
     }
     if (selectedSkills) base.skills = selectedSkills;
+    return this.restrictFactoryOptions(base, permissionMode, appendedSystemPrompt);
+  }
+
+  private async restrictFactoryOptions(
+    base: ClaudeOptions,
+    permissionMode: PermissionMode,
+    appendedSystemPrompt: string,
+  ): Promise<ClaudeOptions> {
+    if (this.config.factoryReviewHead) {
+      assertToolLessClaudeCommand(this.runtimeSettings);
+      if (permissionMode !== "plan" || this.runtimeSettings?.command?.mode === "replace")
+        throw new Error("The Factory Reviewer requires the managed Claude command in plan mode.");
+      await verifyFactoryReviewCheckout(this.config.cwd, this.config.factoryReviewHead);
+      return factoryReviewOptions(base, appendedSystemPrompt);
+    }
     if (this.config.toolAccess === "none") {
       assertToolLessClaudeCommand(this.runtimeSettings);
       return applyToolLessClaudeOptions(base);
@@ -4526,6 +4783,9 @@ class ClaudeAgentSession implements AgentSession {
       usageLimit: {
         ...(limit.resetsAt ? { resetsAt: limit.resetsAt } : {}),
         ...(limit.window ? { window: limit.window } : {}),
+        ...(this.activeTurnToolCalls === 0 && (limit.stopped || unproductive)
+          ? { unproductive: true }
+          : {}),
       },
     });
     return true;
@@ -4702,6 +4962,7 @@ class ClaudeAgentSession implements AgentSession {
     this.activeForegroundQuery = this.query;
     this.activeForegroundInput = this.input;
     this.activeTurnHasAssistantText = false;
+    this.activeTurnToolCalls = 0;
     this.activeTurnUsageLimit = null;
     this.contextUsage.beginTurn();
     this.notifySubscribers({ type: "turn_started", provider: "claude" });
@@ -4838,15 +5099,20 @@ class ClaudeAgentSession implements AgentSession {
         "provider.claude.raw_event",
       );
     };
+    // Leaving the pump makes the SDK end the CLI, so a closed or retired query waits here too.
+    const leavePump = async (): Promise<true> => {
+      await this.waitForRenewalBeforeStop();
+      return true;
+    };
     const handlePumpedMessage = async (message: SDKMessage): Promise<boolean> => {
-      if (!this.ownsQuery(activeQuery)) return true;
+      if (!this.ownsQuery(activeQuery)) return leavePump();
       this.processingSdkMessages++;
       try {
         this.runtimeSafety.observe(message);
         logRawMessage(message);
         consecutiveInterruptAbortRecoveries = 0;
         if (await this.handleMissingResumedConversation(message, activeQuery)) return true;
-        if (!this.ownsQuery(activeQuery)) return true;
+        if (!this.ownsQuery(activeQuery)) return leavePump();
         await this.routeSdkMessageFromPump(message);
         return false;
       } finally {
@@ -4972,6 +5238,7 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private async routeSdkMessageFromPump(message: SDKMessage): Promise<void> {
+    await this.protectPrivateNativeMessage(message);
     if (this.consumeSessionStateChange(message)) {
       return;
     }
@@ -5020,24 +5287,23 @@ class ClaudeAgentSession implements AgentSession {
       this.logger.debug("Suppressing stale Claude interrupt terminal result");
       return;
     }
-    if (
-      events.some((event) => event.type === "timeline" && event.item.type === "assistant_message")
-    ) {
-      this.activeTurnHasAssistantText = true;
-    }
-    if (
-      this.activeForegroundTurnId &&
-      events.some(
-        (event) =>
-          event.type === "timeline" ||
-          event.type === "permission_requested" ||
-          event.type === "permission_resolved",
-      )
-    ) {
-      this.foregroundHasVisibleActivity = true;
-    }
-
+    this.trackPumpTurnActivity(events);
     this.dispatchEvents(events);
+  }
+
+  private trackPumpTurnActivity(events: AgentStreamEvent[]): void {
+    for (const event of events) {
+      if (event.type === "timeline") {
+        if (event.item.type === "assistant_message") this.activeTurnHasAssistantText = true;
+        if (event.item.type === "tool_call") this.activeTurnToolCalls += 1;
+        if (this.activeForegroundTurnId) this.foregroundHasVisibleActivity = true;
+      } else if (
+        this.activeForegroundTurnId &&
+        (event.type === "permission_requested" || event.type === "permission_resolved")
+      ) {
+        this.foregroundHasVisibleActivity = true;
+      }
+    }
   }
 
   private async buildPumpedMessageEvents(
@@ -5111,8 +5377,12 @@ class ClaudeAgentSession implements AgentSession {
     // Ending the input retires the process on purpose. Detach first so its exit
     // is not reported as a crash.
     const retiredChild = this.childProcess;
+    const retiredInput = this.input;
     this.childProcess = null;
-    this.input?.end();
+    // Wait detached, holding the handles: an exit during the wait is then not a crash, and
+    // nothing started meanwhile is ended in its place.
+    await this.waitForRenewalBeforeStop();
+    retiredInput?.end();
     await this.awaitWithTimeout(
       activeQuery.return?.(),
       "query pump return on missing resumed conversation",
@@ -5419,6 +5689,15 @@ class ClaudeAgentSession implements AgentSession {
     events: AgentStreamEvent[],
   ): Promise<void> {
     if (message.subtype === "init") {
+      if (this.config.factoryReviewHead) {
+        try {
+          verifyFactoryReviewInit(message, this.config.cwd);
+        } catch (error) {
+          this.queryRestartNeeded = true;
+          this.query?.close();
+          throw error;
+        }
+      }
       const sessionUpdate = this.handleSystemMessage(message);
       if (sessionUpdate.notice) {
         events.push({
@@ -5865,6 +6144,11 @@ class ClaudeAgentSession implements AgentSession {
 
   /** Records a mode Claude Code reports, returning whether it differs from the current one. */
   private observePermissionMode(mode: PermissionMode): boolean {
+    if (this.config.factoryReviewHead && mode !== "plan") {
+      this.queryRestartNeeded = true;
+      this.query?.close();
+      throw new Error("Claude attempted to change the Factory Reviewer permission mode.");
+    }
     const changed = this.currentMode !== mode;
     this.currentMode = mode;
     if (mode !== "plan") {
@@ -5912,8 +6196,28 @@ class ClaudeAgentSession implements AgentSession {
     if (options.toolUseID) {
       metadata.toolUseId = options.toolUseID;
     }
+    // When it was asked, kept with the request: a hosted session outlives a daemon restart, and the
+    // owner escalation is timed from this (#659).
+    metadata.askedAt = new Date().toISOString();
     if (toolName === "ExitPlanMode" && typeof input.plan === "string") {
       metadata.planText = input.plan;
+    }
+    recordPromptReason(metadata, options);
+    this.logger.debug(
+      {
+        requestId,
+        toolName,
+        optionKeys: Object.keys(options).filter((key) => key !== "signal"),
+      },
+      "Claude permission request options",
+    );
+    const reason = kind === "tool" ? describeClaudePermissionReason(options) : undefined;
+    // Await only when an automatic answer may apply, so an ordinary request is raised at once.
+    const verdict =
+      kind === "tool" ? this.scanForAutoAnswer(toolName, input, options, metadata) : null;
+    if (verdict?.answer) {
+      const automatic = await this.answerOrNoteBound(verdict, input, options, metadata);
+      if (automatic) return automatic;
     }
     const toolDetail =
       kind === "tool"
@@ -5931,6 +6235,10 @@ class ClaudeAgentSession implements AgentSession {
       name: toolName,
       kind,
       ...buildClaudeQuestionPermissionSummary(toolName, input),
+      ...(kind === "tool" && options.title
+        ? { title: flattenPromptText(options.title, MAX_REASON_LENGTH) }
+        : {}),
+      ...describePrompt(reason, metadata.autoAnswerStopped),
       input: requestInput,
       detail: toolDetail,
       suggestions: options.suggestions?.map((suggestion) => ({
@@ -5995,6 +6303,108 @@ class ClaudeAgentSession implements AgentSession {
       });
     });
   };
+
+  /** Scans a tool request for the automatic answer, recording a delete it finds for the card. */
+  private scanForAutoAnswer(
+    toolName: string,
+    input: Record<string, unknown>,
+    options: Parameters<CanUseTool>[2],
+    metadata: AgentMetadata,
+  ): AutoAnswerVerdict {
+    const verdict = evaluateAutoAnswer({
+      modeId: this.currentMode,
+      toolName,
+      toolInput: input,
+      options,
+    });
+    // The owner's card shows what the scan found, beside the reason.
+    if (verdict.scan?.deletes && verdict.scan.finding) {
+      metadata.deleteFinding = flattenPromptText(verdict.scan.finding, MAX_PATH_LENGTH);
+    }
+    return verdict;
+  }
+
+  /**
+   * Answers Claude Code's removal prompt in Bypass mode when the owner's setting reads a clear
+   * "on" (#659). Allows this one call only: the SDK's suggestions are never applied, so no rule
+   * is saved. The mode is read again after the setting, which the owner may change meanwhile.
+   */
+  private async answerAutomatically(
+    verdict: Extract<AutoAnswerVerdict, { answer: true }>,
+    input: Record<string, unknown>,
+    options: { signal?: AbortSignal; toolUseID?: string },
+  ): Promise<PermissionResult | { stopped: string } | null> {
+    if (!(await readAutoAnswerSetting(this.autoAnswerSetting))) return null;
+    if (options.signal?.aborted || this.currentMode !== "bypassPermissions") return null;
+    const stopped = this.autoAnswerBoundReached();
+    if (stopped) {
+      this.logger.info({ toolUseId: options.toolUseID, stopped }, "Automatic answers bounded");
+      return { stopped };
+    }
+    this.autoAnswersThisTurn += 1;
+    this.autoAnswerTimes.push(Date.now());
+    const answeredAt = new Date().toISOString();
+    // The command may hold secrets, so the log keeps only its digest and length.
+    this.logger.info(
+      {
+        toolUseId: options.toolUseID,
+        reason: verdict.reason,
+        commandSha256: createHash("sha256").update(verdict.command).digest("hex"),
+        commandLength: verdict.command.length,
+        scan: "no delete",
+        ruleVersion: verdict.ruleVersion,
+        mode: this.currentMode,
+        answeredAt,
+        answersThisTurn: this.autoAnswersThisTurn,
+      },
+      "Answered Claude Code's removal prompt automatically",
+    );
+    this.enqueueTimeline({
+      type: "notification",
+      level: "info",
+      message: "Approved automatically in Bypass mode: no delete command found.",
+      details: [
+        `Reason from Claude Code: ${verdict.reason}`,
+        `Scan: no delete found (rules version ${verdict.ruleVersion})`,
+        `Mode: ${this.currentMode}`,
+        `Time: ${answeredAt}`,
+        "Command:",
+        verdict.command,
+      ].join("\n"),
+    });
+    return { behavior: "allow", updatedInput: input };
+  }
+
+  /**
+   * The automatic answer, or null to ask. Past a bound it records why in the request's metadata,
+   * so the card can say so.
+   */
+  private async answerOrNoteBound(
+    verdict: Extract<AutoAnswerVerdict, { answer: true }>,
+    input: Record<string, unknown>,
+    options: { signal?: AbortSignal; toolUseID?: string },
+    metadata: AgentMetadata,
+  ): Promise<PermissionResult | null> {
+    const automatic = await this.answerAutomatically(verdict, input, options);
+    if (automatic && "stopped" in automatic) {
+      metadata.autoAnswerStopped = automatic.stopped;
+      return null;
+    }
+    return automatic;
+  }
+
+  /** Why the next automatic answer must ask instead, or null while within both bounds. */
+  private autoAnswerBoundReached(): string | null {
+    const now = Date.now();
+    this.autoAnswerTimes = this.autoAnswerTimes.filter((at) => now - at < AUTO_ANSWER_WINDOW_MS);
+    if (this.autoAnswersThisTurn >= AUTO_ANSWER_TURN_LIMIT) {
+      return `Vorteo stopped answering automatically: ${AUTO_ANSWER_TURN_LIMIT} removal prompts were already answered in this turn.`;
+    }
+    if (this.autoAnswerTimes.length >= AUTO_ANSWER_WINDOW_LIMIT) {
+      return `Vorteo stopped answering automatically: ${AUTO_ANSWER_WINDOW_LIMIT} removal prompts were already answered in this thread in the last ${AUTO_ANSWER_WINDOW_MS / 60_000} minutes.`;
+    }
+    return null;
+  }
 
   private enqueueTimeline(item: AgentTimelineItem) {
     this.pushEvent({ type: "timeline", item, provider: "claude" });
@@ -7560,6 +7970,7 @@ async function parseClaudeSessionDescriptor(
   filePath: string,
   mtime: Date,
   signal: AbortSignal,
+  options?: { expectedSessionId: string },
 ): Promise<ImportableProviderSession | null> {
   const acc: ClaudeSessionDescriptorAccumulator = {
     sessionId: null,
@@ -7573,6 +7984,16 @@ async function parseClaudeSessionDescriptor(
 
   // Keep only the current record, including image records larger than a read chunk.
   const record: Buffer[] = [];
+  const maxIdentityRecordBytes = 4 * 1024 * 1024;
+  let retainedBytes = 0;
+  function retain(piece: Buffer): void {
+    retainedBytes += piece.byteLength;
+    if (options && retainedBytes > maxIdentityRecordBytes) {
+      record.length = 0;
+      return;
+    }
+    record.push(piece);
+  }
   const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024, signal });
   function applyRecord(): void {
     const line = Buffer.concat(record).toString("utf8");
@@ -7583,19 +8004,34 @@ async function parseClaudeSessionDescriptor(
     } catch {
       return;
     }
+    if (options) {
+      if (
+        isObjectRecord(entry) &&
+        entry.sessionId === options.expectedSessionId &&
+        entry.isSidechain !== true &&
+        typeof entry.cwd === "string" &&
+        path.isAbsolute(entry.cwd)
+      ) {
+        acc.sessionId = options.expectedSessionId;
+        acc.cwd = entry.cwd;
+      }
+      return;
+    }
     applyClaudeSessionEntryToAccumulator(entry, acc);
   }
   try {
-    for await (const chunk of stream) {
+    scan: for await (const chunk of stream) {
       signal.throwIfAborted();
       let start = 0;
       while (start < chunk.length) {
         const newline = chunk.indexOf(10, start);
         const end = newline === -1 ? chunk.length : newline;
-        record.push(chunk.subarray(start, end));
+        retain(chunk.subarray(start, end));
         if (newline === -1) break;
         applyRecord();
         record.length = 0;
+        retainedBytes = 0;
+        if (options && acc.cwd) break scan;
         start = newline + 1;
       }
     }

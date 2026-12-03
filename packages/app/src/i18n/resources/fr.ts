@@ -1,9 +1,16 @@
+import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const fr: TranslationResources = {
+  previewStatus: previewStatus.fr,
   projectFactory: en.projectFactory,
+  factorySetup: en.factorySetup,
+  projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
+  // Draft English until the wording is approved, then translated.
+  codexAdoption: en.codexAdoption,
+  automaticPrimary: en.automaticPrimary,
   paneFind: {
     connectionFailure:
       "Impossible de rechercher dans cette conversation. Vérifiez la connexion à l’hôte et réessayez.",
@@ -73,6 +80,9 @@ export const fr: TranslationResources = {
       folderOutsideWorkspace: "{{path}} se trouve en dehors de cet espace de travail",
       unexpectedDictationError: "Une erreur inattendue s’est produite pendant la dictée.",
       hostConnectionLost: "Connexion à l'hôte perdue. Réessayez une fois la connexion rétablie.",
+      hostRequestTimeout: "L'hôte n'a pas répondu à temps. Vérifiez la connexion et réessayez.",
+      hostRestarting:
+        "L'hôte redémarre ou installe une mise à jour. Réessayez une fois la connexion rétablie.",
     },
     connectionStatus: {
       online: "En ligne",
@@ -259,6 +269,10 @@ export const fr: TranslationResources = {
       implement: "Implémenter",
       question: "Comment souhaitez-vous procéder ?",
       proposedPlan: "Plan proposé",
+      questionNotFound: "Impossible de trouver où cette question a été posée dans la conversation.",
+      approvalNotFound:
+        "Impossible de trouver où cette approbation a été demandée dans la conversation.",
+      mode: "Ce fil est en mode {{mode}}.",
     },
   },
   agentPanel: {
@@ -382,10 +396,54 @@ export const fr: TranslationResources = {
       start: "Démarrer la dictée vocale",
       cancel: "Annuler la dictée",
       retry: "Relancer la dictée",
+      saveAudio: "Enregistrer l'audio",
+      audioReady: "Le fichier audio est prêt. Appuyez de nouveau sur Enregistrer l'audio.",
+      preparingAudio: "Préparation du fichier audio…",
+      saveFailed: "L'audio n'a pas pu être enregistré. Réessayez.",
+      truncatedNotice: "La fin de cet enregistrement peut manquer.",
+      unsent: {
+        title: "Enregistrements non envoyés",
+        notice: "Enregistrements non envoyés : {{count}}",
+        dismiss: "Masquer pour l'instant",
+        overlayAction: "Autres enregistrements non envoyés",
+        complete: "Complet",
+        partial: "Partiel",
+        mayBeTruncated: "La fin peut manquer",
+        memoryOnly: "Non sauvegardé sur cet appareil",
+        draft: "Brouillon",
+        threadUnavailable: "Conversation indisponible",
+        retryHere: "Réessayer dans cet éditeur",
+        busy: "Terminez ou abandonnez d'abord la dictée en cours.",
+        gone: "Cet enregistrement n'est plus disponible.",
+        retryFailed: "Impossible de réessayer cet enregistrement. Il est toujours dans la liste.",
+        discard: "Abandonner",
+        discardConfirm:
+          "Abandonner l'enregistrement du {{date}} ({{length}}) ? Il ne pourra pas être récupéré.",
+        keep: "Conserver",
+        empty: "Aucun enregistrement non envoyé.",
+      },
+      recordingKept: "Votre enregistrement est conservé.",
+      recordingNotSaved:
+        "Cet enregistrement n'est pas sauvegardé sur cet appareil. Gardez cette page ouverte jusqu'à son envoi, ou enregistrez l'audio.",
+      recordingEvicted:
+        "Un ancien enregistrement non envoyé a été supprimé pour libérer de l'espace.",
+      storageUnavailable:
+        "Cet appareil ne peut pas sauvegarder d'enregistrements pour le moment. Gardez cette page ouverte jusqu'à l'envoi de la dictée.",
       insert: "Insérer la transcription",
       insertAndSend: "Insérer la transcription et envoyer",
       failed: "Échec de la dictée : {{error}}",
       failedRetry: "La dictée a échoué. Appuyez sur Réessayer.",
+      stillTranscribing: "L'hôte transcrit encore un long enregistrement. Il n'a pas échoué.",
+      errors: {
+        speechService: "Le service vocal de l'hôte n'a pas répondu. Réessayez.",
+        speechDecodeFailed:
+          "Le service vocal de l'hôte n'a pas pu transcrire cet enregistrement. Réessayez.",
+        speechNotConfigured: "La dictée n'est pas configurée sur l'hôte.",
+        streamLost: "L'hôte a perdu cette dictée. Réessayez.",
+        transcriptionTimeout: "L'hôte a mis trop de temps à transcrire. Réessayez.",
+        hostRestarting:
+          "L'hôte redémarre ou installe une mise à jour. Réessayez quand il sera de retour.",
+      },
     },
     question: {
       responseFailed: "Impossible d’envoyer votre réponse. Réessayez.",
@@ -2272,6 +2330,13 @@ export const fr: TranslationResources = {
     },
   },
   providerUsage: {
+    codexSignOut: {
+      action: "Se déconnecter sur tous les environnements",
+      title: "Se déconnecter de Codex sur tous les environnements ?",
+      message:
+        "Le Host se déconnecte de ce compte ChatGPT et sa connexion est révoquée : Host et Dev la perdent jusqu’à une nouvelle connexion.",
+      confirm: "Se déconnecter partout",
+    },
     checkUsage: "Vérifier l’utilisation",
     checkUsageHint: "S’applique à {{host}} sur tous les appareils",
     off: "L’utilisation est désactivée sur {{host}}.",
@@ -2347,6 +2412,8 @@ export const fr: TranslationResources = {
     title: "Paramètres",
     loading: "Chargement des paramètres…",
     groups: {
+      thisDevice: "Cet appareil",
+      vorteo: "Vorteo",
       app: "Application",
       host: "Hôte",
     },
@@ -2980,8 +3047,8 @@ export const fr: TranslationResources = {
         },
         blockedWorkReview: {
           title: "Revoir le travail bloqué",
-          hint: "Désactivé par défaut. Jusqu'à trois courtes revues après l'arrêt d'un fil, puis il attend un message.",
-          info: "Quand un fil s'arrête avec une tâche ou un objectif bloqué, il reçoit jusqu'à trois messages, environ 5, 15 et 30 minutes plus tard, pour revérifier ses blocages et continuer. Ensuite, les revues s'arrêtent jusqu'à ce que quelqu'un envoie un message au fil.\n\nChaque revue reprend la conversation du fil. Les courts intervalles réutilisent le cache de prompts du fournisseur et coûtent donc bien moins qu'une reprise à froid, mais de nombreux fils bloqués finissent par peser.\n\nLes blocages en attente d'une question ouverte sont ignorés ; votre réponse réveille le fil.",
+          hint: "Désactivé par défaut. Une courte revue après l'arrêt d'un fil avec du travail inachevé, répétée seulement tant qu'elle est utile.",
+          info: "Quand un fil s'arrête avec une tâche bloquée ou en cours et que rien n'est prévu pour le réveiller, il reçoit un court message environ 5 minutes plus tard pour vérifier son travail inachevé et continuer. Jusqu'à deux autres peuvent suivre, à environ 15 et 30 minutes d'intervalle, mais seulement tant qu'une revue change quelque chose. Ensuite, les revues s'arrêtent jusqu'à ce que quelqu'un envoie un message au fil.\n\nChaque revue reprend la conversation du fil ; aucune ne s'exécute donc une fois le cache de prompts du fournisseur refroidi. Un fil reçoit au plus 6 revues par jour et l'installation au plus 12 par heure.\n\nLes éléments en attente d'une question ouverte ou de votre revue sont ignorés ; votre réponse réveille le fil.",
         },
       },
       workspaces: {

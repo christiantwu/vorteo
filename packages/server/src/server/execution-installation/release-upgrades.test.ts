@@ -169,6 +169,42 @@ test("keeps an installer-built Host job and requests it only once", async () => 
   expect(statuses(upgrades).status).toBe("failed");
 });
 
+test("waits for a running Host release cleanup before restarting the coordinator", async () => {
+  // The Host step starts a cleanup; restarting the coordinator under it cut one part way.
+  let cleaning = true;
+  const fake = fakePorts({ hostReleaseCleanupRunning: () => cleaning });
+  const upgrades = new InstallationUpgrades(journal, fake.ports);
+  await approved(upgrades);
+  await upgrades.drain();
+  fake.finishHost("succeeded");
+  await upgrades.drain();
+  await upgrades.drain();
+  expect(fake.calls.some((call) => call.startsWith("swap"))).toBe(false);
+  expect(upgrades.list()[0]!.steps[3]).toMatchObject({
+    status: "running",
+    detail: expect.stringContaining("Waiting for Host release cleanup to finish"),
+  });
+  cleaning = false;
+  await upgrades.drain();
+  expect(fake.calls.at(-1)).toBe("swap /releases/old -> /releases/new");
+});
+
+test("restarts the coordinator after 30 minutes even if a Host release cleanup still runs", async () => {
+  // A cleanup cut by a restart is safe; the bound keeps an upgrade from waiting forever.
+  const fake = fakePorts({ hostReleaseCleanupRunning: () => true });
+  const upgrades = new InstallationUpgrades(journal, fake.ports);
+  await approved(upgrades);
+  await upgrades.drain();
+  fake.finishHost("succeeded");
+  await upgrades.drain();
+  fake.advanceClock(30 * 60_000 - 1);
+  await upgrades.drain();
+  expect(fake.calls.some((call) => call.startsWith("swap"))).toBe(false);
+  fake.advanceClock(1);
+  await upgrades.drain();
+  expect(fake.calls.at(-1)).toBe("swap /releases/old -> /releases/new");
+});
+
 test("runs every step in order and records each one", async () => {
   const fake = fakePorts();
   const upgrades = new InstallationUpgrades(journal, fake.ports);
@@ -326,6 +362,61 @@ test("an unhealthy Dev image rolls back to the previous image", async () => {
   expect(upgrades.list()[0].detail).toContain("previous image");
 });
 
+test.each(["observer failed", "observation exceeded 30 seconds"])(
+  "keeps the verified Dev upgrade successful when the detached topology %s",
+  async (reason) => {
+    const started = Promise.withResolvers<void>();
+    const observation = Promise.withResolvers<void>();
+    const warning = Promise.withResolvers<string>();
+    let observations = 0;
+    const fake = fakePorts({
+      async refreshDevTopology(assertCurrent) {
+        observations++;
+        assertCurrent();
+        expect(journal.read()[0].status).toBe("succeeded");
+        started.resolve();
+        return observation.promise;
+      },
+      logDevTopologyWarning(detail) {
+        warning.resolve(detail);
+        if (reason === "observer failed") throw new Error("Coordinator logger failed");
+      },
+    });
+    const upgrades = new InstallationUpgrades(journal, fake.ports);
+    await approved(upgrades);
+    fake.finishHost("succeeded");
+    await upgrades.drain();
+    await upgrades.drain();
+    fake.reportCoordinator("succeeded");
+    await upgrades.drain();
+    expect(statuses(upgrades).status).toBe("succeeded");
+    await started.promise;
+    await upgrades.drain();
+    await new InstallationUpgrades(journal, fake.ports).drain();
+    observation.reject(new Error(`${reason}\nPrivate stack details`));
+    const detail = await warning.promise;
+    const reopened = new InstallationUpgrades(journal, fake.ports);
+    await upgrades.drain();
+    await reopened.drain();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(observations).toBe(1);
+    const [saved] = reopened.list();
+    expect(detail).toContain(reason);
+    expect(detail).not.toContain("Private stack details");
+    expect(saved.status).toBe("succeeded");
+    expect(saved.detail).toContain(detail);
+    expect(saved.detail.split(detail)).toHaveLength(2);
+    expect(saved.steps.at(-1)).toMatchObject({
+      name: "dev",
+      status: "succeeded",
+      detail: expect.stringContaining(detail),
+    });
+    expect(fake.calls.filter((call) => call.startsWith("dev-replace"))).toEqual([
+      "dev-replace sha256:new",
+    ]);
+  },
+);
+
 test("a Dev release swap keeps the image and rolls back to the previous release", async () => {
   const fake = fakePorts({ prepareDev: async () => "release" });
   let healthy = true;
@@ -453,6 +544,11 @@ test("a failed Host build stops before the coordinator and Dev", async () => {
     steps: ["succeeded", "succeeded", "failed", "skipped", "skipped"],
   });
   expect(fake.calls).toEqual(["snapshot", "fetch", "host-request"]);
+  // #639: the owner can dismiss a failed upgrade that was not automatic; it stays in the list.
+  const [failed] = upgrades.list();
+  expect(failed.automatic).not.toBe(true);
+  expect(upgrades.decide(failed.id, failed.revision, "acknowledge").acknowledgedAt).toBeDefined();
+  expect(upgrades.list()).toHaveLength(1);
 });
 
 test("approval names the reviewed revision and only one upgrade is active", async () => {
@@ -467,6 +563,10 @@ test("approval names the reviewed revision and only one upgrade is active", asyn
   expect(fake.calls).toEqual([]);
   const rejected = upgrades.decide(pending.id, pending.revision, "reject");
   expect(rejected.status).toBe("rejected");
+  // Only a failure, or a finished automatic upgrade, can be acknowledged.
+  expect(() => upgrades.decide(pending.id, rejected.revision, "acknowledge")).toThrow(
+    "cannot be changed",
+  );
   const current = fakePorts({ currentCommit: () => RELEASE_COMMIT });
   await expect(
     new InstallationUpgrades(journal, current.ports).request("release-26.10.3000"),

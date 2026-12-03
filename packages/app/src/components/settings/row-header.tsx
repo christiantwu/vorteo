@@ -1,5 +1,5 @@
 import { ChevronRight } from "lucide-react-native";
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, type ReactNode } from "react";
 import { Text, View, type PressableStateCallbackType } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { EXTERNAL_LINK_HOVER_GROUP, ExternalLinkLabel } from "@/components/ui/external-link";
@@ -42,7 +42,6 @@ export function SettingsRowHeader({
   external = false,
   testID,
 }: SettingsRowHeaderProps) {
-  const accessibilityState = useMemo(() => ({ disabled }), [disabled]);
   const layout = useSettingsRowLayout();
   const rowStyle = useCallback(
     // CSS :hover outranks the base class, so the hover rule steps aside while pressed.
@@ -57,7 +56,8 @@ export function SettingsRowHeader({
     <PressHighlight
       accessibilityRole={external ? "link" : "button"}
       accessibilityLabel={summary ? `${label}, ${summary}` : label}
-      accessibilityState={accessibilityState}
+      // The label replaces the row's text, so the hint is read as its description.
+      accessibilityHint={hint}
       disabled={disabled}
       onPress={onPress}
       style={rowStyle}

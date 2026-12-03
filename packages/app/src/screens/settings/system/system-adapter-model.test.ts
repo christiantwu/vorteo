@@ -5,11 +5,11 @@ import { InstallationPanelModel } from "@/execution-installation/panel-model";
 import {
   selectSystemEnvironments,
   currentSystemRestarts,
-  systemAttentionCount,
   systemEnvironmentState,
   systemServicesState,
   type InstallationSystemState,
 } from "./system-adapter-model";
+import { systemHealthItems } from "./health-model";
 const empty = new InstallationPanelModel({} as InstallationClient).getState();
 const job = (id: string, status: RestartJob["status"], createdAt = id): RestartJob => ({
   id,
@@ -22,6 +22,11 @@ const job = (id: string, status: RestartJob["status"], createdAt = id): RestartJ
   status,
   detail: "",
 });
+// The installation's share of the "System needs attention" count: one Health row per item.
+const systemAttentionCount = (
+  state: InstallationSystemState,
+  upgrades?: Parameters<typeof systemHealthItems>[1],
+) => systemHealthItems(state, upgrades).length;
 const snapshot = { connectionStatus: "online", lastError: null } as NonNullable<
   Parameters<typeof systemEnvironmentState>[0]["snapshot"]
 >;
@@ -47,7 +52,8 @@ it("uses only public receipts while locked, even if private data remains cached"
     restartSummary: { requested: 2, queued: 0, running: 0 },
   };
   expect(currentSystemRestarts(state)).toEqual([]);
-  expect(systemAttentionCount(state)).toBe(2);
+  // Two requested restarts are one row.
+  expect(systemAttentionCount(state)).toBe(1);
   expect(
     systemEnvironmentState({ target: "host", snapshot, installation: state }).action,
   ).toBeNull();
@@ -109,7 +115,8 @@ it("includes public System services requests and recovery in the locked notice",
         nativeHelper: { requested: 2, queued: 0, recovery: 1 },
       } as InstallationSystemState["restartSummary"],
     }),
-  ).toBe(4);
+    // One row for restarts and one for the native helper.
+  ).toBe(2);
 });
 
 it("respects explicit, installation, selected and first-host precedence", () => {
@@ -152,3 +159,177 @@ it("reports a failed live interface through Host status and the single notice, e
   expect(systemAttentionCount(state)).toBe(1);
   expect(systemAttentionCount({ ...state, unlocked: false })).toBe(0);
 });
+
+// #639: a failure counts until a later success on the same target or the owner's dismissal.
+// The failure that is the latest state of its target always counts.
+const record = (status: string, createdAt: string, extra: Record<string, unknown> = {}) => ({
+  id: `${status}-${createdAt}`,
+  status,
+  createdAt,
+  ...extra,
+});
+const broker = (status: string, createdAt: string, extra?: Record<string, unknown>) =>
+  record(status, createdAt, { target: "preview-broker", ...extra });
+const host = (status: string, createdAt: string, extra?: Record<string, unknown>) =>
+  record(status, createdAt, { target: "session-host", ...extra });
+it.each([
+  [
+    "broker failure superseded by a later success",
+    { brokerJobs: [broker("failed", "1"), broker("succeeded", "2")] },
+    [],
+    [],
+  ],
+  [
+    "broker failure after a success",
+    { brokerJobs: [broker("succeeded", "1"), broker("failed", "2")] },
+    [],
+    ["broker"],
+  ],
+  [
+    "success on another target does not supersede",
+    {
+      brokerJobs: [
+        broker("failed", "1"),
+        broker("succeeded", "2", { target: "preview-broker-deployment" }),
+      ],
+    },
+    [],
+    ["broker"],
+  ],
+  [
+    "failed session host install, then a successful restart",
+    {
+      sessionHost: {
+        jobs: [
+          host("failed", "2026-11-14T00:00:00Z", { operation: "session-host-install" }),
+          host("succeeded", "2026-11-14T00:00:00.500Z", { operation: "session-host-restart" }),
+        ],
+        status: null,
+      },
+    },
+    [],
+    ["session-host"],
+  ],
+  [
+    // As strings, "…00.500Z" sorts before "…00Z"; parsed, it is half a second later.
+    "failed session host install, then a successful install half a second later",
+    {
+      sessionHost: {
+        jobs: [
+          host("failed", "2026-11-14T00:00:00Z", { operation: "session-host-install" }),
+          host("succeeded", "2026-11-14T00:00:00.500Z", { operation: "session-host-install" }),
+        ],
+        status: null,
+      },
+    },
+    [],
+    [],
+  ],
+  [
+    "broker failure the owner dismissed on the coordinator",
+    {
+      brokerJobs: [broker("failed", "1")],
+      healthDismissals: {
+        dismissals: [{ queue: "preview-broker", id: "failed-1", dismissedAt: "2" }],
+      },
+    },
+    [],
+    [],
+  ],
+  [
+    "a dismissal recorded for another queue does not hide a broker failure",
+    {
+      brokerJobs: [broker("failed", "1")],
+      healthDismissals: {
+        dismissals: [{ queue: "session-host", id: "failed-1", dismissedAt: "2" }],
+      },
+    },
+    [],
+    ["broker"],
+  ],
+  [
+    "latest failed restart the owner dismissed",
+    {
+      jobs: [job("r1", "failed", "2026-11-14T00:00:00Z")],
+      healthDismissals: { dismissals: [{ queue: "restart", id: "r1", dismissedAt: "2" }] },
+    },
+    [],
+    [],
+    "healthy",
+  ],
+  [
+    "a pending restart another agent is handling",
+    {
+      jobs: [{ ...job("r2", "pending", "2026-11-14T00:00:00Z"), delegatedTo: "Builds" }],
+      pendingJobs: [{ ...job("r2", "pending", "2026-11-14T00:00:00Z"), delegatedTo: "Builds" }],
+    },
+    [],
+    [],
+    "healthy",
+  ],
+  [
+    "latest failed restart",
+    { jobs: [job("r1", "failed", "2026-11-14T00:00:00Z")] },
+    [],
+    ["restarts"],
+    "attention",
+  ],
+  [
+    "dismissed session host failure",
+    { sessionHost: { jobs: [host("failed", "1", { acknowledgedAt: "2" })], status: null } },
+    [],
+    [],
+  ],
+  [
+    "failed upgrade, not automatic, superseded",
+    {},
+    [record("failed", "1"), record("succeeded", "2")],
+    [],
+  ],
+  [
+    "dismissed upgrade failure",
+    {},
+    [record("failed", "1", { automatic: true, acknowledgedAt: "2" })],
+    [],
+  ],
+  ["latest upgrade failed", {}, [record("succeeded", "1"), record("failed", "2")], ["upgrades"]],
+  [
+    "stale instruction request",
+    {
+      instructionRequests: {
+        revision: 2,
+        appendSystemPrompt: "",
+        requests: [record("pending", "1", { baseRevision: 1 })],
+      },
+    },
+    [],
+    [],
+  ],
+  [
+    "current instruction request",
+    {
+      instructionRequests: {
+        revision: 2,
+        appendSystemPrompt: "",
+        requests: [record("pending", "1", { baseRevision: 2 })],
+      },
+    },
+    [],
+    ["instructions"],
+  ],
+] as [string, object, object[], string[], string?][])(
+  "Health counting: %s",
+  (_name, fields, upgrades, rows, hostStatus) => {
+    const state = { ...empty, unlocked: true, ...fields } as unknown as InstallationSystemState;
+    expect(
+      systemHealthItems(state, upgrades as unknown as Parameters<typeof systemHealthItems>[1]).map(
+        (item) => item.id,
+      ),
+    ).toEqual(rows);
+    // The Host card reads the same restarts, so it agrees with the Health list and its badge.
+    if (hostStatus)
+      expect(systemEnvironmentState({ target: "host", snapshot, installation: state }).status).toBe(
+        hostStatus,
+      );
+  },
+);

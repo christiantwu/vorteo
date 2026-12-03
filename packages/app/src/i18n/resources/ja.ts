@@ -1,9 +1,16 @@
+import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ja: TranslationResources = {
+  previewStatus: previewStatus.ja,
   projectFactory: en.projectFactory,
+  factorySetup: en.factorySetup,
+  projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
+  // Draft English until the wording is approved, then translated.
+  codexAdoption: en.codexAdoption,
+  automaticPrimary: en.automaticPrimary,
   paneFind: {
     connectionFailure:
       "このチャットを検索できませんでした。ホストへの接続を確認して再試行してください。",
@@ -73,6 +80,10 @@ export const ja: TranslationResources = {
       folderOutsideWorkspace: "{{path}} はこのワークスペースの外にあります",
       unexpectedDictationError: "音声入力処理中に予期しないエラーが発生しました。",
       hostConnectionLost: "ホストとの接続が切れました。再接続後にもう一度お試しください。",
+      hostRequestTimeout:
+        "ホストが時間内に応答しませんでした。接続を確認して、もう一度お試しください。",
+      hostRestarting:
+        "ホストが再起動中か、アップデートをインストール中です。再接続後にもう一度お試しください。",
     },
     connectionStatus: {
       online: "オンライン",
@@ -258,6 +269,9 @@ export const ja: TranslationResources = {
       implement: "実装",
       question: "どのように続けますか？",
       proposedPlan: "提案されたプラン",
+      questionNotFound: "この質問が会話のどこで尋ねられたか見つかりませんでした。",
+      approvalNotFound: "この承認が会話のどこで求められたか見つかりませんでした。",
+      mode: "このスレッドは{{mode}}モードです。",
     },
   },
   agentPanel: {
@@ -382,10 +396,53 @@ export const ja: TranslationResources = {
       start: "音声入力を開始",
       cancel: "音声入力をキャンセル",
       retry: "音声入力を再試行",
+      saveAudio: "音声を保存",
+      audioReady: "音声ファイルの準備ができました。もう一度「音声を保存」を押してください。",
+      preparingAudio: "音声ファイルを準備しています…",
+      saveFailed: "音声を保存できませんでした。もう一度お試しください。",
+      truncatedNotice: "この録音は終わりが欠けている可能性があります。",
+      unsent: {
+        title: "未送信の録音",
+        notice: "未送信の録音: {{count}}",
+        dismiss: "今は非表示",
+        overlayAction: "ほかの未送信の録音",
+        complete: "完全",
+        partial: "一部のみ",
+        mayBeTruncated: "終わりが欠けている可能性があります",
+        memoryOnly: "このデバイスに保存されていません",
+        draft: "下書き",
+        threadUnavailable: "スレッドを利用できません",
+        retryHere: "この入力欄で再試行",
+        busy: "先に現在の音声入力を終えるか破棄してください。",
+        gone: "この録音は利用できなくなりました。",
+        retryFailed: "この録音を再試行できませんでした。録音はリストに残っています。",
+        discard: "破棄",
+        discardConfirm: "{{date}} の録音（{{length}}）を破棄しますか？元に戻せません。",
+        keep: "残す",
+        empty: "未送信の録音はありません。",
+      },
+      recordingKept: "録音は保持されています。",
+      recordingNotSaved:
+        "この録音はこのデバイスに保存されていません。送信されるまでこのページを開いたままにするか、音声を保存してください。",
+      recordingEvicted: "空き容量を確保するため、未送信の古い録音を削除しました。",
+      storageUnavailable:
+        "このデバイスは現在録音を保存できません。音声入力が送信されるまでこのページを開いたままにしてください。",
       insert: "文字起こしを挿入",
       insertAndSend: "文字起こしを挿入して送信",
       failed: "音声入力に失敗しました: {{error}}",
       failedRetry: "音声入力に失敗しました。再試行をタップしてください。",
+      stillTranscribing: "ホストは長い録音をまだ文字起こし中です。失敗していません。",
+      errors: {
+        speechService: "ホストの音声サービスが応答しませんでした。もう一度お試しください。",
+        speechDecodeFailed:
+          "ホストの音声サービスがこの録音を文字起こしできませんでした。もう一度お試しください。",
+        speechNotConfigured: "ホストで音声入力が設定されていません。",
+        streamLost: "ホストがこの音声入力を見失いました。もう一度お試しください。",
+        transcriptionTimeout:
+          "ホストの文字起こしに時間がかかりすぎました。もう一度お試しください。",
+        hostRestarting:
+          "ホストが再起動中か、アップデートをインストール中です。復帰後にもう一度お試しください。",
+      },
     },
     question: {
       responseFailed: "回答を送信できませんでした。もう一度お試しください。",
@@ -2245,6 +2302,13 @@ export const ja: TranslationResources = {
     },
   },
   providerUsage: {
+    codexSignOut: {
+      action: "すべての環境でサインアウト",
+      title: "すべての環境で Codex からサインアウトしますか？",
+      message:
+        "Host をこの ChatGPT アカウントからサインアウトし、サインインを取り消します。再度接続するまで Host と Dev の両方で使えなくなります。",
+      confirm: "すべてでサインアウト",
+    },
     checkUsage: "使用状況を確認",
     checkUsageHint: "すべてのデバイスで {{host}} に適用",
     off: "{{host}} の使用状況確認はオフです。",
@@ -2320,6 +2384,8 @@ export const ja: TranslationResources = {
     title: "設定",
     loading: "設定を読み込み中...",
     groups: {
+      thisDevice: "このデバイス",
+      vorteo: "Vorteo",
       app: "アプリ",
       host: "ホスト",
     },
@@ -2943,8 +3009,8 @@ export const ja: TranslationResources = {
         },
         blockedWorkReview: {
           title: "ブロック中の作業をレビュー",
-          hint: "既定ではオフです。スレッドが停止した後に最大3回の短いレビューを行い、その後はメッセージを待ちます。",
-          info: "ブロック中のタスクまたは目標を残してスレッドが停止すると、約5分、15分、30分の間隔で最大3回、ブロック要因を再確認して作業を続けるよう促すメッセージを送ります。その後は、誰かがスレッドにメッセージを送るまでレビューを停止します。\n\n各レビューはスレッドの会話を再開します。短い間隔ではプロバイダーのプロンプトキャッシュを再利用するためコールド再開よりはるかに安価ですが、ブロック中のスレッドが多いと積み重なります。\n\n未回答の質問を待っているブロック要因は対象外です。回答するとスレッドが再開します。",
+          hint: "既定ではオフです。未完了の作業を残してスレッドが停止すると短いレビューを行い、効果がある間だけ繰り返します。",
+          info: "ブロック中または進行中のタスクを残してスレッドが停止し、再開のきっかけが何も設定されていない場合、約5分後に未完了の作業を確認して続行するよう促す短いメッセージを送ります。レビューで何かが変わった場合に限り、約15分後と約30分後にあと2回まで続きます。その後は、誰かがスレッドにメッセージを送るまでレビューを停止します。\n\n各レビューはスレッドの会話を再開するため、プロバイダーのプロンプトキャッシュが切れた後には実行されません。レビューは1スレッドあたり1日最大6回、インストール全体で1時間あたり最大12回です。\n\n未回答の質問またはあなたのレビューを待っている項目はスキップされます。回答するとスレッドが再開します。",
         },
       },
       workspaces: {

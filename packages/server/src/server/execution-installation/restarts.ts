@@ -2,6 +2,8 @@ import { z } from "zod";
 import { type PreviewBrokerDeploymentJob } from "@getpaseo/protocol/preview-broker-deployment";
 import {
   PreviewBrokerDeploymentWorkflow,
+  BrokerDeploymentReservationChanged,
+  BrokerDeploymentRefused,
   type BrokerDeploymentExecutor,
 } from "./preview-broker-deployment-workflow.js";
 import {
@@ -86,7 +88,22 @@ import {
 } from "./maintenance/service-progress.js";
 import type { MaintenanceServiceNativeObservation } from "./maintenance/service-execution.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { StandingInterruption } from "@getpaseo/protocol/maintenance-interruption";
+import {
+  loadRestartProgress,
+  recordHoldDeadline,
+  recordHolders,
+  recordHoldStart,
+  recordRestartStep,
+  restartProgressReply,
+  withHolderSince,
+  type RestartProgressRecord,
+  type RestartProgressReply,
+  type RestartProgressStore,
+} from "./restart-progress.js";
+import type {
+  CooperativeDrainPreparation,
+  StandingInterruption,
+} from "@getpaseo/protocol/maintenance-interruption";
 import {
   SessionHostDecisionSchema,
   SessionHostRequestSchema,
@@ -121,21 +138,31 @@ export interface RestartStartupOptions {
   /** Operator-visible progress for each dispatch step; never silent for hours. */
   progress?: (message: string, fields: Record<string, unknown>) => void;
   dispatchDeadlineMs?: number;
-  /** How long a finish-current-turns hold may wait before it asks the owner. */
+  /** How long a finish-current-turns hold may wait before applying its deadline policy. */
   finishTurnsDeadlineMs?: number;
-  /** What a hold does at its deadline. Only "ask" exists; see `holdDeadline`. */
-  afterHoldDeadline?: "ask";
+  /** Automatic interruption with durable continuation, or an explicit owner decision. */
+  afterHoldDeadline?: "auto" | "ask";
   /** Coordinator-private hold start times. Absent keeps them in memory only. */
   holdState?: { read(): unknown; write(value: Record<string, HoldRecord>): void };
+  /** Coordinator-private step history (`restart-progress.json`). Absent keeps it in memory only. */
+  progressState?: RestartProgressStore;
 }
 
 const HoldRecordSchema = z.strictObject({
   startedAt: z.number().int().nonnegative(),
   exceeded: z.boolean(),
+  revision: z.string().optional(),
 });
 type HoldRecord = z.infer<typeof HoldRecordSchema>;
 
-/** A hold that has waited this long stops waiting silently and asks the owner to decide. */
+/** Only a request made by an agent has a requester the system could tell; an owner request has none. */
+const REQUESTER_ENVIRONMENT = {
+  "host-agent": "host",
+  "container-agent": "container",
+  owner: null,
+} as const;
+
+/** Default deadline before a finish-current-turns hold applies its configured policy. */
 export const FINISH_TURNS_DEADLINE_MS = 15 * 60_000;
 
 type NativeMaintenanceJob = NativeHelperJob | PreviewMonitorJob | SessionHostJob;
@@ -276,12 +303,26 @@ export interface RestartExecutor {
     capture: DevRepairCapture,
     contributions: SourceContribution[],
   ): Promise<SourceUpdate>;
+  prepareCooperativePreparation?(job: RestartJob): Promise<CooperativeDrainPreparation>;
+  dispatchCooperativePreparation?(job: RestartJob): Promise<void>;
+  observeCooperativePreparation?(job: RestartJob): Promise<CooperativeDrainPreparation>;
   prepareInstallation?(job: RestartJob): Promise<void>;
   verifyPreparedInstallation?(job: RestartJob, options?: { signal?: AbortSignal }): Promise<void>;
   /** Final independent evidence after the locked running reservation. */
   verifyDispatch?(job: RestartJob): Promise<void>;
   installUpdate?(job: RestartJob, options: InstallUpdateOptions): Promise<string>;
-  restart(target: RestartJob["target"]): Promise<string>;
+  /**
+   * keepTerminals is set only by a Host source update whose candidate and previous
+   * releases both re-link surviving services; see host-install-terminals.ts.
+   */
+  restart(
+    target: RestartJob["target"],
+    options?: {
+      keepTerminals?: boolean;
+      /** Called with what happened to terminals when keepTerminals was asked for. */
+      onTerminals?: (outcome: import("./host-install-terminals.js").KeepTerminalsOutcome) => void;
+    },
+  ): Promise<string>;
   inspect?(target: RestartJob["target"]): Promise<RestartImpact>;
   restartWhenIdle?(target: RestartJob["target"]): Promise<string | null>;
   holdCurrentTurns?(target: RestartJob["target"], requestId: string): Promise<void>;
@@ -356,17 +397,83 @@ function requestPredatesPolicy(
   return Date.parse(job.createdAt) < threshold && !standing?.activationStep;
 }
 
+// Only this closed vocabulary may cross from release errors into receipts.
+// Error fields remain untrusted even when they resemble codes or owner actions.
+const releaseFailures = [
+  "Release timed out.",
+  "Release connection refused or unreachable.",
+  "Daemon RPC release failed.",
+  "Unclassified release failure; consult the coordinator log.",
+] as const;
+type ReleaseFailure = (typeof releaseFailures)[number];
+
+function releaseFailure(error: unknown): ReleaseFailure {
+  const fields = error !== null && typeof error === "object" ? error : {};
+  const code = "code" in fields ? fields.code : undefined;
+  if (code === "ETIMEDOUT") return releaseFailures[0];
+  if (code === "ECONNREFUSED" || code === "ENETUNREACH" || code === "EHOSTUNREACH")
+    return releaseFailures[1];
+  if ("name" in fields && fields.name === "DaemonRpcError") return releaseFailures[2];
+  let message = typeof error === "string" ? error : "";
+  if (error instanceof Error) message = error.message;
+  // Recognize the client's existing timeout without retaining any message text.
+  if (/^Timeout waiting for message \(\d{1,9}ms\)(?:$|[\r\n])/.test(message.slice(0, 4096)))
+    return releaseFailures[0];
+  return releaseFailures[3];
+}
+
+// Reads project old free-text failures without writing or changing the snapshot.
+// Retries persist canonical, deduplicated events from the four fixed categories.
+function holdReleaseDetail(job: RestartJob, failure?: ReleaseFailure): string {
+  const bounded = job.detail.slice(0, 8192);
+  const marker =
+    /\nHold release (failures:|initially failed(?: \(untrusted daemon diagnostic\))?: )/;
+  const match = marker.exec(bounded);
+  let outcome = match ? bounded.slice(0, match.index) : job.detail;
+  const legacyWaiting = outcome === "Waiting for the environment to release its restart hold.";
+  if (!match && failure === undefined) {
+    if (legacyWaiting && job.status === "succeeded" && job.holdReleased)
+      return "Restart completed and its hold was released.";
+    return job.detail;
+  }
+  if (legacyWaiting && job.status === "succeeded") outcome = "Restart completed.";
+  outcome = outcome.slice(0, 1024);
+  const failures = new Set<ReleaseFailure>();
+  if (match) {
+    const history = bounded.slice(match.index + match[0].length);
+    if (match[1] === "failures:") {
+      for (const line of history.split("\n")) {
+        const known = releaseFailures.find((value) => line === value);
+        if (known) failures.add(known);
+      }
+      if (!failures.size) failures.add(releaseFailures[3]);
+    } else {
+      // Earlier receipts have no trustworthy structure within their diagnostic.
+      // Classify only the first failure; never replay apparent embedded events.
+      failures.add(releaseFailure(history));
+    }
+  }
+  if (failure !== undefined) failures.add(failure);
+  const confirmation =
+    job.holdReleased && failure === undefined ? "\nHold release confirmed after retry." : "";
+  return `${outcome}\nHold release failures:\n${[...failures].join("\n")}${confirmation}`;
+}
+
 export class InstallationRestarts {
   private operationalActivitySink: OperationalActivitySink | null = null;
   private readonly progress: NonNullable<RestartStartupOptions["progress"]>;
   private readonly dispatchDeadlineMs: number;
   private readonly finishTurnsDeadlineMs: number;
-  private readonly afterHoldDeadline: "ask";
+  private readonly afterHoldDeadline: "auto" | "ask";
   private readonly holdState: RestartStartupOptions["holdState"];
   /** Coordinator-private: when each waiting finish-current-turns hold began. */
   private readonly holds = new Map<string, HoldRecord>();
   /** The last holder set logged per job, so only changes are logged. */
   private readonly loggedHolders = new Map<string, string>();
+  private readonly progressState: RestartProgressStore | undefined;
+  /** Coordinator-private step history per job, recorded from this coordinator's transitions. */
+  private progressRecords = new Map<string, RestartProgressRecord>();
+  private progressWriteFailed = false;
   private jobs: RestartJob[];
   private helpers: NativeHelperJob[];
   private monitors: PreviewMonitorJob[];
@@ -401,6 +508,13 @@ export class InstallationRestarts {
     } catch {
       // An unreadable record only restarts the deadline from now.
     }
+    this.progressState = startup.progressState;
+    const loaded = loadRestartProgress(startup.progressState);
+    this.progressRecords = loaded.progress;
+    if (loaded.discarded)
+      this.progress("Restart progress history was unreadable; starting a fresh history", {
+        reason: loaded.discarded,
+      });
     this.snapshot = journal.read();
     this.jobs = this.snapshot.filter(
       (job): job is RestartJob => job.target === "host" || job.target === "container-daemon",
@@ -420,6 +534,8 @@ export class InstallationRestarts {
     this.sessionHosts = this.snapshot.filter(
       (job): job is SessionHostJob => job.target === "session-host",
     );
+    // Jobs already under way get no invented times: see reconstructed histories.
+    this.observeProgress(true);
     if (!startup.fenced) this.activate();
   }
 
@@ -443,6 +559,7 @@ export class InstallationRestarts {
     this.sessionHosts = this.snapshot.filter(
       (job): job is SessionHostJob => job.target === "session-host",
     );
+    this.observeProgress();
   }
 
   /** Only the verified coordinator handoff releases this startup fence. */
@@ -598,7 +715,11 @@ export class InstallationRestarts {
   list(): RestartJob[] {
     this.reconcilePending();
     return structuredClone(
-      this.jobs.map((job) => ({ ...job, impact: this.impactCache.get(job.target) })),
+      this.jobs.map((job) => ({
+        ...job,
+        detail: holdReleaseDetail(job),
+        impact: this.impactCache.get(job.target),
+      })),
     );
   }
 
@@ -697,34 +818,147 @@ export class InstallationRestarts {
     return structuredClone(next);
   }
 
+  // Reporting may read retained receipts without admitting their journal as evaluated state.
   listBrokerDeployments(): PreviewBrokerDeploymentJob[] {
-    return structuredClone(this.brokerDeployments);
+    return structuredClone(
+      this.journal
+        .read()
+        .filter(
+          (job): job is PreviewBrokerDeploymentJob => job.target === "preview-broker-deployment",
+        ),
+    );
   }
 
   async brokerDeploymentAvailable(): Promise<boolean> {
     return this.executor.brokerDeployment?.brokerDeploymentCompatible() ?? false;
   }
 
-  private deploymentWorkflow(): PreviewBrokerDeploymentWorkflow {
+  private deploymentWorkflow(preparation = false): PreviewBrokerDeploymentWorkflow {
     const executor = this.executor.brokerDeployment;
+    let reserved = this.snapshot;
+    const deployments = (snapshot: readonly LifecycleJob[]) =>
+      snapshot.filter(
+        (job): job is PreviewBrokerDeploymentJob => job.target === "preview-broker-deployment",
+      );
+    const retainEvaluatedWrite = ({
+      previous,
+      committed,
+      expected,
+      written,
+    }: {
+      previous: readonly LifecycleJob[];
+      committed: LifecycleJob[];
+      expected: LifecycleJob | undefined;
+      written: PreviewBrokerDeploymentJob | undefined;
+    }) => {
+      // A no-op bookkeeping mutation cannot import a competing decision or revision.
+      if (!written) return;
+      if (isDeepStrictEqual(this.snapshot, previous)) {
+        this.snapshot = committed;
+        this.brokerDeployments = deployments(committed);
+        return;
+      }
+      // Retain only our durable outcome so legacy queue writes cannot revert it. Foreign
+      // records and ordering remain unevaluated; full-journal reservations still refuse them.
+      const retained = committed.find((job) => job.id === written.id);
+      if (!retained || retained.target !== "preview-broker-deployment") return;
+      const cached = this.snapshot.find((job) => job.id === written.id);
+      if (!expected || !isDeepStrictEqual(cached, expected)) return;
+      this.snapshot = this.snapshot.map((job) => (job.id === retained.id ? retained : job));
+      this.brokerDeployments = this.brokerDeployments.map((job) =>
+        job.id === retained.id && isDeepStrictEqual(job, expected) ? retained : job,
+      );
+    };
     const current = () => {
-      if (JSON.stringify(this.journal.read()) !== JSON.stringify(this.snapshot))
-        throw new RestartRequestError("Full installation journal reservation changed");
-      return this.snapshot;
+      if (!isDeepStrictEqual(this.journal.read(), reserved))
+        throw new BrokerDeploymentReservationChanged();
+      return reserved;
     };
     return new PreviewBrokerDeploymentWorkflow({
       requireActive: () => this.requireActive(),
       snapshot: current,
       requestExists: (id) => current().some((job) => job.id === id),
-      jobs: () => this.listBrokerDeployments(),
+      // Fresh receipts are only for preparation resubmission/reporting. Decisions and dispatch
+      // use the evaluated reservation, even if a status read has observed newer disk state.
+      jobs: () => (preparation ? this.listBrokerDeployments() : deployments(reserved)),
       replace: (job) => {
-        current();
-        const brokerDeployments = this.brokerDeployments.some((prior) => prior.id === job.id)
-          ? this.brokerDeployments.map((prior) => (prior.id === job.id ? job : prior))
-          : [...this.brokerDeployments, job];
-        this.writeState(this.jobs, this.helpers, this.monitors, this.listServices(), undefined, {
-          brokerDeployments,
+        if (!this.journal.mutate)
+          throw new BrokerDeploymentRefused("Atomic deployment journal is unavailable");
+        let committed = reserved;
+        const activity = this.operationalActivitySink ? createOperationalActivityBatch() : null;
+        this.journal.mutate((previous) => {
+          this.requireActive();
+          if (!isDeepStrictEqual(previous, reserved))
+            throw new BrokerDeploymentReservationChanged();
+          const next = previous.some((prior) => prior.id === job.id)
+            ? previous.map((prior) => (prior.id === job.id ? job : prior))
+            : [...previous, job];
+          committed = parseLifecycleJournal(next);
+          activity?.change(
+            previous.find((prior) => prior.id === job.id),
+            job,
+          );
+          return next;
         });
+        retainEvaluatedWrite({
+          previous: reserved,
+          committed,
+          expected: reserved.find((prior) => prior.id === job.id),
+          written: job,
+        });
+        reserved = committed;
+        if (activity && this.operationalActivitySink)
+          activity.flush(this.operationalActivitySink, this.now);
+      },
+      refreshPreparation: (job) => {
+        const fresh = this.journal.read();
+        const retained = fresh.find((item) => item.id === job.id);
+        // A competing change to this request cannot acquire a new reservation.
+        if (!isDeepStrictEqual(retained, job)) return false;
+        reserved = fresh;
+        return true;
+      },
+      failPreparation: (job, reason) => {
+        const activity = this.operationalActivitySink ? createOperationalActivityBatch() : null;
+        if (!this.journal.mutate)
+          throw new BrokerDeploymentRefused("Atomic deployment journal is unavailable");
+        let written: PreviewBrokerDeploymentJob | undefined;
+        let prior: readonly LifecycleJob[] = [];
+        let committed: LifecycleJob[] = [];
+        this.journal.mutate((previous) => {
+          this.requireActive();
+          prior = previous;
+          const next = previous.map((retained) => {
+            if (
+              retained.id !== job.id ||
+              retained.target !== "preview-broker-deployment" ||
+              retained.revision !== job.revision ||
+              retained.planSha256 !== job.planSha256 ||
+              !isDeepStrictEqual(retained.plan, job.plan) ||
+              retained.reason !== job.reason ||
+              retained.status !== "pending" ||
+              retained.stage !== "preparing" ||
+              retained.approvedAt !== undefined
+            )
+              return retained;
+            const failure = `Consumer preparation refused: ${reason}`;
+            const detail =
+              retained.detail === job.detail ? failure : `${retained.detail} ${failure}`;
+            const failed: PreviewBrokerDeploymentJob = { ...retained, status: "failed", detail };
+            written = failed;
+            activity?.change(retained, failed);
+            return failed;
+          });
+          committed = parseLifecycleJournal(next);
+          return next;
+        });
+        retainEvaluatedWrite({ previous: prior, committed, expected: job, written });
+        if (activity && this.operationalActivitySink)
+          activity.flush(this.operationalActivitySink, this.now);
+        const retained = this.listBrokerDeployments().find((item) => item.id === job.id);
+        if (!retained)
+          throw new BrokerDeploymentRefused("Deployment request is no longer retained");
+        return retained;
       },
       executor,
       now: this.now,
@@ -735,7 +969,7 @@ export class InstallationRestarts {
     input: unknown,
     requestedBy: string,
   ): Promise<PreviewBrokerDeploymentJob> {
-    return this.deploymentWorkflow().prepare(input, requestedBy);
+    return this.deploymentWorkflow(true).prepare(input, requestedBy);
   }
 
   decideBrokerDeployment(input: unknown): PreviewBrokerDeploymentJob {
@@ -2521,8 +2755,11 @@ export class InstallationRestarts {
     if (
       this.executor.restartContinuationAvailable &&
       !(await this.executor.restartContinuationAvailable(job.target))
-    )
+    ) {
+      if (current.continuationCaptureRequested)
+        throw new RestartRequestError("Recorded continuation is no longer supported by the target");
       return approved();
+    }
     if (current.continuationCaptureRequested && current.continuationCaptureId) {
       // An earlier idle attempt may have released this cause before its receipt was saved.
       if (!(await this.releaseIdleContinuation(current)))
@@ -2571,6 +2808,7 @@ export class InstallationRestarts {
       if (!this.executor.holdCurrentTurns) throw new Error("Graceful restart unavailable");
       job = await this.captureRestartContinuation(job);
       await this.executor.holdCurrentTurns(job.target, job.id);
+      this.markHoldStart(job);
     }
     return this.inspectHeldTarget(job);
   }
@@ -2616,6 +2854,7 @@ export class InstallationRestarts {
       this.replace(job);
       job = await this.captureRestartContinuation(job);
       await this.executor.holdCurrentTurns(job.target, job.id);
+      this.markHoldStart(job);
       impact = await this.inspectHeldTarget(job);
     }
     if (!impact.restartDrainObservationSupported || impact.restartDrainId !== job.id)
@@ -2655,6 +2894,7 @@ export class InstallationRestarts {
       this.replace(job);
       job = await this.captureRestartContinuation(job);
       await this.executor.holdCurrentTurns!(job.target, job.id);
+      this.markHoldStart(job);
       if ((await this.executor.initialActivationInstance!(job)) !== instance)
         throw new RestartRequestError("Initial daemon lifetime changed during hold admission");
       const acknowledged = this.jobs.find((item) => item.id === job.id);
@@ -2963,23 +3203,24 @@ export class InstallationRestarts {
       }
       const current = this.jobs.find((item) => item.id === job.id);
       if (current) {
-        const waitingForHold =
-          current.status === "succeeded" &&
-          current.detail === "Waiting for the environment to release its restart hold.";
         this.replace({
           ...withoutCaptureId(current),
           holdReleased: true,
-          detail: waitingForHold ? "Restart completed and its hold was released." : current.detail,
+          detail: holdReleaseDetail({ ...current, holdReleased: true }),
         });
       }
     } catch (error) {
-      const detail = (error instanceof Error ? error.message : String(error)).split(/\r?\n/, 1)[0];
+      const detail = (error instanceof Error ? error.message : String(error)).split(
+        /\r\n|\r|\n/,
+        1,
+      )[0];
       this.progress("Restart hold release failed", { jobId: job.id, target: job.target, detail });
       const current = this.jobs.find((item) => item.id === job.id);
       if (current)
         this.replace({
           ...current,
-          detail: "Waiting for the environment to release its restart hold.",
+          holdReleased: false,
+          detail: holdReleaseDetail(current, releaseFailure(error)),
         });
     }
   }
@@ -3113,7 +3354,7 @@ export class InstallationRestarts {
         : null;
     this.admitDelegatedBrokerQueue(grant, {
       store: evidence.deployment,
-      jobs: this.listBrokerDeployments(),
+      jobs: structuredClone(this.brokerDeployments),
       decide: (job, decision) =>
         this.decideBrokerDeployment({
           operation: job.operation,
@@ -3339,6 +3580,11 @@ export class InstallationRestarts {
       impact.agents.length > 0 ||
       impact.pendingStarts > 0;
     this.logHolders(current, impact);
+    if (current.cooperativeDrainPreparation && this.afterHoldDeadline === "auto") {
+      const settled = await this.advanceCooperativePreparation(current, impact);
+      return settled && !waiting;
+    }
+
     if (waiting) {
       const detail =
         impact.error ||
@@ -3347,45 +3593,228 @@ export class InstallationRestarts {
           : `Waiting for ${impact.agents.length} active agents and ${impact.pendingStarts} starting operations`);
       const next = this.holdDeadline(current, detail);
       if (next !== current) this.replace(next);
+      if (this.afterHoldDeadline === "auto" && this.holds.get(current.id)?.exceeded)
+        return this.advanceCooperativePreparation(next, impact);
       return false;
     }
     return true;
   }
 
-  /**
-   * Records when a finish-current-turns hold starts waiting, in coordinator-private state that
-   * survives a coordinator restart but never enters the journaled or shared job schema. Past the
-   * deadline the hold stops waiting silently: the job says so and the owner is asked to restart
-   * now, which interrupts the remaining turns, or to cancel. `afterHoldDeadline` selects what
-   * happens then; only "ask" exists, because the owner approved finishing current turns first.
-   * An automatic interrupt-plus-continuation choice would branch here.
-   */
+  private automaticDeadline(job: RestartJob): boolean {
+    return (
+      job.cooperativeDrainPreparation?.phase === "settled" &&
+      job.cooperativeDrainPreparation.intent.approvedRevision === job.revision
+    );
+  }
+
+  private cooperativeImpactMatches(job: RestartJob, impact: RestartImpact): boolean {
+    return (
+      !impact.error &&
+      impact.idleRestartSupported &&
+      impact.pendingStarts === 0 &&
+      impact.restartDrainObservationSupported === true &&
+      impact.restartDrainId === job.id
+    );
+  }
+
+  private currentCooperativeJob(job: RestartJob): RestartJob | null {
+    const current = this.jobs.find((item) => item.id === job.id);
+    return current?.status === "approved" && current.revision === job.revision ? current : null;
+  }
+
+  private async advanceCooperativePreparation(
+    job: RestartJob,
+    impact: RestartImpact,
+  ): Promise<boolean> {
+    if (!this.cooperativeImpactMatches(job, impact)) return false;
+    if (
+      !this.executor.prepareCooperativePreparation ||
+      !this.executor.dispatchCooperativePreparation ||
+      !this.executor.observeCooperativePreparation
+    ) {
+      this.replace({
+        ...job,
+        detail:
+          "Restart deadline passed. The authenticated cooperative preparation capability is unavailable; work remains held.",
+      });
+      return false;
+    }
+    try {
+      if (!job.cooperativeDrainPreparation) {
+        const phase = await this.executor.prepareCooperativePreparation(job);
+        this.refreshApprovalPolicy();
+        const current = this.currentCooperativeJob(job);
+        if (!current) return false;
+        job = {
+          ...current,
+          cooperativeDrainPreparation: phase,
+          detail:
+            "Restart deadline passed. Preparing a bounded interruption with saved continuation.",
+        };
+        this.replace(job);
+        // Only the call that created the reservation may attempt dispatch. A
+        // reconstructed reservation is observation-only, including after a lost reply.
+        await this.executor.dispatchCooperativePreparation(job);
+        this.loadState();
+        const retained = this.jobs.find((item) => item.id === job.id);
+        if (retained?.status !== "approved" || retained.revision !== job.revision) return false;
+        job = retained;
+      }
+      const observed = await this.executor.observeCooperativePreparation(job);
+      this.refreshApprovalPolicy();
+      const current = this.currentCooperativeJob(job);
+      if (!current) return false;
+      this.replace({
+        ...current,
+        cooperativeDrainPreparation: observed,
+        detail:
+          observed.phase === "settled"
+            ? "Automatic deadline preparation settled. Verifying idle source selection."
+            : "Automatic deadline preparation is unverified. Observing the same generation without repeating interruption.",
+      });
+      return (
+        observed.phase === "settled" && impact.agents.length === 0 && impact.pendingStarts === 0
+      );
+    } catch (error) {
+      this.loadState();
+      const current = this.jobs.find((item) => item.id === job.id);
+      if (current?.status === "approved" && current.revision === job.revision)
+        this.replace({ ...current, detail: restartFailureDetail(current, error) });
+      return false;
+    }
+  }
+
+  /** Deadline state stays coordinator-private; job approval and continuation stay journaled. */
   private holdDeadline(job: RestartJob, waitingDetail: string): RestartJob {
     if (!job.finishCurrentTurns)
       return job.detail === waitingDetail ? job : { ...job, detail: waitingDetail };
-    const held = this.holds.get(job.id) ?? { startedAt: this.now(), exceeded: false };
+    const saved = this.holds.get(job.id);
+    const held =
+      saved && (!saved.revision || saved.revision === job.revision)
+        ? saved
+        : { startedAt: this.now(), exceeded: false, revision: job.revision };
     const exceeded = this.now() - held.startedAt >= this.finishTurnsDeadlineMs;
     const minutes = Math.round(this.finishTurnsDeadlineMs / 60_000);
+    if (exceeded && !held.exceeded) this.markRequesterNotTold(job);
     if (exceeded && !held.exceeded)
-      this.progress("Restart hold passed its deadline; owner decision needed", {
-        job: job.id,
-        target: job.target,
-        minutes,
-        afterDeadline: this.afterHoldDeadline,
-      });
-    if (!this.holds.has(job.id) || held.exceeded !== exceeded) {
-      this.holds.set(job.id, { startedAt: held.startedAt, exceeded });
+      this.progress(
+        this.afterHoldDeadline === "ask"
+          ? "Restart hold passed its deadline; owner decision needed"
+          : "Restart hold passed its deadline; checking automatic restart admission",
+        {
+          job: job.id,
+          target: job.target,
+          minutes,
+          afterDeadline: this.afterHoldDeadline,
+        },
+      );
+    const deadlineAt = new Date(held.startedAt + this.finishTurnsDeadlineMs).toISOString();
+    this.updateProgress(job.id, (record) =>
+      recordHoldDeadline(record, job, deadlineAt, this.isoNow()),
+    );
+    if (!this.holds.has(job.id) || saved?.revision !== job.revision || held.exceeded !== exceeded) {
+      this.holds.set(job.id, { ...held, exceeded, revision: job.revision });
       this.persistHolds();
     }
-    const detail = exceeded
-      ? `Current turns have not finished after ${minutes} minutes. ${waitingDetail}. Restart now to interrupt them, or cancel.`
-      : waitingDetail;
+    const detail =
+      exceeded && this.afterHoldDeadline === "ask"
+        ? `Current turns have not finished after ${minutes} minutes. ${waitingDetail}. Keep waiting, choose Force restart now to review interrupting current turns, or cancel.`
+        : waitingDetail;
     return job.detail === detail ? job : { ...job, detail };
+  }
+
+  private isoNow(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  /** Records each job's current step after every journal write or reload, and forgets gone jobs. */
+  private observeProgress(startup = false): void {
+    const at = this.isoNow();
+    const ids = new Set(this.jobs.map((job) => job.id));
+    let changed = false;
+    for (const id of this.progressRecords.keys())
+      if (!ids.has(id)) {
+        this.progressRecords.delete(id);
+        changed = true;
+      }
+    for (const job of this.jobs) {
+      const record = this.progressRecords.get(job.id) ?? (startup ? this.heldSeed(job) : undefined);
+      const next = recordRestartStep(record, job, at, startup);
+      if (next === this.progressRecords.get(job.id)) continue;
+      this.progressRecords.set(job.id, next);
+      changed = true;
+    }
+    if (changed) this.persistProgress();
+  }
+
+  private updateProgress(
+    id: string,
+    change: (record: RestartProgressRecord | undefined) => RestartProgressRecord,
+  ): void {
+    const record = this.progressRecords.get(id);
+    const next = change(record);
+    if (next === record) return;
+    this.progressRecords.set(id, next);
+    this.persistProgress();
+  }
+
+  /** History is advisory: a failed write is logged once and never stops a restart. */
+  private persistProgress(): void {
+    try {
+      this.progressState?.write(Object.fromEntries(this.progressRecords));
+      this.progressWriteFailed = false;
+    } catch (error) {
+      if (!this.progressWriteFailed)
+        this.progress("Restart progress history could not be saved", { error: String(error) });
+      this.progressWriteFailed = true;
+    }
+  }
+
+  /** The target acknowledged the hold: admission closed now, not when the job was approved. */
+  private markHoldStart(job: RestartJob): void {
+    this.updateProgress(job.id, (record) => recordHoldStart(record, job, this.isoNow()));
+    this.observeProgress();
+  }
+
+  /**
+   * The hold passed its deadline: record, once, that the requesting agent was not told. There is
+   * no scoped service credential for messaging an arbitrary requester's thread, and an owner
+   * connection would write the notice as owner evidence and clear that thread's pending
+   * permissions, so nothing is delivered; the owner sees the overdue hold instead.
+   */
+  private markRequesterNotTold(job: RestartJob): void {
+    if (!REQUESTER_ENVIRONMENT[job.requestedBy]) return;
+    this.updateProgress(job.id, (record) =>
+      record?.notice ? record : { ...(record ?? { steps: [] }), notice: { state: "not-notified" } },
+    );
+  }
+
+  /**
+   * A history first seen at startup for a job this coordinator already holds: the private hold
+   * record carries its own measured start and deadline, so they are kept rather than guessed.
+   */
+  private heldSeed(job: RestartJob): RestartProgressRecord | undefined {
+    const held = this.holds.get(job.id);
+    if (!job.finishCurrentTurns || !held || (held.revision && held.revision !== job.revision))
+      return undefined;
+    const startedAt = new Date(held.startedAt).toISOString();
+    const deadlineAt = new Date(held.startedAt + this.finishTurnsDeadlineMs).toISOString();
+    return { steps: [], hold: { revision: job.revision, startedAt, deadlineAt } };
+  }
+
+  /** The reply-only progress fields; see `operationProgress`. */
+  progressReply(job: RestartJob): RestartProgressReply {
+    return restartProgressReply(job, this.progressRecords.get(job.id));
+  }
+
+  /** The reply impact with each holder's first sighting; see `operationProgress`. */
+  progressImpact(job: RestartJob, impact: RestartJob["impact"]): RestartJob["impact"] {
+    return withHolderSince(impact, job, this.progressRecords.get(job.id));
   }
 
   /** Whether a waiting hold passed its deadline. Reply-only; see `holdDeadlineExceeded`. */
   holdDeadlineExceeded(jobId: string): boolean {
-    return this.holds.get(jobId)?.exceeded === true;
+    return this.afterHoldDeadline === "ask" && this.holds.get(jobId)?.exceeded === true;
   }
 
   /** Forgets holds and holder logs of jobs that are no longer approved and waiting. */
@@ -3403,17 +3832,20 @@ export class InstallationRestarts {
     if (changed) this.persistHolds();
   }
 
-  private persistHolds(): void {
+  private persistHolds(): boolean {
     try {
       this.holdState?.write(Object.fromEntries(this.holds));
+      return true;
     } catch {
-      // The deadline restarts from now after a lost record; it never blocks the restart queue.
+      // Waiting can retry its timestamp, but automatic escalation requires a durable cause.
+      return false;
     }
   }
 
   /** Logs each change in what a waiting restart holds for: agent IDs only, never titles. */
   private logHolders(job: RestartJob, impact: RestartImpact): void {
     const agents = impact.agents.map((agent) => agent.id).sort();
+    this.updateProgress(job.id, (record) => recordHolders(record, job, agents, this.isoNow()));
     const signature = JSON.stringify([agents, impact.pendingStarts, Boolean(impact.error)]);
     const previous = this.loggedHolders.get(job.id);
     if (previous === signature) return;
@@ -3508,7 +3940,7 @@ export class InstallationRestarts {
     job = prepared;
     if (!this.automaticDispatchReady(job)) return;
     if (!(await this.standingCandidateReady(job))) return;
-    if (job.whenIdle && !(await this.readyAfterInspection(job))) return;
+    if (!(await this.readyAfterInspection(job))) return;
     // Inspection may have durably reserved and observed an enrolled hold.
     job = this.jobs.find((item) => item.id === job.id) ?? job;
     const captured = await this.prepareRestartContinuation(job);
@@ -3804,6 +4236,18 @@ export class InstallationRestarts {
   }
 
   private replace(next: RestartJob): void {
+    if (
+      next.status === "succeeded" &&
+      next.holdReleased &&
+      this.automaticDeadline(next) &&
+      !next.detail?.startsWith("Restarted automatically after")
+    ) {
+      next = {
+        ...next,
+        detail:
+          `Restarted automatically after the current-turn deadline. Saved work is queued to continue. ${next.detail ?? ""}`.trim(),
+      };
+    }
     this.commit(this.jobs.map((job) => (job.id === next.id ? next : job)));
   }
 
@@ -3864,6 +4308,7 @@ export class InstallationRestarts {
     this.sessionHosts = sessionHosts;
     if (activity && this.operationalActivitySink)
       activity.flush(this.operationalActivitySink, this.now);
+    this.observeProgress();
   }
 
   private replaceService(

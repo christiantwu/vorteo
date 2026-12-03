@@ -1,10 +1,15 @@
-import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
+import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { settingsStyles } from "@/styles/settings";
+import { useOnHealthCardReveal } from "@/execution-installation/health-cards";
+import {
+  MaintenanceOperationDetail,
+  maintenanceAnchorId,
+} from "@/execution-installation/maintenance-detail";
 import type { SystemAction, SystemStatus } from "./system-status-model";
 
 const labels: Record<SystemStatus, string> = {
@@ -16,6 +21,11 @@ const badgeVariants: Record<SystemStatus, StatusBadgeVariant> = {
   healthy: "success",
   updating: "muted",
   attention: "warning",
+};
+/** Which daemon's maintenance each environment row shows (#720). */
+const ROW_TARGETS: Record<SystemEnvironmentRow["name"], "host" | "dev"> = {
+  Host: "host",
+  Dev: "dev",
 };
 export interface SystemEnvironmentRow {
   name: "Host" | "Dev";
@@ -33,11 +43,24 @@ export interface SystemEnvironmentRow {
   detailsRequestId?: string | null;
 }
 function EnvironmentRow({ row, first }: { row: SystemEnvironmentRow; first: boolean }) {
-  const rowStyle = useMemo(() => [styles.row, !first && settingsStyles.rowBorder], [first]);
+  // A poll can drop the action, which unwraps a narrow row; keep its tallest height so the
+  // sections below never jump.
+  const [rowHeight, setRowHeight] = useState(0);
+  const retainRowHeight = useCallback((event: LayoutChangeEvent) => {
+    const { height } = event.nativeEvent.layout;
+    setRowHeight((previous) => Math.max(previous, height));
+  }, []);
+  const rowStyle = useMemo(
+    () => [styles.row, !first && settingsStyles.rowBorder, { minHeight: rowHeight }],
+    [first, rowHeight],
+  );
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     if (row.detailsRequestId) setExpanded(true);
   }, [row.detailsRequestId]);
+  // A Health row's Fix opens the card it names, which lives in these Details.
+  const expand = useCallback(() => setExpanded(true), []);
+  useOnHealthCardReveal(row.name === "Dev" ? "container-daemon" : "host", expand);
   const toggle = useCallback(() => setExpanded((current) => !current), []);
   const act = useCallback(() => {
     if (row.action) row.onAction(row.action);
@@ -47,41 +70,45 @@ function EnvironmentRow({ row, first }: { row: SystemEnvironmentRow; first: bool
     () => <StatusBadge label={labels[row.status]} variant={badgeVariants[row.status]} />,
     [row.status],
   );
-  const actions = useMemo(
-    () => (
-      <View style={styles.controls}>
-        <View style={styles.action}>
-          {displayedAction ? (
-            <Button
-              onPress={act}
-              disabled={row.disabled || !row.action}
-              testID={
-                displayedAction.kind === "update"
-                  ? "host-page-update-button"
-                  : `system-primary-${row.name.toLowerCase()}`
-              }
-            >
-              {displayedAction.label}
-            </Button>
-          ) : null}
-        </View>
-        <View style={styles.menu}>{row.restartMenu}</View>
-      </View>
-    ),
-    [act, displayedAction, row],
-  );
+  const target = ROW_TARGETS[row.name];
   return (
-    <SettingsDisclosure
-      label={row.name}
-      expanded={expanded}
-      onToggle={toggle}
-      headerStyle={rowStyle}
-      accessory={badge}
-      summary={row.reason}
-      actions={actions}
-    >
-      {row.details}
-    </SettingsDisclosure>
+    <View nativeID={maintenanceAnchorId(target)}>
+      <SettingsDisclosure
+        label={row.name}
+        expanded={expanded}
+        onToggle={toggle}
+        headerStyle={rowStyle}
+        onHeaderLayout={retainRowHeight}
+        bodyTestID={`system-details-${row.name.toLowerCase()}`}
+        accessory={badge}
+        actions={
+          <>
+            {displayedAction ? (
+              <Button
+                onPress={act}
+                disabled={row.disabled || !row.action}
+                testID={
+                  displayedAction.kind === "update"
+                    ? "host-page-update-button"
+                    : `system-primary-${row.name.toLowerCase()}`
+                }
+              >
+                {displayedAction.label}
+              </Button>
+            ) : null}
+            {row.restartMenu ? <View style={styles.menu}>{row.restartMenu}</View> : null}
+          </>
+        }
+        belowHeader={
+          <>
+            {row.reason ? <Text style={styles.reason}>{row.reason}</Text> : null}
+            <MaintenanceOperationDetail target={target} />
+          </>
+        }
+      >
+        {row.details}
+      </SettingsDisclosure>
+    </View>
   );
 }
 export function SystemView({
@@ -93,7 +120,9 @@ export function SystemView({
   services?: SystemStatus | null;
   servicesReason?: string;
 }) {
-  const [servicesHeight, setServicesHeight] = useState(48);
+  // Zero until services first report, so a card without them reserves no empty row; once shown,
+  // the slot keeps its tallest height so readiness polling cannot move the next section.
+  const [servicesHeight, setServicesHeight] = useState(0);
   const retainServicesHeight = useCallback((event: LayoutChangeEvent) => {
     const { height } = event.nativeEvent.layout;
     setServicesHeight((previous) => Math.max(previous, height));
@@ -111,18 +140,26 @@ export function SystemView({
       {environments.map((row, index) => (
         <EnvironmentRow key={row.name} row={row} first={index === 0} />
       ))}
-      {/* Reserve this slot so readiness polling cannot move the next section. */}
-      <View style={servicesStyle} onLayout={retainServicesHeight}>
-        {services ? (
-          <>
-            <Text style={[settingsStyles.rowTitle, styles.servicesTitle]}>System services</Text>
-            <StatusBadge label={labels[services]} variant={badgeVariants[services]} />
-            {servicesReason ? (
-              <Text style={[styles.reason, styles.servicesReason]}>{servicesReason}</Text>
-            ) : null}
-          </>
-        ) : null}
-      </View>
+      {services || servicesHeight > 0 ? (
+        <View
+          style={servicesStyle}
+          onLayout={retainServicesHeight}
+          nativeID={maintenanceAnchorId("system")}
+        >
+          {services ? (
+            <>
+              <Text style={[settingsStyles.rowTitle, styles.servicesTitle]}>System services</Text>
+              <StatusBadge label={labels[services]} variant={badgeVariants[services]} />
+              {servicesReason ? (
+                <Text style={[styles.reason, styles.servicesReason]}>{servicesReason}</Text>
+              ) : null}
+              <View style={styles.servicesReason}>
+                <MaintenanceOperationDetail target="system" />
+              </View>
+            </>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -130,21 +167,17 @@ export function SystemView({
 // Content drives height so status explanations remain readable at phone and tablet widths.
 const styles = StyleSheet.create((theme) => ({
   row: {
-    minHeight: 80,
-    paddingVertical: theme.spacing[3],
-    gap: theme.spacing[3],
-    paddingHorizontal: theme.spacing[4],
+    paddingVertical: theme.spacing[2],
+    gap: theme.spacing[1],
+    paddingHorizontal: theme.spacing[3],
   },
-  // Keep the action rail's height when polling replaces an approval with running status.
-  controls: { flexDirection: "row", alignItems: "center", minHeight: 44, gap: theme.spacing[3] },
   servicesTitle: { flexGrow: 1, flexShrink: 1 },
   servicesReason: { width: "100%" },
   reason: { lineHeight: 20, color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
-  action: { flex: 1, alignItems: "flex-start" },
   // The overflow trigger sizes to its label instead of truncating to an ellipsis.
   menu: { minWidth: 72, flexShrink: 0 },
   services: {
-    minHeight: 48,
+    minHeight: 44,
     paddingVertical: theme.spacing[3],
     flexWrap: "wrap",
     flexDirection: "row",

@@ -1,9 +1,119 @@
+import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const es: TranslationResources = {
-  projectFactory: en.projectFactory,
+  previewStatus: previewStatus.es,
+  projectFactory: {
+    ...en.projectFactory,
+    releases: {
+      ...en.projectFactory.releases,
+      recipeGrant: {
+        title: "Receta de entrega",
+        hint: "Factory solo entrega una receta que el propietario aprobó en un commit exacto.",
+        review: "Revisar la receta de entrega",
+        reading: "Leyendo la receta…",
+        enrollTitle: "Aprobar la receta de entrega",
+        rebaselineTitle: "Aprobar la receta de entrega modificada",
+        replaces: "Sustituye la receta aprobada {{id}}",
+        repository: "{{repository}} en {{branch}}",
+        commit: "Commit {{sha}}",
+        primary: "Entrega desde {{primary}}",
+        recipeDigest: "Resumen de la receta {{digest}}",
+        checkoutDigest: "Resumen del checkout {{digest}}",
+        files: "Archivos protegidos",
+        noFiles:
+          "Esta receta no declara archivos. La aprobación solo cubre la receta en línea de arriba; los scripts que ejecuta no quedan fijados.",
+        file: "{{path}} · modo {{mode}} · {{sha}}",
+        recipe: "Receta ejecutable",
+        approve: "Aprobar esta receta",
+        approving: "Aprobando…",
+        approved: "Receta de entrega aprobada.",
+        expired: "El acceso de propietario caducó. Desbloquea y vuelve a revisar la receta.",
+        unavailable: "Factory no confirmó esta receta. Vuelve a revisarla antes de aprobarla.",
+        unsupported: "Actualiza el coordinador para revisar aquí las recetas de entrega.",
+      },
+    },
+    lean: {
+      privateFollowUps: {
+        title: "Seguimientos privados",
+        locked:
+          "Desbloquea los controles de propietario de la instalación para ver los hallazgos que los revisores mantuvieron privados.",
+        unlock: "Desbloquear",
+        empty: "No hay seguimientos privados.",
+        finding: "Incidencia #{{issue}} · {{commit}}",
+        older: "Mostrar anteriores",
+        expired:
+          "El acceso de propietario caducó. Desbloquea para volver a ver los seguimientos privados.",
+        unavailable: "No se pudieron leer los seguimientos privados.",
+      },
+      issues: "Incidencias",
+      deliveries: "Entregas",
+      activity: "Actividad",
+      health: "Estado",
+      machine: "{{freshness}} · {{open}} de {{max}} ejecutores",
+      freshness: {
+        fresh: "En línea",
+        stale: "Visto anteriormente",
+        offline: "Sin conexión",
+      },
+      deliveryKinds: {
+        beta: "Beta",
+        promote: "Promoción",
+        rollback: "Reversión",
+      },
+      deliveryStates: {
+        pending: "Pendiente",
+        running: "En ejecución",
+        "awaiting-approval": "Esperando aprobación",
+        verifying: "Verificando",
+        failed: "Fallida",
+      },
+      stages: {
+        queued: "En cola",
+        claimed: "Asignada",
+        planning: "Planificando",
+        "plan-ready": "Lista para construir",
+        deferred: "Aplazada",
+        building: "Construyendo",
+        checks: "Comprobando",
+        review: "En revisión",
+        repair: "Necesita reparación",
+        accepting: "Esperando aceptación",
+        "sent-back": "Devuelta",
+        approved: "Aprobada",
+        merged: "Fusionada",
+        parked: "Aparcada",
+        blocked: "Bloqueada",
+        foreign: "Asignada a otra máquina",
+      },
+      policy: "Política del repositorio",
+      policyHint: "Lean Factory lee su política desde la rama predeterminada.",
+      defaultBranch: "Rama predeterminada",
+    },
+  },
+  factorySetup: {
+    reading: "Comprobando la política de Factory fusionada…",
+    policyUnavailable: "Este daemon no pudo verificar la política del repositorio.",
+    policyReady: "{{repository}} tiene una política de Lean Factory aprobada.",
+    policyNeeded:
+      "Propón establecer el modo Lean en la política del repositorio y, después, revisa y fusiona la pull request.",
+    manualPolicy:
+      "Usa GitHub para proponer este borrador en una rama nueva. Comprueba primero el commit base y, después, abre y fusiona la pull request.",
+    policyBase: "{{repository}} en {{commit}}. Archivo de política {{path}}",
+    unlockOwner:
+      "Desbloquea los controles de propietario de la instalación en el Host gestionado para proponer esta política.",
+    openGitHubEditor: "Abrir el editor de GitHub",
+    reviewProposal: "Revisar la pull request de política #{{number}}",
+    proposing: "Abriendo la pull request de política…",
+    propose: "Proponer el modo Lean",
+    checkPolicy: "Comprobar la política fusionada",
+  },
+  projectHostTarget: en.projectHostTarget,
   vorteoSetup: en.vorteoSetup,
+  // Draft English until the wording is approved, then translated.
+  codexAdoption: en.codexAdoption,
+  automaticPrimary: en.automaticPrimary,
   paneFind: {
     connectionFailure:
       "No se pudo buscar en este chat. Comprueba la conexión con el host y vuelve a intentarlo.",
@@ -74,6 +184,10 @@ export const es: TranslationResources = {
       unexpectedDictationError: "Se produjo un error inesperado al manejar el dictado.",
       hostConnectionLost:
         "Se perdió la conexión con el host. Inténtalo de nuevo cuando se reconecte.",
+      hostRequestTimeout:
+        "El host no respondió a tiempo. Comprueba la conexión e inténtalo de nuevo.",
+      hostRestarting:
+        "El host se está reiniciando o instalando una actualización. Inténtalo de nuevo cuando se reconecte.",
     },
     connectionStatus: {
       online: "En línea",
@@ -259,6 +373,9 @@ export const es: TranslationResources = {
       implement: "Implementar",
       question: "¿Cómo le gustaría proceder?",
       proposedPlan: "Plan propuesto",
+      questionNotFound: "No se encontró dónde se hizo esta pregunta en la conversación.",
+      approvalNotFound: "No se encontró dónde se pidió esta aprobación en la conversación.",
+      mode: "Este hilo está en modo {{mode}}.",
     },
   },
   agentPanel: {
@@ -383,10 +500,52 @@ export const es: TranslationResources = {
       start: "Iniciar dictado de voz",
       cancel: "Cancelar dictado",
       retry: "Reintentar el dictado",
+      saveAudio: "Guardar audio",
+      audioReady: "El archivo de audio está listo. Pulsa Guardar audio otra vez.",
+      preparingAudio: "Preparando el archivo de audio…",
+      saveFailed: "No se pudo guardar el audio. Inténtalo de nuevo.",
+      truncatedNotice: "A esta grabación puede faltarle el final.",
+      unsent: {
+        title: "Grabaciones sin enviar",
+        notice: "Grabaciones sin enviar: {{count}}",
+        dismiss: "Ocultar por ahora",
+        overlayAction: "Otras grabaciones sin enviar",
+        complete: "Completa",
+        partial: "Parcial",
+        mayBeTruncated: "Puede faltarle el final",
+        memoryOnly: "No guardada en este dispositivo",
+        draft: "Borrador",
+        threadUnavailable: "Conversación no disponible",
+        retryHere: "Reintentar en este editor",
+        busy: "Termina o descarta primero el dictado actual.",
+        gone: "Esta grabación ya no está disponible.",
+        retryFailed: "No se pudo reintentar esta grabación. Sigue en la lista.",
+        discard: "Descartar",
+        discardConfirm: "¿Descartar la grabación del {{date}} ({{length}})? No se puede recuperar.",
+        keep: "Conservar",
+        empty: "No hay grabaciones sin enviar.",
+      },
+      recordingKept: "Tu grabación se conserva.",
+      recordingNotSaved:
+        "Esta grabación no está guardada en este dispositivo. Mantén esta página abierta hasta que se envíe, o guarda el audio.",
+      recordingEvicted: "Se eliminó una grabación anterior sin enviar para liberar espacio.",
+      storageUnavailable:
+        "Este dispositivo no puede guardar grabaciones ahora. Mantén esta página abierta hasta que se envíe el dictado.",
       insert: "Insertar transcripción",
       insertAndSend: "Insertar transcripción y enviar",
       failed: "Fallo en el dictado:{{error}}",
       failedRetry: "El dictado falló. Toca reintentar.",
+      stillTranscribing: "El host sigue transcribiendo una grabación larga. No ha fallado.",
+      errors: {
+        speechService: "El servicio de voz del host no respondió. Inténtalo de nuevo.",
+        speechDecodeFailed:
+          "El servicio de voz del host no pudo transcribir esta grabación. Inténtalo de nuevo.",
+        speechNotConfigured: "El dictado no está configurado en el host.",
+        streamLost: "El host perdió este dictado. Inténtalo de nuevo.",
+        transcriptionTimeout: "El host tardó demasiado en transcribir. Inténtalo de nuevo.",
+        hostRestarting:
+          "El host se está reiniciando o instalando una actualización. Inténtalo de nuevo cuando vuelva.",
+      },
     },
     question: {
       responseFailed: "No se pudo enviar tu respuesta. Inténtalo de nuevo.",
@@ -2272,6 +2431,13 @@ export const es: TranslationResources = {
     },
   },
   providerUsage: {
+    codexSignOut: {
+      action: "Cerrar sesión en todos los entornos",
+      title: "¿Cerrar la sesión de Codex en todos los entornos?",
+      message:
+        "Esto cierra la sesión de esta cuenta de ChatGPT en el Host y revoca su inicio de sesión, así que Host y Dev la pierden hasta que vuelvas a conectarte.",
+      confirm: "Cerrar sesión en todos",
+    },
     checkUsage: "Consultar uso",
     checkUsageHint: "Se aplica a {{host}} en todos los dispositivos",
     off: "El uso está desactivado en {{host}}.",
@@ -2347,6 +2513,8 @@ export const es: TranslationResources = {
     title: "Ajustes",
     loading: "Cargando configuración...",
     groups: {
+      thisDevice: "Este dispositivo",
+      vorteo: "Vorteo",
       app: "Aplicación",
       host: "Host",
     },
@@ -2977,8 +3145,8 @@ export const es: TranslationResources = {
         },
         blockedWorkReview: {
           title: "Revisar trabajo bloqueado",
-          hint: "Desactivado por defecto. Hasta tres revisiones breves cuando un hilo se detiene; luego espera un mensaje.",
-          info: "Cuando un hilo se detiene con una tarea u objetivo bloqueado, recibe hasta tres mensajes, unos 5, 15 y 30 minutos después, para revisar sus bloqueos y continuar. Después las revisiones se detienen hasta que alguien envíe un mensaje al hilo.\n\nCada revisión reanuda la conversación del hilo. Los intervalos cortos reutilizan la caché de prompts del proveedor, así que cuestan mucho menos que una reanudación en frío, pero muchos hilos bloqueados siguen sumando.\n\nSe omiten los bloqueos que esperan una pregunta abierta; tu respuesta despierta el hilo.",
+          hint: "Desactivado por defecto. Una revisión breve cuando un hilo se detiene con trabajo sin terminar; solo se repite mientras ayude.",
+          info: "Cuando un hilo se detiene con una tarea bloqueada o en curso y nada previsto para despertarlo, recibe un mensaje breve unos 5 minutos después para revisar su trabajo pendiente y continuar. Pueden seguir hasta dos más, con unos 15 y 30 minutos de separación, pero solo mientras una revisión cambie algo. Después las revisiones se detienen hasta que alguien envíe un mensaje al hilo.\n\nCada revisión reanuda la conversación del hilo, así que nunca se ejecuta cuando la caché de prompts del proveedor ya se ha enfriado. Un hilo recibe como máximo 6 revisiones al día y la instalación, 12 por hora.\n\nSe omiten los elementos que esperan una pregunta abierta o tu revisión; tu respuesta despierta el hilo.",
         },
       },
       workspaces: {

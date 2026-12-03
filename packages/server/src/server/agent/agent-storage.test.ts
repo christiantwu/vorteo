@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { promises as fs, type PathLike } from "node:fs";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
-import { AgentStorage, parseStoredAgentRecord } from "./agent-storage.js";
+import { AgentStorage, parseStoredAgentRecord, type StoredAgentRecord } from "./agent-storage.js";
 import { buildConfigOverrides, buildSessionConfig } from "../persistence-hooks.js";
 import type { ManagedAgent } from "./agent-manager.js";
 import type {
@@ -132,6 +132,14 @@ function createManagedAgent(overrides: ManagedAgentOverrides = {}): ManagedAgent
   };
 }
 
+function lastActivity(record: StoredAgentRecord | null): number {
+  if (!record) throw new Error("Expected a stored record");
+  return Math.max(
+    Date.parse(record.createdAt),
+    Date.parse(record.lastActivityAt ?? record.createdAt),
+  );
+}
+
 describe("AgentStorage", () => {
   let tmpDir: string;
   let storagePath: string;
@@ -147,12 +155,14 @@ describe("AgentStorage", () => {
     await storage.applySnapshot(agent);
     await storage.mutateChecklist(agent.id, { operation: "create", id: "task", text: "Review" });
     await storage.mutateChecklist(agent.id, { operation: "update", id: "task", status: "blocked" });
-    const now = Date.now() + 3_600_001;
+    // Inside the first review slot: a slot missed by more than its grace is forfeited.
+    const now = lastActivity(await storage.get(agent.id)) + 300_001;
+    expect(await storage.claimBlockedReview(agent.id, now + 3_600_000)).toBe(false);
     expect(await storage.claimBlockedReview(agent.id, now)).toBe(true);
     await storage.applySnapshot(agent);
     const reopened = new AgentStorage(storagePath, logger);
     expect(await reopened.claimBlockedReview(agent.id, now + 1)).toBe(false);
-    expect(await reopened.claimBlockedReview(agent.id, now + 3_600_000)).toBe(true);
+    expect(await reopened.claimBlockedReview(agent.id, now + 15 * 60_000)).toBe(true);
     await reopened.mutateChecklist(agent.id, {
       operation: "update",
       id: "task",
@@ -177,7 +187,7 @@ describe("AgentStorage", () => {
       lastActivityAt: original!.lastActivityAt,
       updatedAt: original!.updatedAt,
     });
-    const now = Date.now() + 3_600_001;
+    const now = lastActivity(await reopened.get(agent.id)) + 300_001;
     expect(await reopened.claimBlockedReview(agent.id, now)).toBe(true);
     expect(await reopened.claimBlockedReview(agent.id, now + 1)).toBe(false);
     await reopened.updateBlockedGoalReview(agent.id, false);
@@ -185,6 +195,61 @@ describe("AgentStorage", () => {
     await reopened.applySnapshot(agent);
     expect((await reopened.get(agent.id))?.blockedGoalReviewNeeded).toBe(false);
     expect(await reopened.claimBlockedReview(agent.id, now + 7_200_000)).toBe(false);
+  });
+
+  test.each(["forwardedGovernance", "workerGovernance"] as const)(
+    "%s is written once by the daemon and preserved by other writers",
+    async (field) => {
+      const agent = createManagedAgent({
+        id: field,
+        persistence: { provider: "codex", sessionId: "retained" },
+      });
+      agent.labels = {};
+      await storage.applySnapshot(agent);
+      const governance = {
+        supervisorAgentId: "host-coordinator",
+        serverId: "srv_host",
+        workerProfileId: "worker-preset",
+      };
+      const record =
+        field === "forwardedGovernance"
+          ? storage.recordForwardedGovernance.bind(storage)
+          : storage.recordWorkerGovernance.bind(storage);
+      // A record write carrying the field, as an import or a crafted record would, is ignored.
+      await storage.upsert({ ...(await storage.get(agent.id))!, [field]: governance });
+      expect((await storage.get(agent.id))?.[field]).toBeUndefined();
+      expect(await record(agent.id, governance)).toBe(true);
+      // A later forwarded create naming another supervisor cannot replace it.
+      const other = { ...governance, supervisorAgentId: "other", workerProfileId: "strong" };
+      expect(await record(agent.id, other)).toBe(false);
+      // Snapshots and full-record writes without it, or clearing it, keep the recorded value.
+      await storage.applySnapshot(agent);
+      const { [field]: _dropped, ...withoutField } = (await storage.get(agent.id))!;
+      await storage.upsert(withoutField as StoredAgentRecord);
+      const reopened = new AgentStorage(storagePath, logger);
+      expect((await reopened.get(agent.id))?.[field]).toEqual(governance);
+    },
+  );
+
+  test("the creator is recorded once, ignores labels, and older records take none (#659)", async () => {
+    const worker = createManagedAgent({ id: "worker", persistence: null });
+    worker.labels = {};
+    worker.createdByAgentId = "lead";
+    await storage.applySnapshot(worker);
+    // Later snapshots and record writes cannot change or clear it.
+    worker.createdByAgentId = null;
+    await storage.applySnapshot(worker);
+    await storage.upsert({ ...(await storage.get(worker.id))!, createdByAgentId: "other" });
+    expect((await storage.get(worker.id))?.createdByAgentId).toBe("lead");
+
+    // A record written before the field existed takes no creator from its label: its approvals
+    // go to the owner, which can always answer them.
+    const legacy = createManagedAgent({ id: "legacy", persistence: null });
+    legacy.labels = { "paseo.parent-agent-id": "old-lead" };
+    await storage.applySnapshot(legacy);
+    expect((await new AgentStorage(storagePath, logger).get("legacy"))?.createdByAgentId).toBe(
+      undefined,
+    );
   });
 
   test("journal appends preserve order, survive stale snapshots and retry without duplication", async () => {

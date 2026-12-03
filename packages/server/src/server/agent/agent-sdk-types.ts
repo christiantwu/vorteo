@@ -225,6 +225,8 @@ export type AgentPromptInput = string | AgentPromptContentBlock[];
 export interface UsageLimitReport {
   resetsAt?: string;
   window?: string;
+  /** True when the turn failed before running tools or producing substantive work. */
+  unproductive?: boolean;
 }
 
 export interface AgentRunOptions {
@@ -255,6 +257,7 @@ export interface SteerActiveTurnOptions extends AgentSteerOptions {
 }
 
 export interface AgentUsage {
+  sessionTokens?: number;
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
@@ -460,6 +463,8 @@ export type AgentTimelineItem =
       type: "notification";
       level: "info" | "warning" | "error";
       message: string;
+      /** Optional longer text the client shows on request, such as a full command. */
+      details?: string;
     }
   | CompactionTimelineItem
   | ProfileSwitchTimelineItem
@@ -697,6 +702,10 @@ export interface AgentSessionConfig {
    * creation, and preserved by every later launch and reconfiguration.
    */
   toolAccess?: AgentToolAccessSetting;
+  /** Daemon-only admission policy for a Factory checkout Reviewer. */
+  factoryReviewHead?: string;
+  /** Internal macOS Factory policy. No wire input may set it. */
+  factoryCodexBoundary?: "checkout-write" | "no-tool-effects";
   /**
    * Internal agents are hidden from listings and don't trigger notifications.
    * They are used for ephemeral system tasks like commit/PR generation.
@@ -705,6 +714,8 @@ export interface AgentSessionConfig {
 }
 
 export interface AgentLaunchContext {
+  /** Trusted launch-only requirement. Never persisted or sent to a provider. */
+  requirePrivateAcceptance?: true;
   /** Launch-only plugin MCP servers and their owners; never persisted. */
   mcpServers?: Record<string, McpServerConfig>;
   mcpServerOwners?: Record<string, string>;
@@ -902,6 +913,11 @@ export interface AgentSession {
    */
   isDurablyHosted?(): boolean;
   /**
+   * Throws before anything is sent when this prompt cannot be delivered, as when it would exceed
+   * the session host's frame limit. Callers check before they replace or steer a running turn.
+   */
+  assertPromptFits?(prompt: AgentPromptInput, options?: AgentRunOptions): void;
+  /**
    * Runtime-only: release this worker's attachment and leave the provider running, for worker
    * shutdown. A later close() does nothing; the next worker takes the session over.
    */
@@ -987,6 +1003,8 @@ export interface ProviderResetCreditSession {
 }
 
 export interface AgentClient {
+  /** Can enforce the private Acceptance requirement at the Session Host connection. */
+  readonly supportsHostedPrivateAcceptance?: true;
   readonly provider: AgentProvider;
   readonly capabilities: AgentCapabilityFlags;
   createSession(
@@ -994,6 +1012,11 @@ export interface AgentClient {
     launchContext?: AgentLaunchContext,
     options?: AgentCreateSessionOptions,
   ): Promise<AgentSession>;
+  /** Claims a boot-proven Delivery attachment; may never open or resume a provider. */
+  attachFactoryDeliverySession?(
+    config: AgentSessionConfig,
+    context: AgentLaunchContext,
+  ): Promise<AgentSession | null>;
   resumeSession(
     handle: AgentPersistenceHandle,
     overrides?: Partial<AgentSessionConfig>,
@@ -1030,6 +1053,11 @@ export interface AgentClient {
     input: ImportProviderSessionInput,
     context: ImportProviderSessionContext,
   ): Promise<ImportedProviderSession>;
+  assertPublicHistory?(
+    input: Partial<Pick<ImportProviderSessionInput, "cwd">> &
+      Pick<ImportProviderSessionInput, "providerHandleId">,
+    launchEnv?: Record<string, string>,
+  ): Promise<void>;
   /**
    * Check availability in the catalogue target when supplied (CLI binary is installed).
    * Returns true if available, false otherwise.

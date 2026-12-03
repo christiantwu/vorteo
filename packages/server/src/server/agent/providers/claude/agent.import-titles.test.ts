@@ -78,6 +78,28 @@ afterEach(async () => {
 });
 
 describe("importing a renamed Claude session", () => {
+  test("refuses native Acceptance metadata discovered outside the caller cwd", async () => {
+    const id = "private-acceptance-fixture";
+    const cwd = path.join(
+      SESSION_CWD,
+      "factory",
+      "lean",
+      "runner-workspaces",
+      "a".repeat(64),
+      `acceptance-private-7-${"b".repeat(40)}`,
+    );
+    const projectDir = claudeProjectDirSync(cwd, { configDir });
+    await fs.mkdir(projectDir, { recursive: true });
+    await fs.writeFile(
+      path.join(projectDir, `${id}.jsonl`),
+      JSON.stringify({
+        ...userRecord({ sessionId: id, content: "Private import sentinel" }),
+        cwd,
+      }) + "\n",
+    );
+    await expect(importSession(id)).rejects.toThrow(/cannot be imported/);
+  });
+
   test.each(["provider", "launch"])(
     "reads the rename from the %s config directory used for history",
     async (source) => {

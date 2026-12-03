@@ -37,6 +37,9 @@ import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { ArrowUp, Mic, MicOff, CornerDownLeft, ListPlus, Plus, Square } from "lucide-react-native";
 import * as Haptics from "expo-haptics";
 import { useDictation } from "@/hooks/use-dictation";
+import type { DictationRecordingPersistence } from "@/dictation/recording-store";
+import type { SaveAudioState } from "@/hooks/use-dictation.shared";
+import { useUnsentRecordingsEntry } from "@/dictation/unsent-recordings-entry";
 import { hasFinePointer } from "@/hooks/use-fine-pointer";
 import { DictationOverlay } from "@/components/dictation-controls";
 import { RealtimeVoiceOverlay } from "@/components/realtime-voice-overlay";
@@ -52,6 +55,7 @@ import {
 import type { ComposerAttachment } from "@/attachments/types";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "@/composer/types";
 import { focusWithRetries } from "@/utils/web-focus";
+import { toDictationErrorMessage } from "@/utils/error-messages";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Shortcut } from "@/components/ui/shortcut";
 import {
@@ -409,7 +413,7 @@ function SendButtonContent({
   buttonIconSize: number;
 }) {
   if (isSubmitLoading) {
-    return <ThemedLoadingSpinner size="small" uniProps={iconAccentForegroundMapping} />;
+    return <ThemedLoadingSpinner size="small" uniProps={iconAccentForegroundMapping} prominent />;
   }
   if (submitIcon === "newline") {
     return <ThemedCornerDownLeft size={buttonIconSize} uniProps={iconForegroundMapping} />;
@@ -580,6 +584,45 @@ function MessageInputAutoFocus({
   return null;
 }
 
+/** The composer can take an unsent recording: not recording, sending or showing a failure. */
+function computeIsDictationIdle(
+  status: string,
+  isDictating: boolean,
+  isProcessing: boolean,
+): boolean {
+  return status === "idle" && !isDictating && !isProcessing;
+}
+
+/**
+ * The notice under a failed dictation says where its audio really is, so it never claims the
+ * recording is safe when device storage failed.
+ */
+function resolveDictationPersistenceNotice(
+  persistence: DictationRecordingPersistence | null,
+  saveAudioState: SaveAudioState,
+  mayBeTruncated: boolean,
+  t: (key: string) => string,
+): string | undefined {
+  if (saveAudioState === "preparing") return t("message.dictation.preparingAudio");
+  if (saveAudioState === "ready") return t("message.dictation.audioReady");
+  if (mayBeTruncated) return t("message.dictation.truncatedNotice");
+  if (!persistence) return undefined;
+  // While the last writes are still landing, say nothing rather than claim either way.
+  if (persistence === "saving") return undefined;
+  return persistence === "stored"
+    ? t("message.dictation.recordingKept")
+    : t("message.dictation.recordingNotSaved");
+}
+
+/**
+ * Stored dictation audio belongs to one thread or draft. Draft composers pass their draft tab id
+ * or new-workspace draft key as the agent id, and may switch Host or Dev before the agent exists,
+ * so the server is left out: a recording follows its draft across an environment change.
+ */
+function resolveDictationRecordingScope(agentId: string | undefined): string | undefined {
+  return agentId ? `dictation:${agentId}` : undefined;
+}
+
 function MessageInputOverlay({
   showDictationOverlay,
   showRealtimeOverlay,
@@ -596,6 +639,10 @@ function MessageInputOverlay({
   onAcceptAndQueueRecording,
   onRetryFailedRecording,
   onDiscardFailedRecording,
+  onSaveFailedRecording,
+  isSavingAudio,
+  dictationPersistenceNotice,
+  otherUnsentAction,
   onRealtimeVoiceStop,
 }: {
   showDictationOverlay: boolean;
@@ -620,6 +667,10 @@ function MessageInputOverlay({
   onAcceptAndQueueRecording?: () => Promise<void>;
   onRetryFailedRecording: () => void;
   onDiscardFailedRecording: () => void;
+  onSaveFailedRecording: () => void;
+  isSavingAudio: boolean;
+  dictationPersistenceNotice: string | undefined;
+  otherUnsentAction: { label: string; onPress: () => void } | null;
   onRealtimeVoiceStop: () => void;
 }) {
   if (showDictationOverlay) {
@@ -637,6 +688,10 @@ function MessageInputOverlay({
         onAcceptAndQueue={onAcceptAndQueueRecording}
         onRetry={dictationStatus === "failed" ? onRetryFailedRecording : undefined}
         onDiscard={dictationStatus === "failed" ? onDiscardFailedRecording : undefined}
+        onSave={dictationStatus === "failed" ? onSaveFailedRecording : undefined}
+        isSavingAudio={isSavingAudio}
+        persistenceNotice={dictationPersistenceNotice}
+        otherUnsentAction={dictationStatus === "failed" ? otherUnsentAction : null}
       />
     );
   }
@@ -1651,7 +1706,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     const handleDictationError = useCallback(
       (error: Error) => {
         console.error("[MessageInput] Dictation error:", error);
-        toast.error(error.message);
+        toast.error(toDictationErrorMessage(error));
       },
       [toast],
     );
@@ -1694,6 +1749,11 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       confirmDictation,
       retryFailedDictation,
       discardFailedDictation,
+      saveFailedRecording,
+      recordingPersistence,
+      saveAudioState,
+      recordingMayBeTruncated,
+      adoptUnsentRecording,
     } = useDictation({
       client,
       onTranscript: handleDictationTranscript,
@@ -1701,7 +1761,27 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       canStart: canStartDictation,
       canConfirm: canConfirmDictation,
       enableDuration: true,
+      // Keeps dictation audio on the device per thread until a transcript is confirmed.
+      recordingScope: resolveDictationRecordingScope(voiceAgentId),
+      recordingServerId: voiceServerId,
     });
+    const dictationPersistenceNotice = resolveDictationPersistenceNotice(
+      recordingPersistence,
+      saveAudioState,
+      recordingMayBeTruncated,
+      t,
+    );
+    const unsentRecordings = useUnsentRecordingsEntry({
+      isComposerIdle: computeIsDictationIdle(dictationStatus, isDictating, isDictationProcessing),
+      isFullscreen,
+      adoptUnsentRecording,
+      onError: handleDictationError,
+    });
+
+    const handleSaveFailedRecording = useCallback(() => {
+      // Called straight from the press, so the web share sheet keeps the user's gesture.
+      void saveFailedRecording();
+    }, [saveFailedRecording]);
 
     const isRealtimeVoiceForCurrentAgent = computeIsRealtimeVoiceForAgent(
       voice,
@@ -1759,7 +1839,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
 
     const handleCancelRecording = useCallback(async () => {
       dictationIntentRef.current = "insert";
-      await cancelDictation();
+      await cancelDictation({ source: "button" });
     }, [cancelDictation]);
 
     const handleAcceptRecording = useCallback(async () => {
@@ -1834,7 +1914,16 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       resetComposerHeight?.();
     }, [resetComposerHeight]);
 
+    // While dictation is recording, uploading or holding unsent audio, the overlay hides the text
+    // field, but a still-focused field could take Enter. Sending then would leave the recording
+    // behind, so typed sends wait until the dictation is confirmed or discarded.
+    const isDictationPendingRef = useRef(showDictationOverlay);
+    isDictationPendingRef.current = showDictationOverlay;
+
     const handleSendMessage = useCallback(() => {
+      if (isDictationPendingRef.current) {
+        return;
+      }
       const liveValue = textInputRef.current?.getText() ?? valueRef.current;
       if (!preserveHeightOnSubmit) {
         updateLiveTextPresence("");
@@ -1864,19 +1953,20 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       exitFullscreen,
     ]);
 
-    const handleQueueMessage = useCallback(
-      () =>
-        queueMessageImpl({
-          value: textInputRef.current?.getText() ?? valueRef.current,
-          attachments,
-          cwd,
-          onQueue,
-          replaceText,
-          onMinimizeHeight: minimizeInputHeight,
-          exitFullscreen,
-        }),
-      [attachments, cwd, onQueue, replaceText, minimizeInputHeight, exitFullscreen],
-    );
+    const handleQueueMessage = useCallback(() => {
+      if (isDictationPendingRef.current) {
+        return;
+      }
+      queueMessageImpl({
+        value: textInputRef.current?.getText() ?? valueRef.current,
+        attachments,
+        cwd,
+        onQueue,
+        replaceText,
+        onMinimizeHeight: minimizeInputHeight,
+        exitFullscreen,
+      });
+    }, [attachments, cwd, onQueue, replaceText, minimizeInputHeight, exitFullscreen]);
 
     const handleDefaultSendAction = useCallback(() => {
       runDefaultSendAction({
@@ -2518,6 +2608,10 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             onAcceptAndQueueRecording={queueRecordingAction}
             onRetryFailedRecording={handleRetryFailedRecording}
             onDiscardFailedRecording={handleDiscardFailedRecording}
+            onSaveFailedRecording={handleSaveFailedRecording}
+            isSavingAudio={saveAudioState === "preparing"}
+            dictationPersistenceNotice={dictationPersistenceNotice}
+            otherUnsentAction={unsentRecordings.overlayAction}
             onRealtimeVoiceStop={handleRealtimeVoiceStop}
           />
         </View>
@@ -2540,6 +2634,10 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         queueRecordingAction,
         handleRetryFailedRecording,
         handleDiscardFailedRecording,
+        handleSaveFailedRecording,
+        saveAudioState,
+        dictationPersistenceNotice,
+        unsentRecordings.overlayAction,
         handleRealtimeVoiceStop,
       ],
     );
@@ -2547,8 +2645,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       () => [
         isFullscreen ? styles.fullscreenContainer : styles.container,
         touch && showOverlay && styles.recordingContainer,
+        mobileComposer.enabled && showOverlay && styles.mobileRecordingContainer,
       ],
-      [isFullscreen, touch, showOverlay],
+      [isFullscreen, touch, showOverlay, mobileComposer.enabled],
     );
     const fullscreenControls = useMemo(
       () => (
@@ -2575,6 +2674,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           fullscreen={isFullscreen}
           surface={
             <>
+              {unsentRecordings.composerNotice}
               {isFullscreen ? null : dictationPlacement.top}
               {textSurface}
             </>
@@ -2598,6 +2698,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           fullscreenControls={fullscreenControls}
           overlay={voiceOverlay}
         />
+        {unsentRecordings.sheet}
       </View>
     );
   },
@@ -2609,6 +2710,8 @@ const styles = StyleSheet.create((theme: Theme) => ({
     position: "relative",
   },
   recordingContainer: { height: 162, flexShrink: 0, overflow: "hidden" },
+  // Phone recording paints through the composer margins and bottom safe area.
+  mobileRecordingContainer: { overflow: "visible" },
   fullscreenContainer: {
     flex: 1,
     position: "relative",

@@ -1,3 +1,4 @@
+import { FactoryOwnerAnswerPanel } from "./owner-answer-panel";
 import { useMemo } from "react";
 import { View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -62,6 +63,7 @@ export function FloorOverview({ data }: { data: FactoryOverviewData }) {
         <DrainBanners data={data} />
         <ScopeControls data={data} />
       </View>
+      {!data.sample ? <FactoryOwnerAnswerPanel entries={data.factories} /> : null}
       <KpiStrip data={data} kpis={FLOOR_KPIS} />
       {data.queue.data || data.queue.error || data.queue.loading ? (
         <SettingsSection title={t("projectFactory.board.title")} trailing={boardMeta}>

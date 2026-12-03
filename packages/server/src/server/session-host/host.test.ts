@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { afterEach, expect, test } from "vitest";
-import { connectSessionHost, type HostedSession, type SessionHostClient } from "./client.js";
+import {
+  connectSessionHost,
+  SessionHostFrameTooLargeError,
+  type HostedSession,
+  type SessionHostClient,
+} from "./client.js";
 import {
   claimSocketPath,
   createRotatingAppender,
@@ -34,7 +39,12 @@ import {
   type SessionHost,
   type SessionHostLimits,
 } from "./host.js";
-import { SELF_PROBE_RELEASE, SESSION_HOST_PROTOCOL_VERSION } from "./protocol.js";
+import {
+  FACTORY_CLOSE_HELLO_SUFFIX,
+  MAX_FRAME_BYTES,
+  SELF_PROBE_RELEASE,
+  SESSION_HOST_PROTOCOL_VERSION,
+} from "./protocol.js";
 
 const token = "test-session-host-token";
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -106,6 +116,7 @@ async function hostWith(
     socketPath?: string;
     token?: string | (() => Promise<string>);
     openSession?: () => Promise<HostedSessionPort>;
+    factoryCapabilities?: { factoryManagedCodex: true; factoryPrivateAcceptance?: true };
   } = {},
 ) {
   const socketPath = input.socketPath ?? join(scratchDirectory(), "host.sock");
@@ -116,6 +127,7 @@ async function hostWith(
     openSession: input.openSession ?? (async () => session.port),
     limits: input.limits,
     audit: input.audit,
+    ...input.factoryCapabilities,
   });
   cleanups.push(() => host.close());
   return { socketPath, host };
@@ -164,17 +176,86 @@ async function rawPeer(socketPath: string) {
     frames,
     closed,
     send: (frame: unknown) => socket.write(`${JSON.stringify(frame)}\n`),
-    hello: (helloToken = token) =>
+    hello: (helloToken = token, release?: string) =>
       socket.write(
         `${JSON.stringify({
           type: "hello",
           protocolVersion: SESSION_HOST_PROTOCOL_VERSION,
           token: helloToken,
-          client: { pid: process.pid },
+          client: { pid: process.pid, release },
         })}\n`,
       ),
   };
 }
+
+test("private Acceptance requires negotiation on the exact Host connection", async () => {
+  const provider = controllableSession();
+  const { socketPath, host } = await hostWith(provider, {
+    factoryCapabilities: { factoryManagedCodex: true, factoryPrivateAcceptance: true },
+  });
+  const legacyPeer = await rawPeer(socketPath);
+  // The intermediate worker knew transport redaction, but did not require native ID custody.
+  legacyPeer.hello(
+    token,
+    `previous-worker [factory-private-acceptance-v1]${FACTORY_CLOSE_HELLO_SUFFIX}`,
+  );
+  await expect
+    .poll(() => legacyPeer.frames[0])
+    .toMatchObject({
+      type: "hello",
+      factoryManagedCodex: true,
+      factoryOrphanClose: true,
+    });
+  expect(legacyPeer.frames[0]).not.toHaveProperty("factoryPrivateAcceptance");
+  legacyPeer.send({
+    type: "open",
+    requestId: "legacy-ordinary",
+    sessionId: "legacy-ordinary",
+    provider: "fake",
+    config: {},
+  });
+  await expect
+    .poll(() => legacyPeer.frames[1])
+    .toMatchObject({
+      type: "result",
+      requestId: "legacy-ordinary",
+    });
+
+  const capable = await worker(socketPath);
+  expect(capable.factoryPrivateAcceptance).toBe(true);
+  const open = { sessionId: "acceptance", provider: "fake", config: {} };
+  const attach = { sessionId: open.sessionId, afterSeq: 0 };
+  await capable.open({ ...open, requirePrivateAcceptance: true });
+  const reconnected = await worker(socketPath);
+  await expect(
+    reconnected.attach({ ...attach, requirePrivateAcceptance: true }),
+  ).resolves.toMatchObject({ sessionId: open.sessionId });
+
+  await host.close();
+  const ordinary = controllableSession();
+  await hostWith(ordinary, { socketPath, factoryCapabilities: { factoryManagedCodex: true } });
+  const replacement = await worker(socketPath);
+  expect(replacement.host.id).not.toBe(capable.host.id);
+  expect(replacement.factoryManagedCodex).toBe(true);
+  expect(replacement.closeFactoryOrphan).toBeTypeOf("function");
+  expect(replacement.factoryPrivateAcceptance).toBeUndefined();
+  const refusal = {
+    code: "version",
+    message: "The session host does not support private Factory Acceptance.",
+  };
+  await expect(replacement.open({ ...open, requirePrivateAcceptance: true })).rejects.toMatchObject(
+    refusal,
+  );
+  expect(await replacement.list()).toEqual([]);
+  const ordinarySession = await replacement.open(open);
+  await expect(
+    replacement.attach({ ...attach, requirePrivateAcceptance: true }),
+  ).rejects.toMatchObject(refusal);
+  // A refused attach never reaches the Host or fences the ordinary attachment.
+  await expect(ordinarySession.call({ method: "startTurn", prompt: "ordinary" })).resolves.toEqual({
+    turnId: "turn-1",
+  });
+});
 
 test("a running turn survives its worker; the next worker replays what it missed and finishes it", async () => {
   const provider = controllableSession();
@@ -343,6 +424,33 @@ test("a malformed or oversized frame after hello ends only that connection", asy
 
   provider.emit({ type: "text", text: "still running" });
   await expect.poll(() => seen.seqs).toEqual([1]);
+});
+
+test("the client refuses a prompt over the frame limit without ending the connection or the running turn", async () => {
+  const provider = controllableSession();
+  const { socketPath } = await hostWith(provider);
+  const client = await worker(socketPath);
+  const session = await client.open({ sessionId: "agent-1", provider: "fake", config: {} });
+  const seen = record(session);
+  const detached: string[] = [];
+  session.onDetached((reason) => detached.push(reason));
+  await session.call({ method: "startTurn", prompt: "long task" });
+
+  const refused = session.call({ method: "startTurn", prompt: "x".repeat(MAX_FRAME_BYTES) });
+  await expect(refused).rejects.toBeInstanceOf(SessionHostFrameTooLargeError);
+  await expect(refused).rejects.toMatchObject({
+    code: "frame_too_large",
+    limitBytes: MAX_FRAME_BYTES,
+    message:
+      "These attachments are too large to send together (33 MB; the limit is 32 MB). Send fewer or smaller images.",
+  });
+
+  expect(client.closed).toBe(false);
+  expect(await client.list()).toHaveLength(1);
+  provider.emit({ type: "text", text: "the running turn continues" });
+  await expect.poll(() => seen.seqs).toEqual([1, 2]);
+  expect(detached).toEqual([]);
+  expect(provider.counts).toEqual({ interrupted: 0, closed: 0 });
 });
 
 test("an event too large for one frame is replaced by a marker so seqs stay contiguous", async () => {
@@ -981,6 +1089,37 @@ test("conditional idle close waits for a settling provider process", async () =>
   await expect(channel.call({ method: "closeIfIdle" })).rejects.toThrow("busy");
   expect(session.counts.closed).toBe(0);
   settling = false;
+  await channel.call({ method: "closeIfIdle" });
+  expect(session.counts.closed).toBe(1);
+});
+
+// A background shell or monitor that would wake the agent died silently when a host upgrade
+// released its quiet session (11-13 incident: the Builds coordinator lost its watchers for hours).
+test("conditional idle close keeps a provider with live background work", async () => {
+  const session = controllableSession();
+  let backgroundWork: "running" | "unknown" | "done" = "running";
+  const port: HostedSessionPort = {
+    ...session.port,
+    snapshot: () => ({
+      id: "watching",
+      persistence: null,
+      features: [],
+      activeTurnId: null,
+      pendingPermissions: [],
+    }),
+    canStopRuntime: async () => {
+      if (backgroundWork === "unknown") throw new Error("probe failed");
+      return backgroundWork === "done";
+    },
+  };
+  const { socketPath } = await hostWith(session, { openSession: async () => port });
+  const client = await worker(socketPath);
+  const channel = await client.open({ sessionId: "watching", provider: "claude", config: {} });
+  await expect(channel.call({ method: "closeIfIdle" })).rejects.toThrow("background work");
+  backgroundWork = "unknown";
+  await expect(channel.call({ method: "closeIfIdle" })).rejects.toThrow("background work");
+  expect(session.counts.closed).toBe(0);
+  backgroundWork = "done";
   await channel.call({ method: "closeIfIdle" });
   expect(session.counts.closed).toBe(1);
 });

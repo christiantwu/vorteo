@@ -1,5 +1,5 @@
 import { ActionFooter } from "@/components/ui/action-footer";
-import { useCallback, useRef, useState, useMemo } from "react";
+import { useCallback, useEffect, useRef, useState, useMemo } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { ImagePlus, X } from "lucide-react-native";
@@ -15,6 +15,7 @@ import { useVortonTouch } from "@/vorton-touch";
 import type { AttachmentMetadata } from "@/attachments/types";
 import type { NativePastedFile } from "@/composer/native-pasted-image";
 import { queueAttachmentStore } from "./attachment-store";
+import { reduceAttachedImage } from "@/attachments/service";
 import { SharedQueueAttachments } from "./shared-attachments";
 import { useQueueEditDrafts } from "./edit-draft-context";
 import { type QueueEditDraft, draftHasChanges, draftHasContent } from "./edit-draft";
@@ -72,7 +73,10 @@ export function QueueEditEditor({
         const added: QueueEditDraft["localAttachments"] = [];
         try {
           for (const image of images)
-            added.push({ kind: "image", metadata: await queueAttachmentStore.save(image) });
+            added.push({
+              kind: "image",
+              metadata: await queueAttachmentStore.save(await reduceAttachedImage(image)),
+            });
           await writes.current;
           if (!active.current) {
             await Promise.all(
@@ -192,6 +196,7 @@ export function QueueEditEditor({
   );
   const changedElsewhere = current && current.revision !== draft.original.revision;
   const unavailable = !current || current.delivery.status !== "queued";
+  useQueueEditHold({ draft, current, latest, report });
   const disabled = saving || processing || unsaved || !!draft.submissionId;
   return (
     <QueueEditMediaInput add={add} disabled={disabled} onError={report}>
@@ -287,6 +292,35 @@ export function QueueEditEditor({
     </QueueEditMediaInput>
   );
 }
+/**
+ * Holds the message from delivery while this editor shows its current revision: renews every
+ * 30 seconds, acquiring again after a reload. Closing the editor never releases the hold: the
+ * draft outlives the editor and every tab showing the thread shares its holder, so a release on
+ * unmount could free a message another tab is still editing. Discarding releases through the
+ * draft session, a submitted edit releases on the daemon, and an editor that simply closed is
+ * covered by the daemon's two-minute expiry.
+ */
+function useQueueEditHold({
+  draft,
+  current,
+  latest,
+  report,
+}: {
+  draft: QueueEditDraft;
+  current: QueueItem | undefined;
+  latest: { readonly current: QueueEditDraft };
+  report: (error: unknown) => void;
+}) {
+  const holdable =
+    current?.delivery.status === "queued" &&
+    current.revision === draft.original.revision &&
+    !draft.submissionId;
+  useEffect(() => {
+    if (!holdable) return;
+    return queueEditDraftSession.keepHeld(() => latest.current, report);
+  }, [holdable, latest, report]);
+}
+
 function DraftSaveStatus({ unsaved, persisting }: { unsaved: boolean; persisting: boolean }) {
   if (unsaved) {
     return (

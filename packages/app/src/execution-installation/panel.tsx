@@ -1,9 +1,17 @@
 import { disclosureProps } from "@/components/settings/disclosure";
 import { toErrorMessage } from "@/utils/error-messages";
+import { publishMaintenanceSource } from "./maintenance-model-source";
 import { SettingsStatusLine } from "@/components/settings/settings-status-line";
 import { useAgentActionReceipts, useInstallationUpgradeStatus } from "./use-installation-upgrades";
+import { upgradesStillOpen } from "./installation-upgrades-model";
 import type { AgentActionReceipt } from "@getpaseo/protocol/installation-upgrades";
-import { systemAttentionCount } from "@/screens/settings/system/system-adapter-model";
+import { systemHealthItems } from "@/screens/settings/system/health-model";
+import { useHealthExtrasCount } from "@/screens/settings/system/health-extras";
+import {
+  requestSettingsJump,
+  SYSTEM_HEALTH_ROUTE,
+  SYSTEM_HEALTH_TARGET,
+} from "@/screens/settings/settings-jump";
 import { usePanelOwnerAccess } from "./panel-owner-access";
 import { OwnerLockBadge } from "@/components/settings/owner-lock";
 import type { CustomDomainStatus } from "@getpaseo/protocol/custom-domain";
@@ -12,10 +20,12 @@ import { useToast } from "@/contexts/toast-api-context";
 import type { BrokerReviewJob } from "./preview-broker-review";
 import {
   brokerActionDisabledReason,
+  brokerAdmissionDescription,
+  brokerDeploymentResumeDescription,
   brokerReviewSummary,
   type BrokerAction,
 } from "./preview-broker-review";
-import { MaintenanceServiceQueue } from "./maintenance-service-queue";
+import { MaintenanceServiceQueue, type HealthDismissalControls } from "./maintenance-service-queue";
 import { MaintenanceDashboard } from "./maintenance-dashboard";
 import { RecoveryBookmark } from "./recovery-bookmark";
 import { MaintenanceProvisioning } from "./maintenance-provisioning";
@@ -37,6 +47,30 @@ import {
 import type { SessionHostJob } from "@getpaseo/protocol/session-host-maintenance";
 import type { InstructionRequestQuery } from "@getpaseo/protocol/instruction-requests";
 import { diffInstructionLines } from "./instruction-diff";
+import { maintenanceHeadline } from "./maintenance-dashboard-model";
+import {
+  instructionOwnerState,
+  jobOwnerState,
+  restartOwnerState,
+  restartProgressLine,
+  type OwnerState,
+} from "./owner-waiting";
+import {
+  healthCardAnchorProps,
+  useOnHealthCardReveal,
+  type HealthCard,
+  type HealthCardHost,
+} from "./health-cards";
+import {
+  byTarget,
+  byTargetAndOperation,
+  instructionRequestIsStale,
+  isSupersededFailure,
+  latestRestart,
+  recordsNeedingReview,
+  withDismissals,
+} from "./failure-review";
+import type { HealthDismissalQueue } from "@getpaseo/protocol/health-dismissals";
 import {
   sessionHostActionDisabledReason,
   sessionHostOperationTitle,
@@ -47,7 +81,6 @@ import {
   sessionHostStatusLines,
   sessionHostUpgradeHolderLines,
   sessionHostUpgradeHolders,
-  visibleSessionHostJobs,
   type SessionHostAction,
   type SessionHostOverview,
 } from "./session-host-review";
@@ -60,6 +93,7 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentProps,
+  type ReactNode,
 } from "react";
 import { Pressable, Text, View } from "react-native";
 import { CheckSquare, Square, Info, Copy, TriangleAlert } from "lucide-react-native";
@@ -73,8 +107,11 @@ import { groupHoverStyle, hoverGroup } from "@/styles/hover";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 
 import { confirmDialog } from "@/utils/confirm-dialog";
+import { JoinedField } from "@/components/settings/joined-field";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
+import { Alert } from "@/components/ui/alert";
+import { useTranslation } from "react-i18next";
 
 import { getHostRuntimeStore, useHostRegistryLoaded } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
@@ -87,12 +124,14 @@ import {
   CoordinatorRecoveryHistory,
   HistoryGroup,
   useCoordinatorHistoryCount,
+  useCoordinatorUnavailable,
   getPreclaimRecoveryPanel,
   getClaimedRecoveryPanel,
   ClaimedRecoveryReview,
   PreclaimRecoveryReview,
 } from "./bootstrap-panel";
 import { installationHasDev, readExecutionInstallation } from "./policy";
+import { isDemoSession } from "@/demo/mode";
 import { InstallationClient, requestInstallationOwner, hasInstallationConnections } from "./client";
 import { SafetySnapshotsCard } from "./safety-snapshots";
 import { CoordinatorFollowCard } from "./installation-upgrade-card";
@@ -131,7 +170,10 @@ function getInstallationPanel(registryLoaded: boolean): InstallationPanelModel |
       register: runtime,
     });
     panelModel = new InstallationPanelModel(panelClient, {
-      connectionsRegistered: hasInstallationConnections(installation, runtime.getHosts()),
+      // Demo hosts connect in process, so the simulated installation never needs its
+      // connections registered; otherwise every cold load would be sent to /welcome.
+      connectionsRegistered:
+        isDemoSession() || hasInstallationConnections(installation, runtime.getHosts()),
       openRequested:
         typeof window !== "undefined" &&
         new URL(window.location.href).searchParams.get("installation") === "1",
@@ -316,6 +358,13 @@ function InstallationSession({ model }: { model: InstallationPanelModel }) {
   const router = useRouter();
   const pathname = usePathname();
   useEffect(() => {
+    // Maintenance progress reads the model from this light registry, not the panel (#720).
+    const installation = readExecutionInstallation();
+    const servers: Partial<Record<"host" | "dev", string>> = {};
+    for (const environment of installation?.environments ?? []) {
+      servers[environment.kind === "host" ? "host" : "dev"] = environment.serverId;
+    }
+    publishMaintenanceSource({ model, servers });
     void model.initialize();
     void getBootstrapPanel()?.refresh();
     void getPreclaimRecoveryPanel()?.refresh();
@@ -335,6 +384,37 @@ function InstallationSession({ model }: { model: InstallationPanelModel }) {
     if (!inSettings) router.replace(state.unlocked ? "/settings/general" : "/welcome");
   }, [model, pathname, router, state.busy, state.initialized, state.visible, state.unlocked]);
   return null;
+}
+
+/** A restart's badge; a failure the owner dismissed reads Dismissed in history. */
+function restartBadge(job: RestartJob, historical: boolean, dismissed: boolean) {
+  return dismissed
+    ? { label: DISMISSED_BADGE, variant: "muted" as const }
+    : restartStatus(job, historical);
+}
+
+/** Dismiss for the failed restart that still counts on System Health. */
+function RestartDismiss({
+  job,
+  model,
+  busy,
+  dismissible,
+}: {
+  job: RestartJob;
+  model: InstallationPanelModel;
+  busy: boolean;
+  dismissible: boolean;
+}) {
+  if (!dismissible) return null;
+  return (
+    <DismissFailureButton
+      model={model}
+      busy={busy}
+      queue="restart"
+      id={job.id}
+      noun="restart request"
+    />
+  );
 }
 
 function restartStatus(job: RestartJob, historical = false) {
@@ -390,10 +470,105 @@ function CoordinatorMaintenanceReviews() {
 }
 
 /**
+ * A collapsed section of Host or Dev Details for what does not wait on the owner (#656). Its
+ * header gives a count or a one-line summary in plain text, never an attention colour. It opens
+ * for a Health Fix aimed at a card inside it, and when `open` says something inside waits.
+ */
+function SystemSection({
+  title,
+  count,
+  summary,
+  open: forced = false,
+  revealHost,
+  revealCards = NO_CARDS,
+  testID,
+  children,
+}: {
+  title: string;
+  count?: number;
+  summary?: string | null;
+  open?: boolean;
+  revealHost?: HealthCardHost;
+  revealCards?: readonly HealthCard[];
+  testID: string;
+  children: ReactNode;
+}) {
+  const size = useVortonTouch() ? "md" : "sm";
+  const [open, setOpen] = useState(forced);
+  useEffect(() => {
+    if (forced) setOpen(true);
+  }, [forced]);
+  const toggle = useCallback(() => setOpen((value) => !value), []);
+  const reveal = useCallback(
+    (card: HealthCard) => {
+      if (revealCards.includes(card)) setOpen(true);
+    },
+    [revealCards],
+  );
+  useOnHealthCardReveal(revealHost ?? "host", reveal);
+  return (
+    <View style={[styles.cardBody, settingsStyles.rowBorder]} testID={testID}>
+      <View style={styles.requestHeader}>
+        <Button
+          variant="ghost"
+          size={size}
+          onPress={toggle}
+          {...disclosureProps(open)}
+          testID={`${testID}-toggle`}
+        >
+          {count === undefined ? title : `${title} (${count})`}
+        </Button>
+      </View>
+      {summary ? <Text style={styles.text}>{summary}</Text> : null}
+      {open ? <SettingsExpansion testID={`${testID}-content`}>{children}</SettingsExpansion> : null}
+    </View>
+  );
+}
+const NO_CARDS: readonly HealthCard[] = [];
+
+/** A restart that does not wait on the owner, in one plain line, or null to use its status. */
+function quietLine(job: RestartJob): string | null {
+  if (job.delegatedTo) return `Being handled by ${job.delegatedTo}`;
+  return restartProgressLine(job);
+}
+
+/**
+ * A restart that does not wait on the owner: its status in one plain line, with the requester's
+ * reason behind a disclosure and no approval controls.
+ */
+function QuietRestart({ job }: { job: RestartJob }) {
+  const size = useVortonTouch() ? "md" : "sm";
+  const [reasonShown, setReasonShown] = useState(false);
+  const toggle = useCallback(() => setReasonShown((value) => !value), []);
+  const status = restartStatus(job);
+  const line = quietLine(job) ?? status.label;
+  return (
+    <View style={styles.historyItem} testID={`restart-quiet-${job.id}`}>
+      <View style={styles.requestHeader}>
+        <Text style={settingsStyles.rowTitle}>{restartTargetLabel(job)}</Text>
+        <StatusBadge label={status.label} variant="muted" />
+      </View>
+      <Text style={styles.text}>{line}</Text>
+      <Button variant="ghost" size={size} onPress={toggle} {...disclosureProps(reasonShown)}>
+        Show reason
+      </Button>
+      {reasonShown ? (
+        <Text selectable style={styles.text}>
+          {restartRequestSummary(job)}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+/**
  * One history for everything finished: restarts and updates, coordinator
  * updates and coordinator recoveries. Only active work stays above it.
  */
 function InstallationHistory({
+  anchorHost,
+  anchored,
+  dismissal,
   history,
   model,
   busy,
@@ -401,7 +576,13 @@ function InstallationHistory({
   visible,
   onToggle,
   controlSize,
+  state,
+  serviceDismissal,
 }: {
+  anchorHost: HealthCardHost;
+  /** A failed restart's Fix lands here when no restart is active. */
+  anchored: boolean;
+  dismissal: RestartDismissal | null;
   history: RestartJob[];
   model: InstallationPanelModel;
   busy: boolean;
@@ -409,12 +590,20 @@ function InstallationHistory({
   visible: boolean;
   onToggle: () => void;
   controlSize: "sm" | "md";
+  /** For finished requests from the other maintenance queues, under their own heading. */
+  state: PanelState;
+  serviceDismissal: HealthDismissalControls | null;
 }) {
+  const extraCount = otherHistoryCount(state, anchorHost, serviceDismissal);
   const receipts = useAgentActionReceipts(useInstallationOwnerClient()).data ?? [];
-  const historyCount = history.length + receipts.length + useCoordinatorHistoryCount();
+  const historyCount = history.length + receipts.length + useCoordinatorHistoryCount() + extraCount;
   const bootstrapModel = getBootstrapPanel();
   return (
-    <View testID="restart-history" style={[styles.cardBody, settingsStyles.rowBorder]}>
+    <View
+      testID="restart-history"
+      style={[styles.cardBody, settingsStyles.rowBorder]}
+      {...(anchored ? healthCardAnchorProps(anchorHost, "restarts") : null)}
+    >
       <View style={styles.requestHeader}>
         <Button
           variant="ghost"
@@ -439,8 +628,22 @@ function InstallationHistory({
                   busy={busy}
                   historical
                   linked={job.id === requestId}
+                  dismissible={dismissal?.dismissibleId === job.id}
+                  dismissed={
+                    job.status === "failed" && Boolean(dismissal?.dismissedIds.has(job.id))
+                  }
                 />
               ))}
+            </HistoryGroup>
+          ) : null}
+          {extraCount ? (
+            <HistoryGroup title="Maintenance requests">
+              <OtherHistory
+                model={model}
+                state={state}
+                target={anchorHost}
+                serviceDismissal={serviceDismissal}
+              />
             </HistoryGroup>
           ) : null}
           {bootstrapModel ? <BootstrapHistory model={bootstrapModel} /> : null}
@@ -516,11 +719,347 @@ function InstallationSystemAdvancedBody({ model }: { model: InstallationPanelMod
 }
 
 function InstallationActionStatus({
+  model,
   state,
+  target,
 }: {
+  model: InstallationPanelModel;
   state: ReturnType<InstallationPanelModel["getState"]>;
+  target: "host" | "container-daemon";
 }) {
-  return <SettingsStatusLine message={state.error ?? state.helperError} />;
+  const { t } = useTranslation();
+  const controlSize = useVortonTouch() ? "md" : "sm";
+  const dismiss = useCallback(() => model.dismissHelperError(), [model]);
+  // Helper, monitor and broker controls belong to Host even when Dev details are mounted.
+  const helperError = target === "host" ? state.helperError : null;
+  return (
+    <>
+      <SettingsStatusLine message={state.error} />
+      {helperError ? (
+        <Alert variant="error" description={helperError.split(/\r\n|\r|\n/, 1)[0]}>
+          <Button variant="ghost" size={controlSize} onPress={dismiss}>
+            {t("common.actions.dismiss")}
+          </Button>
+        </Alert>
+      ) : null}
+    </>
+  );
+}
+
+interface RestartDismissal {
+  /** The failed restart that is the latest for this environment and still counts. */
+  dismissibleId: string | null;
+  dismissedIds: ReadonlySet<string>;
+}
+
+/**
+ * A failed restart counts on System Health while it is the latest for its environment, so that
+ * one offers Dismiss. `state.jobs` already holds only this environment's restarts.
+ */
+function useRestartDismissal(
+  state: ReturnType<InstallationPanelModel["getState"]>,
+): RestartDismissal | null {
+  const dismissals = state.healthDismissals;
+  const jobs = state.jobs;
+  return useMemo(() => {
+    if (!dismissals) return null;
+    const dismissedIds = new Set(
+      dismissals.dismissals.filter((entry) => entry.queue === "restart").map((entry) => entry.id),
+    );
+    const latest = latestRestart(jobs);
+    const dismissibleId =
+      latest?.status === "failed" && !dismissedIds.has(latest.id) ? latest.id : null;
+    return { dismissibleId, dismissedIds };
+  }, [dismissals, jobs]);
+}
+
+/** Dismiss for failed service maintenance requests that still count on System Health. */
+function useServiceDismissal(
+  model: InstallationPanelModel,
+  state: ReturnType<InstallationPanelModel["getState"]>,
+): HealthDismissalControls | null {
+  const dismissals = state.healthDismissals;
+  const jobs = state.serviceQueue?.jobs;
+  const onDismiss = useCallback(
+    (job: { id: string }) => void model.dismissHealthFailure("maintenance-service", job.id),
+    [model],
+  );
+  return useMemo(() => {
+    if (!dismissals || !jobs) return null;
+    const records = withDismissals(jobs, dismissals, "maintenance-service");
+    return {
+      counted: new Set(recordsNeedingReview(records, byTarget).map((job) => job.id)),
+      dismissed: new Set(records.filter((job) => job.acknowledgedAt).map((job) => job.id)),
+      onDismiss,
+    };
+  }, [dismissals, jobs, onDismiss]);
+}
+
+/** A failed restart's Fix lands in History, which has to be open to show it. */
+function useRevealRestartHistory(
+  target: HealthCardHost,
+  restartsInHistory: boolean,
+  show: (visible: boolean) => void,
+) {
+  const reveal = useCallback(
+    (card: HealthCard) => {
+      if (card === "restarts" && restartsInHistory) show(true);
+    },
+    [restartsInHistory, show],
+  );
+  useOnHealthCardReveal(target, reveal);
+}
+
+type PanelState = ReturnType<InstallationPanelModel["getState"]>;
+
+/**
+ * This environment's restarts by whether they wait on the owner. A pending request that a newer
+ * one replaced is history; a failed one counts while it is the latest for the environment and
+ * the owner has not dismissed it, and then it waits.
+ */
+function groupRestarts(state: PanelState, dismissal: RestartDismissal | null) {
+  const pendingIds = new Set(state.pendingJobs.map((job) => job.id));
+  const latest = latestRestart(state.jobs);
+  const countedFailedId =
+    latest?.status === "failed" && !dismissal?.dismissedIds.has(latest.id) ? latest.id : null;
+  const decided = new Set(state.decidedIds);
+  const stateOf = (job: RestartJob): OwnerState =>
+    job.status === "pending" && !pendingIds.has(job.id)
+      ? "history"
+      : restartOwnerState(job, job.id === countedFailedId);
+  const pick = (only: ShownState) =>
+    state.jobs.filter((job) => inShown(stateOf(job), decided.has(job.id), only)).toReversed();
+  return {
+    decidedRestarts: pick("decided"),
+    waitingRestarts: pick("waiting"),
+    progressRestarts: pick("in-progress"),
+    history: pick("history"),
+  };
+}
+
+/** The service maintenance queue with only the records in one owner state, or null if none. */
+function serviceQueueSlice(
+  status: PanelState["serviceQueue"],
+  only: OwnerState,
+  dismissal: HealthDismissalControls | null,
+): PanelState["serviceQueue"] {
+  if (!status) return only === "waiting" ? status : null;
+  const counted = dismissal?.counted ?? countedIds(status.jobs);
+  const jobs = status.jobs.filter((job) => jobOwnerState(job, counted.has(job.id)) === only);
+  // The waiting slice keeps an unavailable queue's notice even with nothing listed.
+  if (!jobs.length && (only !== "waiting" || status.available)) return null;
+  return { ...status, jobs };
+}
+
+/** Everything in Host or Dev Details that waits on the owner, open with its one action. */
+function WaitingItems({
+  model,
+  state,
+  target,
+  restarts,
+  decidedRestarts,
+  requestId,
+  restartDismissal,
+  serviceDismissal,
+}: {
+  model: InstallationPanelModel;
+  state: PanelState;
+  target: HealthCardHost;
+  restarts: RestartJob[];
+  /** Restarts the owner decided in this visit, shown as one line until it ends. */
+  decidedRestarts: RestartJob[];
+  requestId: string | null;
+  restartDismissal: RestartDismissal | null;
+  serviceDismissal: HealthDismissalControls | null;
+}) {
+  return (
+    <>
+      <View {...healthCardAnchorProps(target, "services")}>
+        <MaintenanceServiceQueue
+          status={serviceQueueSlice(state.serviceQueue, "waiting", serviceDismissal)}
+          error={state.serviceQueueError}
+          refreshing={state.serviceQueueRefreshing}
+          busy={state.busy}
+          onRefresh={model.refreshServiceQueue}
+          onCancel={model.cancelMaintenanceService}
+          dismissal={serviceDismissal}
+        />
+      </View>
+      {target === "host" ? (
+        <InstallationServiceRequests model={model} state={state} only="waiting" />
+      ) : null}
+      {restarts.length ? (
+        <View {...healthCardAnchorProps(target, "restarts")}>
+          {restarts.map((job) => (
+            <RestartRequest
+              key={job.id}
+              job={job}
+              model={model}
+              busy={state.busy}
+              showActions={false}
+              linked={job.id === requestId}
+              dismissible={restartDismissal?.dismissibleId === job.id}
+            />
+          ))}
+        </View>
+      ) : null}
+      {decidedRestarts.map((job) => (
+        <DecidedLine
+          key={job.id}
+          label={restartTargetLabel(job)}
+          job={job}
+          status={restartStatus(job).label}
+        />
+      ))}
+    </>
+  );
+}
+
+/** Finished requests from the maintenance queues, for the History section. */
+function OtherHistory({
+  model,
+  state,
+  target,
+  serviceDismissal,
+}: {
+  model: InstallationPanelModel;
+  state: PanelState;
+  target: HealthCardHost;
+  serviceDismissal: HealthDismissalControls | null;
+}) {
+  return (
+    <>
+      <MaintenanceServiceQueue
+        status={serviceQueueSlice(state.serviceQueue, "history", serviceDismissal)}
+        error={null}
+        refreshing={false}
+        busy={state.busy}
+        onRefresh={model.refreshServiceQueue}
+        onCancel={model.cancelMaintenanceService}
+        dismissal={serviceDismissal}
+      />
+      {target === "host" ? (
+        <InstallationServiceRequests model={model} state={state} only="history" />
+      ) : null}
+    </>
+  );
+}
+
+function otherHistoryCount(
+  state: PanelState,
+  target: HealthCardHost,
+  serviceDismissal: HealthDismissalControls | null,
+): number {
+  const services = serviceQueueSlice(state.serviceQueue, "history", serviceDismissal);
+  return (
+    (services?.jobs.length ?? 0) + (target === "host" ? serviceRecordCount(state, "history") : 0)
+  );
+}
+
+/** Requests the installation or an agent is carrying out; nothing here needs the owner. */
+function InProgressSection({
+  model,
+  state,
+  target,
+  restarts,
+  serviceDismissal,
+}: {
+  model: InstallationPanelModel;
+  state: PanelState;
+  target: HealthCardHost;
+  restarts: RestartJob[];
+  serviceDismissal: HealthDismissalControls | null;
+}) {
+  const services = serviceQueueSlice(state.serviceQueue, "in-progress", serviceDismissal);
+  const count =
+    restarts.length +
+    (services?.jobs.length ?? 0) +
+    (target === "host" ? serviceRecordCount(state, "in-progress") : 0);
+  if (!count) return null;
+  const summary = restarts[0] ? quietLine(restarts[0]) : null;
+  return (
+    <SystemSection
+      title="In progress"
+      count={count}
+      summary={summary}
+      testID={`system-in-progress-${target}`}
+    >
+      {restarts.map((job) => (
+        <QuietRestart key={job.id} job={job} />
+      ))}
+      <MaintenanceServiceQueue
+        status={services}
+        error={null}
+        refreshing={false}
+        busy={state.busy}
+        onRefresh={model.refreshServiceQueue}
+        onCancel={model.cancelMaintenanceService}
+        dismissal={serviceDismissal}
+      />
+      {target === "host" ? (
+        <InstallationServiceRequests model={model} state={state} only="in-progress" />
+      ) : null}
+    </SystemSection>
+  );
+}
+
+/** Unattended maintenance and the recovery bookmark; open only when something there waits. */
+function MaintenanceSection({
+  model,
+  state,
+  target,
+}: {
+  model: InstallationPanelModel;
+  state: PanelState;
+  target: HealthCardHost;
+}) {
+  const coordinatorUnavailable = useCoordinatorUnavailable() && target === "host";
+  const headline = state.enrollmentStatus ? maintenanceHeadline(state.enrollmentStatus) : null;
+  // A blocked service or a recovery to reconcile waits on the owner.
+  const waiting = headline?.variant === "error";
+  const summary = coordinatorUnavailable
+    ? "Coordinator maintenance is unavailable"
+    : maintenanceSummary(headline?.label ?? null);
+  return (
+    <SystemSection
+      title="Maintenance"
+      summary={summary}
+      open={waiting}
+      revealHost={target}
+      revealCards={DASHBOARD_CARDS}
+      testID={`system-maintenance-${target}`}
+    >
+      {coordinatorUnavailable ? (
+        <Text style={styles.text}>
+          Coordinator maintenance is unavailable on this installation, and the reason is not known
+          yet. Restarts and updates still work and ask for your approval as usual.
+        </Text>
+      ) : null}
+      <View {...healthCardAnchorProps(target, "dashboard")}>
+        <MaintenanceDashboard
+          status={state.enrollmentStatus}
+          error={state.enrollmentError}
+          refreshing={state.enrollmentRefreshing}
+          onRefresh={model.refreshEnrollmentStatus}
+        >
+          <RecoveryBookmark
+            status={state.recoveryAccess}
+            error={state.recoveryAccessError}
+            refreshing={state.recoveryAccessRefreshing}
+            onRefresh={model.refreshRecoveryAccess}
+          />
+        </MaintenanceDashboard>
+      </View>
+    </SystemSection>
+  );
+}
+const DASHBOARD_CARDS: readonly HealthCard[] = ["dashboard"];
+
+/** The Maintenance header's one line, in plain words for an optional feature. */
+function maintenanceSummary(label: string | null): string | null {
+  if (label === "Ready") return "Unattended maintenance is ready";
+  if (label === "Not activated") return "Unattended maintenance is off";
+  return label;
 }
 
 function InstallationSystemDetailsBody({
@@ -544,14 +1083,11 @@ function InstallationSystemDetailsBody({
   );
   const [historyVisible, setHistoryVisible] = useState(false);
   const [sharingVisible, setSharingVisible] = useState(false);
-  const pendingIds = new Set(state.pendingJobs.map((job) => job.id));
-  const active = state.jobs
-    .filter(
-      (job) => pendingIds.has(job.id) || job.status === "approved" || job.status === "running",
-    )
-    .toReversed();
-  const activeIds = new Set(active.map((job) => job.id));
-  const history = state.jobs.filter((job) => !activeIds.has(job.id)).toReversed();
+  const restartDismissal = useRestartDismissal(state);
+  const { decidedRestarts, waitingRestarts, progressRestarts, history } = groupRestarts(
+    state,
+    restartDismissal,
+  );
   const selectedHistory = history.find((job) => job.id === requestId);
   const selectedHistoryId = selectedHistory?.id;
   const visibleHistory = selectedHistory
@@ -560,6 +1096,9 @@ function InstallationSystemDetailsBody({
   useEffect(() => {
     if (selectedHistoryId) setHistoryVisible(true);
   }, [selectedHistoryId]);
+  const restartsInHistory = waitingRestarts.length === 0;
+  const serviceDismissal = useServiceDismissal(model, state);
+  useRevealRestartHistory(target, restartsInHistory, setHistoryVisible);
   const missingRequest =
     requestId &&
     state.lastUpdatedAt &&
@@ -582,42 +1121,21 @@ function InstallationSystemDetailsBody({
   return (
     <View testID={`system-installation-details-${target}`}>
       <View style={settingsStyles.card} testID="installation-card">
-        <InstallationActionStatus state={state} />
+        <InstallationActionStatus model={model} state={state} target={target} />
         {target === "host" ? <CoordinatorMaintenanceReviews /> : null}
         {state.unlocked ? (
           <>
-            <MaintenanceDashboard
-              status={state.enrollmentStatus}
-              error={state.enrollmentError}
-              refreshing={state.enrollmentRefreshing}
-              onRefresh={model.refreshEnrollmentStatus}
-            >
-              <RecoveryBookmark
-                status={state.recoveryAccess}
-                error={state.recoveryAccessError}
-                refreshing={state.recoveryAccessRefreshing}
-                onRefresh={model.refreshRecoveryAccess}
-              />
-            </MaintenanceDashboard>
-            <MaintenanceServiceQueue
-              status={state.serviceQueue}
-              error={state.serviceQueueError}
-              refreshing={state.serviceQueueRefreshing}
-              busy={state.busy}
-              onRefresh={model.refreshServiceQueue}
-              onCancel={model.cancelMaintenanceService}
+            {/* Waiting on the owner: open, each with its one action (#656). */}
+            <WaitingItems
+              model={model}
+              state={state}
+              target={target}
+              restarts={waitingRestarts}
+              decidedRestarts={decidedRestarts}
+              requestId={requestId}
+              restartDismissal={restartDismissal}
+              serviceDismissal={serviceDismissal}
             />
-            {target === "host" ? <InstallationServiceRequests model={model} state={state} /> : null}
-            {active.map((job) => (
-              <RestartRequest
-                key={job.id}
-                job={job}
-                model={model}
-                busy={state.busy}
-                showActions={false}
-                linked={job.id === requestId}
-              />
-            ))}
             {missingRequest ? (
               <Text style={[styles.textInset, styles.text]}>
                 This restart request is no longer available.
@@ -657,7 +1175,20 @@ function InstallationSystemDetailsBody({
                 ) : null}
               </View>
             ) : null}
+            <InProgressSection
+              model={model}
+              state={state}
+              target={target}
+              restarts={progressRestarts}
+              serviceDismissal={serviceDismissal}
+            />
+            <MaintenanceSection model={model} state={state} target={target} />
             <InstallationHistory
+              state={state}
+              serviceDismissal={serviceDismissal}
+              anchorHost={target}
+              anchored={restartsInHistory}
+              dismissal={restartDismissal}
               history={visibleHistory}
               model={model}
               busy={state.busy}
@@ -673,43 +1204,190 @@ function InstallationSystemDetailsBody({
   );
 }
 
+/**
+ * The first record in a queue that still needs the owner, where its Health row's Fix lands.
+ * With none, the Fix lands on the queue's first record instead.
+ */
+function firstNeedingReview<T extends { id: string; status: string; target?: string }>(
+  jobs: readonly T[],
+): string | undefined {
+  return recordsNeedingReview(jobs, byTarget)[0]?.id ?? jobs[0]?.id;
+}
+
+/**
+ * Where a record shows. "decided" lists, in addition, requests the owner decided during this
+ * visit that no longer wait on them: one line each in the open area, so a tap on Approve
+ * visibly did something (#656). Their full card, with any Cancel, stays in its section.
+ */
+type ShownState = OwnerState | "decided";
+
+function inShown(base: OwnerState, decided: boolean, only: ShownState): boolean {
+  return only === "decided" ? decided && base !== "waiting" : base === only;
+}
+
+/** Records that still count on System Health, after the owner's dismissals. */
+function countedIds<T extends { id: string; status: string; target?: string }>(
+  jobs: readonly T[],
+): Set<string> {
+  return new Set(recordsNeedingReview(jobs, byTarget).map((job) => job.id));
+}
+
+/** Each Host maintenance queue's records, split by whether they wait on the owner (#656). */
+function classifyServiceRecords(state: ReturnType<InstallationPanelModel["getState"]>) {
+  // The owner's dismissals apply before anything is counted, anchored or marked superseded.
+  const dismissals = state.healthDismissals;
+  const broker = withDismissals(state.brokerJobs, dismissals, "preview-broker");
+  const monitor = withDismissals(state.monitorJobs, dismissals, "preview-monitor");
+  const helper = withDismissals(state.helperJobs, dismissals, "native-helper");
+  const decided = new Set(state.decidedIds);
+  const split = <T extends { id: string; status: string; stage?: string; target?: string }>(
+    jobs: readonly T[],
+  ) => {
+    const counted = countedIds(jobs);
+    return (only: ShownState) =>
+      jobs.filter((job) =>
+        inShown(jobOwnerState(job, counted.has(job.id)), decided.has(job.id), only),
+      );
+  };
+  return {
+    all: { broker, monitor, helper },
+    broker: split(broker),
+    monitor: split(monitor),
+    helper: split(helper),
+  };
+}
+
+/** How many Host maintenance records, instruction changes included, are in one state. */
+function serviceRecordCount(
+  state: ReturnType<InstallationPanelModel["getState"]>,
+  only: OwnerState,
+): number {
+  const records = classifyServiceRecords(state);
+  return (
+    records.broker(only).length +
+    records.monitor(only).length +
+    records.helper(only).length +
+    sessionHostJobs(state, only).length +
+    instructionRequests(state, only).length
+  );
+}
+
 function InstallationServiceRequests({
   model,
   state,
+  only,
 }: {
   model: InstallationPanelModel;
   state: ReturnType<InstallationPanelModel["getState"]>;
+  /** Which records to show: those waiting on the owner, in progress, or finished. */
+  only: OwnerState;
 }) {
+  const records = classifyServiceRecords(state);
+  const { broker: brokerJobs, monitor: monitorJobs, helper: helperJobs } = records.all;
+  const waiting = only === "waiting";
+  // A queue's Health Fix lands on its first record that still counts, which is always waiting.
+  const brokerAnchor = waiting ? firstNeedingReview(brokerJobs) : undefined;
+  const monitorAnchor = waiting ? firstNeedingReview(monitorJobs) : undefined;
+  const helperAnchor = waiting ? firstNeedingReview(helperJobs) : undefined;
+  // Older coordinators have no dismissal routes, so they get no Dismiss.
+  const dismissible = state.healthDismissals !== null;
   return (
     <>
-      {" "}
-      {state.brokerJobs.map((job) => (
+      {records.broker(only).map((job) => (
         <BrokerRequest
           key={`${job.id}:${job.revision}`}
           job={job}
           model={model}
           busy={state.busy}
+          anchored={job.id === brokerAnchor}
+          superseded={isSupersededFailure(job, brokerJobs, byTarget)}
+          dismissQueue={dismissible ? "preview-broker" : null}
         />
       ))}
-      {state.monitorJobs.map((job) => (
+      {records.monitor(only).map((job) => (
         <MonitorRequest
           key={`${job.id}:${job.revision}`}
           job={job}
           model={model}
           busy={state.busy}
+          anchored={job.id === monitorAnchor}
+          superseded={isSupersededFailure(job, monitorJobs, byTarget)}
+          dismissQueue={dismissible ? "preview-monitor" : null}
         />
       ))}
-      {state.helperJobs.map((job) => (
+      {records.helper(only).map((job) => (
         <HelperRequest
           key={`${job.id}:${job.revision}`}
           job={job}
           model={model}
           busy={state.busy}
+          anchored={job.id === helperAnchor}
+          superseded={isSupersededFailure(job, helperJobs, byTarget)}
+          dismissQueue={dismissible ? "native-helper" : null}
         />
       ))}
-      <SessionHostCard model={model} state={state} />
-      <InstructionRequestsCard model={model} state={state} />
+      <SessionHostCard model={model} state={state} only={only} />
+      <InstructionRequestsCard model={model} state={state} only={only} />
+      {waiting ? (
+        <>
+          {records.broker("decided").map((job) => (
+            <DecidedLine key={job.id} label={DECIDED_LABELS.broker} job={job} />
+          ))}
+          {records.monitor("decided").map((job) => (
+            <DecidedLine key={job.id} label={DECIDED_LABELS.monitor} job={job} />
+          ))}
+          {records.helper("decided").map((job) => (
+            <DecidedLine key={job.id} label={DECIDED_LABELS.helper} job={job} />
+          ))}
+          {sessionHostJobs(state, "decided").map((job) => (
+            <DecidedLine key={job.id} label={DECIDED_LABELS.sessionHost} job={job} />
+          ))}
+        </>
+      ) : null}
     </>
+  );
+}
+
+// Names of decided requests: one-line notes, not settings rows.
+const DECIDED_LABELS = {
+  broker: "Preview broker request",
+  monitor: "Preview monitor request",
+  helper: "Native helper request",
+  sessionHost: "Session host request",
+} as const;
+
+const DECIDED_STATUS: Record<string, string> = {
+  pending: "Waiting",
+  approved: "Approved",
+  running: "Running",
+  succeeded: "Done",
+  failed: "Failed",
+  rejected: "Rejected",
+  cancelled: "Cancelled",
+};
+
+/**
+ * A request the owner decided during this visit, in one line: what it is and where it stands,
+ * with its result once it finishes. It stays until the visit ends (#656).
+ */
+function DecidedLine({
+  label,
+  job,
+  status,
+}: {
+  label: string;
+  job: { id: string; status: string; detail?: string };
+  /** Overrides the plain status word, such as a restart's own status label. */
+  status?: string;
+}) {
+  const finished = !["pending", "approved", "running"].includes(job.status);
+  return (
+    <View style={[styles.cardBody, settingsStyles.rowBorder]} testID={`decided-${job.id}`}>
+      <Text style={settingsStyles.rowTitle}>
+        {`${label}: ${status ?? DECIDED_STATUS[job.status] ?? job.status}`}
+      </Text>
+      {finished && job.detail ? <Text style={styles.text}>{job.detail}</Text> : null}
+    </View>
   );
 }
 
@@ -1087,6 +1765,8 @@ export function RestartRequest({
   historical = false,
   linked = false,
   showActions = true,
+  dismissible = false,
+  dismissed = false,
 }: {
   job: RestartJob;
   model: InstallationPanelModel;
@@ -1094,8 +1774,13 @@ export function RestartRequest({
   historical?: boolean;
   linked?: boolean;
   showActions?: boolean;
+  /** The failure still counts on System Health and the coordinator records dismissals. */
+  dismissible?: boolean;
+  /** The owner dismissed this failure; it stays in history. */
+  dismissed?: boolean;
 }) {
-  const status = restartStatus(job, historical);
+  const status = restartBadge(job, historical, dismissed);
+  const summary = restartRepairGuidance(job) ?? restartRequestSummary(job);
   const source = Boolean(job.update || job.sourceBatch);
   useEffect(() => {
     if (!linked || !isWeb) return;
@@ -1116,7 +1801,7 @@ export function RestartRequest({
           <StatusBadge {...status} />
         </View>
         <Text style={styles.text} testID={`restart-summary-${job.id}`}>
-          {restartRepairGuidance(job) ?? restartRequestSummary(job)}
+          {summary}
           {source && job.status === "pending" && !restartBlockingReason(job)
             ? ` Approval lets the submitted code and build scripts run on ${job.target === "host" ? "Host" : "Dev"} and may interrupt its tasks and terminals.`
             : null}
@@ -1124,6 +1809,12 @@ export function RestartRequest({
             ? " The approved update is being built and installed."
             : null}
         </Text>
+        {job.detail && job.detail !== summary ? (
+          <Text selectable style={job.status === "failed" ? styles.error : styles.text}>
+            {job.detail}
+          </Text>
+        ) : null}
+        <RestartDismiss job={job} model={model} busy={busy} dismissible={dismissible} />
         <RestartDetails job={job} />
         {showActions ? (
           <RestartActions job={job} model={model} busy={busy} historical={historical} />
@@ -1133,31 +1824,153 @@ export function RestartRequest({
   );
 }
 
+// Status badges inside request cards, not settings rows.
+const SUPERSEDED_BADGE = "Superseded";
+const DISMISSED_BADGE = "Dismissed";
+const STALE_BADGE = "Stale";
+
+/** A request's status, or "Superseded" for a failure a later success replaced. */
+function RequestStatusBadge({
+  job,
+  superseded,
+  recoveryLabel,
+}: {
+  job: { status: string; stage?: string; acknowledgedAt?: string };
+  superseded: boolean;
+  recoveryLabel: string;
+}) {
+  if (job.stage === "recovery_required")
+    return <StatusBadge label={recoveryLabel} variant="warning" />;
+  if (superseded) return <StatusBadge label={SUPERSEDED_BADGE} variant="muted" />;
+  if (job.status === "failed" && job.acknowledgedAt)
+    return <StatusBadge label={DISMISSED_BADGE} variant="muted" />;
+  return <StatusBadge label={job.status} variant={job.status === "failed" ? "warning" : "muted"} />;
+}
+
+/** Where a failed record's Dismiss is recorded, or null where the coordinator has none. */
+type DismissQueue = HealthDismissalQueue | null;
+
+/**
+ * Why a failed request failed, shown on the card so the owner can judge it without opening
+ * Details, with Dismiss when the failure still counts on System Health. A superseded failure
+ * says it no longer needs them; a dismissed one keeps its detail in history.
+ */
+function FailedRequestNote({
+  job,
+  superseded,
+  model,
+  busy,
+  dismissQueue,
+  noun,
+}: {
+  job: { id: string; status: string; stage?: string; detail: string; acknowledgedAt?: string };
+  superseded: boolean;
+  model: InstallationPanelModel;
+  busy: boolean;
+  dismissQueue: DismissQueue;
+  /** Names the record for the Dismiss button's accessibility label. */
+  noun: string;
+}) {
+  if (job.status !== "failed") return null;
+  if (superseded) return <Text style={styles.text}>A later request succeeded.</Text>;
+  // A record that needs recovery is recovered, not dismissed; the coordinator refuses it too.
+  const dismissible = dismissQueue && !job.acknowledgedAt && job.stage !== "recovery_required";
+  return (
+    <>
+      {job.detail ? (
+        <Text selectable style={styles.error}>
+          {job.detail}
+        </Text>
+      ) : null}
+      {dismissible ? (
+        <DismissFailureButton
+          model={model}
+          busy={busy}
+          queue={dismissQueue}
+          id={job.id}
+          noun={noun}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/** Dismisses one failed record from System Health; the record stays in its history. */
+function DismissFailureButton({
+  model,
+  busy,
+  queue,
+  id,
+  noun,
+}: {
+  model: InstallationPanelModel;
+  busy: boolean;
+  queue: HealthDismissalQueue;
+  id: string;
+  noun: string;
+}) {
+  const size = useVortonTouch() ? "md" : "sm";
+  const dismiss = useCallback(() => {
+    void model.dismissHealthFailure(queue, id);
+  }, [id, model, queue]);
+  return (
+    <ActionFooter style={styles.actions}>
+      <RestartActionButton
+        testID={`health-dismiss-${id}`}
+        size={size}
+        variant="outline"
+        disabledReason={busy ? "Another installation action is running" : null}
+        onPress={dismiss}
+        accessibilityLabel={`Dismiss failed ${noun}`}
+      >
+        Dismiss
+      </RestartActionButton>
+    </ActionFooter>
+  );
+}
+
 function BrokerRequest({
   job,
   model,
   busy,
+  anchored = false,
+  superseded = false,
+  dismissQueue = null,
 }: {
   job: BrokerReviewJob;
   model: InstallationPanelModel;
   busy: boolean;
+  /** Where this queue's Health Fix lands. */
+  anchored?: boolean;
+  /** Failed, then replaced by a later success on the same target. */
+  superseded?: boolean;
+  dismissQueue?: DismissQueue;
 }) {
   const [expanded, setExpanded] = useState(false);
   const size = useVortonTouch() ? "md" : "sm";
   const toggle = useCallback(() => setExpanded((value) => !value), []);
   return (
-    <View style={[styles.cardBody, settingsStyles.rowBorder]} testID={`broker-request-${job.id}`}>
+    <View
+      style={[styles.cardBody, settingsStyles.rowBorder]}
+      testID={`broker-request-${job.id}`}
+      {...(anchored ? healthCardAnchorProps("host", "broker") : null)}
+    >
       <View style={styles.requestHeader}>
         <Text style={settingsStyles.rowTitle}>
           {job.target === "preview-broker-deployment"
             ? "Preview broker consumer deployment"
             : "Preview broker channel trust"}
         </Text>
-        <StatusBadge
-          label={job.stage === "recovery_required" ? "Needs inspection" : job.status}
-          variant={job.stage === "recovery_required" ? "warning" : "muted"}
-        />
+        <RequestStatusBadge job={job} superseded={superseded} recoveryLabel="Needs inspection" />
       </View>
+      <FailedRequestNote
+        job={job}
+        superseded={superseded}
+        model={model}
+        busy={busy}
+        dismissQueue={dismissQueue}
+        noun="preview broker request"
+      />
       <Text style={styles.text}>{brokerReviewSummary(job)}</Text>
       <Text style={styles.text}>{job.reason}</Text>
       <Button
@@ -1193,11 +2006,11 @@ function BrokerRequest({
             {job.target === "preview-broker-deployment"
               ? job.plan.registrations.map(
                   (item) =>
-                    `\nRegistration: ${item.domain}/${item.label} (${item.disposition})\nRoot: ${item.root}\nEnabled: ${item.enabled}; override: ${item.override}\nProcess: ${item.process ? `PID ${item.process.pid}; birth ${item.process.birth.join(":")}; UID ${item.process.uid}; argv ${JSON.stringify(item.process.argv)}` : "idle, no registered process"}`,
+                    `\nRegistration: ${item.domain}/${item.label} (${item.disposition})\nRoot: ${item.root}\nEnabled: ${item.enabled}; override: ${item.override}\nProcess: ${item.process ? `PID ${item.process.pid}; birth ${item.process.birth.join(":")}; UID ${item.process.uid}; argv ${JSON.stringify(item.process.argv)}` : "idle, no registered process"}\n${brokerAdmissionDescription(item.admission)}`,
                 )
               : null}
             {job.target === "preview-broker-deployment"
-              ? `\nScope: only the declared managed routes and ${job.plan.manualParticipants.length} manual participants are known. No new manual broker calls until release.\nResume is allowed only while legacy channel identity still refuses request consumption.`
+              ? `\nScope: only the declared managed routes and ${job.plan.manualParticipants.length} manual participants are known. No new manual broker calls until release.\n${brokerDeploymentResumeDescription(job.plan.registrations)}`
               : null}
             {job.target === "preview-broker-deployment"
               ? job.plan.manualParticipants.map(
@@ -1258,23 +2071,40 @@ function MonitorRequest({
   job,
   model,
   busy,
+  anchored = false,
+  superseded = false,
+  dismissQueue = null,
 }: {
   job: PreviewMonitorJob;
   model: InstallationPanelModel;
   busy: boolean;
+  /** Where this queue's Health Fix lands. */
+  anchored?: boolean;
+  /** Failed, then replaced by a later success on the same target. */
+  superseded?: boolean;
+  dismissQueue?: DismissQueue;
 }) {
   const [expanded, setExpanded] = useState(false);
   const size = useVortonTouch() ? "md" : "sm";
   const toggle = useCallback(() => setExpanded((value) => !value), []);
   return (
-    <View style={[styles.cardBody, settingsStyles.rowBorder]} testID={`monitor-request-${job.id}`}>
+    <View
+      style={[styles.cardBody, settingsStyles.rowBorder]}
+      testID={`monitor-request-${job.id}`}
+      {...(anchored ? healthCardAnchorProps("host", "monitor") : null)}
+    >
       <View style={styles.requestHeader}>
         <Text style={settingsStyles.rowTitle}>Dev preview monitor</Text>
-        <StatusBadge
-          label={job.stage === "recovery_required" ? "Needs inspection" : job.status}
-          variant={job.stage === "recovery_required" ? "warning" : "muted"}
-        />
+        <RequestStatusBadge job={job} superseded={superseded} recoveryLabel="Needs inspection" />
       </View>
+      <FailedRequestNote
+        job={job}
+        superseded={superseded}
+        model={model}
+        busy={busy}
+        dismissQueue={dismissQueue}
+        noun="preview monitor request"
+      />
       <Text style={styles.text}>{monitorReviewSummary(job)}</Text>
       <Text style={styles.text}>{job.reason}</Text>
       <Button variant="ghost" size={size} onPress={toggle} {...disclosureProps(expanded)}>
@@ -1338,10 +2168,18 @@ function HelperRequest({
   job,
   model,
   busy,
+  anchored = false,
+  superseded = false,
+  dismissQueue = null,
 }: {
   job: NativeHelperJob;
   model: InstallationPanelModel;
   busy: boolean;
+  /** Where this queue's Health Fix lands. */
+  anchored?: boolean;
+  /** Failed, then replaced by a later success on the same target. */
+  superseded?: boolean;
+  dismissQueue?: DismissQueue;
 }) {
   const [expanded, setExpanded] = useState(false);
   const controlSize = useVortonTouch() ? "md" : "sm";
@@ -1350,14 +2188,23 @@ function HelperRequest({
   if (job.stage === "recovery_required") actions = ["verify-installed"];
   else if (job.status === "pending" || job.status === "approved") actions = ["approve", "cancel"];
   return (
-    <View style={[styles.cardBody, settingsStyles.rowBorder]} testID={`helper-request-${job.id}`}>
+    <View
+      style={[styles.cardBody, settingsStyles.rowBorder]}
+      testID={`helper-request-${job.id}`}
+      {...(anchored ? healthCardAnchorProps("host", "helper") : null)}
+    >
       <View style={styles.requestHeader}>
         <Text style={settingsStyles.rowTitle}>Native helper</Text>
-        <StatusBadge
-          label={job.stage === "recovery_required" ? "Needs recovery" : job.status}
-          variant={job.stage === "recovery_required" ? "warning" : "muted"}
-        />
+        <RequestStatusBadge job={job} superseded={superseded} recoveryLabel="Needs recovery" />
       </View>
+      <FailedRequestNote
+        job={job}
+        superseded={superseded}
+        model={model}
+        busy={busy}
+        dismissQueue={dismissQueue}
+        noun="native helper request"
+      />
       <Text style={styles.text}>{helperReviewSummary(job)}</Text>
       <Button variant="ghost" size={controlSize} onPress={toggle} {...disclosureProps(expanded)}>
         Details
@@ -1428,46 +2275,79 @@ function HelperActionButton({
  * Agent-proposed changes to the shared agent instructions. Nothing changes until the owner presses
  * Apply, which applies exactly the text shown. Hidden for coordinators without instruction requests.
  */
+/** Instruction change requests in one owner state; settled ones are the newest three. */
+function instructionRequests(
+  state: ReturnType<InstallationPanelModel["getState"]>,
+  only: OwnerState,
+): InstructionRequest[] {
+  const overview = state.instructionRequests;
+  if (!overview) return [];
+  const settled = new Set(
+    overview.requests
+      .filter((request) => request.status !== "pending")
+      .slice(-3)
+      .map((request) => request.id),
+  );
+  return overview.requests.filter((request) => {
+    if (request.status !== "pending" && !settled.has(request.id)) return false;
+    const stale = instructionRequestIsStale(request, overview.revision);
+    return instructionOwnerState(request, stale) === only;
+  });
+}
+
 function InstructionRequestsCard({
   model,
   state,
+  only,
 }: {
   model: InstallationPanelModel;
   state: ReturnType<InstallationPanelModel["getState"]>;
+  only: OwnerState;
 }) {
   const size = useVortonTouch() ? "md" : "sm";
   const overview = state.instructionRequests;
   if (!overview) return null;
-  const pending = overview.requests.filter((request) => request.status === "pending");
-  const recent = overview.requests
-    .filter((request) => request.status !== "pending")
-    .slice(-3)
-    .toReversed();
-  if (!pending.length && !recent.length && !state.instructionError) return null;
+  const shown = instructionRequests(state, only);
+  const pending = shown.filter((request) => request.status === "pending");
+  const recent = shown.filter((request) => request.status !== "pending").toReversed();
+  // A request error is something to act on, so it shows with the waiting requests.
+  const error = only === "waiting" ? state.instructionError : null;
+  if (!pending.length && !recent.length && !error) return null;
+  // Stale requests were written against older instructions and can only be rejected; current
+  // ones come first, so Fix lands on the one the owner can approve.
+  const isStale = (request: InstructionRequest) =>
+    instructionRequestIsStale(request, overview.revision);
+  const current = pending.filter((request) => !isStale(request));
+  const ordered = [...current, ...pending.filter(isStale)];
   return (
-    <View style={[styles.cardBody, settingsStyles.rowBorder]} testID="instruction-requests-card">
+    <View
+      style={[styles.cardBody, settingsStyles.rowBorder]}
+      testID={only === "waiting" ? "instruction-requests-card" : `instruction-requests-${only}`}
+      {...(only === "waiting" ? healthCardAnchorProps("host", "instructions") : null)}
+    >
       <View style={styles.requestHeader}>
         <Text style={settingsStyles.rowTitle}>Agent instruction changes</Text>
         <StatusBadge
-          label={pending.length ? `${pending.length} pending` : "None pending"}
-          variant={pending.length ? "warning" : "muted"}
+          label={current.length ? `${current.length} pending` : "None pending"}
+          variant={current.length ? "warning" : "muted"}
         />
       </View>
-      {state.instructionError ? (
+      {error ? (
         <>
           <Text accessibilityRole="alert" style={styles.error}>
-            {state.instructionError}
+            {error}
           </Text>
           <Button variant="ghost" size={size} onPress={model.dismissInstructionError}>
             Dismiss
           </Button>
         </>
       ) : null}
-      {pending.map((request) => (
+      {ordered.map((request) => (
         <InstructionRequestReview
           key={request.id}
           request={request}
           current={overview.appendSystemPrompt ?? ""}
+          stale={isStale(request)}
           model={model}
           busy={state.busy}
         />
@@ -1486,11 +2366,14 @@ type InstructionRequest = InstructionRequestQuery["requests"][number];
 function InstructionRequestReview({
   request,
   current,
+  stale,
   model,
   busy,
 }: {
   request: InstructionRequest;
   current: string;
+  /** Written against older instructions: the coordinator would refuse to apply it. */
+  stale: boolean;
   model: InstallationPanelModel;
   busy: boolean;
 }) {
@@ -1514,7 +2397,14 @@ function InstructionRequestReview({
           label={fromDev ? "From Dev (untrusted)" : "From Host"}
           variant={fromDev ? "error" : "muted"}
         />
+        {stale ? <StatusBadge label={STALE_BADGE} variant="muted" /> : null}
       </View>
+      {stale ? (
+        <Text style={styles.text} testID={`instruction-${request.id}-stale`}>
+          Instructions changed after this request, so it can no longer be applied. Reject it; the
+          agent can send a new one.
+        </Text>
+      ) : null}
       <Text selectable style={styles.text} numberOfLines={1}>
         {`Requester (as named by the agent): ${request.requester}`}
       </Text>
@@ -1559,15 +2449,17 @@ function InstructionRequestReview({
         >
           Reject
         </RestartActionButton>
-        <RestartActionButton
-          testID={`instruction-${request.id}-approve`}
-          size={size}
-          variant="destructive"
-          disabledReason={busy ? "Another installation action is running" : null}
-          onPress={approve}
-        >
-          Apply to all agents
-        </RestartActionButton>
+        {stale ? null : (
+          <RestartActionButton
+            testID={`instruction-${request.id}-approve`}
+            size={size}
+            variant="destructive"
+            disabledReason={busy ? "Another installation action is running" : null}
+            onPress={approve}
+          >
+            Apply to all agents
+          </RestartActionButton>
+        )}
       </ActionFooter>
     </View>
   );
@@ -1644,6 +2536,9 @@ function DeliveryModeCard({ state }: { state: ReturnType<InstallationPanelModel[
   );
 }
 
+// React Native's types omit `aria-level`; without it React Native Web renders the heading as h1.
+const CUSTOM_DOMAIN_HEADING = { "aria-level": 5 } as object;
+
 const CUSTOM_DOMAIN_CHANGE_TEXT = {
   running: "The coordinator is restarting with this domain. Agents keep running.",
   succeeded: "The coordinator restarted with this domain.",
@@ -1676,16 +2571,31 @@ function CustomDomainCard({
   const status = state.customDomain;
   const [draft, setDraft] = useState<string | null>(null);
   const value = normalizeCustomDomain(draft ?? status?.origin ?? "");
-  const save = useCallback(() => {
-    void model.changeCustomDomain(value === "" ? null : value).then(() => setDraft(null));
-  }, [model, value]);
+  const origin = status?.origin ?? null;
+  const save = useCallback(async () => {
+    // Removing the domain restarts the coordinator and cuts off anyone using that address.
+    if (value === "" && origin) {
+      const confirmed = await confirmDialog({
+        title: "Remove the custom domain?",
+        message: `This installation stops answering at ${origin}. Saving restarts the coordinator; agents keep running.`,
+        confirmLabel: "Remove domain",
+        destructive: true,
+      });
+      if (!confirmed) return;
+    }
+    await model.changeCustomDomain(value === "" ? null : value);
+    setDraft(null);
+  }, [model, origin, value]);
+  const submit = useCallback(() => void save(), [save]);
   if (!status) return null;
   const last = status.lastChange;
   const running = last?.status === "running";
   const unchanged = value === (status.origin ?? "");
   return (
     <View style={[styles.cardBody, settingsStyles.rowBorder]} testID="custom-domain-card">
-      <Text style={settingsStyles.rowTitle}>Custom domain</Text>
+      <Text style={settingsStyles.rowTitle} accessibilityRole="header" {...CUSTOM_DOMAIN_HEADING}>
+        Custom domain
+      </Text>
       <Text style={styles.text}>
         {status.origin
           ? `This installation also answers at ${status.origin}.`
@@ -1695,31 +2605,28 @@ function CustomDomainCard({
       {status.available ? (
         <>
           <Field label="Domain">
-            <FormTextInput
+            {/* Saving restarts the coordinator, so it stays an explicit submit. */}
+            <JoinedField
               size="md"
+              label="Custom domain"
               autoCapitalize="none"
               autoCorrect={false}
               keyboardType="url"
               placeholder="https://vorteo.example.com"
               initialValue={status.origin ?? ""}
               onChangeText={setDraft}
-              editable={!state.busy && !running}
-              accessibilityLabel="Custom domain"
+              onSubmit={submit}
+              submitLabel={value === "" && status.origin ? "Remove domain" : "Save domain"}
+              submitDisabled={unchanged}
+              disabled={state.busy || running}
               testID="custom-domain-input"
+              submitTestID="custom-domain-save"
             />
           </Field>
           <Text style={styles.text}>
             Point the domain&apos;s DNS and HTTPS proxy at this Host first. Saving restarts only the
             coordinator; this page reconnects in a few seconds.
           </Text>
-          <Button
-            size="md"
-            disabled={state.busy || running || unchanged}
-            onPress={save}
-            testID="custom-domain-save"
-          >
-            {value === "" && status.origin ? "Remove domain" : "Save domain"}
-          </Button>
         </>
       ) : null}
       <SettingsStatusLine
@@ -1730,12 +2637,30 @@ function CustomDomainCard({
   );
 }
 
+/** Session host jobs in one owner state, newest first, with the owner's dismissals applied. */
+function sessionHostJobs(
+  state: ReturnType<InstallationPanelModel["getState"]>,
+  only: ShownState,
+): SessionHostJob[] {
+  const overview = state.sessionHost;
+  if (!overview) return [];
+  const jobs = withDismissals(overview.jobs, state.healthDismissals, "session-host");
+  const counted = new Set(recordsNeedingReview(jobs, byTargetAndOperation).map((job) => job.id));
+  const decided = new Set(state.decidedIds);
+  return jobs
+    .filter((job) => inShown(jobOwnerState(job, counted.has(job.id)), decided.has(job.id), only))
+    .toSorted((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
 function SessionHostCard({
   model,
   state,
+  only,
 }: {
   model: InstallationPanelModel;
   state: ReturnType<InstallationPanelModel["getState"]>;
+  /** Waiting shows the controls and the requests waiting on the owner; others list requests. */
+  only: OwnerState;
 }) {
   const size = useVortonTouch() ? "md" : "sm";
   const install = useCallback(() => {
@@ -1762,9 +2687,35 @@ function SessionHostCard({
   );
   if (!overview) return null;
   const review = { busy: state.busy, unlocked: state.unlocked };
+  const jobs = withDismissals(overview.jobs, state.healthDismissals, "session-host");
+  const shownJobs = sessionHostJobs(state, only);
+  const dismissQueue = state.healthDismissals ? "session-host" : null;
+  if (only !== "waiting")
+    return (
+      <>
+        {shownJobs.map((job) => (
+          <SessionHostRequest
+            key={`${job.id}:${job.revision}`}
+            job={job}
+            model={model}
+            busy={state.busy}
+            superseded={isSupersededFailure(job, jobs, byTargetAndOperation)}
+            dismissQueue={dismissQueue}
+          />
+        ))}
+      </>
+    );
+  // Fix lands on the request that needs the owner, or on the card when none does.
+  const anchorJob = recordsNeedingReview(jobs, byTargetAndOperation).find((job) =>
+    shownJobs.some((shown) => shown.id === job.id),
+  )?.id;
   return (
     <>
-      <View style={[styles.cardBody, settingsStyles.rowBorder]} testID="session-host-card">
+      <View
+        style={[styles.cardBody, settingsStyles.rowBorder]}
+        testID="session-host-card"
+        {...(anchorJob ? null : healthCardAnchorProps("host", "session-host"))}
+      >
         <View style={styles.requestHeader}>
           <Text style={settingsStyles.rowTitle}>Session host</Text>
           <StatusBadge
@@ -1840,12 +2791,15 @@ function SessionHostCard({
           </Text>
         ) : null}
       </View>
-      {visibleSessionHostJobs(overview.jobs).map((job) => (
+      {shownJobs.map((job) => (
         <SessionHostRequest
           key={`${job.id}:${job.revision}`}
           job={job}
           model={model}
           busy={state.busy}
+          anchored={job.id === anchorJob}
+          superseded={isSupersededFailure(job, jobs, byTargetAndOperation)}
+          dismissQueue={dismissQueue}
         />
       ))}
     </>
@@ -1861,10 +2815,16 @@ function SessionHostRequest({
   job,
   model,
   busy,
+  anchored = false,
+  superseded = false,
+  dismissQueue = null,
 }: {
   job: SessionHostJob;
   model: InstallationPanelModel;
   busy: boolean;
+  anchored?: boolean;
+  superseded?: boolean;
+  dismissQueue?: DismissQueue;
 }) {
   const [expanded, setExpanded] = useState(false);
   const size = useVortonTouch() ? "md" : "sm";
@@ -1875,11 +2835,20 @@ function SessionHostRequest({
     <View
       style={[styles.cardBody, settingsStyles.rowBorder]}
       testID={`session-host-request-${job.id}`}
+      {...(anchored ? healthCardAnchorProps("host", "session-host") : null)}
     >
       <View style={styles.requestHeader}>
         <Text style={settingsStyles.rowTitle}>{sessionHostOperationTitle(job.operation)}</Text>
-        <StatusBadge label={job.status} variant={job.status === "failed" ? "warning" : "muted"} />
+        <RequestStatusBadge job={job} superseded={superseded} recoveryLabel="Needs recovery" />
       </View>
+      <FailedRequestNote
+        job={job}
+        superseded={superseded}
+        model={model}
+        busy={busy}
+        dismissQueue={dismissQueue}
+        noun="session host request"
+      />
       <Text style={styles.text}>{sessionHostReviewSummary(job)}</Text>
       <Text style={styles.text}>{job.reason}</Text>
       {reviewing ? null : (
@@ -2202,7 +3171,6 @@ function RestartDetails({ job }: { job: RestartJob }) {
               Recovery verified by request {job.factoryRuntimeRecoveredBy}.
             </Text>
           ) : null}
-          {job.status === "failed" ? <Text style={styles.error}>{job.detail}</Text> : null}
         </SettingsExpansion>
       ) : null}
     </View>
@@ -2242,7 +3210,6 @@ function SourceUpdateDetails({ job }: { job: RestartJob }) {
     <View style={styles.historyItem}>
       {job.sourceBatch ? (
         <>
-          <Text style={styles.text}>{job.detail}</Text>
           {current.map((item) => (
             <SourceContribution key={item.id} item={item} />
           ))}
@@ -2425,10 +3392,17 @@ function SystemAttentionNoticeBody({
 }) {
   const state = useSyncExternalStore(model.subscribe, model.getState, model.getState);
   const router = useRouter();
-  const open = useCallback(() => router.push("/settings/system"), [router]);
+  // An open settings page scrolls to the health list and focuses it. Pushing a route there would
+  // stack a second settings page over the first, and do nothing when System is already named.
+  const open = useCallback(() => {
+    if (!requestSettingsJump(SYSTEM_HEALTH_TARGET)) router.push(SYSTEM_HEALTH_ROUTE);
+  }, [router]);
   const client = useInstallationOwnerClient();
   const upgrades = useInstallationUpgradeStatus(client);
-  const count = systemAttentionCount(state, upgrades.data?.upgrades);
+  // The Health list's rows: the installation rows read here, plus the provider, primary
+  // connection and update rows the list last published. No provider query runs from here.
+  const extras = useHealthExtrasCount();
+  const count = systemHealthItems(state, upgradesStillOpen(upgrades.data)).length + extras;
   if (!count) return null;
   const label = `System needs attention (${count})`;
   if (rail)
@@ -2454,6 +3428,7 @@ function SystemAttentionNoticeBody({
       onPress={open}
       leftIcon={TriangleAlert}
       textStyle={styles.systemNoticeText}
+      accessibilityHint="Opens the System health list"
       testID="installation-restart-banner"
     >
       {label}
