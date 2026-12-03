@@ -8,6 +8,7 @@ import { collectDashboardSources } from "./dashboard-sources.js";
 import { createNewsletterAudienceCollector } from "./dashboard-newsletter-audience.js";
 import { createDashboardIntervalUsage } from "./dashboard-usage.js";
 import { loadPersistedConfig } from "./persisted-config.js";
+import { RestartHoldError } from "./agent/restart-hold.js";
 import { BlockedTaskReviewService } from "./agent/task-checklist/review-service.js";
 import { ChecklistWakeService } from "./agent/task-checklist/wake-service.js";
 import { AccountQuotaGate } from "./agent/usage-limit/account-quota-gate.js";
@@ -3222,6 +3223,11 @@ export async function createPaseoDaemon(
     await idleRuntimeCleanup.close();
     // Freeze both ingress and registration before taking the agent closure snapshot.
     wsServer?.prepareForShutdown();
+    // A finish notification still waiting for its coordinator's turn is refused as a restart hold
+    // while its subscription runs, so the subscription stores the outcome and the restarted daemon
+    // delivers it once. Let the refusals reach their handlers before observers stop.
+    wsServer?.agentMessages.refuseReplayable(new RestartHoldError());
+    await new Promise<void>((resolve) => setImmediate(resolve));
     await finishSubscriptions.close();
     await wsServer?.agentMessages.close();
     agentManager.prepareForShutdown();

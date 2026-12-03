@@ -813,6 +813,16 @@ export class VoiceAssistantWebSocketServer {
     this.agentStorage = agentStorage;
     this.agentMessages = createAgentMessageDelivery({
       dispatch: async (batch) => {
+        // Owner messages go first at a turn boundary. Without this, a coordinator with busy
+        // children starts a new turn for every child message and its owner queue, which only
+        // delivers to an idle thread, can wait for hours. A batch yields once, then goes next.
+        if (
+          batch.deferWhenBusy &&
+          !batch.yieldedToOwner &&
+          this.atTurnBoundary(batch.recipientId) &&
+          (await this.messageQueue.hasPendingItems(batch.recipientId))
+        )
+          return "yield_to_owner";
         const { disposition } = await sendPreparedPromptToAgent({
           agentManager,
           agentStorage,
@@ -822,6 +832,7 @@ export class VoiceAssistantWebSocketServer {
           sessionMode: batch.sessionMode,
           clearPendingPermissions: batch.clearPendingPermissions,
           unarchive: batch.unarchive,
+          deferWhenBusy: batch.deferWhenBusy,
           runOptions: { clientMessageId: batch.messageIds[0] },
           onDispatch: batch.onDispatch,
           logger: this.logger,
@@ -1397,6 +1408,8 @@ export class VoiceAssistantWebSocketServer {
       if (signatures.get(agent.id) === signature) return;
       signatures.set(agent.id, signature);
       this.messageQueue.wake(agent.id);
+      // A turn boundary lets agent messages that waited for the running turn go out.
+      this.agentMessages.retry(agent.id);
     });
     await this.messageQueue.startDelivery(
       createAgentQueueDelivery({
@@ -1406,6 +1419,18 @@ export class VoiceAssistantWebSocketServer {
         logger: this.logger,
         providerSnapshotManager: this.providerSnapshotManager,
       }),
+    );
+  }
+
+  /** True when the agent's next message would start a turn rather than join or replace one. */
+  private atTurnBoundary(agentId: string): boolean {
+    const agent = this.agentManager.getAgent(agentId);
+    // A released session reopens on demand; the queue worker loads it for the owner's message.
+    if (!agent) return true;
+    return (
+      agent.lifecycle === "idle" &&
+      agent.activeTurnId === null &&
+      !this.agentManager.hasInFlightRun(agentId)
     );
   }
 

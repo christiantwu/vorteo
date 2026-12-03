@@ -736,6 +736,8 @@ export interface AgentManagerOptions {
 
 export type ActiveTurnSteerDispatchResult =
   | { status: "inactive" | "steered" }
+  // Only with fallback "defer": the turn is running and could not take the message.
+  | { status: "busy" }
   | { status: "replaced"; iterator: AsyncGenerator<AgentStreamEvent> };
 
 function stripSteerOptions(options?: AgentSteerOptions): AgentRunOptions | undefined {
@@ -7975,10 +7977,17 @@ export class AgentManager {
     return result;
   }
 
+  /**
+   * fallback "defer" never cancels the running turn: a refused steer reports busy so the caller
+   * can deliver at the next turn boundary. Agent messages use it, because providers such as
+   * ACP Antigravity only accept a steer while the turn waits on background tools, and replacing
+   * a coordinator's turn for every child notification discards the work it was doing.
+   */
   async steerOrReplaceActiveTurn(
     agentId: string,
     prompt: AgentPromptInput,
     options?: AgentSteerOptions,
+    fallback: "replace" | "defer" = "replace",
   ): Promise<ActiveTurnSteerDispatchResult> {
     // During a restart hold a message may still join a turn that is already running: that adds
     // no new work, and it lets a coordinator waiting on a child's reply finish its turn. Starting
@@ -8020,6 +8029,11 @@ export class AgentManager {
       : { status: "unavailable" as const };
     if (result.status === "accepted") {
       return { status: "steered" };
+    }
+    if (fallback === "defer") {
+      return agent.activeForegroundTurnId === null && agent.activeTurnId === expectedTurnId
+        ? { status: "inactive" }
+        : { status: "busy" };
     }
     this.assertAcceptingAgentRegistrations();
 
