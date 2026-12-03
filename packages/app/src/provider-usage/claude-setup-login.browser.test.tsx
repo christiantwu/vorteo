@@ -104,6 +104,21 @@ test("shared success shows pending delivery and allows renewal or installation-w
     .click();
   expect(signOut).toHaveBeenCalledOnce();
   expect(vi.mocked(useProviderLogin)).toHaveBeenCalledWith("host", "claude-one", "claude");
+  const onReconnectStatus = vi.fn();
+  act(() =>
+    root.render(
+      <ProviderLoginPanel
+        serverId="host"
+        providerId="claude-one"
+        name="Claude"
+        provider="claude"
+        onReconnectStatus={onReconnectStatus}
+      />,
+    ),
+  );
+  expect(onReconnectStatus).toHaveBeenCalledWith(true);
+  expect(container.textContent).toContain("Synchronization is pending");
+  expect(container.querySelector('[role="button"], button')).toBeNull();
 });
 
 test("a shared Codex account connects once and shows Dev synchronization", async () => {
