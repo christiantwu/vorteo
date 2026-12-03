@@ -306,7 +306,9 @@ describe("OpenCodeServerManager generations", () => {
   });
 
   test("concurrent new-server acquisitions share one fresh generation", async () => {
-    const { manager, runtime } = createTestManager([4251, 4252, 4253]);
+    const { manager, runtime } = createTestManager([4251, 4252, 4253], {
+      decorateServerEnv: (env) => env,
+    });
 
     const initialAcquisition = await manager.acquireCurrent();
     await initialAcquisition.release();
@@ -322,6 +324,22 @@ describe("OpenCodeServerManager generations", () => {
 
     await modesAcquisition.release();
     await modelsAcquisition.release();
+
+    const controller = new AbortController();
+    const first = manager.acquireCatalog({ force: true, signal: controller.signal });
+    const second = manager.acquireCatalog({ force: true });
+    controller.abort(new Error("first caller cancelled"));
+    const outcomes = await Promise.allSettled([first, second]);
+    expect(outcomes[0]).toMatchObject({
+      status: "rejected",
+      reason: new Error("first caller cancelled"),
+    });
+    expect(outcomes[1].status).toBe("fulfilled");
+    const survivingAcquisition = await second;
+    expect(survivingAcquisition.server.port).toBe(4253);
+    expect(runtime.launchedPorts).toEqual([4251, 4252, 4253]);
+    await survivingAcquisition.release();
+    expect(runtime.terminatedPorts).toEqual([4251, 4252, 4253]);
   });
 
   test("release is idempotent", async () => {

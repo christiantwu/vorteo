@@ -352,20 +352,20 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
       lane.newServerPromise = Promise.resolve()
         .then(async () => {
           if (lane.retirePromise) await lane.retirePromise;
-          this.assertAcquisitionActive(epoch, signal);
+          this.assertAcquisitionActive(epoch);
           if (lane === this.catalogLane) {
             await this.rotateCurrentServer(this.sessionLane, { ignoreStartupFailure: true });
           }
-          this.assertAcquisitionActive(epoch, signal);
+          this.assertAcquisitionActive(epoch);
           await this.rotateCurrentServer(lane);
-          this.assertAcquisitionActive(epoch, signal);
+          this.assertAcquisitionActive(epoch);
           const server = await this.startServer(undefined, { decorateBridge: lane.decorateBridge });
           this.assertAcquisitionActive(epoch);
           if (!server.retired) {
             lane.currentServer = server;
           }
           await server.ready;
-          this.assertAcquisitionActive(epoch, signal);
+          this.assertAcquisitionActive(epoch);
           return server;
         })
         .finally(() => {
