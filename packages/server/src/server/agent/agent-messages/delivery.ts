@@ -15,9 +15,9 @@ interface Message {
   beforeDispatch?: () => void;
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
   /**
-   * The sender persists this message and sends it again after a daemon restart, as finish
-   * subscriptions do. A deferred copy is then refused at shutdown instead of delivered, so the
-   * recipient neither gets it twice nor has its turn replaced while the daemon stops.
+   * The sender sends this message again after a daemon restart, as finish subscriptions do. A
+   * copy not yet dispatched is refused at shutdown, so the recipient neither gets it twice nor has
+   * its turn replaced while the daemon stops.
    */
   replayedAfterRestart?: boolean;
 }
@@ -96,6 +96,11 @@ export interface AgentMessageDelivery {
   waitForDispatch(recipientId: string, signal: AbortSignal): Promise<void>;
   /** The recipient reached a turn boundary or changed state: retry its deferred messages now. */
   retry(recipientId: string): void;
+  /**
+   * Refuse every replayable message not yet dispatched, before its sender stops, so the sender
+   * can store it for delivery after restart. Shutdown calls this ahead of finish subscriptions.
+   */
+  refuseReplayable(reason: Error): void;
 }
 
 /** Recipient-owned agent delivery. Human prompts never enter this module. */
@@ -118,14 +123,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   let closing: Promise<void> | undefined;
   let sequence = 0;
 
-  /** At shutdown a deferred, replayable message is refused; its sender delivers it after restart. */
-  function refuseReplayable(messages: Admitted[]): Admitted[] {
+  /** At shutdown a replayable message not yet dispatched is refused; its sender delivers it after restart. */
+  function refuseReplayable(
+    messages: Admitted[],
+    reason: Error = new Error("Agent message delivery closed; the sender replays it after restart"),
+  ): Admitted[] {
     const kept: Admitted[] = [];
     for (const message of messages) {
-      if (message.replayedAfterRestart && message.deferredSince !== undefined)
-        message.reject(
-          new Error("Agent message delivery closed; the sender replays it after restart"),
-        );
+      if (message.replayedAfterRestart) message.reject(reason);
       else kept.push(message);
     }
     return kept;
@@ -342,6 +347,15 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       entry.cancel = schedule(2000, () => flush(message.recipientId));
       pending.set(message.recipientId, entry);
       return receipt;
+    },
+    refuseReplayable(reason) {
+      for (const [recipientId, entry] of pending) {
+        entry.messages = refuseReplayable(entry.messages, reason);
+        if (!entry.messages.length) {
+          entry.cancel();
+          pending.delete(recipientId);
+        }
+      }
     },
     retry(recipientId) {
       if (pending.get(recipientId)?.deferred) flush(recipientId);
