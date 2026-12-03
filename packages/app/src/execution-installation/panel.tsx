@@ -1,3 +1,4 @@
+import { disclosureProps } from "@/components/settings/disclosure";
 import { toErrorMessage } from "@/utils/error-messages";
 import { publishMaintenanceSource } from "./maintenance-model-source";
 import { SettingsStatusLine } from "@/components/settings/settings-status-line";
@@ -95,15 +96,7 @@ import {
   type ReactNode,
 } from "react";
 import { Pressable, Text, View } from "react-native";
-import {
-  CheckSquare,
-  Square,
-  Info,
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  TriangleAlert,
-} from "lucide-react-native";
+import { CheckSquare, Square, Info, Copy, TriangleAlert } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { isWeb } from "@/constants/platform";
 import { Field, FormTextInput } from "@/components/ui/form-field";
@@ -162,12 +155,6 @@ import type {
   RestartJob,
 } from "@getpaseo/protocol/execution-installation";
 import { restartOperationView } from "./restart-operations";
-
-const expandedDisclosure = { leftIcon: ChevronUp, accessibilityState: { expanded: true } };
-const collapsedDisclosure = { leftIcon: ChevronDown, accessibilityState: { expanded: false } };
-function disclosureProps(expanded: boolean) {
-  return expanded ? expandedDisclosure : collapsedDisclosure;
-}
 
 let panelModel: InstallationPanelModel | null = null;
 // The owner client behind the panel model, shared with owner cards outside the panel.

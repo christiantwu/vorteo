@@ -1,6 +1,7 @@
+import { DisclosureCaret, disclosureProps } from "@/components/settings/disclosure";
 import { DraggableList, type DraggableRenderItemInfo } from "@/components/draggable-list";
 import type { DraggableListDragHandleProps } from "@/components/draggable-list.types";
-import { ChevronRight, GripVertical } from "lucide-react-native";
+import { GripVertical } from "lucide-react-native";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import {
   awaitingFirstConnection,
@@ -59,7 +60,7 @@ import { ProviderDetail } from "./provider-detail-page";
 import { providerRowAnchorId, useSettingsFocus } from "./settings-focus";
 
 const ThemedGrip = withUnistyles(GripVertical);
-const ThemedChevron = withUnistyles(ChevronRight);
+
 const gripColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
 /** "2 connections", or what is wrong when nothing is enabled. */
@@ -151,7 +152,7 @@ function ProviderFamilyCard({
     () => (isWeb ? ({ "aria-expanded": open } as const) : null),
     [open],
   );
-  const chevronStyle = useMemo(() => [open && styles.chevronExpanded], [open]);
+
   const titleStyle = useCallback(
     ({ pressed }: PressableStateCallbackType) => [
       styles.title,
@@ -167,7 +168,13 @@ function ProviderFamilyCard({
   const summary = familySummary(family, Boolean(firstConnection), t);
   const showInstall = family.installed === false && (!family.controllable || family.enabled);
   const nameBlock = (
-    <FamilyName id={family.id} name={family.name} primary={primary} summary={summary} />
+    <FamilyName
+      expanded={open}
+      id={family.id}
+      name={family.name}
+      primary={primary}
+      summary={summary}
+    />
   );
   return (
     <View
@@ -195,9 +202,6 @@ function ProviderFamilyCard({
           accessibilityState={accessibilityState}
           testID={`provider-family-open-${family.id}`}
         >
-          <View style={chevronStyle}>
-            <ThemedChevron size={16} uniProps={gripColor} />
-          </View>
           {nameBlock}
         </Pressable>
         <View style={styles.trailing}>
@@ -219,20 +223,20 @@ function ProviderFamilyCard({
           ) : null}
           {showInstall ? (
             <Button
-              {...webExpandedProps}
+              {...disclosureProps(open)}
               variant="outline"
               size="sm"
               onPress={toggleExpanded}
               accessibilityState={accessibilityState}
               accessibilityLabel={`Show ${family.name} install command`}
             >
-              Show install command
+              Install command
             </Button>
           ) : null}
         </View>
       </View>
       {open ? (
-        <View testID={`provider-family-detail-${family.id}`}>
+        <View style={styles.detailBody} testID={`provider-family-detail-${family.id}`}>
           {showInstall ? <InstallCommand providerType={family.id} name={family.name} /> : null}
           {providerFamilyGroup(family) !== "available" ? (
             <>
@@ -380,11 +384,13 @@ function FamilyOrder({
 }
 
 function FamilyName({
+  expanded,
   id,
   name,
   primary,
   summary,
 }: {
+  expanded: boolean;
   id: string;
   name: string;
   primary: boolean;
@@ -396,6 +402,7 @@ function FamilyName({
         <Text style={settingsStyles.rowTitle} numberOfLines={1}>
           {name}
         </Text>
+        <DisclosureCaret expanded={expanded} />
         {primary ? (
           <View testID={`provider-family-primary-${id}`}>
             <StatusBadge label="Primary" size="xs" variant="success" />
@@ -719,14 +726,10 @@ function ProviderCatalog({
             style={styles.availableToggle}
             testID="shared-providers-available-toggle"
           >
-            <ThemedChevron
-              size={16}
-              uniProps={gripColor}
-              style={showAvailable ? styles.chevronExpanded : undefined}
-            />
             <Text style={settingsStyles.rowTitle}>
               {`Available to install (${availableFamilies.length})`}
             </Text>
+            <DisclosureCaret expanded={showAvailable} />
           </Pressable>
           {showAvailable &&
             availableFamilies.map((family) => (
@@ -974,8 +977,13 @@ const styles = StyleSheet.create((theme) => ({
   },
   orderLabel: { flex: 1, marginTop: 0 },
   copied: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
-  chevronExpanded: { transform: [{ rotate: "90deg" }] },
+
   trailing: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
+  detailBody: {
+    borderLeftWidth: 2,
+    borderColor: theme.colors.border,
+    marginLeft: theme.spacing[2],
+  },
   availableToggle: {
     flexDirection: "row",
     alignItems: "center",

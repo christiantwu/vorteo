@@ -161,7 +161,11 @@ import type {
   WorkerGovernance,
 } from "./agent-storage.js";
 import type { AgentOwner } from "./agent-owner.js";
-import { ProviderQuotaExhaustedError } from "./quota-error.js";
+import {
+  isTransientProviderLimit,
+  providerStartFailureCode,
+  providerLimitReviewAt,
+} from "./quota-error.js";
 import {
   InMemoryAgentTimelineStore,
   type SeedAgentTimelineOptions,
@@ -7628,7 +7632,7 @@ export class AgentManager {
           type: "turn_failed",
           provider: agent.provider,
           error: errorMsg,
-          ...(error instanceof ProviderQuotaExhaustedError ? { code: error.code } : {}),
+          code: providerStartFailureCode(error, errorMsg),
         });
         this.finalizeForegroundTurn(agent);
       } finally {
@@ -9515,6 +9519,9 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
   ): Promise<void> {
+    if (event.type === "turn_failed" && isTransientProviderLimit(event.code, event.error)) {
+      event = { ...event, code: "provider_unavailable" };
+    }
     if (event.type === "goal_changed") {
       this.observeGoalState(agent, event.state);
       return;
@@ -9523,6 +9530,12 @@ export class AgentManager {
       const update = this.providerSubagents.apply(agent.id, event.provider, event.event);
       this.dispatch({ type: "provider_subagent", event: update });
       return;
+    }
+    if (
+      event.type === "turn_started" &&
+      this.registry?.getLoadedRecord(agent.id)?.providerLimitReviewAt
+    ) {
+      await this.registry.setProviderLimitReviewAt(agent.id, undefined);
     }
     const turnId = getAgentStreamEventTurnId(event);
     const matchingWaiters = this.runs.getMatchingWaiters(agent, turnId);
@@ -10317,10 +10330,14 @@ export class AgentManager {
       this.holdForUsageLimit(agent, event.usageLimit);
       await this.pauseQuotaTeam(agent);
     }
+    // A capacity refusal ends this turn, but the session can accept its next prompt.
+    // Leave it eligible for ordinary idle-thread review on the next eligible tick.
+    const unavailable = event.code === "provider_unavailable";
+    await this.recordProviderLimitReview(agent, event, isForegroundEvent, options);
     if (!isForegroundEvent && !agent.activeForegroundTurnId) {
-      agent.lifecycle = "error";
+      agent.lifecycle = unavailable ? "idle" : "error";
     }
-    agent.lastError = event.error;
+    agent.lastError = unavailable ? undefined : event.error;
     await this.appendSystemErrorTimelineMessage(
       agent,
       event.provider,
@@ -10331,6 +10348,24 @@ export class AgentManager {
     if (!isForegroundEvent && !agent.activeForegroundTurnId) {
       this.emitState(agent);
     }
+  }
+
+  private async recordProviderLimitReview(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "turn_failed" }>,
+    foreground: boolean,
+    options?: HandleStreamEventOptions,
+  ): Promise<void> {
+    if (
+      options?.fromHistory ||
+      (!foreground && agent.activeForegroundTurnId) ||
+      event.code !== "provider_unavailable"
+    )
+      return;
+    await this.registry?.setProviderLimitReviewAt(
+      agent.id,
+      providerLimitReviewAt(event.error, event.usageLimit?.resetsAt, this.now()),
+    );
   }
 
   private onStreamTurnCanceled(params: {
