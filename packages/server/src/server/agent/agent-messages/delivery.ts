@@ -299,7 +299,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       // A steer never replaces a running turn: it waits for the boundary however long the turn
       // runs. A live 15-minute fallback replaced a coordinator's working turn and let a worker
       // message jump ahead of queued owner messages. The owner can still stop a stuck turn.
-      deferWhenBusy: !closed && isSteer(messages[0]!),
+      // A message that sets the recipient's session mode is a deliberate control action, like an
+      // interrupt: it keeps the original switch-then-steer-or-replace path. Deferring it could
+      // wait forever on a coordinator that needs it, and a mode checked early can change before
+      // the steer lands.
+      deferWhenBusy:
+        !closed && isSteer(messages[0]!) && !messages.some((message) => message.sessionMode),
       yieldedToOwner: messages.some((message) => message.yieldedToOwner),
       onDispatch: (disposition) => {
         handedOff = true;

@@ -534,13 +534,11 @@ test("steady child traffic cannot postpone a deferred message's retry, and later
       throw error;
     },
   });
-  // A asks for one session mode; B, sent later, asks for another and must not go first.
   const first = delivery.enqueue({
     recipientId: "coordinator",
     messageId: "a",
     prompt: "A",
     source: { kind: "agent-message", agentId: "worker" },
-    sessionMode: "plan",
   });
   clock.advance(2000);
   await settle();
@@ -551,7 +549,6 @@ test("steady child traffic cannot postpone a deferred message's retry, and later
       messageId: `tick-${second}`,
       prompt: "Tick",
       source: { kind: "agent-message", agentId: "worker" },
-      sessionMode: second === 0 ? "default" : undefined,
     });
     clock.advance(1000);
     await settle();
@@ -750,5 +747,33 @@ test("an interrupt overtakes a deferred steer, and a completion wait ignores lat
   await settle();
   expect(waited).toBe(true);
   gate!();
+  await delivery.close();
+});
+
+test("a message that sets the recipient's mode is never deferred", async () => {
+  const clock = createClock();
+  const requests: Array<{ ids: string[]; deferWhenBusy: boolean }> = [];
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      requests.push({ ids: [...batch.messageIds], deferWhenBusy: batch.deferWhenBusy });
+      return batch.deferWhenBusy ? "deferred" : "steered";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const receipt = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "switch",
+    prompt: "Switch to plan",
+    source: { kind: "agent-message", agentId: "worker" },
+    sessionMode: "plan",
+  });
+  clock.advance(2000);
+  await settle();
+  await expect(receipt.dispatched).resolves.toBe("steered");
+  expect(requests).toEqual([{ ids: ["switch"], deferWhenBusy: false }]);
   await delivery.close();
 });
