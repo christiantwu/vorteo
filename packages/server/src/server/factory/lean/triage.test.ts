@@ -119,6 +119,36 @@ function makeQuestionHarness(options: { failFirstAsk?: boolean } = {}) {
   };
 }
 
+function makeCommentHelpers(getFacts: (issue: number) => IssueFacts) {
+  let nextId = 1000;
+  const byId = new Map<number, { issue: number; node: IssueFacts["comments"]["nodes"][number] }>();
+  return {
+    postApprovalComment: async (issue: number, body: string) => {
+      const id = ++nextId;
+      const facts = getFacts(issue);
+      const node: IssueFacts["comments"]["nodes"][number] = {
+        author: { login: "AubreyF" },
+        body,
+        createdAt: "2026-12-03T12:00:00Z",
+        editor: null,
+      };
+      facts.comments.nodes.push(node);
+      facts.comments.totalCount = facts.comments.nodes.length;
+      byId.set(id, { issue, node });
+      return { id };
+    },
+    deleteApprovalComment: async (commentId: number) => {
+      const entry = byId.get(commentId);
+      if (!entry) return;
+      const facts = getFacts(entry.issue);
+      const idx = facts.comments.nodes.indexOf(entry.node);
+      if (idx >= 0) facts.comments.nodes.splice(idx, 1);
+      facts.comments.totalCount = facts.comments.nodes.length;
+      byId.delete(commentId);
+    },
+  };
+}
+
 function readyJson(issue: number) {
   return JSON.stringify({
     verdict: "ready",
@@ -321,8 +351,7 @@ describe("createLeanTriage", () => {
           summaries.get(n)!.labels.push("factory:ready");
         },
         removeReadyLabel: async () => {},
-        postApprovalComment: async () => ({ id: 101 }),
-        deleteApprovalComment: async () => {},
+        ...makeCommentHelpers((n) => factsByIssue.get(n)!),
       },
       ownerThread: async () => "lead-thread",
       questions,
@@ -371,6 +400,19 @@ describe("createLeanTriage", () => {
       [20, makeSummary(20)],
     ]);
 
+    const raceComments = new Map<number, IssueFacts["comments"]["nodes"]>([
+      [10, []],
+      [20, []],
+    ]);
+    let raceCommentId = 200;
+    const raceCommentById = new Map<
+      number,
+      { issue: number; node: IssueFacts["comments"]["nodes"][number] }
+    >();
+    const withRaceComments = (n: number, base: IssueFacts): IssueFacts => {
+      const nodes = raceComments.get(n) ?? [];
+      return { ...base, comments: { totalCount: nodes.length, nodes: [...nodes] } };
+    };
     const triage = createLeanTriage({
       paseoHome: home,
       projectId: "prj_race",
@@ -380,7 +422,7 @@ describe("createLeanTriage", () => {
       github: {
         listOpenIssues: async () => [...summaries.values()],
         readIssueSummary: async (n) => summaries.get(n) ?? null,
-        readIssueFacts: async (n) => (n === 10 ? issue10Facts : issue20Facts),
+        readIssueFacts: async (n) => withRaceComments(n, n === 10 ? issue10Facts : issue20Facts),
         readTrustedAccounts: async () => TRUSTED,
         leasedIssues: async () => new Set(),
         isIssueLeased: async () => false,
@@ -407,8 +449,26 @@ describe("createLeanTriage", () => {
           const s = summaries.get(n)!;
           s.labels = s.labels.filter((l) => l !== "factory:ready");
         },
-        postApprovalComment: async () => ({ id: 201 }),
-        deleteApprovalComment: async () => {},
+        postApprovalComment: async (issue, body) => {
+          const id = ++raceCommentId;
+          const node = {
+            author: { login: "AubreyF" },
+            body,
+            createdAt: "2026-12-03T12:00:00Z",
+            editor: null,
+          };
+          raceComments.get(issue)!.push(node);
+          raceCommentById.set(id, { issue, node });
+          return { id };
+        },
+        deleteApprovalComment: async (commentId) => {
+          const entry = raceCommentById.get(commentId);
+          if (!entry) return;
+          const list = raceComments.get(entry.issue)!;
+          const idx = list.indexOf(entry.node);
+          if (idx >= 0) list.splice(idx, 1);
+          raceCommentById.delete(commentId);
+        },
       },
       ownerThread: async () => "lead-thread",
       questions,
@@ -444,6 +504,7 @@ describe("createLeanTriage", () => {
     const home = await makeTempHome();
     let currentEpoch = 1;
     const added: number[] = [];
+    const sharedCrashComments = makeCommentHelpers((n) => facts.get(n)!);
     const questions = makeQuestionHarness({ failFirstAsk: true });
 
     const summaries = new Map<number, TriageIssueSummary>([
@@ -472,12 +533,15 @@ describe("createLeanTriage", () => {
           addReadyLabel: async (n) => {
             added.push(n);
             summaries.get(n)!.labels.push("factory:ready");
-            // Simulate authority epoch loss right after #30 finishes, BEFORE #31 is processed!
-            if (n === 30) currentEpoch += 1;
           },
           removeReadyLabel: async () => {},
-          postApprovalComment: async () => ({ id: 301 }),
-          deleteApprovalComment: async () => {},
+          ...sharedCrashComments,
+          postApprovalComment: async (issue, body) => {
+            const res = await sharedCrashComments.postApprovalComment(issue, body);
+            // Simulate authority epoch loss right after #30 finishes verification, BEFORE #31 is processed!
+            if (issue === 30 && body.includes('"status":"verified"')) currentEpoch += 1;
+            return res;
+          },
         },
         ownerThread: async () => "lead-thread",
         questions,
@@ -624,8 +688,7 @@ describe("createLeanTriage", () => {
           const s = summaries.get(n)!;
           s.labels = s.labels.filter((l) => l !== "factory:ready");
         },
-        postApprovalComment: async () => ({ id: 601 }),
-        deleteApprovalComment: async () => {},
+        ...makeCommentHelpers((n) => factsByIssue.get(n)!),
       },
       ownerThread: async () => "lead-thread",
       questions,
@@ -813,6 +876,7 @@ describe("createLeanTriage", () => {
       author: { login: "mallory" },
       body: formatTriageApprovalComment({
         version: 1,
+        operationId: "spoofed-op-mallory",
         fingerprint: editedFingerprint,
         provenance: "auto",
         status: "verified",
@@ -1022,12 +1086,441 @@ describe("createLeanTriage", () => {
     );
     expect(await hostB.verifyDispatchSafety(80)).toBe(false);
 
-    // If comment history pagination fails (cannot verify full history), Host B STILL refuses dispatch!
+    // If comment history pagination fails (cannot verify full history), BOTH Host B AND a returning Host A with a populated local store MUST refuse dispatch!
     historyReadSucceeds = false;
     await expect(hostB.verifyBriefSnapshot(80, truncatedFacts, TRUSTED)).rejects.toThrow(
       /comment history could not be fully verified/i,
     );
     expect(await hostB.verifyDispatchSafety(80)).toBe(false);
+    await expect(hostA.verifyBriefSnapshot(80, truncatedFacts, TRUSTED)).rejects.toThrow(
+      /comment history could not be fully verified/i,
+    );
+    expect(await hostA.verifyDispatchSafety(80)).toBe(false);
+  });
+
+  it("refuses dispatch for a returning Host with a populated verified local record when pagination fails", async () => {
+    const homeA = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T13:30:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+    const summary = makeSummary(85);
+    const allComments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    let nextCommentId = 850;
+    let historyReadSucceeds = true;
+
+    const currentFacts = (): IssueFacts => {
+      const recent = allComments.slice(-100);
+      return makeFacts(85, {
+        authorLogin: "AubreyF",
+        body: "Stable body for populated-local pagination test",
+        comments: {
+          totalCount: allComments.length,
+          nodes: recent.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+    };
+
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_local_paginated",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: {
+        listOpenIssues: async () => [summary],
+        readIssueSummary: async () => summary,
+        readIssueFacts: async () => currentFacts(),
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {
+          summary.labels.push("factory:ready");
+        },
+        removeReadyLabel: async () => {},
+        postApprovalComment: async (_issue, text) => {
+          const id = ++nextCommentId;
+          allComments.push({
+            id,
+            author: { login: "AubreyF" },
+            body: text,
+            createdAt: nextIso(1000),
+            editor: null,
+          });
+          return { id };
+        },
+        deleteApprovalComment: async (commentId) => {
+          const idx = allComments.findIndex((c) => c.id === commentId);
+          if (idx >= 0) allComments.splice(idx, 1);
+        },
+        readCommentHistoryPages: async (_issue, visitor) => {
+          if (!historyReadSucceeds) return false;
+          for (let end = allComments.length; end > 0; end -= 100) {
+            const start = Math.max(0, end - 100);
+            if (
+              await visitor(
+                allComments.slice(start, end).map(({ author, body: text, createdAt, editor }) => ({
+                  author,
+                  body: text,
+                  createdAt,
+                  editor,
+                })),
+              )
+            ) {
+              return true;
+            }
+          }
+          return true;
+        },
+      },
+      ownerThread: async () => "lead-85",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(85) },
+    });
+
+    const pass = await hostA.tick();
+    expect(pass?.autoReady).toEqual([85]);
+    expect(await hostA.readApprovedFingerprint(85)).not.toBeNull();
+
+    for (let i = 0; i < 105; i++) {
+      allComments.push({
+        id: ++nextCommentId,
+        author: { login: "outsider" },
+        body: `Chatter #${i}`,
+        createdAt: nextIso(100),
+        editor: null,
+      });
+    }
+    historyReadSucceeds = false;
+    await expect(hostA.verifyBriefSnapshot(85, currentFacts(), TRUSTED)).rejects.toThrow(
+      /comment history could not be fully verified/i,
+    );
+    expect(await hostA.verifyDispatchSafety(85)).toBe(false);
+  });
+
+  it("prevents a displaced primary from posting rollback or deleting a newer primary's label during post-label finalization", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T13:45:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+
+    const summary = makeSummary(92);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    let body = "Initial spec on Host A";
+    let nextCommentId = 920;
+    let hostAAuthorized = true;
+    const removedByHostA: number[] = [];
+    const postedByHostA: string[] = [];
+
+    let releaseHostAPostLabelRead!: () => void;
+    let hostAPostLabelReadStarted!: () => void;
+    const postLabelReadReached = new Promise<void>((resolve) => {
+      hostAPostLabelReadStarted = resolve;
+    });
+    const postLabelReadGate = new Promise<void>((resolve) => {
+      releaseHostAPostLabelRead = resolve;
+    });
+    let hostALabeled = false;
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(92, {
+        authorLogin: "AubreyF",
+        body,
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_displaced",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => (hostAAuthorized ? { epoch: 1, policy: { enabled: true } } : null),
+      verifyAuthority: async () => hostAAuthorized,
+      github: {
+        listOpenIssues: async () => [summary],
+        readIssueSummary: async () => summary,
+        readIssueFacts: async () => {
+          if (hostALabeled) {
+            hostALabeled = false;
+            hostAPostLabelReadStarted();
+            await postLabelReadGate;
+          }
+          return currentFacts();
+        },
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {
+          summary.labels.push("factory:ready");
+          timelineNodes.push({
+            __typename: "LabeledEvent",
+            createdAt: nextIso(1000),
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          });
+          hostALabeled = true;
+        },
+        removeReadyLabel: async (n) => {
+          removedByHostA.push(n);
+          summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+        },
+        postApprovalComment: async (_issue, text) => {
+          postedByHostA.push(text);
+          const id = ++nextCommentId;
+          comments.push({
+            id,
+            author: { login: "AubreyF" },
+            body: text,
+            createdAt: nextIso(1000),
+            editor: null,
+          });
+          return { id };
+        },
+        deleteApprovalComment: async (commentId) => {
+          const idx = comments.findIndex((c) => c.id === commentId);
+          if (idx >= 0) comments.splice(idx, 1);
+        },
+      },
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(92) },
+    });
+
+    const passAPromise = hostA.tick();
+    await postLabelReadReached;
+
+    // While Host A is suspended in its post-label read, Host A loses authority, issue is edited,
+    // and Host B takes over as primary and approves the new revision!
+    hostAAuthorized = false;
+    body = "Edited spec approved by newer primary Host B";
+    summary.labels = [];
+
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_displaced",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: {
+        listOpenIssues: async () => [summary],
+        readIssueSummary: async () => summary,
+        readIssueFacts: async () => currentFacts(),
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {
+          summary.labels.push("factory:ready");
+          timelineNodes.push({
+            __typename: "LabeledEvent",
+            createdAt: nextIso(1000),
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          });
+        },
+        removeReadyLabel: async () => {
+          summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+        },
+        postApprovalComment: async (_issue, text) => {
+          const id = ++nextCommentId;
+          comments.push({
+            id,
+            author: { login: "AubreyF" },
+            body: text,
+            createdAt: nextIso(1000),
+            editor: null,
+          });
+          return { id };
+        },
+        deleteApprovalComment: async (commentId) => {
+          const idx = comments.findIndex((c) => c.id === commentId);
+          if (idx >= 0) comments.splice(idx, 1);
+        },
+      },
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(92) },
+    });
+
+    const passB = await hostB.tick();
+    expect(passB?.autoReady).toEqual([92]);
+    expect(summary.labels).toContain("factory:ready");
+
+    // Resume Host A: Host A MUST NOT post rollback and MUST NOT delete Host B's factory:ready label!
+    releaseHostAPostLabelRead();
+    await passAPromise;
+    expect(removedByHostA).toEqual([]);
+    expect(postedByHostA.some((text) => text.includes('"status":"rolled-back"'))).toBe(false);
+    expect(summary.labels).toContain("factory:ready");
+    expect(await hostB.verifyDispatchSafety(92)).toBe(true);
+  });
+
+  it("finalizes an unfinished pending GitHub marker on an empty second Host after Host A crashes post-label, preserving manual relabel support", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T13:55:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+
+    const summary = makeSummary(95);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Trusted spec before Host A crash";
+    let nextCommentId = 950;
+    let crashAfterLabel = true;
+    const removed: number[] = [];
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(95, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const makeGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async () => summary,
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        summary.labels.push("factory:ready");
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: nextIso(1000),
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+        if (crashAfterLabel) {
+          crashAfterLabel = false;
+          throw new Error(
+            "Simulated crash immediately after label POST before local pendingCommentId save",
+          );
+        }
+      },
+      removeReadyLabel: async (n) => {
+        removed.push(n);
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        comments.push({
+          id,
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: nextIso(1000),
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async (commentId) => {
+        const idx = comments.findIndex((c) => c.id === commentId);
+        if (idx >= 0) comments.splice(idx, 1);
+      },
+    });
+
+    // Host A posts pending and applies factory:ready, then crashes immediately before persisting pendingCommentId or verified marker.
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_handoff_pending",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(95) },
+    });
+    expect(await hostA.tick()).toBeNull();
+    expect(summary.labels).toContain("factory:ready");
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body).toContain('"status":"pending"');
+
+    // Empty Host B becomes primary and reconciles the unfinished pending operation straight from GitHub!
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_handoff_pending",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(95) },
+    });
+    const passB = await hostB.tick(true);
+    expect(passB?.autoReady).toEqual([95]);
+    expect(comments[comments.length - 1]!.body).toContain('"status":"verified"');
+
+    // Later, a trusted owner edits #95 and explicitly manually re-applies factory:ready after the edit.
+    body = "Owner-edited spec with explicit manual factory:ready reapproval";
+    edits.push({ editedAt: nextIso(60_000), editor: "AubreyF" });
+    timelineNodes.push({
+      __typename: "LabeledEvent",
+      createdAt: nextIso(60_000),
+      actor: { login: "AubreyF" },
+      label: { name: "factory:ready" },
+    });
+
+    // Because Host B finalized the pending marker to verified, it honors the owner's manual re-approval and NEVER strips it!
+    expect(await hostB.verifyDispatchSafety(95)).toBe(true);
+    await hostB.tick(true);
+    expect(removed).toEqual([]);
+    expect(summary.labels).toContain("factory:ready");
   });
 
   it("retries failed verified-marker POST without marking approval verified prematurely and separates pending-comment cleanup", async () => {
