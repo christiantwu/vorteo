@@ -1610,7 +1610,6 @@ it.each(secondaryEffects)(
     const here = effect === "disclose" || effect === "review-plan" ? primary : claimant;
     const branch = "factory/issue-7";
     const base = "a".repeat(40);
-    const configCommit = effect === "direct" ? "c".repeat(40) : base;
     const head = building ? base : "b".repeat(40);
     const generation = "72faabf5-f529-4127-847c-01801862edac";
     const now = () => new Date(0);
@@ -1618,7 +1617,7 @@ it.each(secondaryEffects)(
     const state = createLeanStateStore(home);
     const enqueue = vi.fn(async () => true);
     const attempt = createHash("sha256")
-      .update(JSON.stringify(["machine-private-plan", generation, configCommit]))
+      .update(JSON.stringify(["machine-private-plan", generation, base]))
       .digest("hex");
     const plan = makePrivatePlan(
       { issue, projectId, repository, installation: claimant, branch },
@@ -1666,7 +1665,7 @@ it.each(secondaryEffects)(
       released: false,
     };
     const facts: ReturnType<typeof createLeanGitHub>["readFacts"] = async () => ({
-      defaultBranchSha: configCommit,
+      defaultBranchSha: base,
       readAt: at,
       leases: [lease],
       issues: [
@@ -1829,18 +1828,6 @@ it.each(secondaryEffects)(
           closeReason: null,
           workspaceId: "workspace",
         };
-        if (effect === "direct")
-          data.hostBuilderAssignments = {
-            builder: {
-              issue,
-              generation,
-              workspaceId: "workspace",
-              headSha: base,
-              recoveryConfig: configCommit,
-              account: "codex-managed",
-              branch,
-            },
-          };
         data.privatePlans = { [issue]: plan };
         if (effect === "receive" || effect === "deliver-plan") {
           data.runtimeGo = {
@@ -1915,19 +1902,6 @@ it.each(secondaryEffects)(
         },
         github: {
           async rest(method, route) {
-            if (
-              effect === "direct" &&
-              method === "GET" &&
-              route === `repos/${repository}/compare/${base}...${configCommit}?per_page=1`
-            )
-              return {
-                status: 200,
-                body: {
-                  status: "ahead",
-                  merge_base_commit: { sha: base },
-                  files: [{ filename: "README.md" }],
-                },
-              };
             expect([method, route]).toEqual(["GET", `repos/${repository}/git/ref/heads/${branch}`]);
             if (effect === "receive" || (effect === "go" && approved)) {
               // Set the hold during the final ref check, after the earlier dispatch hold checks.
@@ -1953,7 +1927,7 @@ it.each(secondaryEffects)(
           },
           verifyWorkBase: async () => true,
         },
-        machineRunnerPlacement: async () => ({ placement: "host", configCommit }),
+        machineRunnerPlacement: async () => ({ placement: "host", configCommit: base }),
         machineReviewPolicy: async () => ({ configCommit: base, providerType: "claude" }),
         builderPublication: { socketRoot: home, privateRoot: home, codexPath: "/test/codex" },
         runner: {

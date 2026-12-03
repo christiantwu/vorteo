@@ -9,6 +9,7 @@ import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createPersistedWorkspaceRecord } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
 import type { ClaimState } from "../project/state.js";
+import type { AtomicWorkRef } from "./machines/claims.js";
 import type { LaunchLedger } from "./runners.js";
 import { recoverPausedLean } from "./pause.js";
 import { makePrivatePlan } from "./private-plan.js";
@@ -60,6 +61,7 @@ async function initGitCheckout(cwd: string, targetBranch: string): Promise<void>
   );
 }
 
+const recipeInputs = ["package.json", "vite.config.ts"];
 const projectId = "prj_mira_fixture";
 const serverId = "srv_host_fixture";
 const here = `${serverId}/${projectId}`;
@@ -114,7 +116,14 @@ interface FixtureOptions {
   failBranchReadAt?: number;
   startLoaded?: boolean;
   hostDispatchMode?: boolean;
-  secondaryRecovery?: { workHead: string; protectedAdvance: boolean; moveOnCreate?: boolean };
+  secondaryRecovery?: {
+    workHead: string;
+    target: string;
+    crashAfterPush?: boolean;
+    raceBeforePush?: boolean;
+    protectedAdvance: boolean;
+    moveOnCreate?: boolean;
+  };
   onLoadAgent?: (ctx: {
     state: ReturnType<typeof createLeanStateStore>;
     setBranchHead: (sha: string) => void;
@@ -158,7 +167,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   const planScope = { projectId, repository, installation: here, issue, branch };
   const primary = opts.secondaryRecovery ? "other-host/primary" : here;
   const hostGeneration = "72faabf5-f529-4127-847c-01801862edac";
-  const hostConfigCommit = "a".repeat(40);
+  const hostConfigCommit = opts.secondaryRecovery?.target ?? "a".repeat(40);
+  let claimBody: string | null = null;
+  let claimRevision = "f".repeat(40);
+  let atomicUpdates = 0;
   const effectiveAttemptId = opts.hostDispatchMode
     ? createHash("sha256")
         .update(JSON.stringify(["machine-private-plan", hostGeneration, hostConfigCommit]))
@@ -555,7 +567,9 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
             merge_base_commit: { sha: opts.secondaryRecovery?.workHead ?? baseHead },
             files: opts.secondaryRecovery?.protectedAdvance
               ? [{ filename: ".github/vorteo-factory.json" }]
-              : [],
+              : ["package.json", "release-notes/betas.tsv", "vite.config.ts"].map((filename) => ({
+                  filename,
+                })),
           },
         }),
       ],
@@ -754,7 +768,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     laneEpoch: async () => (opts.secondaryRecovery ? null : 1),
     fenceLane: async () => true,
     canClaim: async () => true,
-    releaseRecipeFiles: async () => [],
+    releaseRecipeFiles: async () => (opts.secondaryRecovery ? recipeInputs : []),
     async context() {
       const data = await state.read(projectId);
       return {
@@ -791,25 +805,47 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
             verifyWorkBase: async () => true,
             refs: {
               read: async () => ({
-                revision: "f".repeat(40),
-                body: JSON.stringify({
-                  kind: "unsigned-host",
-                  repository,
-                  issue,
-                  record: {
-                    version: 1,
-                    installation: here,
-                    generation: hostGeneration,
-                    nonce: "ecc00481-01f8-4c54-a942-f5d97acf220c",
-                    expiresAt: Math.floor((currentNow.getTime() + 60 * 60_000) / 1000),
-                    released: false,
-                    submission: null,
-                    workBase: opts.secondaryRecovery?.workHead ?? baseHead,
-                    publishedHead: opts.secondaryRecovery ? undefined : currentBranchHead,
-                  },
-                }),
+                revision: claimRevision,
+                body:
+                  claimBody ??
+                  JSON.stringify({
+                    kind: "unsigned-host",
+                    repository,
+                    issue,
+                    record: {
+                      version: 1,
+                      installation: here,
+                      generation: hostGeneration,
+                      nonce: "ecc00481-01f8-4c54-a942-f5d97acf220c",
+                      expiresAt: Math.floor((currentNow.getTime() + 60 * 60_000) / 1000),
+                      released: false,
+                      submission: null,
+                      workBase: opts.secondaryRecovery?.workHead ?? baseHead,
+                      publishedHead: opts.secondaryRecovery ? undefined : currentBranchHead,
+                    },
+                  }),
               }),
               compareAndSwap: async () => true,
+              async compareAndSwapWork(
+                number: number,
+                revision: string,
+                body: string,
+                work: AtomicWorkRef,
+              ) {
+                expect(number).toBe(issue);
+                await work.authorize();
+                if (opts.secondaryRecovery?.raceBeforePush) currentBranchHead = movedHead;
+                if (revision !== claimRevision || work.expectedHead !== currentBranchHead)
+                  return false;
+                expect(work.head).toBe(hostConfigCommit);
+                atomicUpdates++;
+                claimRevision = "1".repeat(40);
+                claimBody = body;
+                currentBranchHead = work.head;
+                if (opts.secondaryRecovery?.crashAfterPush)
+                  throw new Error("lost atomic acknowledgement");
+                return true;
+              },
             },
           } as unknown as LeanRuntimeOptions["hostDispatch"],
         }
@@ -926,6 +962,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     ingressRegister,
     ingressRevoke,
     trackedAgentId: () => trackedAgentId,
+    atomicUpdates: () => atomicUpdates,
     branchReadCalls: () => branchReadCalls,
     setBranchHead,
     advanceTimeMs: (ms: number) => {
@@ -954,8 +991,15 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
 
   it
     .skipIf(process.platform === "win32")
-    .each(["untouched", "dirty", "owner policy", "branch race"] as const)(
-    "recovers a restarted secondary's pending launch only with an untouched claim and workspace (%s)",
+    .each([
+      "untouched",
+      "dirty",
+      "owner policy",
+      "branch race",
+      "restart after push",
+      "competing push",
+    ] as const)(
+    "recovers a pending secondary Builder across trunk release-recipe updates (%s)",
     async (scenario) => {
       const cwd = join(root, "builder-157");
       await mkdir(cwd);
@@ -963,7 +1007,38 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       await execute("git", ["remote", "add", "origin", `https://github.com/${repository}.git`], {
         cwd,
       });
+      await mkdir(join(cwd, ".github"));
+      await writeFile(
+        join(cwd, ".github", "vorteo-factory.json"),
+        JSON.stringify({ releaseRecipeFiles: recipeInputs }),
+      );
+      for (const input of recipeInputs) await writeFile(join(cwd, input), "initial recipe input\n");
+      const commit = async (message: string) => {
+        await execute("git", ["add", "."], { cwd });
+        await execute(
+          "git",
+          [
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-m",
+            message,
+          ],
+          { cwd },
+        );
+      };
+      await commit("Pin release recipe inputs");
       const workHead = (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
+      await execute("git", ["switch", "-c", "main"], { cwd });
+      await mkdir(join(cwd, "release-notes"), { recursive: true });
+      for (const name of ["package.json", "vite.config.ts", "release-notes/betas.tsv"]) {
+        await writeFile(join(cwd, name), "owner trunk change\n");
+      }
+      await commit("Update release inputs");
+      const target = (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim();
+      await execute("git", ["switch", branch], { cwd });
       if (scenario === "dirty") {
         await writeFile(join(cwd, ".git", "info", "exclude"), "unsaved\n");
         await writeFile(join(cwd, "unsaved"), "work");
@@ -971,7 +1046,7 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       resolveWorkspaceOverride = async () => ({
         workspaceId,
         reviewHead: null,
-        authorizedBuilderHead: workHead,
+        authorizedBuilderHead: (await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim(),
       });
       const fx = await createPauseResumeFixture(root, {
         initialReleased: false,
@@ -983,20 +1058,45 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
         branchHeadSha: workHead,
         secondaryRecovery: {
           workHead,
+          target,
+          crashAfterPush: scenario === "restart after push",
+          raceBeforePush: scenario === "competing push",
           protectedAdvance: scenario === "owner policy",
           moveOnCreate: scenario === "branch race",
         },
       });
-      const { runtime, group } = fx.startRuntime();
+      let { runtime, group } = fx.startRuntime();
       try {
         await runtime.recover();
+        if (scenario === "restart after push") {
+          await expect(runtime.reconcile()).rejects.toThrow("lost atomic acknowledgement");
+          expect((await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim()).toBe(
+            workHead,
+          );
+          runtime.detach();
+          ({ runtime, group } = fx.startRuntime());
+          await runtime.recover();
+        }
+        if (scenario === "competing push") {
+          await expect(runtime.reconcile()).rejects.toThrow(/won the claim/);
+          expect(fx.atomicUpdates()).toBe(0);
+          expect(fx.createAgent).not.toHaveBeenCalled();
+          expect((await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim()).toBe(
+            workHead,
+          );
+          return;
+        }
         await runtime.reconcile();
         const data = await fx.state.read(projectId);
-        if (scenario === "untouched") {
+        if (scenario === "untouched" || scenario === "restart after push") {
+          expect(fx.atomicUpdates()).toBe(1);
+          expect((await execute("git", ["rev-parse", "HEAD"], { cwd })).stdout.trim()).toBe(target);
+          expect((await execute("git", ["status", "--porcelain"], { cwd })).stdout).toBe("");
+          expect(data.secondaryBaseTransitions?.[issue]).toBeUndefined();
           expect(fx.createAgent).toHaveBeenCalledOnce();
           expect(data.hostBuilderAssignments?.[fx.trackedAgentId()]).toMatchObject({
-            headSha: workHead,
-            recoveryConfig: "a".repeat(40),
+            headSha: target,
+            generation: expect.not.stringMatching(/^72faabf5/),
             account: "codex-account-1",
           });
           expect(data.runners[fx.trackedAgentId()]?.role).toBe("lead");

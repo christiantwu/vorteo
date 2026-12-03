@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { matchesGlob } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -91,6 +91,8 @@ import {
 } from "./runner-adapters.js";
 import {
   createRunnerWorkspaceResolver,
+  prepareBuilderFastForward,
+  fastForwardBuilderCheckout,
   type RunnerWorkspaceDependencies,
 } from "./runner-workspaces.js";
 import {
@@ -1878,7 +1880,9 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     return head === binding.head || (allowPublished && publishedHead === head);
   }
 
-  async function unrelatedTrunkAdvance(workBase: string, config: string): Promise<boolean> {
+  // Recipe inputs on main belong to the owner-authorized baseline. The issue's
+  // own changes still pass the full protected-file check in claim preparation.
+  async function permitsSecondaryBaseAdvance(workBase: string, config: string): Promise<boolean> {
     const comparison = await get(
       `${root}/compare/${workBase}...${config}?per_page=1`,
       z.object({
@@ -1898,27 +1902,21 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       comparison.status === "ahead" &&
       comparison.merge_base_commit.sha === workBase &&
       comparison.files.length < 300 &&
-      !protectedChanges(paths, await options.releaseRecipeFiles()).length
+      !protectedChanges(paths, []).length
     );
   }
 
   async function readPeerClaim(binding: Omit<PrivatePlanBinding, "planRevision">) {
     if (binding.issue !== issue || binding.repository !== repository || !adapter.machineLease)
       return null;
-    const { config } = await options.context();
-    const { roles } = resolveMachineRoles(config, binding.claimant);
-    if (!roles?.canClaim || roles.primary !== binding.primary || binding.base !== binding.config)
-      return null;
-    if (
-      binding.head !== binding.base &&
-      (!roles.directSecondary || !(await unrelatedTrunkAdvance(binding.head, binding.base)))
-    )
-      return null;
     const [placement, snapshot, head] = await Promise.all([
       hostPlacement(),
       adapter.machineLease.readClaim(issue),
       branchHead(branch),
     ]);
+    const { config } = await options.context();
+    const { roles } = resolveMachineRoles(config, binding.claimant);
+    if (!roles?.canClaim || roles.primary !== binding.primary) return null;
     const claim = snapshot?.record;
     if (
       !claim ||
@@ -1927,10 +1925,12 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       claim.installation !== binding.claimant ||
       claim.generation !== binding.generation ||
       placement?.configCommit !== binding.config ||
-      claim.workBase !== binding.head
+      binding.base !== binding.config ||
+      claim.workBase !== binding.head ||
+      binding.head !== binding.base
     )
       return null;
-    return { head, publishedHead: claim.publishedHead, submission: claim.submission };
+    return { head, publishedHead: claim.publishedHead };
   }
 
   async function localPeerPlan(
@@ -1940,18 +1940,6 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     if (!posted.revision) return null;
     const scope = await localPeerScope(primary);
     if (!scope) return null;
-    if (scope.head !== scope.config) {
-      const data = await ledger();
-      const saved = data.privatePlans?.[issue];
-      const assignment = saved && data.hostBuilderAssignments?.[saved.agentId];
-      if (
-        assignment?.recoveryConfig !== scope.config ||
-        assignment.generation !== scope.generation ||
-        assignment.headSha !== scope.head ||
-        assignment.issue !== issue
-      )
-        return null;
-    }
     const binding = { ...scope, planRevision: posted.revision };
     if (
       !(await exactPeerClaim(binding, true)) ||
@@ -1966,24 +1954,54 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   ): Promise<Omit<PrivatePlanBinding, "planRevision"> | null> {
     if (!adapter.machineLease || (await secondaryPrimary()) !== primary) return null;
     const claim = (await adapter.machineLease.readClaim(issue))?.record;
-    const placement = await hostPlacement();
-    if (!claim?.workBase || !placement) return null;
+    if (!claim?.workBase) return null;
     return {
       repository,
       primary,
       claimant: here,
       issue,
       generation: claim.generation,
-      base: placement.configCommit,
+      base: claim.workBase,
       head: claim.workBase,
-      config: placement.configCommit,
+      config: claim.workBase,
     };
   }
 
-  function verifySecondaryLaunch(
+  function pendingDigest(data: RuntimeLedger) {
+    const reservation = Object.values(data.pendingRunnerLaunches ?? {}).find(
+      (launch) => launch.issue === issue,
+    );
+    return reservation ? key(reservation) : null;
+  }
+
+  function savedTransition(data: RuntimeLedger, primary: string, target: string) {
+    const saved = data.secondaryBaseTransitions?.[issue];
+    if (
+      saved &&
+      (saved.to !== target ||
+        saved.primary !== primary ||
+        saved.repository !== repository ||
+        saved.installation !== here)
+    )
+      throw new SecondaryRecoveryRefusal(
+        "The saved secondary recovery target or authority changed.",
+      );
+    return saved;
+  }
+
+  async function advanceSecondaryLaunch(
     binding: Omit<PrivatePlanBinding, "planRevision">,
-  ): NonNullable<BoundRunnerOpenInput["secondaryRecovery"]> {
-    let savedWorkspace: string | null = null;
+    target: string,
+  ): Promise<NonNullable<BoundRunnerOpenInput["secondaryRecovery"]>> {
+    const port = adapter.machineLease;
+    if (!port?.advanceUnstartedBase)
+      throw new SecondaryRecoveryRefusal("Atomic secondary claim recovery is unavailable.");
+    const before = await ledger();
+    const saved = savedTransition(before, binding.primary, target);
+    const pendingLaunchDigest = saved ? saved.pendingLaunchDigest : pendingDigest(before);
+    const nextGeneration = saved?.nextGeneration ?? randomUUID();
+    let savedWorkspace: string | null = saved?.workspaceId ?? null;
+    let expectedPaths = saved ? { cwd: saved.cwd, repo: saved.repoRoot } : null;
     async function checkPendingLaunch(data: RuntimeLedger, launchingId?: string) {
       const previous = Object.values(data.pendingRunnerLaunches ?? {}).filter(
         (pendingLaunch) =>
@@ -2003,10 +2021,22 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
           "The issue has competing or unverified pending launches.",
         );
       for (const pendingLaunch of previous) {
-        if (pendingLaunch.workspaceId) savedWorkspace ??= pendingLaunch.workspaceId;
+        if (
+          pendingLaunch.secondaryGeneration !== nextGeneration &&
+          key(pendingLaunch) !== pendingLaunchDigest
+        )
+          throw new SecondaryRecoveryRefusal(
+            "The pending Builder reservation changed during claim recovery.",
+          );
+        if (pendingLaunch.workspaceId) {
+          if (savedWorkspace && savedWorkspace !== pendingLaunch.workspaceId)
+            throw new SecondaryRecoveryRefusal("The pending launch now owns another workspace.");
+          savedWorkspace = pendingLaunch.workspaceId;
+        }
         if (
           (await options.runner.agentStorage.get(pendingLaunch.runner.agentId)) ||
-          options.runner.agentManager.getAgent(pendingLaunch.runner.agentId)
+          options.runner.agentManager.getAgent(pendingLaunch.runner.agentId) ||
+          options.runner.agentManager.hasInFlightRun(pendingLaunch.runner.agentId)
         )
           throw new SecondaryRecoveryRefusal(
             "The previous Builder launch has a saved or running session.",
@@ -2022,7 +2052,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
         admission.plan ||
         admission.go ||
         issuePull(facts) ||
-        facts.defaultBranchSha !== binding.config ||
+        facts.defaultBranchSha !== target ||
         !(await verifyLease(facts)) ||
         activeIssueHold(data, issue, now())
       )
@@ -2049,35 +2079,132 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
         ws.archivedAt !== null ||
         ws.cwd !== ws.worktreeRoot ||
         !ws.mainRepoRoot ||
-        ws.branch !== branch ||
-        (await inspectPausedWorktree(ws.cwd, ws.mainRepoRoot, branch, repository, {
-          requireUntouched: true,
-        })) !== binding.head
+        ws.branch !== branch
       )
         throw new SecondaryRecoveryRefusal(
           "The saved Builder workspace does not match the untouched claim.",
         );
+      if (expectedPaths && (ws.cwd !== expectedPaths.cwd || ws.mainRepoRoot !== expectedPaths.repo))
+        throw new SecondaryRecoveryRefusal("The saved Builder workspace location changed.");
+      const head = await inspectPausedWorktree(ws.cwd, ws.mainRepoRoot, branch, repository, {
+        requireUntouched: true,
+      });
+      return { head, cwd: ws.cwd, repo: ws.mainRepoRoot };
     }
-    return {
-      config: binding.config,
-      async verify(workspaceId, launchingId) {
-        const [facts, data] = await Promise.all([adapter.readFacts([issue]), ledger()]);
-        await checkUnstartedIssue(facts, data);
-        await checkPendingLaunch(data, launchingId);
-        if (workspaceId) await checkWorkspace(workspaceId);
-        const current = await readPeerClaim(binding);
+    async function requireAuthority(generation: string, head: string, launchingId?: string) {
+      const [facts, data] = await Promise.all([adapter.readFacts([issue]), ledger()]);
+      await checkUnstartedIssue(facts, data);
+      await checkPendingLaunch(data, launchingId);
+      const { config } = await options.context();
+      const roles = resolveMachineRoles(config, here).roles;
+      const claim = (await port?.readClaim(issue))?.record;
+      if (
+        !roles?.directSecondary ||
+        (await secondaryPrimary()) !== binding.primary ||
+        (await hostPlacement())?.configCommit !== target ||
+        !claim ||
+        claim.installation !== here ||
+        claim.generation !== generation ||
+        claim.workBase !== head ||
+        claim.released ||
+        claim.expiresAt * 1000 <= +now() ||
+        claim.publishedHead ||
+        claim.submission ||
+        (await branchHead(branch)) !== head
+      )
+        throw new SecondaryRecoveryRefusal(
+          "The original claim, branch head, or owner policy changed.",
+        );
+    }
+    if (!saved) await requireAuthority(binding.generation, binding.head);
+    const workspaceId =
+      saved?.workspaceId ??
+      (await resolveWorkspace({ projectId, issue, role: "lead", brief: "" })).workspaceId;
+    const checkout = await checkWorkspace(workspaceId);
+    expectedPaths = { cwd: checkout.cwd, repo: checkout.repo };
+    const transition = saved ?? {
+      cwd: checkout.cwd,
+      repoRoot: checkout.repo,
+      from: binding.head,
+      to: target,
+      generation: binding.generation,
+      nextGeneration,
+      pendingLaunchDigest,
+      workspaceId,
+      primary: binding.primary,
+      repository,
+      installation: here,
+    };
+    const advanceBase = port.advanceUnstartedBase;
+    async function advanceRemoteClaim() {
+      await requireAuthority(transition.generation, transition.from);
+      if (
+        checkout.head !== transition.from ||
+        !(await permitsSecondaryBaseAdvance(transition.from, target))
+      )
+        throw new SecondaryRecoveryRefusal(
+          "The original checkout or owner policy changed before claim recovery.",
+        );
+      await prepareBuilderFastForward(checkout.repo, transition.from, target);
+      // Record the successor generation before Git can acknowledge either ref.
+      await state.mutate(projectId, (data) => {
+        const transitions = (data.secondaryBaseTransitions ??= {});
+        if (transitions[issue] && !isDeepStrictEqual(transitions[issue], transition))
+          throw new SecondaryRecoveryRefusal("Another secondary recovery is already recorded.");
+        transitions[issue] = transition;
+      });
+      await advanceBase(issue, transition, async () => {
+        await requireAuthority(transition.generation, transition.from);
         if (
-          !current ||
-          current.head !== binding.head ||
-          current.publishedHead ||
-          current.submission ||
-          (await secondaryPrimary()) !== binding.primary
+          (await checkWorkspace(workspaceId)).head !== transition.from ||
+          !isDeepStrictEqual((await ledger()).secondaryBaseTransitions?.[issue], transition)
         )
           throw new SecondaryRecoveryRefusal(
-            "The original claim, branch head, or owner policy changed.",
+            "The saved Builder checkout or recovery changed before the claim update.",
           );
+      });
+    }
+    if (binding.generation === transition.generation) await advanceRemoteClaim();
+    // A crash after the atomic push leaves either the old pristine checkout or the already advanced one.
+    async function reconcileCheckout() {
+      const resume = await checkWorkspace(workspaceId);
+      await requireAuthority(transition.nextGeneration, target);
+      if (resume.head === transition.from)
+        await fastForwardBuilderCheckout(resume.cwd, branch, transition.from, target);
+      else if (resume.head !== target)
+        throw new SecondaryRecoveryRefusal("The Builder checkout changed during recovery.");
+    }
+    await reconcileCheckout();
+    savedWorkspace = workspaceId;
+    const recovery = {
+      generation: transition.nextGeneration,
+      async verify(id = workspaceId, launchingId?: string) {
+        if ((await checkWorkspace(id)).head !== target)
+          throw new SecondaryRecoveryRefusal(
+            "The Builder checkout does not match the new claim base.",
+          );
+        await requireAuthority(transition.nextGeneration, target, launchingId);
       },
     };
+    await recovery.verify();
+    return recovery;
+  }
+
+  async function recoverSecondaryLaunch(
+    binding: Omit<PrivatePlanBinding, "planRevision">,
+    target: string,
+  ) {
+    try {
+      return await advanceSecondaryLaunch(binding, target);
+    } catch (error) {
+      privatePlanRecoveryWait =
+        error instanceof SecondaryRecoveryRefusal || error instanceof PausedBuilderRefusal
+          ? error.message
+          : "Factory could not complete the atomic claim and checkout recovery. Check the daemon log.";
+      if (!(error instanceof SecondaryRecoveryRefusal || error instanceof PausedBuilderRefusal))
+        throw error;
+      return false;
+    }
   }
 
   async function canOpenBuilder(): Promise<
@@ -2088,7 +2215,14 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     if (!primary || !publication) return false;
     const binding = await localPeerScope(primary);
     if (!binding) return false;
-    if (binding.head !== binding.config) return verifySecondaryLaunch(binding);
+    const placement = await hostPlacement();
+    if (!placement) return false;
+    if (
+      binding.head !== placement.configCommit ||
+      (await ledger()).secondaryBaseTransitions?.[issue]
+    ) {
+      return recoverSecondaryLaunch(binding, placement.configCommit);
+    }
     if (!(await exactPeerClaim(binding, false))) return false;
     const { config } = await options.context();
     if (resolveMachineRoles(config, here).roles?.directSecondary) return true;

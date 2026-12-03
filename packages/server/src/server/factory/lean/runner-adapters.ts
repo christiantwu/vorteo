@@ -468,7 +468,6 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
                 throw new IssueAuthorityError("The machine claim changed during Builder launch.");
               await input.secondaryRecovery?.verify(workspace.workspaceId, agentId);
               const savedAssignment = {
-                ...(input.secondaryRecovery && { recoveryConfig: input.secondaryRecovery.config }),
                 issue: input.issue,
                 generation,
                 workspaceId: workspace.workspaceId,
@@ -483,6 +482,18 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
                   !isDeepStrictEqual(launches[agentId], savedAssignment)
                 )
                   throw new IssueAuthorityError("This Builder already has a saved assignment.");
+                if (input.secondaryRecovery) {
+                  const transitions = ledger.secondaryBaseTransitions;
+                  if (
+                    transitions?.[savedAssignment.issue]?.nextGeneration !== generation ||
+                    transitions[savedAssignment.issue].to !== savedAssignment.headSha ||
+                    input.secondaryRecovery.generation !== generation
+                  )
+                    throw new IssueAuthorityError(
+                      "The secondary recovery changed during Builder launch.",
+                    );
+                  delete transitions[savedAssignment.issue];
+                }
                 launches[agentId] = savedAssignment;
               });
             }

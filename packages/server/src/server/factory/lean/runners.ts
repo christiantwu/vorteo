@@ -20,7 +20,7 @@ import type {
 
 export interface BoundRunnerOpenInput extends RunnerOpenInput {
   secondaryRecovery?: {
-    config: string;
+    generation: string;
     verify(workspaceId?: string, launchingId?: string): Promise<void>;
   };
   foreignReview?: ForeignReviewOpenEvidence;
@@ -68,6 +68,7 @@ interface LaunchIdentity {
 }
 
 export interface PendingRunnerLaunch {
+  secondaryGeneration?: string;
   runner: RunnerRef & { installation?: string };
   issue: number | null;
   workspaceId: string | null;
@@ -428,7 +429,7 @@ export function createRunnerPort(deps: RunnerDependencies): LeanRunnerPort {
   }
 
   async function reserveLaunch(
-    input: RunnerOpenInput,
+    input: BoundRunnerOpenInput,
     serverId: string | null,
     choice: SelectedChoice,
     attempt: number,
@@ -448,7 +449,13 @@ export function createRunnerPort(deps: RunnerDependencies): LeanRunnerPort {
         openedAt: deps.now().toISOString(),
       };
       state.pendingRunnerLaunches ??= {};
-      state.pendingRunnerLaunches[id] = { runner, issue: input.issue, choice, workspaceId: null };
+      state.pendingRunnerLaunches[id] = {
+        runner,
+        issue: input.issue,
+        choice,
+        workspaceId: null,
+        ...(input.secondaryRecovery && { secondaryGeneration: input.secondaryRecovery.generation }),
+      };
       return id;
     });
     return {
