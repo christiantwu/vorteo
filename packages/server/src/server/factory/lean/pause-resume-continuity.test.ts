@@ -60,6 +60,7 @@ interface FixtureOptions {
   overrideClaim?: ClaimState | null;
   preseedPublishedHead?: string;
   omitSavedPlan?: boolean;
+  seedPendingLaunch?: boolean;
   spyIngress?: boolean;
   failBranchReadAt?: number;
   startLoaded?: boolean;
@@ -181,6 +182,21 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           string,
           { issue: number; agentId: string; head: string; pull: number | null }
         >;
+        pendingRunnerLaunches?: Record<
+          string,
+          {
+            runner: Omit<RunnerRecord, "issue" | "closedAt" | "closeReason">;
+            issue: number | null;
+            workspaceId: string | null;
+            choice: {
+              providerType: string;
+              account: string | null;
+              accountDefinition: string | null;
+              profileId: string | null;
+              expectedQuotaModel: string | null;
+            };
+          }
+        >;
       },
     ) => {
       ledger.leases[issue] = {
@@ -205,7 +221,30 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           [issue]: { planId: privatePlan.record.revision, head: baseHead },
         };
       }
-      ledger.runners[agentId] = runnerRecord;
+      if (opts.seedPendingLaunch) {
+        const {
+          issue: _issue,
+          closedAt: _closedAt,
+          closeReason: _closeReason,
+          ...pendingRunner
+        } = runnerRecord;
+        ledger.pendingRunnerLaunches = {
+          [agentId]: {
+            runner: pendingRunner,
+            issue,
+            workspaceId,
+            choice: {
+              providerType: "codex",
+              account: "codex-account-1",
+              accountDefinition: "account/builder-1",
+              profileId: null,
+              expectedQuotaModel: null,
+            },
+          },
+        };
+      } else {
+        ledger.runners[agentId] = runnerRecord;
+      }
       ledger.rehearsalLeaseComments = {
         [receiptKey]: {
           id: commentId,
@@ -1151,6 +1190,43 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
       expect(fx.pullPosts).toHaveLength(0);
       expect(fx.createAgent).not.toHaveBeenCalled();
+      expect(fx.archiveAgent).not.toHaveBeenCalled();
+      const ledger = await fx.state.read(projectId);
+      expect(ledger.runners[agentId]?.closedAt).toBeNull();
+      expect(ledger.escalations.some((e) => e.blocksIssues.includes(issue))).toBe(true);
+    } finally {
+      runtime.detach();
+    }
+  });
+
+  it("refuses ingress when open() adopts a stale pending lead launch from before the current claim", async () => {
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      startLoaded: false,
+      omitSavedPlan: true,
+      seedPendingLaunch: true,
+      spyIngress: true,
+      branchHeadSha: baseHead,
+      overrideClaim: {
+        branch,
+        status: "held",
+        attemptId: "66666666-6666-4666-8666-666666666666",
+        baseSha: baseHead,
+        startedAt: "2026-12-03T03:24:30.000Z",
+        archivesAtClaim: [],
+        claimedAt: "2026-12-03T03:24:30.000Z",
+      },
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      await runtime.reconcile();
+      await runtime.reconcile();
+
+      expect(fx.ingressRegister).not.toHaveBeenCalled();
+      expect(fx.ingressRevoke).toHaveBeenCalledWith(agentId);
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+      expect(fx.createAgent).not.toHaveBeenCalled();
+      expect(fx.pullPosts).toHaveLength(0);
       expect(fx.archiveAgent).not.toHaveBeenCalled();
       const ledger = await fx.state.read(projectId);
       expect(ledger.runners[agentId]?.closedAt).toBeNull();

@@ -653,16 +653,6 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   }
   const deferredLeadReattach = new Set<string>();
   const pendingLeadRestore = new Map<string, VerifiedLeadContinuity>();
-  let openingLeadCount = 0;
-
-  async function withOpeningLead<T>(fn: () => Promise<T>): Promise<T> {
-    openingLeadCount += 1;
-    try {
-      return await fn();
-    } finally {
-      openingLeadCount -= 1;
-    }
-  }
   const listeners = new Set<() => void>();
   const wake = () => listeners.forEach((listener) => listener());
   const ledger = (): Promise<RuntimeLedger> => state.read(projectId);
@@ -1789,6 +1779,21 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       throw new FactoryGitHubError("GitHub refused to record the Factory activity on the issue.");
   }
 
+  async function openRunnerOrDefer(
+    role: RunnerRef["role"],
+  ): Promise<Awaited<ReturnType<typeof runners.open>> | null> {
+    try {
+      return await runners.open(await runnerInput(role));
+    } catch (error) {
+      if (role === "lead" && error instanceof BuilderContinuityError) {
+        await deferOpenLeadRunners();
+        await reportOwner("paused-builder-continuity", error.message);
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async function enqueueBuilder(
     text: string,
     id: string,
@@ -1809,8 +1814,8 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     if (expectedAgent && target?.agentId !== expectedAgent) return false;
     if (!target) {
       if (!(await canEnqueueBuilder())) return false;
-      const opened = await withOpeningLead(async () => runners.open(await runnerInput("lead")));
-      if ("parked" in opened) return false;
+      const opened = await openRunnerOrDefer("lead");
+      if (!opened || "parked" in opened) return false;
       target = opened;
     }
     if (authorization) {
@@ -2896,10 +2901,8 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       const pull = issuePull(facts);
       if (!pull || !pull.reviewEligible) return;
     }
-    const opened =
-      action.role === "lead"
-        ? await withOpeningLead(async () => runners.open(await runnerInput(action.role)))
-        : await runners.open(await runnerInput(action.role));
+    const opened = await openRunnerOrDefer(action.role);
+    if (!opened) return;
     if (!("parked" in opened)) {
       await rememberPark(null, facts);
       return;
@@ -3305,13 +3308,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     if (!wait) return;
     if (!shouldRetryRunner(wait.id, runnerStatus)) return;
     if (runnerStatus?.kind === "quota" && (runner.role === "reviewer" || runner.role === "lead")) {
-      if (runner.role === "lead") {
-        await withOpeningLead(async () =>
-          runners.recover(runner, runnerStatus, await runnerInput(runner.role)),
-        );
-      } else {
-        await runners.recover(runner, runnerStatus, await runnerInput(runner.role));
-      }
+      await runners.recover(runner, runnerStatus, await runnerInput(runner.role));
     }
     if (runnerStatus?.kind === "detached" || runnerStatus?.kind === "error") {
       const attached = await runners.reattach([runner]);
@@ -3524,7 +3521,6 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   async function verifyBuilderRestore(runner: RunnerRecord): Promise<void> {
     if (adapter.machineLease || options.hostDispatch) return;
     const expected = pendingLeadRestore.get(runner.agentId);
-    if (!expected && openingLeadCount > 0) return;
     const [freshData, freshFacts] = await Promise.all([ledger(), adapter.readFacts([issue])]);
     const recheck = await verifyPausedLeadContinuity(runner, freshData, freshFacts);
     if (!recheck.ok) throw new BuilderContinuityError(recheck.reason);

@@ -96,6 +96,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
   });
   const { agentManager, agentStorage, logger } = deps;
   const loader = { agentManager, agentStorage, logger };
+  const freshlyCreatedLeadIds = new Set<string>();
 
   async function authorizeIssue(
     input: Pick<BoundRunnerOpenInput, "projectId" | "issue" | "role" | "foreignReview">,
@@ -182,11 +183,13 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       return;
     await authorizeIssue({ projectId: deps.projectId, issue: row.issue, role: row.role });
     const workspace = await activeWorkspace(workspaceId);
-    try {
-      await deps.verifyBuilderRestore?.(row);
-    } catch (error) {
-      deps.builderIngress.revoke(agentId);
-      throw error;
+    if (!freshlyCreatedLeadIds.delete(agentId)) {
+      try {
+        await deps.verifyBuilderRestore?.(row);
+      } catch (error) {
+        deps.builderIngress.revoke(agentId);
+        throw error;
+      }
     }
     await registerBuilder(agentId, row.issue, workspaceId, workspace.cwd);
   }
@@ -478,6 +481,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
               });
             }
             await registerBuilder(agentId, input.issue, workspace.workspaceId, workspace.cwd);
+            freshlyCreatedLeadIds.add(agentId);
           }
         },
       });
@@ -487,6 +491,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       return { agentId: result.snapshot.id, ...(review ? { review } : {}) };
     } catch (error) {
       if (createdId) {
+        freshlyCreatedLeadIds.delete(createdId);
         deps.builderIngress?.revoke(createdId);
         await agentManager.archiveAgent(createdId).catch((cleanup: unknown) => {
           logger.warn(
