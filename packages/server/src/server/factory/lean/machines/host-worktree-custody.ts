@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createEvidenceGit } from "../gate-bootstrap.js";
 
@@ -13,6 +13,7 @@ export async function inspectPausedWorktree(
   repositoryRoot: string,
   branch: string,
   repository?: string,
+  options?: { requireUntouched: true },
 ): Promise<string> {
   if ((await realpath(cwd)) !== cwd)
     throw new PausedBuilderRefusal("The Builder's worktree path changed.");
@@ -42,6 +43,21 @@ export async function inspectPausedWorktree(
     if (origin.trim() !== `https://github.com/${repository}.git`)
       throw new PausedBuilderRefusal("The Builder's worktree origin no longer matches Factory.");
   }
+  if (options?.requireUntouched) {
+    const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim();
+    const unfinished = new Set([
+      "MERGE_HEAD",
+      "CHERRY_PICK_HEAD",
+      "REVERT_HEAD",
+      "rebase-merge",
+      "rebase-apply",
+      "sequencer",
+      "BISECT_START",
+      "index.lock",
+    ]);
+    if ((await readdir(gitDir)).some((name) => unfinished.has(name)))
+      throw new PausedBuilderRefusal("The Builder checkout has an unfinished Git operation.");
+  }
   const [dirty, tracked, head] = await Promise.all([
     git([
       "-c",
@@ -51,6 +67,7 @@ export async function inspectPausedWorktree(
       "status",
       "--porcelain=v1",
       "--untracked-files=all",
+      ...(options?.requireUntouched ? ["--ignored=matching"] : []),
       "--ignore-submodules=none",
     ]),
     git(["ls-files", "-v", "-z"]),
