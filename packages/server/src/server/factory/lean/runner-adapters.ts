@@ -96,7 +96,6 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
   });
   const { agentManager, agentStorage, logger } = deps;
   const loader = { agentManager, agentStorage, logger };
-  const freshlyCreatedLeadIds = new Set<string>();
 
   async function authorizeIssue(
     input: Pick<BoundRunnerOpenInput, "projectId" | "issue" | "role" | "foreignReview">,
@@ -170,7 +169,11 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
     });
   }
 
-  async function restoreBuilder(agentId: string, workspaceId: string | undefined): Promise<void> {
+  async function restoreBuilder(
+    agentId: string,
+    workspaceId: string | undefined,
+    initialOpen = false,
+  ): Promise<void> {
     if (!deps.builderIngress || !workspaceId) return;
     const row = (await deps.state.read(deps.projectId)).runners[agentId];
     if (
@@ -183,7 +186,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       return;
     await authorizeIssue({ projectId: deps.projectId, issue: row.issue, role: row.role });
     const workspace = await activeWorkspace(workspaceId);
-    if (!freshlyCreatedLeadIds.delete(agentId)) {
+    if (!initialOpen) {
       try {
         await deps.verifyBuilderRestore?.(row);
       } catch (error) {
@@ -481,7 +484,6 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
               });
             }
             await registerBuilder(agentId, input.issue, workspace.workspaceId, workspace.cwd);
-            freshlyCreatedLeadIds.add(agentId);
           }
         },
       });
@@ -491,7 +493,6 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       return { agentId: result.snapshot.id, ...(review ? { review } : {}) };
     } catch (error) {
       if (createdId) {
-        freshlyCreatedLeadIds.delete(createdId);
         deps.builderIngress?.revoke(createdId);
         await agentManager.archiveAgent(createdId).catch((cleanup: unknown) => {
           logger.warn(
@@ -579,7 +580,10 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
         return "The Builder's saved worktree could not be verified for quota recovery.";
       }
     },
-    async subscribe({ agentId, serverId }, listener) {
+    revokeIngress({ agentId }) {
+      deps.builderIngress?.revoke(agentId);
+    },
+    async subscribe({ agentId, serverId }, listener, subscribeOptions) {
       requireLocal(serverId);
       const stored = await agentStorage.get(agentId);
       if (!stored || stored.archivedAt) return null;
@@ -597,7 +601,7 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       const held = hold && !hold.releasedAt;
       if (!held) {
         await ensureUnarchivedAgentLoaded(agentId, loader);
-        await restoreBuilder(agentId, stored.workspaceId);
+        await restoreBuilder(agentId, stored.workspaceId, subscribeOptions?.initialOpen === true);
       } else {
         deps.builderIngress?.revoke(agentId);
       }

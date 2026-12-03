@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createPersistedWorkspaceRecord } from "../../workspace-registry.js";
@@ -12,6 +14,50 @@ import { makePrivatePlan } from "./private-plan.js";
 import { createLeanOperationGroup, createLeanRuntime, type LeanRuntimeOptions } from "./runtime.js";
 import { createLeanStateStore } from "./state.js";
 import { LEAN_PROTOCOL_MAJOR, type LeanLedger, type RunnerRecord } from "./types.js";
+
+let resolveWorkspaceOverride:
+  | (() => Promise<{
+      workspaceId: string;
+      reviewHead: string | null;
+      authorizedBuilderHead?: string;
+      title?: string;
+    }>)
+  | null = null;
+
+vi.mock("./runner-workspaces.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./runner-workspaces.js")>();
+  return {
+    ...actual,
+    createRunnerWorkspaceResolver(
+      deps: Parameters<typeof actual.createRunnerWorkspaceResolver>[0],
+    ) {
+      const real = actual.createRunnerWorkspaceResolver(deps);
+      return (input: Parameters<typeof real>[0]) =>
+        resolveWorkspaceOverride ? resolveWorkspaceOverride() : real(input);
+    },
+  };
+});
+
+const execute = promisify(execFile);
+
+async function initGitCheckout(cwd: string, targetBranch: string): Promise<void> {
+  await execute("git", ["init", "-q", "-b", targetBranch], { cwd });
+  await execute(
+    "git",
+    [
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.com",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd },
+  );
+}
 
 const projectId = "prj_mira_fixture";
 const serverId = "srv_host_fixture";
@@ -60,7 +106,9 @@ interface FixtureOptions {
   overrideClaim?: ClaimState | null;
   preseedPublishedHead?: string;
   omitSavedPlan?: boolean;
+  omitInitialRunner?: boolean;
   seedPendingLaunch?: boolean;
+  failFirstRecordOpenWrite?: boolean;
   spyIngress?: boolean;
   failBranchReadAt?: number;
   startLoaded?: boolean;
@@ -81,8 +129,28 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   await mkdir(workspaceDir, { recursive: true });
   await mkdir(socketRoot, { recursive: true });
   await mkdir(privateRoot, { recursive: true });
+  if (opts.failFirstRecordOpenWrite) {
+    await initGitCheckout(workspaceDir, branch);
+  }
 
-  const state = createLeanStateStore(root);
+  const rawState = createLeanStateStore(root);
+  let failedRecordOpen = false;
+  const state: ReturnType<typeof createLeanStateStore> = opts.failFirstRecordOpenWrite
+    ? {
+        ...rawState,
+        mutate(pid, fn) {
+          return rawState.mutate(pid, (draft) => {
+            const before = Object.keys(draft.runners).length;
+            const out = fn(draft);
+            if (!failedRecordOpen && Object.keys(draft.runners).length > before) {
+              failedRecordOpen = true;
+              throw new Error("Simulated recordOpen ledger write failure.");
+            }
+            return out;
+          });
+        },
+      }
+    : rawState;
   const planScope = { projectId, repository, installation: here, issue, branch };
   const hostGeneration = "72faabf5-f529-4127-847c-01801862edac";
   const hostConfigCommit = "a".repeat(40);
@@ -242,7 +310,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
             },
           },
         };
-      } else {
+      } else if (!opts.omitInitialRunner) {
         ledger.runners[agentId] = runnerRecord;
       }
       ledger.rehearsalLeaseComments = {
@@ -524,17 +592,23 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     },
   };
 
+  let trackedAgentId = agentId;
   let branchReadCalls = 0;
   let loaded = opts.startLoaded ?? !opts.initialReleased;
   let storedStatus: "idle" | "closed" = loaded ? "idle" : "closed";
   let archivedAt: string | null = null;
-  const ingressRegister = vi.fn(async () => {});
-  const ingressRevoke = vi.fn(() => {});
+  const activeIngress = new Set<string>();
+  const ingressRegister = vi.fn(async (input: { agentId: string }) => {
+    activeIngress.add(input.agentId);
+  });
+  const ingressRevoke = vi.fn((id: string) => {
+    activeIngress.delete(id);
+  });
   const setBranchHead = (sha: string) => {
     currentBranchHead = sha;
   };
   const loadAgent = vi.fn(async (id: string) => {
-    expect(id).toBe(agentId);
+    expect(id).toBe(trackedAgentId);
     if (opts.onLoadAgent) {
       await opts.onLoadAgent({ state, setBranchHead });
     }
@@ -542,35 +616,50 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     storedStatus = "idle";
   });
   const closeAgent = vi.fn(async (id: string) => {
-    expect(id).toBe(agentId);
+    expect(id).toBe(trackedAgentId);
     loaded = false;
     storedStatus = "closed";
   });
   const archiveAgent = vi.fn(async (id: string) => {
-    expect(id).toBe(agentId);
+    expect(id).toBe(trackedAgentId);
     loaded = false;
     archivedAt = currentNow.toISOString();
   });
-  const createAgent = vi.fn(async () => {
-    throw new Error("Factory must not open a duplicate Builder during paused recovery.");
-  });
+  const createAgent = vi.fn(
+    async (cmd: { agentId: string; onCreated?: (info: { agentId: string }) => Promise<void> }) => {
+      if (!opts.failFirstRecordOpenWrite) {
+        throw new Error("Factory must not open a duplicate Builder during paused recovery.");
+      }
+      trackedAgentId = cmd.agentId;
+      loaded = true;
+      storedStatus = "idle";
+      archivedAt = null;
+      await cmd.onCreated?.({ agentId: cmd.agentId });
+      return { snapshot: { id: cmd.agentId }, liveSnapshot: { config: {} } };
+    },
+  );
   const subscribers = new Set<(event: unknown) => void>();
 
-  const getLastAssistantMessage = vi.fn(async (id: string) => (id === agentId ? savedReply : null));
+  const getLastAssistantMessage = vi.fn(async (id: string) =>
+    id === trackedAgentId ? savedReply : null,
+  );
   const agentManager = {
     getAgent(id: string) {
-      if (id !== agentId || !loaded) return undefined;
+      if (id !== trackedAgentId || !loaded) return undefined;
       return {
-        id: agentId,
+        id: trackedAgentId,
         workspaceId,
         provider: "codex-account-1",
+        currentModeId: "auto",
+        labels: {},
         lifecycle: "idle" as const,
         status: "idle" as const,
-        config: {},
+        config: { modeId: "auto", factoryCodexBoundary: "checkout-write" as const },
         pendingPermissions: new Map(),
         session: { isDurablyHosted: () => true },
       };
     },
+    getPaseoToolPolicy: () => ({ enabled: false }),
     getRegisteredProviderIds: () => new Set(["codex-account-1"]),
     resumeAgentFromPersistence: async (_handle: unknown, _overrides: unknown, id: string) => {
       await loadAgent(id);
@@ -580,7 +669,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     needsTimelineHydration: () => false,
     getLastAssistantMessage,
     getTimeline: (id: string) =>
-      id === agentId ? [{ type: "assistant_message", text: savedReply }] : [],
+      id === trackedAgentId ? [{ type: "assistant_message", text: savedReply }] : [],
     hasInFlightRun: () => false,
     cancelAgentRun: vi.fn(async () => ({ status: "idle" as const })),
     closeAgent,
@@ -592,16 +681,16 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       };
     },
     getFullTimeline: vi.fn(async (id: string) => {
-      if (id !== agentId) return [];
+      if (id !== trackedAgentId) return [];
       return [{ type: "assistant_message", text: savedReply }];
     }),
   };
 
   const agentStorage = {
     async get(id: string) {
-      if (id !== agentId) return null;
+      if (id !== trackedAgentId) return null;
       return {
-        id: agentId,
+        id: trackedAgentId,
         workspaceId,
         provider: "codex-account-1",
         archivedAt,
@@ -718,18 +807,29 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         : {}),
       roleAccounts: async (role: string) =>
         role === "lead"
-          ? { providerType: "codex", profileId: null, allowedDefinitions: ["codex-account-1"] }
+          ? { providerType: "codex", profileId: null, allowedDefinitions: null }
           : { providerType: "claude", profileId: null, allowedDefinitions: [] },
       accounts: {
         readyProviders: async () => ["codex-account-1"],
         providerType: ({ provider }: { provider?: string }) =>
           provider === "codex-account-1" ? "codex" : null,
         profileAccount: () => null,
-        readUsage: async () => ({ readAt: currentNow.toISOString(), entries: [] }),
+        readUsage: async () => ({ providers: [], fetchedAt: currentNow.toISOString() }),
         defaultProvider: async () => "codex-account-1",
         destinationAccounts: async () => new Map<string, string>(),
       },
-      accountDefinitions: async () => new Map<string, string>(),
+      accountDefinitions: async () => new Map([["codex-account-1", "account/builder-1"]]),
+      ...(opts.failFirstRecordOpenWrite
+        ? {
+            accountPolicy: async () => ({
+              providerType: "codex",
+              account: "codex-account-1",
+              accountDefinition: "account/builder-1",
+              profileId: null,
+              expectedQuotaModel: null,
+            }),
+          }
+        : {}),
     } as unknown as LeanRuntimeOptions["runner"],
     workspace: { workspaces } as unknown as LeanRuntimeOptions["workspace"],
     operations: {
@@ -793,8 +893,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     getLastAssistantMessage,
     pullPosts,
     leaseMutations,
+    activeIngress,
     ingressRegister,
     ingressRevoke,
+    trackedAgentId: () => trackedAgentId,
     branchReadCalls: () => branchReadCalls,
     setBranchHead,
     advanceTimeMs: (ms: number) => {
@@ -813,6 +915,7 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
   });
 
   afterEach(async () => {
+    resolveWorkspaceOverride = null;
     vi.restoreAllMocks();
     await rm(root, { recursive: true, force: true });
   });
@@ -1230,6 +1333,75 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       expect(fx.archiveAgent).not.toHaveBeenCalled();
       const ledger = await fx.state.read(projectId);
       expect(ledger.runners[agentId]?.closedAt).toBeNull();
+      expect(ledger.escalations.some((e) => e.blocksIssues.includes(issue))).toBe(true);
+    } finally {
+      runtime.detach();
+    }
+  });
+
+  it("verifies continuity and keeps ingress closed when adoption retries after a failed initial recordOpen write in the same runtime", async () => {
+    resolveWorkspaceOverride = async () => ({
+      workspaceId,
+      reviewHead: null,
+      authorizedBuilderHead: baseHead,
+      title: "Builder #157",
+    });
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      startLoaded: false,
+      omitSavedPlan: true,
+      omitInitialRunner: true,
+      failFirstRecordOpenWrite: true,
+      spyIngress: true,
+      branchHeadSha: baseHead,
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      // First reconcile opens a Builder, registers ingress during onCreated, and fails on recordOpen's ledger write.
+      await expect(runtime.reconcile()).rejects.toThrow(
+        "Simulated recordOpen ledger write failure.",
+      );
+      const createdId = fx.trackedAgentId();
+      expect(createdId).not.toBe(agentId);
+      expect(fx.createAgent).toHaveBeenCalledTimes(1);
+      expect(fx.activeIngress.size).toBe(0);
+      expect(fx.ingressRevoke).toHaveBeenCalledWith(createdId);
+
+      // Replace the claim in the same runtime with a newer attempt started after the failed launch opened.
+      fx.advanceTimeMs(60_000);
+      const replacedAt = new Date(baseTime.getTime() + 60_000).toISOString();
+      await fx.state.mutate(
+        projectId,
+        (ledger: LeanLedger & { runtimeClaims?: Record<string, ClaimState> }) => {
+          ledger.runtimeClaims = {
+            [issue]: {
+              branch,
+              status: "held",
+              attemptId: "55555555-5555-4555-8555-555555555555",
+              baseSha: baseHead,
+              startedAt: replacedAt,
+              archivesAtClaim: [],
+              claimedAt: replacedAt,
+            },
+          };
+        },
+      );
+      fx.ingressRegister.mockClear();
+      fx.ingressRevoke.mockClear();
+
+      // Retry in the same runtime: open() adopts the saved pending launch, must verify continuity
+      // (no leaked initial-open exemption), keep ingress closed, and leave the saved reply unread.
+      await runtime.reconcile();
+      await runtime.reconcile();
+
+      expect(fx.ingressRegister).not.toHaveBeenCalled();
+      expect(fx.ingressRevoke).toHaveBeenCalledWith(createdId);
+      expect(fx.activeIngress.size).toBe(0);
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+      expect(fx.createAgent).toHaveBeenCalledTimes(1);
+      expect(fx.pullPosts).toHaveLength(0);
+      const ledger = await fx.state.read(projectId);
+      expect(ledger.runners[createdId]?.closedAt).toBeNull();
       expect(ledger.escalations.some((e) => e.blocksIssues.includes(issue))).toBe(true);
     } finally {
       runtime.detach();
