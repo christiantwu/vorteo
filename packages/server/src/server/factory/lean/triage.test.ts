@@ -2199,4 +2199,219 @@ describe("createLeanTriage", () => {
     expect(removed).toEqual([100]);
     expect(summary.labels).not.toContain("factory:ready");
   });
+
+  it("treats equal edit and label GitHub timestamps as ambiguous (preserving label and requesting confirmation)", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    const summary = makeSummary(101);
+    const comments: IssueFacts["comments"]["nodes"] = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Original spec before equal-second edit and relabel";
+    let nextCommentId = 1010;
+    const removed: number[] = [];
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(101, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: { totalCount: comments.length, nodes: [...comments] },
+      });
+
+    const makeGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async () => summary,
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        summary.labels.push("factory:ready");
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: "2026-12-03T12:00:00Z",
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+      },
+      removeReadyLabel: async (n) => {
+        removed.push(n);
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        comments.push({
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: "2026-12-03T12:00:00Z",
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async () => {},
+    });
+
+    // Host A approves revision A normally at 12:00:00Z.
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_equal_second",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:00:00Z"),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(101) },
+    });
+    expect((await hostA.tick())?.autoReady).toEqual([101]);
+
+    // Owner edits AND reapplies factory:ready in the EXACT SAME GitHub whole second (12:01:00Z)!
+    body = "Owner edit and manual relabel in the exact same second";
+    edits.push({ editedAt: "2026-12-03T12:01:00Z", editor: "AubreyF" });
+    timelineNodes.push({
+      __typename: "LabeledEvent",
+      createdAt: "2026-12-03T12:01:00Z",
+      actor: { login: "AubreyF" },
+      label: { name: "factory:ready" },
+    });
+
+    // Host B MUST refuse dispatch fail-closed, preserve factory:ready (NOT delete it as stale!), and ask owner confirmation!
+    const questionsB = makeQuestionHarness();
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_equal_second",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:02:00Z"),
+      readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: questionsB,
+      evaluator: { evaluate: async () => readyJson(101) },
+    });
+    expect(await hostB.verifyDispatchSafety(101)).toBe(false);
+    const passB = await hostB.tick(true);
+    expect(removed).toEqual([]);
+    expect(summary.labels).toContain("factory:ready");
+    expect(passB?.askedOwner).toEqual([101]);
+  });
+
+  it("never deletes an independently added maintainer label when an ordinary triage question is declined, and retries fenced declines without consuming them", async () => {
+    const home = await makeTempHome();
+    let authorized = true;
+    const removed: number[] = [];
+    const questions = makeQuestionHarness();
+    const summary102 = makeSummary(102);
+    const facts102 = makeFacts(102, { authorLogin: "outsider", body: "Third party issue 102" });
+    const summary103 = makeSummary(103, ["factory:ready"]);
+    const base103 = makeFacts(103, { authorLogin: "AubreyF", body: "Original 103" });
+    const edited103 = makeFacts(103, {
+      authorLogin: "AubreyF",
+      body: "Edited 103 with ambiguous same-second relabel",
+      edits: [{ editedAt: "2026-12-03T12:01:00Z", editor: "AubreyF" }],
+      timelineItems: {
+        nodes: [
+          {
+            __typename: "LabeledEvent",
+            createdAt: "2026-12-03T12:01:00Z",
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          },
+        ],
+      },
+      comments: {
+        totalCount: 1,
+        nodes: [
+          {
+            author: { login: "AubreyF" },
+            body: formatTriageApprovalComment({
+              version: 1,
+              operationId: "op-pending-103",
+              fingerprint: issueTriageFingerprint(base103),
+              provenance: "auto",
+              status: "pending",
+              approvedAt: "2026-12-03T12:00:00Z",
+            }),
+            createdAt: "2026-12-03T12:00:00Z",
+            editor: null,
+          },
+        ],
+      },
+    });
+    let loseAuthorityDuringDeclineLeaseCheck = false;
+
+    const triage = createLeanTriage({
+      paseoHome: home,
+      projectId: "prj_decline_safety",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:05:00Z"),
+      readAuthority: async () => (authorized ? { epoch: 1, policy: { enabled: true } } : null),
+      verifyAuthority: async () => authorized,
+      github: {
+        listOpenIssues: async () => [summary102, summary103],
+        readIssueSummary: async (n) => (n === 102 ? summary102 : summary103),
+        readIssueFacts: async (n) => (n === 102 ? facts102 : edited103),
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async (n) => {
+          if (n === 103 && loseAuthorityDuringDeclineLeaseCheck) {
+            loseAuthorityDuringDeclineLeaseCheck = false;
+            authorized = false;
+          }
+          return false;
+        },
+        addReadyLabel: async () => {},
+        removeReadyLabel: async (n) => {
+          removed.push(n);
+          if (n === 102) summary102.labels = summary102.labels.filter((l) => l !== "factory:ready");
+          if (n === 103) summary103.labels = summary103.labels.filter((l) => l !== "factory:ready");
+        },
+        postApprovalComment: async () => ({ id: 1020 }),
+        deleteApprovalComment: async () => {},
+      },
+      ownerThread: async () => "lead-decline",
+      questions,
+      evaluator: {
+        evaluate: async () =>
+          JSON.stringify({ summary: "Third party 102", reason: "Needs owner." }),
+      },
+    });
+
+    // Pass 1 opens confirmation for preserved #103 first.
+    const pass1 = await triage.tick();
+    expect(pass1?.askedOwner).toEqual([103]);
+    const q103 = (await questions.readQuestions("lead-decline"))[0]!;
+    questions.answerQuestion("lead-decline", q103.id, ["no"]);
+
+    // Authority drops mid-decline for #103 -> MUST NOT consume decline and MUST NOT remove label while fenced!
+    loseAuthorityDuringDeclineLeaseCheck = true;
+    const fencedPass = await triage.tick(true);
+    expect(fencedPass?.reconciledDeclined).toEqual([]);
+    expect(removed).toEqual([]);
+    expect(summary103.labels).toContain("factory:ready");
+
+    // Restore authority -> next pass retries the unprocessed decline and removes #103's preserved label!
+    authorized = true;
+    const retryPass = await triage.tick(true);
+    expect(retryPass?.reconciledDeclined).toEqual([103]);
+    expect(removed).toEqual([103]);
+    expect(summary103.labels).not.toContain("factory:ready");
+
+    // Now ordinary unlabeled triage question opens for #102.
+    expect(retryPass?.askedOwner).toEqual([102]);
+    const q102 = (await questions.readQuestions("lead-decline"))[1]!;
+
+    // While q102 is open, a maintainer independently labels #102 factory:ready on GitHub.
+    summary102.labels.push("factory:ready");
+    questions.answerQuestion("lead-decline", q102.id, ["no"]);
+
+    // Declining ordinary q102 MUST NEVER delete the maintainer's independent factory:ready label!
+    const decline102 = await triage.tick(true);
+    expect(decline102?.reconciledDeclined).toEqual([102]);
+    expect(removed).toEqual([103]);
+    expect(summary102.labels).toContain("factory:ready");
+  });
 });

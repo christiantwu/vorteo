@@ -146,6 +146,12 @@ export interface TriagePassSummary {
   skipped: number[];
 }
 
+interface PreservedLabelIdentity {
+  operationId: string | null;
+  labelEventAt: string | null;
+  labelEventCount: number;
+}
+
 interface PendingQuestionItem {
   issue: number;
   title: string;
@@ -154,6 +160,8 @@ interface PendingQuestionItem {
   actor: string | null;
   summary: string;
   reason: string;
+  /** Present only when this confirmation question concerns a preserved ambiguous factory:ready label. */
+  preservedLabel?: PreservedLabelIdentity;
 }
 
 interface PendingQuestionState {
@@ -1101,6 +1109,47 @@ export function createLeanTriage(options: LeanTriageOptions) {
     return "present";
   }
 
+  async function removeDeclinedPreservedLabel(
+    item: PendingQuestionItem,
+    epoch: number,
+  ): Promise<"done" | "fenced"> {
+    const preserved = item.preservedLabel;
+    if (!preserved) return "done";
+    return serializeMutation(async () => {
+      if (!(await isActivePrimary(epoch))) return "fenced";
+      if (await options.github.isIssueLeased(item.issue)) return "done";
+      const freshSummary = await options.github.readIssueSummary(item.issue);
+      if (!freshSummary || freshSummary.state !== "open" || !hasReadyLabel(freshSummary.labels)) {
+        return "done";
+      }
+      const [freshFacts, freshTrusted] = await Promise.all([
+        options.github.readIssueFacts(item.issue),
+        options.github.readTrustedAccounts(),
+      ]);
+      if (issueTriageFingerprint(freshFacts) !== item.fingerprint) return "done";
+      const { marker: freshMarker, historyVerified } = await resolveSharedApprovalMarker(
+        item.issue,
+        freshFacts,
+        freshTrusted,
+        options.github.readCommentHistoryPages,
+      );
+      if (!historyVerified) return "fenced";
+      if ((freshMarker?.operationId ?? null) !== preserved.operationId) return "done";
+      const freshLabelEvents = readyLabelEvents(freshFacts);
+      const freshLatestMs = await latestTrustedReadyLabelAt(freshFacts, freshTrusted);
+      const freshLatestIso = freshLatestMs !== null ? new Date(freshLatestMs).toISOString() : null;
+      if (
+        freshLabelEvents.length !== preserved.labelEventCount ||
+        freshLatestIso !== preserved.labelEventAt
+      ) {
+        return "done";
+      }
+      if (!(await isActivePrimary(epoch))) return "fenced";
+      await options.github.removeReadyLabel(item.issue);
+      return "done";
+    });
+  }
+
   async function reconcileAnsweredItem(input: {
     pending: PendingQuestionState;
     item: PendingQuestionItem;
@@ -1112,15 +1161,8 @@ export function createLeanTriage(options: LeanTriageOptions) {
   }): Promise<"done" | "fenced"> {
     const { pending, item, approved, excludes, epoch, at, summary } = input;
     if (!approved) {
-      await serializeMutation(async () => {
-        if (!(await isActivePrimary(epoch))) return;
-        const freshSummary = await options.github.readIssueSummary(item.issue);
-        if (!freshSummary || !hasReadyLabel(freshSummary.labels)) return;
-        const freshFacts = await options.github.readIssueFacts(item.issue);
-        if (issueTriageFingerprint(freshFacts) !== item.fingerprint) return;
-        if (!(await isActivePrimary(epoch))) return;
-        await options.github.removeReadyLabel(item.issue);
-      });
+      const cleanup = await removeDeclinedPreservedLabel(item, epoch);
+      if (cleanup === "fenced") return "fenced";
       summary.reconciledDeclined.push(item.issue);
       await store.update((data) => {
         data.decisions[String(item.issue)] = {
@@ -1586,20 +1628,27 @@ export function createLeanTriage(options: LeanTriageOptions) {
 
     // For an unverified pending marker whose fingerprint changed, Factory's single label POST can
     // produce at most one LabeledEvent after latestEditMs. Require >= 2 distinct trusted label
-    // events strictly AFTER latestEditMs as independent proof of approval; otherwise treat a
-    // single post-edit label as ambiguous (refuse dispatch, preserve label, and ask owner).
+    // events strictly AFTER latestEditMs as independent proof of approval.
     const postEditTrustedTimestamps = readyTimestamps.filter((ms) => ms > latestEditMs);
     const pendingReapproved =
       !entry.verified &&
       !entry.rolledBack &&
       facts.timelineItems.nodes.length < 100 &&
       postEditTrustedTimestamps.length >= 2;
-    const ambiguousPendingOrder =
-      !entry.verified &&
-      !entry.rolledBack &&
-      !pendingReapproved &&
+    // Treat both pending post-edit single labels AND same-second edit/label equality
+    // (manualReadyMs === latestEditMs) as ambiguous ordering: refuse dispatch fail-closed,
+    // preserve the GitHub label, and request owner confirmation for the current fingerprint.
+    const sameSecondEditAndLabel =
       manualReadyMs !== null &&
-      manualReadyMs > latestEditMs;
+      manualReadyMs === latestEditMs &&
+      (!Number.isFinite(baselineMs) || manualReadyMs >= baselineMs);
+    const ambiguousPendingOrder =
+      (!entry.verified &&
+        !entry.rolledBack &&
+        !pendingReapproved &&
+        manualReadyMs !== null &&
+        manualReadyMs >= latestEditMs) ||
+      (!verifiedReapproved && sameSecondEditAndLabel);
     return { verifiedReapproved, pendingReapproved, ambiguousPendingOrder };
   }
 
@@ -1860,7 +1909,10 @@ export function createLeanTriage(options: LeanTriageOptions) {
       evaluation.needsConfirmation &&
       !openQuestionIssues.has(issueNumber)
     ) {
-      const authorTrust = await isTrustedAuthorOnly(facts, trusted);
+      const [authorTrust, latestLabelMs] = await Promise.all([
+        isTrustedAuthorOnly(facts, trusted),
+        latestTrustedReadyLabelAt(facts, trusted),
+      ]);
       return {
         issue: issueNumber,
         title: facts.title,
@@ -1869,7 +1921,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
         actor: authorTrust.trustedAuthorOnly ? authorTrust.author : authorTrust.actor,
         summary: truncate(facts.title, 140),
         reason:
-          "Issue changed while an earlier triage approval remained pending; confirm this exact revision before dispatch.",
+          "Issue changed with ambiguous label ordering against an earlier triage approval; confirm this exact revision before dispatch.",
+        preservedLabel: {
+          operationId: sharedMarker?.operationId ?? null,
+          labelEventAt: latestLabelMs !== null ? new Date(latestLabelMs).toISOString() : null,
+          labelEventCount: readyLabelEvents(facts).length,
+        },
       };
     }
     return null;
