@@ -69,12 +69,10 @@ async function steerOrReplaceActiveRun(
   const steerOptions = options.clearPendingPermissions
     ? { ...options.runOptions, clearPendingPermissions: true }
     : options.runOptions;
-  const result = await agentManager.steerOrReplaceActiveTurn(
-    agentId,
-    prompt,
-    steerOptions,
-    options.deferWhenBusy ? "defer" : "replace",
-  );
+  // The replacing default keeps upstream's three-argument call.
+  const result = options.deferWhenBusy
+    ? await agentManager.steerOrReplaceActiveTurn(agentId, prompt, steerOptions, "defer")
+    : await agentManager.steerOrReplaceActiveTurn(agentId, prompt, steerOptions);
   if (result.status === "steered") {
     return { disposition: "steered" };
   }
