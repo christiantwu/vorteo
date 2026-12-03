@@ -1847,4 +1847,202 @@ describe("createLeanTriage", () => {
     expect(posted[0]).toContain('"status":"verified"');
     expect(posted[0]).not.toContain("op-other-revision-b");
   });
+
+  it("aborts existing-label recovery when a newer rollback marker appears between first read and pre-POST verification", async () => {
+    const home = await makeTempHome();
+    const posted: string[] = [];
+    const questions = makeQuestionHarness();
+    const summary = makeSummary(98);
+    const baseFacts = makeFacts(98, { authorLogin: "outsider", body: "Target revision for #98" });
+    const comments: IssueFacts["comments"]["nodes"] = [];
+    let injectRollbackOnNextFactsRead = false;
+
+    const currentFacts = (): IssueFacts => ({
+      ...baseFacts,
+      comments: { totalCount: comments.length, nodes: [...comments] },
+    });
+
+    const triage = createLeanTriage({
+      paseoHome: home,
+      projectId: "prj_recovery_rollback_race",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T14:25:00Z"),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: {
+        listOpenIssues: async () => [summary],
+        readIssueSummary: async () => summary,
+        readIssueFacts: async () => {
+          const snap = currentFacts();
+          if (injectRollbackOnNextFactsRead) {
+            injectRollbackOnNextFactsRead = false;
+            comments.push({
+              author: { login: "AubreyF" },
+              body: formatTriageApprovalComment({
+                version: 1,
+                operationId: "op-newer-rollback",
+                fingerprint: issueTriageFingerprint(baseFacts),
+                provenance: "owner",
+                status: "rolled-back",
+                approvedAt: "2026-12-03T14:25:01Z",
+              }),
+              createdAt: "2026-12-03T14:25:01Z",
+              editor: null,
+            });
+          }
+          return snap;
+        },
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async () => {
+          summary.labels.push("factory:ready");
+        },
+        removeReadyLabel: async () => {},
+        postApprovalComment: async (_issue, text) => {
+          posted.push(text);
+          return { id: 981 };
+        },
+        deleteApprovalComment: async () => {},
+      },
+      ownerThread: async () => "lead-98",
+      questions,
+      evaluator: {
+        evaluate: async () => JSON.stringify({ summary: "Third party 98", reason: "Needs owner." }),
+      },
+    });
+
+    await triage.tick();
+    const q = (await questions.readQuestions("lead-98"))[0]!;
+    questions.answerQuestion("lead-98", q.id, ["yes"]);
+
+    // Label exists with NO marker on first read; before verifyRecoveryBeforePost runs, a newer rollback appears -> MUST abort without posting verified!
+    summary.labels.push("factory:ready");
+    injectRollbackOnNextFactsRead = true;
+    const res = await triage.tick(true);
+    expect(res?.reconciledApprovals).toEqual([]);
+    expect(posted).toEqual([]);
+  });
+
+  it("preserves and admits an owner relabel when the crashed pending baseline has fractional seconds and Factory's first label landed in the same whole second", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    const summary = makeSummary(99);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Original spec for fractional-second test";
+    let nextCommentId = 990;
+    let crashAfterLabel = true;
+    const removed: number[] = [];
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(99, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const makeGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async () => summary,
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        summary.labels.push("factory:ready");
+        // GitHub truncates timestamps to whole seconds: 12:00:00Z while Host pending approvedAt was 12:00:00.450Z!
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: "2026-12-03T12:00:00Z",
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+        if (crashAfterLabel) {
+          crashAfterLabel = false;
+          throw new Error("Simulated Host A crash immediately after same-second label POST");
+        }
+      },
+      removeReadyLabel: async (n) => {
+        removed.push(n);
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        comments.push({
+          id,
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: "2026-12-03T12:00:00Z",
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async (commentId) => {
+        const idx = comments.findIndex((c) => c.id === commentId);
+        if (idx >= 0) comments.splice(idx, 1);
+      },
+    });
+
+    // Host A uses a fractional-second clock (12:00:00.450Z), posts pending, gets same-second GitHub label (12:00:00Z), and crashes.
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_same_second",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:00:00.450Z"),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(99) },
+    });
+    expect(await hostA.tick()).toBeNull();
+    expect(comments[0]!.body).toContain('"approvedAt":"2026-12-03T12:00:00.450Z"');
+
+    // Owner edits at 12:01:00Z and manually removes & reapplies factory:ready at 12:02:00Z before Host B runs.
+    body = "Owner-edited spec with manual relabel after same-second pending crash";
+    edits.push({ editedAt: "2026-12-03T12:01:00Z", editor: "AubreyF" });
+    timelineNodes.push({
+      __typename: "LabeledEvent",
+      createdAt: "2026-12-03T12:02:00Z",
+      actor: { login: "AubreyF" },
+      label: { name: "factory:ready" },
+    });
+
+    // Host B counts BOTH the 12:00:00Z Factory label and 12:02:00Z owner relabel, admits #99, and preserves factory:ready!
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_same_second",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:03:00.250Z"),
+      readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(99) },
+    });
+    expect(await hostB.verifyDispatchSafety(99)).toBe(true);
+    await hostB.tick(true);
+    expect(removed).toEqual([]);
+    expect(summary.labels).toContain("factory:ready");
+  });
 });
