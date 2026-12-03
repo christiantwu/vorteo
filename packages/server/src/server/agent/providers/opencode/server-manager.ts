@@ -29,6 +29,20 @@ export const OPENCODE_EVENT_STREAM_READY_TIMEOUT_MS = 45_000;
 const OPENCODE_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 5_000;
 const OPENCODE_SERVER_FORCE_SHUTDOWN_TIMEOUT_MS = 1_000;
 
+class OpenCodeShutdownError extends Error {
+  constructor() {
+    super("OpenCode server manager is shutting down");
+    this.name = "OpenCodeShutdownError";
+  }
+}
+
+class OpenCodeGenerationUnavailableError extends Error {
+  constructor() {
+    super("OpenCode server did not remain available after 3 acquisition attempts");
+    this.name = "OpenCodeGenerationUnavailableError";
+  }
+}
+
 class OpenCodeCleanupUnverifiedError extends Error {
   constructor(readonly pid: number | null) {
     super("OpenCode helper cleanup remains unverified");
@@ -127,6 +141,10 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     retiredServers: new Set(),
     decorateBridge: false,
   };
+  private shutdownEpoch = 0;
+  private shutdownPromise: Promise<void> | null = null;
+  // Track spawned generations before callers attach them to a lane.
+  private readonly servers = new Set<OpenCodeServerGeneration>();
   private readonly logger: Logger;
   private readonly baseEnv?: SpawnProcessOptions["baseEnv"];
   private readonly runtimeSettings?: ProviderRuntimeSettings;
@@ -205,16 +223,24 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
   async acquireCurrent(signal?: AbortSignal): Promise<OpenCodeServerAcquisition> {
     this.assertCleanupSettled();
     signal?.throwIfAborted();
-    const server = await waitForServerAcquisition(this.getCurrentServer(), signal);
-    signal?.throwIfAborted();
+    const epoch = this.shutdownEpoch;
+    const server = await waitForServerAcquisition(
+      this.getCurrentServer(this.sessionLane, signal),
+      signal,
+    );
+    this.assertAcquisitionActive(epoch, signal);
     return this.acquireServer(server);
   }
 
   async acquireNew(signal?: AbortSignal): Promise<OpenCodeServerAcquisition> {
     this.assertCleanupSettled();
     signal?.throwIfAborted();
-    const server = await waitForServerAcquisition(this.getNewServer(), signal);
-    signal?.throwIfAborted();
+    const epoch = this.shutdownEpoch;
+    const server = await waitForServerAcquisition(
+      this.getNewServer(this.sessionLane, signal),
+      signal,
+    );
+    this.assertAcquisitionActive(epoch, signal);
     return this.acquireServer(server);
   }
 
@@ -227,22 +253,26 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     }
     this.assertCleanupSettled();
     options.signal?.throwIfAborted();
+    const epoch = this.shutdownEpoch;
     const operation = options.force
-      ? this.getNewServer(this.catalogLane)
-      : this.getCurrentServer(this.catalogLane);
+      ? this.getNewServer(this.catalogLane, options.signal)
+      : this.getCurrentServer(this.catalogLane, options.signal);
     const server = await waitForServerAcquisition(operation, options.signal);
-    options.signal?.throwIfAborted();
+    this.assertAcquisitionActive(epoch, options.signal);
     return this.acquireServer(server);
   }
 
   async acquireDedicated(env: Record<string, string>): Promise<OpenCodeServerAcquisition> {
     this.assertCleanupSettled();
+    const epoch = this.shutdownEpoch;
     const server = await this.startServer(env);
+    this.assertAcquisitionActive(epoch);
     server.retired = true;
     this.sessionLane.retiredServers.add(server);
     const acquisition = this.acquireServer(server);
     try {
       await server.ready;
+      this.assertAcquisitionActive(epoch);
       this.assertCleanupSettled();
       if (server.cleanup) throw new OpenCodeCleanupUnverifiedError(server.process.pid ?? null);
       return acquisition;
@@ -312,20 +342,30 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     await this.killServer(server);
   }
 
-  private async getNewServer(lane = this.sessionLane): Promise<OpenCodeServerGeneration> {
+  private async getNewServer(
+    lane = this.sessionLane,
+    signal?: AbortSignal,
+  ): Promise<OpenCodeServerGeneration> {
+    const epoch = this.shutdownEpoch;
+    this.assertAcquisitionActive(epoch, signal);
     if (!lane.newServerPromise) {
       lane.newServerPromise = Promise.resolve()
         .then(async () => {
           if (lane.retirePromise) await lane.retirePromise;
+          this.assertAcquisitionActive(epoch, signal);
           if (lane === this.catalogLane) {
             await this.rotateCurrentServer(this.sessionLane, { ignoreStartupFailure: true });
           }
+          this.assertAcquisitionActive(epoch, signal);
           await this.rotateCurrentServer(lane);
+          this.assertAcquisitionActive(epoch, signal);
           const server = await this.startServer(undefined, { decorateBridge: lane.decorateBridge });
+          this.assertAcquisitionActive(epoch);
           if (!server.retired) {
             lane.currentServer = server;
           }
           await server.ready;
+          this.assertAcquisitionActive(epoch, signal);
           return server;
         })
         .finally(() => {
@@ -333,18 +373,25 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
         });
     }
     const server = await lane.newServerPromise;
+    this.assertAcquisitionActive(epoch, signal);
     return !lane.retirePromise && this.isCurrentGeneration(lane, server)
       ? server
-      : this.getCurrentServer(lane);
+      : this.getCurrentServer(lane, signal);
   }
 
   private isCurrentGeneration(lane: OpenCodeServerLane, server: OpenCodeServerGeneration): boolean {
     return lane.currentServer === server && !server.retired && this.isServerLive(server);
   }
 
-  private async getCurrentServer(lane = this.sessionLane): Promise<OpenCodeServerGeneration> {
-    while (true) {
+  private async getCurrentServer(
+    lane = this.sessionLane,
+    signal?: AbortSignal,
+  ): Promise<OpenCodeServerGeneration> {
+    const epoch = this.shutdownEpoch;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      this.assertAcquisitionActive(epoch, signal);
       if (lane.retirePromise) await lane.retirePromise;
+      this.assertAcquisitionActive(epoch, signal);
       let server: OpenCodeServerGeneration;
       if (lane.newServerPromise) {
         server = await lane.newServerPromise;
@@ -358,6 +405,7 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
           lane.startPromise = this.startServer(undefined, {
             decorateBridge: lane.decorateBridge,
           }).then((started) => {
+            this.assertAcquisitionActive(epoch);
             if (!started.retired) lane.currentServer = started;
             return started;
           });
@@ -367,11 +415,19 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
           });
         }
       }
+      this.assertAcquisitionActive(epoch);
       await server.ready;
+      this.assertAcquisitionActive(epoch, signal);
       // Retirement can run at any await above. Never hand out a cleared or
       // retired generation after readiness; join the lane's next generation.
       if (!lane.retirePromise && this.isCurrentGeneration(lane, server)) return server;
     }
+    throw new OpenCodeGenerationUnavailableError();
+  }
+
+  private assertAcquisitionActive(epoch: number, signal?: AbortSignal): void {
+    signal?.throwIfAborted();
+    if (this.shutdownPromise || epoch !== this.shutdownEpoch) throw new OpenCodeShutdownError();
   }
 
   private async rotateCurrentServer(
@@ -419,10 +475,14 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
     launchEnv?: Record<string, string>,
     options = { decorateBridge: true },
   ): Promise<OpenCodeServerGeneration> {
+    const epoch = this.shutdownEpoch;
+    this.assertAcquisitionActive(epoch);
     const lane = options.decorateBridge ? this.sessionLane : this.catalogLane;
     const port = await this.portAllocator();
+    this.assertAcquisitionActive(epoch);
     const url = `http://127.0.0.1:${port}`;
     const launchPrefix = await this.resolveCommandPrefix();
+    this.assertAcquisitionActive(epoch);
     const serverArgs = [...launchPrefix.args, "serve", "--port", String(port)];
     // Use a neutral OpenCode home as the server cwd. Launching from the user's
     // home directory causes OpenCode to treat it as the default workspace and
@@ -486,6 +546,7 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
       }),
       managedProcessRecord,
     };
+    this.servers.add(server);
     this.logger.info(
       { ...generationLogContext(server), dedicated: launchEnv !== undefined },
       "OpenCode server generation started",
@@ -565,6 +626,7 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
           { ...generationLogContext(server), code, signal },
           "OpenCode server generation exited",
         );
+        this.servers.delete(server);
         resolveProcessExit(new Error(`OpenCode server exited with code ${code}`));
         this.removeManagedServerRecord(server);
         if (!started) {
@@ -596,19 +658,48 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
   }
 
   async shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shutdownEpoch += 1;
     const lanes = [this.sessionLane, this.catalogLane];
-    const servers = lanes.flatMap((lane) => [
-      ...(lane.currentServer ? [lane.currentServer] : []),
-      ...Array.from(lane.retiredServers),
-    ]);
-    for (const server of servers) {
-      this.logger.info(generationLogContext(server), "OpenCode server generation stopping");
-    }
-    await Promise.all(servers.map((server) => this.killServer(server)));
+    const known = new Set<OpenCodeServerGeneration>();
     for (const lane of lanes) {
-      lane.currentServer = null;
-      lane.retiredServers.clear();
+      if (lane.currentServer) known.add(lane.currentServer);
+      for (const server of lane.retiredServers) known.add(server);
     }
+    for (const server of this.servers) known.add(server);
+    const pending = lanes.flatMap((lane) => [
+      lane.startPromise,
+      lane.newServerPromise,
+      lane.retirePromise,
+    ]);
+    // Attach rejection handlers immediately. Stop known helpers before awaiting
+    // startup promises, since readiness itself may require process termination.
+    const settled = Promise.allSettled([
+      ...pending,
+      ...Array.from(this.servers, (server) => server.ready),
+    ]);
+    this.shutdownPromise = Promise.resolve()
+      .then(async () => {
+        const stopped = await Promise.allSettled(
+          Array.from(known, (server) => this.killServer(server)),
+        );
+        await settled;
+        const remaining = await Promise.allSettled(
+          Array.from(this.servers, (server) => this.killServer(server)),
+        );
+        for (const result of [...stopped, ...remaining]) {
+          if (result.status === "rejected") throw result.reason;
+        }
+        for (const lane of lanes) {
+          lane.currentServer = null;
+          lane.retiredServers.clear();
+        }
+        return undefined;
+      })
+      .finally(() => {
+        this.shutdownPromise = null;
+      });
+    return this.shutdownPromise;
   }
 
   private async cleanupRetiredServers(lane = this.sessionLane): Promise<void> {
@@ -640,6 +731,7 @@ export class OpenCodeServerManager implements OpenCodeServerManagerLike {
         .then(
           () => {
             server.lane.retiredServers.delete(server);
+            this.servers.delete(server);
             return undefined;
           },
           (failure: unknown) => {

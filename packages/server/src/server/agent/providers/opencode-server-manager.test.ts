@@ -201,7 +201,9 @@ describe("OpenCodeServerManager generations", () => {
     expect(await runtime.managedProcesses.list()).toEqual([]);
     const retry = manager.acquireCatalog({ force: false });
     await runtime.settle();
-    const shutdownFailure = expect(retry).rejects.toThrow("OpenCode server exited with code null");
+    const shutdownFailure = expect(retry).rejects.toThrow(
+      "OpenCode server manager is shutting down",
+    );
     await manager.shutdown();
     await shutdownFailure;
     expect(runtime.terminatedPorts).toEqual([4041, 4042]);
@@ -335,6 +337,59 @@ describe("OpenCodeServerManager generations", () => {
     expect(runtime.terminatedPorts).toEqual([4302, 4301]);
   });
 
+  test("shutdown invalidates an overlapping current acquisition without spawning replacements", async () => {
+    const { manager, runtime } = createTestManager([4391, 4392, 4393]);
+    await manager.acquireCurrent();
+    const pending = manager.acquireCurrent();
+    const rejected = expect(pending).rejects.toThrow("OpenCode server manager is shutting down");
+    try {
+      await manager.shutdown();
+      await rejected;
+      expect(runtime.launchedPorts).toEqual([4391]);
+      expect(runtime.terminatedPorts).toEqual([4391]);
+      expect(await runtime.managedProcesses.list()).toEqual([]);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  test("acquisition stops after three generations exit immediately after readiness", async () => {
+    const { manager, runtime } = createTestManager([4381, 4382, 4383, 4384], {
+      exitAfterAnnounce: true,
+    });
+    await expect(manager.acquireCurrent()).rejects.toThrow(
+      "OpenCode server did not remain available after 3 acquisition attempts",
+    );
+    expect(runtime.launchedPorts).toEqual([4381, 4382, 4383]);
+    await manager.shutdown();
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+  });
+
+  test("shutdown waits for pending command resolution without allowing a late spawn", async () => {
+    let resolveLaunch!: (prefix: { command: string; args: string[] }) => void;
+    const launch = new Promise<{ command: string; args: string[] }>((resolve) => {
+      resolveLaunch = resolve;
+    });
+    const { manager, runtime } = createTestManager([4371, 4372], {
+      resolveCommandPrefix: () => launch,
+    });
+    const pending = manager.acquireCurrent();
+    const rejected = expect(pending).rejects.toThrow("OpenCode server manager is shutting down");
+    await runtime.settle();
+    const shutdown = manager.shutdown();
+    await expect(manager.acquireCurrent()).rejects.toThrow(
+      "OpenCode server manager is shutting down",
+    );
+    resolveLaunch({ command: "opencode", args: [] });
+    await shutdown;
+    await rejected;
+    expect(runtime.launchedPorts).toEqual([]);
+    expect(await runtime.managedProcesses.list()).toEqual([]);
+    const restarted = await manager.acquireCurrent();
+    expect(runtime.launchedPorts).toEqual([4372]);
+    await restarted.release();
+  });
+
   test("shutdown kills current and retired servers", async () => {
     const { manager, runtime } = createTestManager([4401, 4402]);
 
@@ -399,7 +454,7 @@ describe("OpenCodeServerManager generations", () => {
 
     await manager.shutdown();
 
-    await expect(acquisition).rejects.toThrow("OpenCode server exited with code null");
+    await expect(acquisition).rejects.toThrow("OpenCode server manager is shutting down");
     expect(runtime.terminatedPorts).toEqual([4472]);
     expect(await runtime.managedProcesses.list()).toEqual([]);
   });
@@ -631,6 +686,7 @@ function createTestManager(
   ports: number[],
   options: {
     autoAnnounce?: boolean;
+    exitAfterAnnounce?: boolean;
     baseEnv?: Record<string, string>;
     opencodeHomeDir?: string;
     logger?: Logger;
@@ -645,6 +701,7 @@ function createTestManager(
   const { opencodeHomeDir } = options;
   const runtime = new FakeOpenCodeServerRuntime(ports, {
     autoAnnounce: options.autoAnnounce ?? true,
+    exitAfterAnnounce: options.exitAfterAnnounce ?? false,
   });
   return {
     manager: new OpenCodeServerManager({
@@ -685,12 +742,14 @@ class FakeOpenCodeServerRuntime {
   }> = [];
   private readonly ports: number[];
   private readonly autoAnnounce: boolean;
+  private readonly exitAfterAnnounce: boolean;
   private readonly processesByChild = new Map<ChildProcess, FakeOpenCodeProcess>();
   private readonly processesByPort = new Map<number, FakeOpenCodeProcess>();
 
-  constructor(ports: number[], options: { autoAnnounce: boolean }) {
+  constructor(ports: number[], options: { autoAnnounce: boolean; exitAfterAnnounce: boolean }) {
     this.ports = [...ports];
     this.autoAnnounce = options.autoAnnounce;
+    this.exitAfterAnnounce = options.exitAfterAnnounce;
   }
 
   get launchedPorts(): number[] {
@@ -717,7 +776,10 @@ class FakeOpenCodeServerRuntime {
     this.processesByChild.set(process.child, process);
     this.processesByPort.set(port, process);
     if (this.autoAnnounce) {
-      queueMicrotask(() => process.announceListening());
+      queueMicrotask(() => {
+        process.announceListening();
+        if (this.exitAfterAnnounce) process.exitNormally();
+      });
     }
     return process.child;
   };
