@@ -35,16 +35,12 @@ export function ProviderLoginPanel(props: Parameters<typeof UnlockedProviderLogi
 }
 
 function UnlockedProviderLoginPanel({
+  onReconnectStatus,
   serverId,
   providerId,
   name,
   provider = "codex",
-}: {
-  serverId: string | null;
-  providerId: string;
-  name: string;
-  provider?: "codex" | "claude";
-}) {
+}: LoginPanelContentProps) {
   const supported = useSessionStore(
     (state) => state.sessions[serverId ?? ""]?.serverInfo?.features?.providerAccountLogin === true,
   );
@@ -71,11 +67,13 @@ function UnlockedProviderLoginPanel({
       providerId={providerId}
       name={name}
       provider={provider}
+      onReconnectStatus={onReconnectStatus}
     />
   );
 }
 
 interface LoginPanelContentProps {
+  onReconnectStatus?: (complete: boolean) => void;
   serverId: string | null;
   providerId: string;
   name: string;
@@ -98,7 +96,29 @@ function LoginPanelContent(props: LoginPanelContentProps) {
   return <AccountLoginContent {...props} />;
 }
 
+function reconnectComplete(login: ReturnType<typeof useProviderLogin>, upgrading: boolean) {
+  if (!login.connected || login.readFailed || login.actionFailed || upgrading) return false;
+  if (login.state?.status !== "idle" && login.state?.status !== "succeeded") return false;
+  if (!login.shared) return login.state.status === "succeeded";
+  return Boolean(login.synchronization?.connected && !login.synchronization.needsSignIn);
+}
+
+function useReconnectConfirmation(
+  login: ReturnType<typeof useProviderLogin>,
+  upgrading: boolean,
+  label: "Claude" | "Codex",
+  report: LoginPanelContentProps["onReconnectStatus"],
+) {
+  const complete = reconnectComplete(login, upgrading);
+  useEffect(() => report?.(complete), [complete, report]);
+  if (!report || !complete) return null;
+  return login.shared
+    ? installationConnectionStatus(login.synchronization, label)
+    : label + " connected.";
+}
+
 function AccountLoginContent({
+  onReconnectStatus,
   serverId,
   providerId,
   name,
@@ -108,9 +128,16 @@ function AccountLoginContent({
   // While an upgrade runs, its own panel replaces the setup-token connect action.
   const [upgrading, setUpgrading] = useState(false);
   const { state, connected } = login;
-  const showRefresh = login.readFailed || login.actionFailed;
+  const showRefresh = [login.readFailed, login.actionFailed].includes(true);
   const label = provider === "claude" ? "Claude" : "Codex";
   const showResumeHint = login.shared ? state?.status === "waiting" : state?.status !== "succeeded";
+  const confirmation = useReconnectConfirmation(login, upgrading, label, onReconnectStatus);
+  if (confirmation)
+    return (
+      <Text accessibilityLiveRegion="polite" style={styles.text}>
+        {confirmation}
+      </Text>
+    );
   return (
     <View style={styles.body} testID="provider-login-panel">
       {login.shared ? (

@@ -46,6 +46,8 @@ export function ProviderReconnectControl({
   const connected = useHostRuntimeIsConnected(serverId ?? "");
   const cache = useQueryClient();
   const [recovery, setRecovery] = useState<NonNullable<ProviderUsage["authRecovery"]> | null>(null);
+  const [finishOnSuccess, setFinishOnSuccess] = useState(false);
+  const [complete, setComplete] = useState(false);
   const [check, setCheck] = useState<CheckState>({ kind: "idle" });
   const header = useMemo(() => ({ title: `${action ?? "Connection"} ${name}` }), [action, name]);
   const pending = check.kind === "pending";
@@ -76,20 +78,26 @@ export function ProviderReconnectControl({
   const open = useCallback(
     (event: GestureResponderEvent) => {
       event.stopPropagation();
+      setFinishOnSuccess(Boolean(action));
+      setComplete(false);
       setRecovery(usage?.authRecovery ?? { method: "device_code", instructions: "" });
       setCheck({ kind: "idle" });
     },
-    [usage?.authRecovery],
+    [usage?.authRecovery, action],
   );
   const close = useCallback(() => setRecovery(null), []);
 
   const modalFooter1 = useMemo(
     () => (
-      <Button variant="outline" onPress={close} testID="provider-login-done">
+      <Button
+        variant={complete ? "default" : "outline"}
+        onPress={close}
+        testID="provider-login-done"
+      >
         Done
       </Button>
     ),
-    [close],
+    [close, complete],
   );
   return (
     <>
@@ -117,6 +125,7 @@ export function ProviderReconnectControl({
                 serverId={serverId}
                 providerId={providerId}
                 name={name}
+                onReconnectStatus={finishOnSuccess ? setComplete : undefined}
                 provider={claude ? "claude" : "codex"}
               />
             ) : (
