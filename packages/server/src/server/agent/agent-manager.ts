@@ -10317,10 +10317,13 @@ export class AgentManager {
       this.holdForUsageLimit(agent, event.usageLimit);
       await this.pauseQuotaTeam(agent);
     }
+    // A capacity refusal ends this turn, but the session can accept its next prompt.
+    // Leave it eligible for ordinary idle-thread review after the usual delay.
+    const unavailable = event.code === "provider_unavailable";
     if (!isForegroundEvent && !agent.activeForegroundTurnId) {
-      agent.lifecycle = "error";
+      agent.lifecycle = unavailable ? "idle" : "error";
     }
-    agent.lastError = event.error;
+    agent.lastError = unavailable ? undefined : event.error;
     await this.appendSystemErrorTimelineMessage(
       agent,
       event.provider,

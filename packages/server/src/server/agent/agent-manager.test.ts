@@ -18183,7 +18183,7 @@ test("periodic review scan honors the hourly cooldown and stops without creating
   }
 });
 
-test("periodic review and condition wakes skip 0% telemetry without spending ladder or caps, and quota_exhausted preserves review ladder", async () => {
+test("periodic review and condition wakes skip 0% telemetry without spending ladder or caps, and capacity and quota failures preserve review eligibility", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "blocked-review-quota-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
   const client = new SessionRecordingAgentClient();
@@ -18263,8 +18263,8 @@ test("periodic review and condition wakes skip 0% telemetry without spending lad
           type: "turn_failed",
           provider: "codex",
           turnId,
-          code: "quota_exhausted",
-          error: "Quota exhausted",
+          code: turns === 1 ? "provider_unavailable" : "quota_exhausted",
+          error: turns === 1 ? "Model unavailable" : "Quota exhausted",
         });
       }, 0);
       return { turnId };
@@ -18282,7 +18282,7 @@ test("periodic review and condition wakes skip 0% telemetry without spending lad
     expect((await storage.get(agent.id))?.blockedReviewCount).toBeUndefined();
     expect((await storage.get(agent.id))?.lastBlockedReviewAt).toBeUndefined();
 
-    // When quota looks clear but a review hits live quota_exhausted, the ladder is not spent.
+    // A capacity refusal leaves the thread idle and the next review slot available.
     remainingPct = 100;
     await manager.mutateChecklist(agent.id, {
       operation: "update",
@@ -18302,6 +18302,11 @@ test("periodic review and condition wakes skip 0% telemetry without spending lad
     await reviews.tick();
     expect((await storage.get(agent.id))?.blockedReviewCount).toBe(1);
     expect(turns).toBe(1);
+    expect(manager.getAgent(agent.id)?.lifecycle).toBe("idle");
+    now += 15 * 60_000 + 1;
+    await reviews.tick();
+    expect(turns).toBe(2);
+    expect((await storage.get(agent.id))?.blockedReviewCount).toBe(2);
     reviews.stop();
   } finally {
     queue.close();
