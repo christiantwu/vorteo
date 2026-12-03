@@ -18,6 +18,9 @@ export function SettingsExpansion({ children, testID }: { children: ReactNode; t
 
 const styles = StyleSheet.create((theme) => ({
   region: {
+    marginLeft: theme.spacing[2],
+    borderLeftWidth: 2,
+    borderColor: theme.colors.border,
     backgroundColor: theme.colors.surface2,
     borderRadius: theme.borderRadius.lg,
     padding: theme.spacing[3],

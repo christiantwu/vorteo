@@ -1,7 +1,7 @@
+import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Text, View, Pressable, type LayoutChangeEvent } from "react-native";
+import { Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
-import { ScrollView } from "@/components/ui/scroll-view";
 import { Button } from "@/components/ui/button";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 import { settingsStyles } from "@/styles/settings";
@@ -42,45 +42,46 @@ function EnvironmentRow({ row, first }: { row: SystemEnvironmentRow; first: bool
   const act = useCallback(() => {
     if (row.action) row.onAction(row.action);
   }, [row]);
-  const accessibilityState = useMemo(() => ({ expanded }), [expanded]);
   const displayedAction = row.action ?? row.pendingAction;
-  return (
-    <View>
-      <View style={rowStyle}>
-        <View style={styles.environmentHeading}>
-          <Text style={settingsStyles.rowTitle}>{row.name}</Text>
-          <StatusBadge label={labels[row.status]} variant={badgeVariants[row.status]} />
+  const badge = useMemo(
+    () => <StatusBadge label={labels[row.status]} variant={badgeVariants[row.status]} />,
+    [row.status],
+  );
+  const actions = useMemo(
+    () => (
+      <View style={styles.controls}>
+        <View style={styles.action}>
+          {displayedAction ? (
+            <Button
+              onPress={act}
+              disabled={row.disabled || !row.action}
+              testID={
+                displayedAction.kind === "update"
+                  ? "host-page-update-button"
+                  : `system-primary-${row.name.toLowerCase()}`
+              }
+            >
+              {displayedAction.label}
+            </Button>
+          ) : null}
         </View>
-        {row.reason ? <Text style={styles.reason}>{row.reason}</Text> : null}
-        <View style={styles.controls}>
-          <View style={styles.action}>
-            {displayedAction ? (
-              <Button
-                onPress={act}
-                disabled={row.disabled || !row.action}
-                testID={
-                  displayedAction.kind === "update"
-                    ? "host-page-update-button"
-                    : `system-primary-${row.name.toLowerCase()}`
-                }
-              >
-                {displayedAction.label}
-              </Button>
-            ) : null}
-          </View>
-          <View style={styles.menu}>{row.restartMenu}</View>
-        </View>
+        <View style={styles.menu}>{row.restartMenu}</View>
       </View>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={accessibilityState}
-        onPress={toggle}
-        style={styles.details}
-      >
-        <Text style={styles.detailsText}>{`${row.name} Details`}</Text>
-      </Pressable>
-      {expanded ? <ScrollView style={styles.detailsViewport}>{row.details}</ScrollView> : null}
-    </View>
+    ),
+    [act, displayedAction, row],
+  );
+  return (
+    <SettingsDisclosure
+      label={row.name}
+      expanded={expanded}
+      onToggle={toggle}
+      headerStyle={rowStyle}
+      accessory={badge}
+      summary={row.reason}
+      actions={actions}
+    >
+      {row.details}
+    </SettingsDisclosure>
   );
 }
 export function SystemView({
@@ -134,12 +135,6 @@ const styles = StyleSheet.create((theme) => ({
     gap: theme.spacing[3],
     paddingHorizontal: theme.spacing[4],
   },
-  environmentHeading: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: theme.spacing[3],
-  },
   // Keep the action rail's height when polling replaces an approval with running status.
   controls: { flexDirection: "row", alignItems: "center", minHeight: 44, gap: theme.spacing[3] },
   servicesTitle: { flexGrow: 1, flexShrink: 1 },
@@ -148,9 +143,6 @@ const styles = StyleSheet.create((theme) => ({
   action: { flex: 1, alignItems: "flex-start" },
   // The overflow trigger sizes to its label instead of truncating to an ellipsis.
   menu: { minWidth: 72, flexShrink: 0 },
-  detailsViewport: { height: 560 },
-  details: { minHeight: 44, justifyContent: "center", paddingHorizontal: theme.spacing[4] },
-  detailsText: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
   services: {
     minHeight: 48,
     paddingVertical: theme.spacing[3],

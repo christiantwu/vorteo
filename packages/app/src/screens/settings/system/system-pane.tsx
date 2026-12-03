@@ -1,7 +1,7 @@
+import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { ServiceAccessSection } from "../service-access-section";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Text, View } from "react-native";
-import { ScrollView } from "@/components/ui/scroll-view";
 import { StyleSheet } from "react-native-unistyles";
 import { useHosts, useHostRuntimeSnapshot } from "@/runtime/host-runtime";
 import { useSessionStore } from "@/stores/session-store";
@@ -241,7 +241,6 @@ export function SystemPane({
       setAdvanced(true);
   }, [focusedSettingId, focusRequestNonce]);
   const toggleAdvanced = useCallback(() => setAdvanced((value) => !value), []);
-  const advancedState = useMemo(() => ({ expanded: advanced }), [advanced]);
   const environments = useMemo(
     () => [
       ...(adapter.hostId
@@ -333,22 +332,19 @@ export function SystemPane({
         services={adapter.services}
         servicesReason={adapter.servicesReason}
       />
-      <SystemUpdatesRow />
+      <SystemUpdatesRow focusedSettingId={focusedSettingId} nonce={focusRequestNonce} />
       <View testID="system-restart-recovery-slot">
         {restartRecovery ??
           (adapter.hostId ? <RestartBehaviorSection serverId={adapter.hostId} /> : null)}
       </View>
       {adapter.hostId ? <BlockedWorkReviewCard serverId={adapter.hostId} /> : null}
-      <Button
-        variant="ghost"
-        onPress={toggleAdvanced}
-        accessibilityState={advancedState}
+      <SettingsDisclosure
+        label="Advanced"
+        expanded={advanced}
+        onToggle={toggleAdvanced}
         testID="system-advanced-toggle"
       >
-        Advanced
-      </Button>
-      {advanced ? (
-        <ScrollView style={styles.advanced} contentContainerStyle={styles.detailsBody}>
+        <View style={styles.detailsBody}>
           <InstallationSystemAdvanced />
           <Text style={settingsStyles.rowTitle}>Installation overview</Text>
           <Text selectable style={settingsStyles.rowHint}>
@@ -356,12 +352,11 @@ export function SystemPane({
             /api/installation/overview. Scripts need a dedicated observer credential issued by Host.
           </Text>
           <UpstreamUpdatesSection />
-        </ScrollView>
-      ) : null}
+        </View>
+      </SettingsDisclosure>
     </SettingsSection>
   );
 }
 const styles = StyleSheet.create((theme) => ({
   detailsBody: { padding: theme.spacing[4], gap: theme.spacing[3] },
-  advanced: { height: 600 },
 }));

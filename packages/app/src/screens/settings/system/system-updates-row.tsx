@@ -1,12 +1,12 @@
+import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { useInstallationOwnerClient } from "@/execution-installation/panel";
 import {
   useInstallationUpgradeStatus,
   useInstallationUpgradeActions,
 } from "@/execution-installation/use-installation-upgrades";
 import { supportsUpdatePolicy } from "@/execution-installation/installation-upgrades-model";
-import { useCallback, useMemo, useState } from "react";
-import { Text, View } from "react-native";
-import { ScrollView } from "@/components/ui/scroll-view";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { Button } from "@/components/ui/button";
 import { SelectField } from "@/components/ui/select-field";
@@ -24,7 +24,10 @@ const channels = [
   { id: "beta", value: "beta", label: "Beta" },
 ];
 /** App and installation releases share one stable row; receipts stay behind an explicit disclosure. */
-export function SystemUpdatesRow() {
+export function SystemUpdatesRow({
+  focusedSettingId,
+  nonce,
+}: { focusedSettingId?: string | null; nonce?: number } = {}) {
   const app = useDesktopAppUpdater();
   const update = useVortonUpdate();
   const owner = useInstallationOwnerClient();
@@ -68,32 +71,36 @@ export function SystemUpdatesRow() {
       toast.error(toErrorMessage(error));
     }
   }, [app, toast]);
-  const accessibilityState = useMemo(() => ({ expanded }), [expanded]);
+  useEffect(() => {
+    if (focusedSettingId?.startsWith("maintenance.updates.")) setExpanded(true);
+  }, [focusedSettingId, nonce]);
   const status = updateStatusText(
     update.data,
     policy ? installation.data : null,
     app.isDesktopApp ? app.statusText : null,
   );
+  const checkButton = useMemo(
+    () => (
+      <Button
+        onPress={check}
+        disabled={app.isChecking || update.isFetching || actions.check.isPending}
+        testID="system-check-updates"
+      >
+        Check
+      </Button>
+    ),
+    [check, app.isChecking, update.isFetching, actions.check.isPending],
+  );
   return (
     <View testID="system-updates-row" style={settingsStyles.card}>
-      <View style={styles.row}>
-        <View style={styles.description}>
-          <Text style={settingsStyles.rowTitle}>Updates</Text>
-          <Text style={styles.status}>{status}</Text>
-        </View>
-        <Button
-          onPress={check}
-          disabled={app.isChecking || update.isFetching || actions.check.isPending}
-          testID="system-check-updates"
-        >
-          Check
-        </Button>
-        <Button variant="ghost" onPress={toggle} accessibilityState={accessibilityState}>
-          Details
-        </Button>
-      </View>
-      {expanded ? (
-        <ScrollView style={styles.details} contentContainerStyle={styles.body}>
+      <SettingsDisclosure
+        label="Updates"
+        expanded={expanded}
+        onToggle={toggle}
+        summary={status}
+        actions={checkButton}
+      >
+        <View style={styles.body}>
           {!policy ? (
             <SelectField
               label="Release channel"
@@ -117,8 +124,8 @@ export function SystemUpdatesRow() {
             </>
           ) : null}
           <VortonUpdatesSection />
-        </ScrollView>
-      ) : null}
+        </View>
+      </SettingsDisclosure>
     </View>
   );
 }
@@ -141,17 +148,5 @@ function updateStatusText(
 }
 
 const styles = StyleSheet.create((theme) => ({
-  row: {
-    minHeight: 88,
-    paddingVertical: theme.spacing[3],
-    flexWrap: "wrap",
-    paddingHorizontal: theme.spacing[4],
-    flexDirection: "row",
-    alignItems: "center",
-    gap: theme.spacing[2],
-  },
-  description: { flexGrow: 1, flexShrink: 1, flexBasis: 240, gap: theme.spacing[1] },
-  status: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm, lineHeight: 20 },
-  details: { height: 500 },
   body: { padding: theme.spacing[4], gap: theme.spacing[3] },
 }));

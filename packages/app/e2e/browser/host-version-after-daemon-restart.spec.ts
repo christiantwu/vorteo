@@ -92,7 +92,7 @@ async function readConnectedHostVersions(
 async function showSystemHostDetails(page: Page, host: RestartableHostDaemon): Promise<void> {
   await selectSettingsHost(page, host.serverId);
   await revealSettingsLocation(page, "system.overview");
-  await page.getByRole("button", { name: "Host Details", exact: true }).click();
+  await page.getByRole("button", { name: "Host", exact: true }).click();
 }
 
 function hostIdentity(page: Page) {

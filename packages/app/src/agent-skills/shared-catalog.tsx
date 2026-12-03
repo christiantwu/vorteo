@@ -1,3 +1,4 @@
+import { SettingsDisclosure } from "@/components/settings/disclosure";
 import { ActionFooter } from "@/components/ui/action-footer";
 import { Buffer } from "buffer";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -151,17 +152,12 @@ function FileReview({
     status = "Changed";
   return (
     <SettingsCard testID={`shared-skill-file-${name}`}>
-      <SettingsRow label={name} hint={status}>
-        <Button size="sm" variant="outline" onPress={toggle}>
-          {open ? "Hide file" : "Inspect file"}
-        </Button>
-      </SettingsRow>
-      {open ? (
+      <SettingsDisclosure label={name} summary={status} expanded={open} onToggle={toggle}>
         <View style={styles.content}>
           {before ? <FileContents label="Before" file={before} /> : null}
           {after ? <FileContents label="After" file={after} /> : null}
         </View>
-      ) : null}
+      </SettingsDisclosure>
     </SettingsCard>
   );
 }
