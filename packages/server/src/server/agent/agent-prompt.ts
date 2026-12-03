@@ -381,13 +381,16 @@ export async function sendPreparedPromptToAgent(
     throw error;
   }
 
-  if (params.sessionMode) {
+  const live = params.deferWhenBusy ? params.agentManager.getAgent(params.agentId) : undefined;
+  // A deferring sender already in the requested mode has nothing to switch, so a busy turn can
+  // still take its steer. Deferring regardless could wait forever on a coordinator that needs it.
+  if (params.sessionMode && !(params.deferWhenBusy && live?.currentModeId === params.sessionMode)) {
     // A deferring sender must not switch the running turn's mode and then leave without a prompt.
-    if (params.deferWhenBusy) {
-      const live = params.agentManager.getAgent(params.agentId);
-      if (live?.activeTurnId || params.agentManager.hasInFlightRun(params.agentId))
-        return { disposition: "deferred" };
-    }
+    if (
+      params.deferWhenBusy &&
+      (live?.activeTurnId || params.agentManager.hasInFlightRun(params.agentId))
+    )
+      return { disposition: "deferred" };
     await params.agentManager.setAgentMode(params.agentId, params.sessionMode);
   }
 
