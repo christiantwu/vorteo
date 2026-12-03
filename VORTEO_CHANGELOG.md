@@ -4,6 +4,8 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
+- Add provider now includes missing providers. Copy gives you the shell install command for each built-in CLI.
+
 - After provider reconnection succeeds, Done is the primary action.
 
 ## 26.12.200 - 2026-12-02
