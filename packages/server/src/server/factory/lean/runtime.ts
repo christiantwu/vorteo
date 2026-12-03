@@ -84,6 +84,7 @@ import {
   type SecurityReviewEvidence,
 } from "./review-evidence.js";
 import {
+  BuilderContinuityError,
   createLocalRunnerRuntime,
   IssueAuthorityError,
   type LocalRunnerDependencies,
@@ -641,7 +642,18 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   const attemptedRunnerWaits = new Set<string>();
   const requestedRetries = new Set<string>();
   const quotaResetAttempts = new Set<string>();
+  interface VerifiedLeadContinuity {
+    agentId: string;
+    attemptId: string;
+    baseSha: string;
+    head: string;
+    planRevision: string | null;
+    goPlanRevision: string | null;
+    targetHead: string | null;
+  }
   const deferredLeadReattach = new Set<string>();
+  const pendingLeadRestore = new Map<string, VerifiedLeadContinuity>();
+  let reattachInFlight = 0;
   const listeners = new Set<() => void>();
   const wake = () => listeners.forEach((listener) => listener());
   const ledger = (): Promise<RuntimeLedger> => state.read(projectId);
@@ -1606,6 +1618,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     builderIngress: publication?.ingress ?? options.runner.builderIngress,
     verifyBuilderPublication:
       publication?.verifyBuilderPublication ?? options.runner.verifyBuilderPublication,
+    verifyBuilderRestore,
     requiredProviderTypes: {
       "foreman-op": "claude",
       ...(adapter.machineLease || options.hostDispatch ? {} : { reviewer: "claude" }),
@@ -3449,7 +3462,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     data: RuntimeLedger,
     facts: LeanGitHubFacts,
     checkOptions?: { requireActiveLease?: boolean },
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+  ): Promise<{ ok: true; identity: VerifiedLeadContinuity } | { ok: false; reason: string }> {
     const claimFailure = await verifyPausedLeaseAndClaim(
       runner,
       data,
@@ -3466,7 +3479,56 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       };
     }
     const planFailure = verifyPausedPlanState(runner, data, facts, head);
-    return planFailure ? { ok: false, reason: planFailure } : { ok: true };
+    if (planFailure) return { ok: false, reason: planFailure };
+    const claim = data.runtimeClaims?.[issue];
+    if (!claim) {
+      return {
+        ok: false,
+        reason:
+          "Factory refused paused Builder recovery because the original issue claim attempt is missing or changed.",
+      };
+    }
+    const bound = hasSavedBuilderPlan(data) ? boundPrivatePlan(data, planScope, head) : null;
+    return {
+      ok: true,
+      identity: {
+        agentId: runner.agentId,
+        attemptId: claim.attemptId,
+        baseSha: claim.baseSha,
+        head,
+        planRevision: bound?.record.revision ?? null,
+        goPlanRevision: data.runtimeGo?.[issue]?.plan.revision ?? null,
+        targetHead: data.runtimeBuilderHead?.[issue]?.head ?? null,
+      },
+    };
+  }
+
+  async function verifyBuilderRestore(runner: RunnerRecord): Promise<void> {
+    if (adapter.machineLease || options.hostDispatch) return;
+    const expected = pendingLeadRestore.get(runner.agentId);
+    if (!expected && reattachInFlight === 0) return;
+    const [freshData, freshFacts] = await Promise.all([ledger(), adapter.readFacts([issue])]);
+    const recheck = await verifyPausedLeadContinuity(runner, freshData, freshFacts);
+    if (!recheck.ok) throw new BuilderContinuityError(recheck.reason);
+    if (expected && !isDeepStrictEqual(recheck.identity, expected)) {
+      throw new BuilderContinuityError(
+        "Factory refused paused Builder recovery because the verified claim, branch head, or plan changed before ingress opened.",
+      );
+    }
+  }
+
+  async function reattachVerifiedRunner(
+    runner: RunnerRecord,
+    continuity?: VerifiedLeadContinuity,
+  ): Promise<Awaited<ReturnType<typeof runners.reattach>>> {
+    if (continuity) pendingLeadRestore.set(runner.agentId, continuity);
+    reattachInFlight += 1;
+    try {
+      return await runners.reattach([runner]);
+    } finally {
+      reattachInFlight -= 1;
+      if (continuity) pendingLeadRestore.delete(runner.agentId);
+    }
   }
 
   async function deferOpenLeadRunners(): Promise<void> {
@@ -3478,57 +3540,66 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   async function selectImmediateRunners(
     facts: LeanGitHubFacts,
     localLeadDeferredMode: boolean,
-  ): Promise<RunnerRecord[]> {
+  ): Promise<Array<{ runner: RunnerRecord; continuity?: VerifiedLeadContinuity }>> {
     const [open, data] = await Promise.all([liveRunners(), ledger()]);
     const hasLiveLease = localLeadDeferredMode ? Boolean(await verifyLease(facts)) : true;
-    const immediate: RunnerRecord[] = [];
+    const immediate: Array<{ runner: RunnerRecord; continuity?: VerifiedLeadContinuity }> = [];
     for (const runner of open) {
       if (!localLeadDeferredMode || runner.role !== "lead") {
         deferredLeadReattach.delete(runner.agentId);
-        immediate.push(runner);
+        immediate.push({ runner });
         continue;
       }
       if (!hasLiveLease) {
         deferredLeadReattach.add(runner.agentId);
         continue;
       }
-      if (hasSavedBuilderPlan(data)) {
-        const check = await verifyPausedLeadContinuity(runner, data, facts);
-        if (!check.ok) {
-          deferredLeadReattach.add(runner.agentId);
-          await reportOwner("paused-builder-continuity", check.reason);
-          continue;
-        }
+      const check = await verifyPausedLeadContinuity(runner, data, facts);
+      if (!check.ok) {
+        deferredLeadReattach.add(runner.agentId);
+        await reportOwner("paused-builder-continuity", check.reason);
+        continue;
       }
       deferredLeadReattach.delete(runner.agentId);
-      immediate.push(runner);
+      immediate.push({ runner, continuity: check.identity });
     }
     return immediate;
+  }
+
+  async function reattachOneRecoveredRunner(
+    item: { runner: RunnerRecord; continuity?: VerifiedLeadContinuity },
+    localLeadDeferredMode: boolean,
+  ): Promise<RunnerRef[]> {
+    const { runner, continuity } = item;
+    try {
+      const result = await reattachVerifiedRunner(runner, continuity);
+      if (result.attached.length) {
+        const agent = options.runner.agentManager.getAgent(runner.agentId);
+        if (agent) statuses.set(runner.agentId, runnerStatusFromAgent(agent));
+      }
+      return result.gone;
+    } catch (error) {
+      if (localLeadDeferredMode && runner.role === "lead") {
+        if (error instanceof IssueAuthorityError) {
+          deferredLeadReattach.add(runner.agentId);
+          return [];
+        }
+        if (error instanceof BuilderContinuityError) {
+          deferredLeadReattach.add(runner.agentId);
+          await reportOwner("paused-builder-continuity", error.message);
+          return [];
+        }
+      }
+      throw error;
+    }
   }
 
   async function reattachRecoveredRunners(facts: LeanGitHubFacts, merged: boolean): Promise<void> {
     const localLeadDeferredMode = !merged && !adapter.machineLease && !options.hostDispatch;
     const immediate = await selectImmediateRunners(facts, localLeadDeferredMode);
     const gone: RunnerRef[] = [];
-    for (const runner of immediate) {
-      try {
-        const result = await runners.reattach([runner]);
-        if (result.attached.length) {
-          const agent = options.runner.agentManager.getAgent(runner.agentId);
-          if (agent) statuses.set(runner.agentId, runnerStatusFromAgent(agent));
-        }
-        gone.push(...result.gone);
-      } catch (error) {
-        if (
-          localLeadDeferredMode &&
-          runner.role === "lead" &&
-          error instanceof IssueAuthorityError
-        ) {
-          deferredLeadReattach.add(runner.agentId);
-          continue;
-        }
-        throw error;
-      }
+    for (const item of immediate) {
+      gone.push(...(await reattachOneRecoveredRunner(item, localLeadDeferredMode)));
     }
     for (const runner of gone) {
       await runners.close(runner, "The saved runner is gone.");
@@ -3540,7 +3611,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     wait: { kind: "unverified" } | { kind: "advanced"; attemptId: string },
   ): Promise<void> {
     if (wait.kind === "unverified") {
-      await deferOpenLeadRunners();
+      if (!adapter.machineLease && !options.hostDispatch) await deferOpenLeadRunners();
       privatePlanRecoveryWait =
         "Factory cannot verify the original claim branch. Go and publication require a private Builder plan.";
       return;
@@ -3599,6 +3670,40 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     return true;
   }
 
+  async function reattachOneDeferredLead(
+    runner: RunnerRecord,
+    data: RuntimeLedger,
+    facts: LeanGitHubFacts,
+  ): Promise<"continue" | "stop"> {
+    const check = await verifyPausedLeadContinuity(runner, data, facts);
+    if (!check.ok) {
+      await reportOwner("paused-builder-continuity", check.reason);
+      return "continue";
+    }
+    let attached: Awaited<ReturnType<typeof runners.reattach>>;
+    try {
+      attached = await reattachVerifiedRunner(runner, check.identity);
+    } catch (error) {
+      if (error instanceof IssueAuthorityError) return "stop";
+      if (error instanceof BuilderContinuityError) {
+        await reportOwner("paused-builder-continuity", error.message);
+        return "continue";
+      }
+      throw error;
+    }
+    if (attached.attached.some((entry) => entry.agentId === runner.agentId)) {
+      deferredLeadReattach.delete(runner.agentId);
+      const agent = options.runner.agentManager.getAgent(runner.agentId);
+      if (agent) statuses.set(runner.agentId, runnerStatusFromAgent(agent));
+      return "continue";
+    }
+    await reportOwner(
+      "paused-builder-continuity",
+      "Factory refused paused Builder recovery because the original Builder session or worktree could not be verified.",
+    );
+    return "continue";
+  }
+
   async function tryReattachDeferredLeads(facts: LeanGitHubFacts): Promise<void> {
     if (!deferredLeadReattach.size || adapter.machineLease || options.hostDispatch) return;
     const data = await ledger();
@@ -3612,28 +3717,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     );
     if (!pending.length || !(await verifyLease(facts))) return;
     for (const runner of pending) {
-      const check = await verifyPausedLeadContinuity(runner, data, facts);
-      if (!check.ok) {
-        await reportOwner("paused-builder-continuity", check.reason);
-        continue;
-      }
-      let attached: Awaited<ReturnType<typeof runners.reattach>>;
-      try {
-        attached = await runners.reattach([runner]);
-      } catch (error) {
-        if (error instanceof IssueAuthorityError) return;
-        throw error;
-      }
-      if (attached.attached.some((entry) => entry.agentId === runner.agentId)) {
-        deferredLeadReattach.delete(runner.agentId);
-        const agent = options.runner.agentManager.getAgent(runner.agentId);
-        if (agent) statuses.set(runner.agentId, runnerStatusFromAgent(agent));
-      } else {
-        await reportOwner(
-          "paused-builder-continuity",
-          "Factory refused paused Builder recovery because the original Builder session or worktree could not be verified.",
-        );
-      }
+      if ((await reattachOneDeferredLead(runner, data, facts)) === "stop") return;
     }
   }
 
@@ -3791,6 +3875,7 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
   function detach(): void {
     stopped = true;
     deferredLeadReattach.clear();
+    pendingLeadRestore.clear();
     unsubscribeStatus();
     publication?.ingress.close();
     runners.dispose();

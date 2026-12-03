@@ -59,6 +59,15 @@ interface FixtureOptions {
   branchHeadSha?: string;
   overrideClaim?: ClaimState | null;
   preseedPublishedHead?: string;
+  omitSavedPlan?: boolean;
+  spyIngress?: boolean;
+  failBranchReadAt?: number;
+  startLoaded?: boolean;
+  hostDispatchMode?: boolean;
+  onLoadAgent?: (ctx: {
+    state: ReturnType<typeof createLeanStateStore>;
+    setBranchHead: (sha: string) => void;
+  }) => Promise<void>;
   now?: Date;
 }
 
@@ -74,10 +83,17 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
 
   const state = createLeanStateStore(root);
   const planScope = { projectId, repository, installation: here, issue, branch };
+  const hostGeneration = "72faabf5-f529-4127-847c-01801862edac";
+  const hostConfigCommit = "a".repeat(40);
+  const effectiveAttemptId = opts.hostDispatchMode
+    ? createHash("sha256")
+        .update(JSON.stringify(["machine-private-plan", hostGeneration, hostConfigCommit]))
+        .digest("hex")
+    : attemptId;
   const privatePlan = makePrivatePlan(
     planScope,
     agentId,
-    attemptId,
+    effectiveAttemptId,
     baseHead,
     planProposal,
     "2026-12-03T03:20:16.993Z",
@@ -180,13 +196,15 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       if (storedClaim) {
         ledger.runtimeClaims = { [issue]: storedClaim };
       }
-      ledger.privatePlans = { [issue]: privatePlan };
-      ledger.runtimeGo = {
-        [issue]: { plan: privatePlan.record, at: "2026-12-03T03:20:36.258Z" },
-      };
-      ledger.runtimeBuilderHead = {
-        [issue]: { planId: privatePlan.record.revision, head: baseHead },
-      };
+      if (!opts.omitSavedPlan) {
+        ledger.privatePlans = { [issue]: privatePlan };
+        ledger.runtimeGo = {
+          [issue]: { plan: privatePlan.record, at: "2026-12-03T03:20:36.258Z" },
+        };
+        ledger.runtimeBuilderHead = {
+          [issue]: { planId: privatePlan.record.revision, head: baseHead },
+        };
+      }
       ledger.runners[agentId] = runnerRecord;
       ledger.rehearsalLeaseComments = {
         [receiptKey]: {
@@ -196,7 +214,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           authorId: actorId,
         },
       };
-      if (opts.preseedPublishedHead !== "") {
+      if (!opts.omitSavedPlan && opts.preseedPublishedHead !== "") {
         const preseedHead = opts.preseedPublishedHead ?? publishedHead;
         ledger.builderPublications = {
           receipt: {
@@ -361,10 +379,16 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         status: 200,
         body: { ref: "refs/heads/main", object: { sha: baseHead } },
       }),
-      [`repos/${repository}/git/ref/heads/${branch}`]: () => ({
-        status: 200,
-        body: { ref: `refs/heads/${branch}`, object: { sha: currentBranchHead } },
-      }),
+      [`repos/${repository}/git/ref/heads/${branch}`]: () => {
+        branchReadCalls += 1;
+        if (opts.failBranchReadAt === branchReadCalls) {
+          return { status: 500, body: { message: "transient git ref read failure" } };
+        }
+        return {
+          status: 200,
+          body: { ref: `refs/heads/${branch}`, object: { sha: currentBranchHead } },
+        };
+      },
       [`repos/${repository}/issues/${issue}`]: () => ({
         status: 200,
         body: {
@@ -461,11 +485,20 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     },
   };
 
-  let loaded = !opts.initialReleased;
-  let storedStatus: "idle" | "closed" = opts.initialReleased ? "closed" : "idle";
+  let branchReadCalls = 0;
+  let loaded = opts.startLoaded ?? !opts.initialReleased;
+  let storedStatus: "idle" | "closed" = loaded ? "idle" : "closed";
   let archivedAt: string | null = null;
+  const ingressRegister = vi.fn(async () => {});
+  const ingressRevoke = vi.fn(() => {});
+  const setBranchHead = (sha: string) => {
+    currentBranchHead = sha;
+  };
   const loadAgent = vi.fn(async (id: string) => {
     expect(id).toBe(agentId);
+    if (opts.onLoadAgent) {
+      await opts.onLoadAgent({ state, setBranchHead });
+    }
     loaded = true;
     storedStatus = "idle";
   });
@@ -505,6 +538,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       return agentManager.getAgent(id);
     },
     hydrateTimelineFromProvider: async () => {},
+    needsTimelineHydration: () => false,
     getLastAssistantMessage,
     getTimeline: (id: string) =>
       id === agentId ? [{ type: "assistant_message", text: savedReply }] : [],
@@ -590,18 +624,59 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       };
     },
     github,
-    builderPublication: {
-      socketRoot,
-      privateRoot,
-      codexPath: join(root, "codex"),
-      authorizeGitPush: async () => "fixture-token",
-    },
+    ...(opts.hostDispatchMode
+      ? {
+          machineRunnerPlacement: async () => ({
+            configCommit: hostConfigCommit,
+            placement: "host" as const,
+          }),
+          hostDispatch: {
+            isPrimary: () => true,
+            verifyWorkBase: async () => true,
+            refs: {
+              read: async () => ({
+                revision: "f".repeat(40),
+                body: JSON.stringify({
+                  kind: "unsigned-host",
+                  repository,
+                  issue,
+                  record: {
+                    version: 1,
+                    installation: here,
+                    generation: hostGeneration,
+                    nonce: "ecc00481-01f8-4c54-a942-f5d97acf220c",
+                    expiresAt: Math.floor((currentNow.getTime() + 60 * 60_000) / 1000),
+                    released: false,
+                    submission: null,
+                    workBase: baseHead,
+                    publishedHead: currentBranchHead,
+                  },
+                }),
+              }),
+              compareAndSwap: async () => true,
+            },
+          } as unknown as LeanRuntimeOptions["hostDispatch"],
+        }
+      : {}),
+    ...(opts.spyIngress
+      ? {}
+      : {
+          builderPublication: {
+            socketRoot,
+            privateRoot,
+            codexPath: join(root, "codex"),
+            authorizeGitPush: async () => "fixture-token",
+          },
+        }),
     runner: {
       logger: createTestLogger(),
       agentManager,
       agentStorage,
       createAgent,
       loadAgent,
+      ...(opts.spyIngress
+        ? { builderIngress: { register: ingressRegister, revoke: ingressRevoke } }
+        : {}),
       roleAccounts: async (role: string) =>
         role === "lead"
           ? { providerType: "codex", profileId: null, allowedDefinitions: ["codex-account-1"] }
@@ -679,9 +754,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     getLastAssistantMessage,
     pullPosts,
     leaseMutations,
-    setBranchHead: (sha: string) => {
-      currentBranchHead = sha;
-    },
+    ingressRegister,
+    ingressRevoke,
+    branchReadCalls: () => branchReadCalls,
+    setBranchHead,
     advanceTimeMs: (ms: number) => {
       currentNow = new Date(currentNow.getTime() + ms);
     },
@@ -918,6 +994,138 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       // (confined uploader fails cleanly because fixture codexPath is synthetic, no duplicate Builder).
       await runtime.reconcile();
       expect(fx.loadAgent).toHaveBeenCalledTimes(1);
+      expect(fx.getLastAssistantMessage).toHaveBeenCalledTimes(1);
+      expect(fx.createAgent).not.toHaveBeenCalled();
+    } finally {
+      runtime.detach();
+    }
+  });
+
+  it("refuses immediate reattach under a live lease with no saved plan when the claim started after the runner opened", async () => {
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      omitSavedPlan: true,
+      spyIngress: true,
+      branchHeadSha: baseHead,
+      overrideClaim: {
+        branch,
+        status: "held",
+        attemptId: "88888888-8888-4888-8888-888888888888",
+        baseSha: baseHead,
+        startedAt: "2026-12-03T03:24:30.000Z",
+        archivesAtClaim: [],
+        claimedAt: "2026-12-03T03:24:30.000Z",
+      },
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      await runtime.recover();
+      await runtime.reconcile();
+
+      expect(fx.loadAgent).not.toHaveBeenCalled();
+      expect(fx.ingressRegister).not.toHaveBeenCalled();
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+      expect(fx.pullPosts).toHaveLength(0);
+      expect(fx.createAgent).not.toHaveBeenCalled();
+      expect(fx.archiveAgent).not.toHaveBeenCalled();
+      const ledger = await fx.state.read(projectId);
+      expect(ledger.runners[agentId]?.closedAt).toBeNull();
+      expect(ledger.escalations.some((e) => e.blocksIssues.includes(issue))).toBe(true);
+    } finally {
+      runtime.detach();
+    }
+  });
+
+  it("fences ingress registration when the claim attempt or branch head changes during deferred agent load", async () => {
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: true,
+      spyIngress: true,
+      onLoadAgent: async ({ state: fxState, setBranchHead }) => {
+        await fxState.mutate(
+          projectId,
+          (ledger: LeanLedger & { runtimeClaims?: Record<string, ClaimState> }) => {
+            if (ledger.runtimeClaims?.[issue]) {
+              ledger.runtimeClaims[issue] = {
+                ...ledger.runtimeClaims[issue],
+                attemptId: "77777777-7777-4777-8777-777777777777",
+                startedAt: "2026-12-03T03:26:00.000Z",
+              };
+            }
+          },
+        );
+        setBranchHead(movedHead);
+      },
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      await runtime.recover();
+      // Tick 1: re-claims preserving original attemptId while ingress remains closed.
+      await runtime.reconcile();
+      expect(fx.loadAgent).not.toHaveBeenCalled();
+      expect(fx.ingressRegister).not.toHaveBeenCalled();
+
+      // Tick 2: starts reattach, loadAgent yields while claim attempt and head drift;
+      // verifyBuilderRestore must fence ingress before register and keep the saved reply unread.
+      await runtime.reconcile();
+      expect(fx.loadAgent).toHaveBeenCalledTimes(1);
+      expect(fx.ingressRegister).not.toHaveBeenCalled();
+      expect(fx.ingressRevoke).toHaveBeenCalledWith(agentId);
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+      expect(fx.pullPosts).toHaveLength(0);
+      expect(fx.createAgent).not.toHaveBeenCalled();
+      expect(fx.archiveAgent).not.toHaveBeenCalled();
+      const ledger = await fx.state.read(projectId);
+      expect(ledger.runners[agentId]?.closedAt).toBeNull();
+      expect(ledger.escalations.some((e) => e.blocksIssues.includes(issue))).toBe(true);
+    } finally {
+      runtime.detach();
+    }
+  });
+
+  it("recovers local Builder after a transient branch lookup failure on recover followed by a successful reconcile read", async () => {
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      startLoaded: false,
+      failBranchReadAt: 2,
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      // Recovery hits transient branch read failure inside privatePlanWait -> unverified wait defers local lead.
+      await runtime.recover();
+      expect(fx.branchReadCalls()).toBe(2);
+      expect(fx.loadAgent).not.toHaveBeenCalled();
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+
+      // Reconcile sees the branch head cleanly -> verifies continuity, reattaches, and publishes once.
+      await runtime.reconcile();
+      expect(fx.loadAgent).toHaveBeenCalledTimes(1);
+      expect(fx.pullPosts).toHaveLength(1);
+      expect(fx.createAgent).not.toHaveBeenCalled();
+
+      // Subsequent reconcile is idempotent.
+      await runtime.reconcile();
+      expect(fx.pullPosts).toHaveLength(1);
+    } finally {
+      runtime.detach();
+    }
+  });
+
+  it("does not strand a host-dispatch Builder in local deferral after a transient branch read failure on recovery", async () => {
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      omitSavedPlan: true,
+      branchHeadSha: baseHead,
+      hostDispatchMode: true,
+      failBranchReadAt: 5,
+    });
+    const { runtime } = fx.startRuntime();
+    try {
+      await runtime.recover();
+      expect(fx.branchReadCalls()).toBe(5);
+      expect(fx.getLastAssistantMessage).not.toHaveBeenCalled();
+
+      // Once branch reads recover, host-dispatch reconcile must process the runner rather than skipping it.
+      await runtime.reconcile();
       expect(fx.getLastAssistantMessage).toHaveBeenCalledTimes(1);
       expect(fx.createAgent).not.toHaveBeenCalled();
     } finally {

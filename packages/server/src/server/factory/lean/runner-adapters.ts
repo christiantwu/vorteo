@@ -27,7 +27,7 @@ import {
   type RunnerDependencies,
 } from "./runners.js";
 import type { ForeignReviewOpenEvidence } from "./review-evidence.js";
-import { LEAN_PROTOCOL_MAJOR, type RunnerOpenInput } from "./types.js";
+import { LEAN_PROTOCOL_MAJOR, type LeanLedger, type RunnerOpenInput } from "./types.js";
 import type { BuilderIngress } from "./builder-ingress.js";
 import {
   isRunnerRepository,
@@ -51,6 +51,7 @@ interface WorkspaceBinding {
 }
 
 export class IssueAuthorityError extends Error {}
+export class BuilderContinuityError extends Error {}
 
 export interface LocalRunnerDependencies extends LeanAccountDependencies {
   installation: string;
@@ -74,6 +75,8 @@ export interface LocalRunnerDependencies extends LeanAccountDependencies {
   deliveryCharter?: string;
   builderIngress?: Pick<BuilderIngress, "register" | "revoke">;
   verifyBuilderPublication?(input: BuilderWorkspacePublication): Promise<boolean>;
+  /** Re-verify local Builder continuity immediately before registering ingress on recovery. */
+  verifyBuilderRestore?(runner: LeanLedger["runners"][string]): Promise<void>;
 }
 
 export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
@@ -179,6 +182,12 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
       return;
     await authorizeIssue({ projectId: deps.projectId, issue: row.issue, role: row.role });
     const workspace = await activeWorkspace(workspaceId);
+    try {
+      await deps.verifyBuilderRestore?.(row);
+    } catch (error) {
+      deps.builderIngress.revoke(agentId);
+      throw error;
+    }
     await registerBuilder(agentId, row.issue, workspaceId, workspace.cwd);
   }
 
