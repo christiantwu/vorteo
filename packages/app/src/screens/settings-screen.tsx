@@ -13,15 +13,13 @@ import { selectSettingsHost } from "@/navigation/settings-presentation";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { useAddHost } from "@/hosts/add-host";
 import { FilesSection } from "@/screens/settings/files-section";
+import { SidebarStatusRows } from "@/components/sidebar/status-rows";
+import { SidebarFooterBlock } from "@/components/sidebar/footer-rules";
 import { SidebarIdentityFooter } from "@/components/sidebar-identity-footer";
 import { InstallationNameSection } from "@/screens/settings/general/installation-name-section";
 import { HelpSection } from "@/screens/settings/general/help-section";
 import { SystemPane } from "@/screens/settings/system/system-pane";
-import {
-  InstallationRestartBanner,
-  InstallationControls,
-  InstallationSystemAdvanced,
-} from "@/execution-installation/panel";
+import { InstallationControls, InstallationSystemAdvanced } from "@/execution-installation/panel";
 import { UpstreamUpdatesSection } from "@/vorton-updates/upstream-section";
 import { SystemProjectCard } from "@/execution-installation/system-project-card";
 import { WorkspaceDefaultsSection } from "@/screens/settings/general/workspace-defaults-section";
@@ -885,11 +883,13 @@ function SettingsSidebar({
           >
             {sidebarBody}
           </ScrollView>
-          <InstallationRestartBanner placement="sidebar" />
-          <SidebarIdentityFooter
-            onOpenUpdates={openUpdates}
-            versionTestID="settings-sidebar-version"
-          />
+          <SidebarFooterBlock>
+            <SidebarStatusRows />
+            <SidebarIdentityFooter
+              onOpenUpdates={openUpdates}
+              versionTestID="settings-sidebar-version"
+            />
+          </SidebarFooterBlock>
         </View>
       ) : (
         sidebarBody
@@ -1411,7 +1411,7 @@ export default function SettingsScreen({
         matchedPanes={navigation.matchedPanes}
         selectedResult={navigation.selectedResult}
         onSelectResult={selectResult}
-        bottomInset={insets.bottom}
+        bottomInset={isCompactLayout ? 0 : insets.bottom}
         groupLabel={groupLabel}
         searchHostPanes={searchHostPanes}
       />
@@ -1453,44 +1453,40 @@ export default function SettingsScreen({
   const selectedSection = selectedSidebarSection(view, searching, activeSection);
 
   // Keep the phone header mounted while results replace the index, preserving input focus.
-  if (isCompactLayout && view.kind === "root") {
-    return (
-      <SettingsCloseGesture onClose={handleBackToWorkspace}>
-        <View style={styles.container}>
-          <BackHeader
-            title={t("settings.title")}
-            onBack={handleBackToWorkspace}
-            rightContent={headerSearch}
-          />
-          {searching ? (
-            scrollPage
-          ) : (
-            <ScrollView
-              style={styles.scrollView}
-              contentContainerStyle={insetBottomStyle}
-              keyboardShouldPersistTaps="handled"
-            >
-              <SettingsSidebar
-                sections={sections}
-                selectedSection={null}
-                onSelectSection={selectSection}
-                onAddHost={handleAddHost}
-                onBackToWorkspace={handleBackToWorkspace}
-                search={search}
-                layout="mobile"
-              />
-            </ScrollView>
-          )}
-        </View>
-      </SettingsCloseGesture>
-    );
-  }
-
   if (isCompactLayout) {
+    const root = view.kind === "root";
     return (
       <SettingsCloseGesture onClose={handleBackToWorkspace}>
-        <View {...mainLandmarkProps} style={styles.container}>
-          {detailPage}
+        <View {...mainLandmarkProps} style={[styles.container, insetBottomStyle]}>
+          {root ? (
+            <>
+              <BackHeader
+                title={t("settings.title")}
+                onBack={handleBackToWorkspace}
+                rightContent={headerSearch}
+              />
+              {searching ? (
+                scrollPage
+              ) : (
+                <ScrollView style={styles.scrollView} keyboardShouldPersistTaps="handled">
+                  <SettingsSidebar
+                    sections={sections}
+                    selectedSection={null}
+                    onSelectSection={selectSection}
+                    onAddHost={handleAddHost}
+                    onBackToWorkspace={handleBackToWorkspace}
+                    search={search}
+                    layout="mobile"
+                  />
+                </ScrollView>
+              )}
+            </>
+          ) : (
+            detailPage
+          )}
+          <SidebarFooterBlock>
+            <SidebarStatusRows surface="phone-settings" />
+          </SidebarFooterBlock>
         </View>
       </SettingsCloseGesture>
     );

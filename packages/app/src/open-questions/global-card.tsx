@@ -106,40 +106,43 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
   const threads = useThreadQuestions();
   const approvals = useThreadApprovals();
   const update = useInstallationUpdate();
-  const count = globalOpenQuestionCount(threads, update?.entry ?? null, approvals);
-  // An update in progress shows without counting, so the card can be visible at zero.
+  const count = globalOpenQuestionCount(threads, approvals);
   if (count === 0 && !update) return null;
   return (
-    <GlobalCard
-      kind="globalQuestions"
-      title="Open questions"
-      icon={HEADING_ICON}
-      count={count}
-      countLabel={
-        approvals.length > 0
-          ? `${count} open questions and approvals across all threads`
-          : `${count} open ${count === 1 ? "question" : "questions"}${update ? " including the installation update" : " across all threads"}`
-      }
-      testID="global-open-questions-card"
-    >
-      {update ? <InstallationUpdateItem {...update} /> : null}
-      {approvals.map((approval, index) => (
-        <ApprovalItem
-          key={approval.key}
-          approval={approval}
-          first={index === 0 && !update}
-          onBeforeNavigate={onBeforeNavigate}
-        />
-      ))}
-      {threads.map((thread, index) => (
-        <ThreadQuestionGroup
-          key={thread.key}
-          thread={thread}
-          first={index === 0 && !update && approvals.length === 0}
-          onBeforeNavigate={onBeforeNavigate}
-        />
-      ))}
-    </GlobalCard>
+    <>
+      {count > 0 ? (
+        <GlobalCard
+          kind="globalQuestions"
+          title="Open questions"
+          icon={HEADING_ICON}
+          count={count}
+          countLabel={
+            approvals.length > 0
+              ? `${count} open questions and approvals across all threads`
+              : `${count} open ${count === 1 ? "question" : "questions"} across all threads`
+          }
+          testID="global-open-questions-card"
+        >
+          {approvals.map((approval, index) => (
+            <ApprovalItem
+              key={approval.key}
+              approval={approval}
+              first={index === 0}
+              onBeforeNavigate={onBeforeNavigate}
+            />
+          ))}
+          {threads.map((thread, index) => (
+            <ThreadQuestionGroup
+              key={thread.key}
+              thread={thread}
+              first={index === 0 && approvals.length === 0}
+              onBeforeNavigate={onBeforeNavigate}
+            />
+          ))}
+        </GlobalCard>
+      ) : null}
+      {update ? <InstallationUpdateItem {...update} onBeforeNavigate={onBeforeNavigate} /> : null}
+    </>
   );
 }
 

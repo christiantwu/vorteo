@@ -1,6 +1,5 @@
 import { useOpenVorteoSetupGuide } from "@/onboarding";
 import { SidebarIdentityFooter } from "@/components/sidebar-identity-footer";
-import { SidebarSyncNotice } from "@/sidebar-state/status";
 import { useLayoutEffect } from "react";
 import { useSidebarSpacing } from "@/styles/sidebar-spacing";
 import { useAddHost } from "@/hosts/add-host";
@@ -14,8 +13,6 @@ import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { hoverStyle } from "@/styles/hover";
 import { isWeb } from "@/constants/platform";
 import { useResponsiveSidebar } from "@/hooks/use-responsive-sidebar";
-import { InstallationRestartBanner } from "@/execution-installation/panel";
-import { MaintenanceSidebarRow } from "@/execution-installation/maintenance-status";
 import { usePointerResize } from "./use-pointer-resize";
 import { useMenuContext } from "@/components/ui/menu/menu-context";
 import { SidebarMenuToggle } from "@/components/headers/menu-header";
@@ -129,7 +126,7 @@ import { useCloseAgentListGesture } from "@/mobile-panels/gestures";
 import { MobilePanelOverlay } from "@/mobile-panels/presentation";
 import { buildSchedulesRoute, buildSessionsRoute, buildSettingsRoute } from "@/utils/host-routes";
 import { openHostOverview } from "@/navigation/settings-navigation";
-import { SidebarGlobalCards } from "@/components/sidebar/global-cards";
+import { SidebarStatusRows } from "@/components/sidebar/status-rows";
 import { IconButtonChromeProvider } from "@/components/ui/icon-button-chrome";
 import { SidebarFooterBlock, useFooterLeadingRule } from "@/components/sidebar/footer-rules";
 import { SidebarAgentListSkeleton } from "./sidebar-agent-list-skeleton";
@@ -1010,12 +1007,10 @@ function MobileSidebar({
           )}
 
           <SidebarFooterBlock>
-            <InstallationRestartBanner placement="sidebar" />
-            <SidebarGlobalCards onBeforeNavigate={closeSidebar} />
-            <SidebarSyncNotice />
-            <DemoControls />
-            <SidebarFooterRows onBeforeNavigate={closeSidebar} />
-            <MaintenanceSidebarRow onBeforeNavigate={closeSidebar} />
+            <SidebarStatusRows onBeforeNavigate={closeSidebar}>
+              <DemoControls />
+              <SidebarFooterRows onBeforeNavigate={closeSidebar} />
+            </SidebarStatusRows>
             <SidebarIdentityFooter />
           </SidebarFooterBlock>
         </SidebarInsetContext.Provider>
@@ -1325,12 +1320,10 @@ function DesktopSidebar({
           )}
 
           <SidebarFooterBlock>
-            <InstallationRestartBanner placement={compact ? "rail" : "sidebar"} />
-            {!compact ? <SidebarGlobalCards /> : null}
-            <SidebarSyncNotice compact={compact} />
-            {!compact ? <DemoControls /> : null}
-            {!compact ? <SidebarFooterRows /> : null}
-            <MaintenanceSidebarRow rail={compact} />
+            <SidebarStatusRows surface={compact ? "rail" : "sidebar"}>
+              {!compact ? <DemoControls /> : null}
+              {!compact ? <SidebarFooterRows /> : null}
+            </SidebarStatusRows>
             {!compact ? <SidebarIdentityFooter /> : null}
           </SidebarFooterBlock>
 
