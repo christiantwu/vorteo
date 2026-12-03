@@ -36,6 +36,8 @@ interface Admitted extends Message {
   deferredSince?: number;
   /** Set once this message has waited for one owner message at a turn boundary. */
   yieldedToOwner?: boolean;
+  /** Its batch window closed, so the lane worker may deliver it. */
+  ready?: boolean;
 }
 /**
  * A deferred batch rechecks on this interval even without a turn-boundary wake, which lets it
@@ -112,26 +114,49 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       return () => clearTimeout(timer);
     });
   const now = dependencies.now ?? Date.now;
-  const pending = new Map<string, { messages: Admitted[]; cancel(): void }>();
-  // A message that already waited for a turn boundary; wakes flush it and new traffic never
-  // postpones it. Tracked per message so merging with fresh messages cannot drop the state.
-  const waited = (message: Admitted) => message.deferredSince !== undefined;
-  const holdsWaited = (recipientId: string) =>
-    pending.get(recipientId)?.messages.some(waited) ?? false;
-  const dispatching = new Map<string, Promise<void>>();
+  /**
+   * One lane per recipient holds every undelivered message in admission order, and at most one
+   * worker delivers from its head. Ordering is structural: a later message can only go first when
+   * it is an explicit interrupt, which the sender asked to replace the running turn.
+   */
+  interface Lane {
+    messages: Admitted[];
+    cancel(): void;
+    worker?: Promise<void>;
+    /** A flush arrived while the worker ran; run again when it finishes. */
+    rerun: boolean;
+    /** A turn-boundary wake arrived during a dispatch attempt; a deferral retries at once. */
+    woken: boolean;
+  }
+  const lanes = new Map<string, Lane>();
   // Receipts not yet settled, so completion waits cover messages handed back for redelivery.
   const undelivered = new Map<string, Set<Promise<PromptDispatchDisposition>>>();
-  // Turn-boundary wakes that arrived while a dispatch was deciding; its deferral retries at once.
-  const wokenDuringDispatch = new Set<string>();
   let closed = false;
   let closing: Promise<void> | undefined;
   let sequence = 0;
+  let replayRefusal: Error | null = null;
 
-  /** At shutdown a replayable message not yet dispatched is refused; its sender delivers it after restart. */
-  function refuseReplayable(
-    messages: Admitted[],
-    reason: Error = new Error("Agent message delivery closed; the sender replays it after restart"),
-  ): Admitted[] {
+  const isSteer = (message: Admitted) => (message.activeTurnBehavior ?? "steer") === "steer";
+  // Already waited for a turn boundary: new traffic never postpones it, and wakes flush it.
+  const waited = (message: Admitted) => message.deferredSince !== undefined;
+
+  function lane(recipientId: string): Lane {
+    let current = lanes.get(recipientId);
+    if (!current) {
+      current = { messages: [], cancel: () => {}, rerun: false, woken: false };
+      lanes.set(recipientId, current);
+    }
+    return current;
+  }
+
+  function release(recipientId: string, current: Lane): void {
+    if (current.messages.length || current.worker) return;
+    current.cancel();
+    if (lanes.get(recipientId) === current) lanes.delete(recipientId);
+  }
+
+  /** Refuse replayable messages; their sender delivers them after restart. */
+  function refuseReplayable(messages: Admitted[], reason: Error): Admitted[] {
     const kept: Admitted[] = [];
     for (const message of messages) {
       if (message.replayedAfterRestart) message.reject(reason);
@@ -140,110 +165,105 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return kept;
   }
 
-  /** Return undelivered messages to the recipient's pending entry, keeping admission order. */
-  function defer(recipientId: string, messages: Admitted[], retryMs: number): void {
-    const entry = pending.get(recipientId);
-    if (entry) {
-      // Fresh messages already scheduled a flush; deliver both together and in order. The waited
-      // messages keep later steers from resetting that timer.
-      entry.messages = [...messages, ...entry.messages].sort((a, b) => a.sequence - b.sequence);
-      if (wokenDuringDispatch.delete(recipientId)) flush(recipientId);
-      return;
-    }
-    if (closed) {
-      // Shutdown delivers everything else the original way; nothing waits past close.
-      const kept = refuseReplayable(messages);
-      if (kept.length) dispatch(recipientId, kept);
-      return;
-    }
-    const delay = wokenDuringDispatch.delete(recipientId) ? 0 : retryMs;
-    pending.set(recipientId, {
-      messages,
-      cancel: schedule(delay, () => flush(recipientId)),
-    });
-  }
-
-  const isSteer = (message: Admitted) => (message.activeTurnBehavior ?? "steer") === "steer";
-
-  /** Split messages, in order, into batches whose send options agree. */
-  function groupInOrder(messages: Admitted[]): Admitted[][] {
-    const groups: Admitted[][] = [];
-    let group: Admitted[] = [];
+  /** Remove and return the leading ready messages whose send options agree. */
+  function takeGroup(current: Lane, accept: (message: Admitted) => boolean): Admitted[] | null {
+    const group: Admitted[] = [];
     let mode: string | undefined;
-    for (const message of messages) {
-      // Explicitly conflicting send options require separate, ordered dispatches.
+    for (const message of current.messages) {
+      if (!message.ready || !accept(message)) break;
       if (
         group.length &&
-        ((message.activeTurnBehavior ?? "steer") !== (group[0]!.activeTurnBehavior ?? "steer") ||
+        (isSteer(message) !== isSteer(group[0]!) ||
           (mode && message.sessionMode && mode !== message.sessionMode))
-      ) {
-        groups.push(group);
-        group = [];
-        mode = undefined;
-      }
+      )
+        break;
       group.push(message);
       mode ??= message.sessionMode;
     }
-    if (group.length) groups.push(group);
-    return groups;
+    if (!group.length) return null;
+    current.messages.splice(0, group.length);
+    return group;
   }
 
-  /**
-   * Earlier deferred steer messages join a later steer batch so they never fall behind it. An
-   * explicit interrupt is not merged and may overtake deferred steers: the sender asked for the
-   * running turn to stop, which deferred messages were waiting not to do.
-   */
-  function absorbDeferred(recipientId: string, messages: Admitted[]): Admitted[] {
-    const entry = pending.get(recipientId);
-    if (!entry || !isSteer(messages[0]!) || !entry.messages.some(waited)) return messages;
-    // Take every pending steer, waited or fresh, so none falls behind this batch. Interrupts
-    // stay pending on their own timer.
-    const steers = entry.messages.filter(isSteer);
-    const rest = entry.messages.filter((message) => !isSteer(message));
-    if (rest.length) entry.messages = rest;
-    else {
-      pending.delete(recipientId);
-      entry.cancel();
+  /** Return a group to the head of its lane, keeping admission order. */
+  function putBack(current: Lane, group: Admitted[]): void {
+    // After shutdown began, a replayable message is refused instead, so its sender stores it.
+    const kept = replayRefusal ? refuseReplayable(group, replayRefusal) : group;
+    current.messages = [...kept, ...current.messages].sort((a, b) => a.sequence - b.sequence);
+  }
+
+  function flush(recipientId: string): void {
+    const current = lanes.get(recipientId);
+    if (!current) return;
+    current.cancel();
+    current.cancel = () => {};
+    for (const message of current.messages) message.ready = true;
+    run(recipientId, current);
+  }
+
+  function run(recipientId: string, current: Lane): void {
+    if (current.worker) {
+      current.rerun = true;
+      return;
     }
-    return [...steers, ...messages].sort((a, b) => a.sequence - b.sequence);
+    const worker = deliverLane(recipientId, current).finally(() => {
+      current.worker = undefined;
+      current.woken = false;
+      if (current.rerun) {
+        current.rerun = false;
+        if (current.messages.some((message) => message.ready)) run(recipientId, current);
+      }
+      release(recipientId, current);
+    });
+    current.worker = worker;
+    void worker.catch(() => undefined);
   }
 
-  function dispatch(recipientId: string, admitted: Admitted[]): void {
-    const previous = dispatching.get(recipientId) ?? Promise.resolve();
-    const dispatched = previous
-      .catch(() => undefined)
-      .then(async () => {
-        const groups = groupInOrder(absorbDeferred(recipientId, admitted));
-        let failure: unknown;
-        let held = false;
-        for (const group of groups) {
-          // Once a steer group waits, later steers wait behind it so none overtakes it.
-          if (held && isSteer(group[0]!)) {
-            defer(recipientId, group, AGENT_MESSAGE_DEFER_RETRY_MS);
-            continue;
-          }
-          try {
-            if (await dispatchNow(recipientId, group)) held = true;
-          } catch (error) {
-            failure ??= error;
-          }
+  async function deliverLane(recipientId: string, current: Lane): Promise<void> {
+    for (;;) {
+      const group = takeGroup(current, () => true);
+      if (!group) return;
+      let outcome: "delivered" | "deferred" | "yield_to_owner";
+      try {
+        outcome = await dispatchNow(recipientId, group);
+      } catch {
+        // dispatchNow rejected the receipts and reported the failure.
+        continue;
+      }
+      if (outcome === "delivered") continue;
+      putBack(current, group);
+      if (current.woken) {
+        // The turn ended while this attempt was deciding; try again now.
+        current.woken = false;
+        continue;
+      }
+      // Interrupts may overtake waiting steers: their senders asked to replace the turn.
+      for (;;) {
+        const interrupt = takeGroup(current, (message) => !isSteer(message));
+        if (!interrupt) break;
+        try {
+          await dispatchNow(recipientId, interrupt);
+        } catch {
+          // Reported by dispatchNow.
         }
-        if (failure) throw failure;
-        return undefined;
-      });
-    dispatching.set(recipientId, dispatched);
-    void dispatched
-      .finally(() => {
-        if (dispatching.get(recipientId) !== dispatched) return;
-        dispatching.delete(recipientId);
-        wokenDuringDispatch.delete(recipientId);
-      })
-      .catch(() => undefined);
+      }
+      if (!closed && current.messages.length) {
+        current.cancel();
+        current.cancel = schedule(
+          outcome === "yield_to_owner"
+            ? AGENT_MESSAGE_OWNER_YIELD_RETRY_MS
+            : AGENT_MESSAGE_DEFER_RETRY_MS,
+          () => flush(recipientId),
+        );
+      }
+      return;
+    }
   }
 
-  /** Returns true when the batch was handed back to wait. */
-  async function dispatchNow(recipientId: string, messages: Admitted[]): Promise<boolean> {
-    wokenDuringDispatch.delete(recipientId);
+  async function dispatchNow(
+    recipientId: string,
+    messages: Admitted[],
+  ): Promise<"delivered" | "deferred" | "yield_to_owner"> {
     const startedAt = now();
     const deferredSince = Math.min(
       ...messages.map((message) => message.deferredSince ?? startedAt),
@@ -270,7 +290,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       unarchive: messages.some((message) => message.unarchive !== false),
       deferWhenBusy:
         !closed &&
-        (messages[0]!.activeTurnBehavior ?? "steer") === "steer" &&
+        isSteer(messages[0]!) &&
         startedAt - deferredSince < AGENT_MESSAGE_DEFER_LIMIT_MS,
       yieldedToOwner: messages.some((message) => message.yieldedToOwner),
       onDispatch: (disposition) => {
@@ -292,17 +312,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           message.deferredSince ??= startedAt;
           if (disposition === "yield_to_owner") message.yieldedToOwner = true;
         }
-        defer(
-          recipientId,
-          messages,
-          disposition === "yield_to_owner"
-            ? AGENT_MESSAGE_OWNER_YIELD_RETRY_MS
-            : AGENT_MESSAGE_DEFER_RETRY_MS,
-        );
-        return true;
+        return disposition;
       }
       for (const message of messages) message.resolve(disposition);
-      return false;
+      return "delivered";
     } catch (error) {
       for (const message of messages) message.reject(error);
       dependencies.onError(error, request);
@@ -338,16 +351,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
   }
 
-  function flush(recipientId: string): void {
-    const entry = pending.get(recipientId);
-    if (!entry) return;
-    pending.delete(recipientId);
-    entry.cancel();
-    dispatch(recipientId, entry.messages);
-  }
-
   const api: AgentMessageDelivery = {
-    hasPending: (recipientId) => pending.has(recipientId) || dispatching.has(recipientId),
+    hasPending: (recipientId) => {
+      const current = lanes.get(recipientId);
+      return !!current && (current.messages.length > 0 || !!current.worker);
+    },
     enqueue(message) {
       if (closed) throw new Error("Agent message delivery is closed");
       if (message.source.kind === "agent-message") dependencies.admit?.(message.recipientId);
@@ -375,32 +383,27 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         dispatched,
       };
       const admitted: Admitted = { ...message, receipt, resolve, reject, sequence };
-      const entry = pending.get(message.recipientId);
-      if (entry && isSteer(admitted) && entry.messages.some(waited)) {
-        // Join the waiting batch without resetting its retry: steady child traffic must not
-        // postpone a deferred message indefinitely. Turn-boundary wakes still flush it at once.
-        entry.messages.push(admitted);
-        return receipt;
-      }
-      const next = entry ?? { messages: [], cancel: () => {} };
-      next.cancel();
-      next.messages.push(admitted);
-      next.cancel = schedule(2000, () => flush(message.recipientId));
-      pending.set(message.recipientId, next);
+      const current = lane(message.recipientId);
+      current.messages.push(admitted);
+      // Steady child traffic must not postpone a message already waiting for a turn boundary:
+      // a steer joins without resetting that retry. Otherwise batch after two quiet seconds.
+      if (isSteer(admitted) && current.messages.some(waited)) return receipt;
+      current.cancel();
+      current.cancel = schedule(2000, () => flush(message.recipientId));
       return receipt;
     },
     refuseReplayable(reason) {
-      for (const [recipientId, entry] of pending) {
-        entry.messages = refuseReplayable(entry.messages, reason);
-        if (!entry.messages.length) {
-          entry.cancel();
-          pending.delete(recipientId);
-        }
+      replayRefusal = reason;
+      for (const [recipientId, current] of lanes) {
+        current.messages = refuseReplayable(current.messages, reason);
+        release(recipientId, current);
       }
     },
     retry(recipientId) {
-      if (holdsWaited(recipientId)) flush(recipientId);
-      else if (dispatching.has(recipientId)) wokenDuringDispatch.add(recipientId);
+      const current = lanes.get(recipientId);
+      if (!current) return;
+      if (current.worker) current.woken = true;
+      if (current.messages.some(waited)) flush(recipientId);
     },
     async waitForDispatch(recipientId, signal) {
       signal.throwIfAborted();
@@ -413,7 +416,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       });
       try {
         await Promise.race([
-          Promise.all([dispatching.get(recipientId), ...admitted]),
+          Promise.all([lanes.get(recipientId)?.worker, ...admitted]),
           cancellation,
         ]);
       } finally {
@@ -423,20 +426,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     close() {
       if (closing) return closing;
       closed = true;
-      for (const [recipientId, entry] of pending) {
-        entry.messages = refuseReplayable(entry.messages);
-        if (!entry.messages.length) {
-          entry.cancel();
-          pending.delete(recipientId);
-        }
-      }
-      for (const recipientId of pending.keys()) flush(recipientId);
+      replayRefusal ??= new Error(
+        "Agent message delivery closed; the sender replays it after restart",
+      );
       // Each failure is reported and rejects its receipts; shutdown still drains other recipients.
-      // A dispatch that deferred just before close redelivers at once, so wait for those too.
       closing = (async () => {
-        while (dispatching.size || pending.size) {
-          for (const recipientId of pending.keys()) flush(recipientId);
-          await Promise.allSettled(dispatching.values());
+        for (;;) {
+          for (const [recipientId, current] of lanes) {
+            current.messages = refuseReplayable(current.messages, replayRefusal!);
+            if (current.messages.length) flush(recipientId);
+            else release(recipientId, current);
+          }
+          const workers = [...lanes.values()].flatMap((current) =>
+            current.worker ? [current.worker] : [],
+          );
+          if (!workers.length) return;
+          await Promise.allSettled(workers);
         }
       })();
       return closing;

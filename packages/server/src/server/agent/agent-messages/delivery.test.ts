@@ -623,3 +623,60 @@ test("a steer that defers while later messages are pending keeps retrying and ke
   await delivery.close();
   expect(delivery.hasPending("coordinator")).toBe(false);
 });
+
+// Independent review reproduced reordering when later batches were already flushed, or a wake
+// arrived, while an earlier steer attempt was deciding and the turn ended just as it deferred.
+// One lane per recipient keeps admission order.
+test.each([{ wakeBeforeDefer: false }, { wakeBeforeDefer: true }])(
+  "steers flushed during an in-flight attempt are delivered in admission order (wake before defer: $wakeBeforeDefer)",
+  async ({ wakeBeforeDefer }) => {
+    const clock = createClock();
+    const delivered: string[] = [];
+    let gate: (() => void) | null = null;
+    let attempts = 0;
+    const delivery = createAgentMessageDelivery({
+      schedule: clock.schedule,
+      now: clock.now,
+      dispatch: async (batch) => {
+        attempts += 1;
+        if (attempts === 1) {
+          // A's attempt finds the turn busy; the turn ends right after it decides.
+          await new Promise<void>((resolve) => (gate = resolve));
+          return "deferred";
+        }
+        delivered.push(...batch.messageIds);
+        return "turn_started";
+      },
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const send = (id: string) =>
+      delivery.enqueue({
+        recipientId: "coordinator",
+        messageId: id,
+        prompt: id,
+        source: { kind: "agent-message", agentId: "worker" },
+      });
+    send("a");
+    clock.advance(2000);
+    await settle();
+    // B and C each flush on their own timer while A's attempt is still deciding; D waits.
+    send("b");
+    clock.advance(2000);
+    await settle();
+    send("c");
+    clock.advance(2000);
+    await settle();
+    send("d");
+    await settle();
+    if (wakeBeforeDefer) delivery.retry("coordinator");
+    gate!();
+    await settle();
+    delivery.retry("coordinator");
+    clock.advance(AGENT_MESSAGE_DEFER_RETRY_MS);
+    await settle();
+    await delivery.close();
+    expect(delivered).toEqual(["a", "b", "c", "d"]);
+  },
+);
