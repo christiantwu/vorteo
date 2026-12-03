@@ -85,7 +85,7 @@ describe("readBuilderPlanReply", () => {
     ).toBeNull();
   });
 
-  it("refuses duplicate headers, trailing prose after JSON, and oversized payloads", () => {
+  it("refuses duplicate headers, mixed headers in either order, trailing prose, and unnormalized CRLF byte limits", () => {
     const duplicate = [
       "FACTORY BUILDER PLAN",
       JSON.stringify(validPlan),
@@ -94,11 +94,31 @@ describe("readBuilderPlanReply", () => {
     ].join("\n");
     expect(() => readBuilderPlanReply(duplicate, issue)).toThrow(BuilderGitRefusal);
 
+    const readyThenPlan = [
+      "FACTORY BUILDER READY",
+      "FACTORY BUILDER PLAN",
+      JSON.stringify(validPlan),
+    ].join("\n");
+    expect(() => readBuilderPlanReply(readyThenPlan, issue)).toThrow(BuilderGitRefusal);
+
+    const planThenReady = [
+      "FACTORY BUILDER PLAN",
+      JSON.stringify(validPlan),
+      "FACTORY BUILDER READY",
+    ].join("\n");
+    expect(() => readBuilderPlanReply(planThenReady, issue)).toThrow(BuilderGitRefusal);
+
     const trailingText = `Summary.\n\nFACTORY BUILDER PLAN\n${JSON.stringify(validPlan)}\nDone!`;
     expect(() => readBuilderPlanReply(trailingText, issue)).toThrow(BuilderGitRefusal);
 
-    const huge = `FACTORY BUILDER PLAN\n${" ".repeat(24 * 1024 + 10)}${JSON.stringify(validPlan)}`;
-    expect(() => readBuilderPlanReply(huge, issue)).toThrow(BuilderGitRefusal);
+    const json = JSON.stringify(validPlan);
+    const crlfPadCount = Math.ceil((24 * 1024 + 1 - Buffer.byteLength(json)) / 2);
+    const crlfPayload = `${"\r\n".repeat(crlfPadCount)}${json}`;
+    expect(Buffer.byteLength(crlfPayload)).toBeGreaterThan(24 * 1024);
+    expect(Buffer.byteLength(crlfPayload.replaceAll("\r\n", "\n"))).toBeLessThanOrEqual(24 * 1024);
+    expect(() => readBuilderPlanReply(`FACTORY BUILDER PLAN\r\n${crlfPayload}`, issue)).toThrow(
+      BuilderGitRefusal,
+    );
   });
 });
 
@@ -300,7 +320,7 @@ describe("createProjectBuilderRuntime.capture", () => {
     }
   });
 
-  it("returns false for plain prose and refuses duplicate, malformed, or oversized ready blocks", async () => {
+  it("returns false for plain prose and refuses duplicate, mixed, malformed, or unnormalized oversized ready blocks", async () => {
     const { runtime } = await setupRuntime();
     try {
       await expect(
@@ -316,14 +336,36 @@ describe("createProjectBuilderRuntime.capture", () => {
       ].join("\n");
       await expect(runtime.capture(runner, duplicate)).rejects.toThrow(BuilderGitRefusal);
 
+      const planThenReady = [
+        "FACTORY BUILDER PLAN",
+        "FACTORY BUILDER READY",
+        JSON.stringify(validReady),
+      ].join("\n");
+      await expect(runtime.capture(runner, planThenReady)).rejects.toThrow(BuilderGitRefusal);
+
+      const readyThenPlan = [
+        "FACTORY BUILDER READY",
+        JSON.stringify(validReady),
+        "FACTORY BUILDER PLAN",
+      ].join("\n");
+      await expect(runtime.capture(runner, readyThenPlan)).rejects.toThrow(BuilderGitRefusal);
+
       const trailingText = `Done.\n\nFACTORY BUILDER READY\n${JSON.stringify(validReady)}\nThanks!`;
       await expect(runtime.capture(runner, trailingText)).rejects.toThrow(BuilderGitRefusal);
 
       const emptyAfterHeader = "Done.\n\nFACTORY BUILDER READY";
       await expect(runtime.capture(runner, emptyAfterHeader)).rejects.toThrow(BuilderGitRefusal);
 
-      const oversized = `Done.\n\nFACTORY BUILDER READY\n${" ".repeat(96 * 1024 + 10)}${JSON.stringify(validReady)}`;
-      await expect(runtime.capture(runner, oversized)).rejects.toThrow(BuilderGitRefusal);
+      const json = JSON.stringify(validReady);
+      const crlfPadCount = Math.ceil((96 * 1024 + 1 - Buffer.byteLength(json)) / 2);
+      const crlfPayload = `${"\r\n".repeat(crlfPadCount)}${json}`;
+      expect(Buffer.byteLength(crlfPayload)).toBeGreaterThan(96 * 1024);
+      expect(Buffer.byteLength(crlfPayload.replaceAll("\r\n", "\n"))).toBeLessThanOrEqual(
+        96 * 1024,
+      );
+      await expect(
+        runtime.capture(runner, `Done.\r\n\r\nFACTORY BUILDER READY\r\n${crlfPayload}`),
+      ).rejects.toThrow(BuilderGitRefusal);
     } finally {
       runtime.ingress.close();
     }

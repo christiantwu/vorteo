@@ -26,6 +26,7 @@ import type { LeanLedger, LeanStateStore, RunnerRef } from "./types.js";
 
 const replyHeader = "FACTORY BUILDER READY";
 const planHeader = "FACTORY BUILDER PLAN";
+const structuredHeaders = [planHeader, replyHeader] as const;
 const planLine = z
   .string()
   .trim()
@@ -273,18 +274,40 @@ export function createProjectBuilderRuntime(deps: BuilderRuntimeDependencies) {
   };
 }
 
-function extractStructuredReply(reply: string, header: string): string | null {
-  const lines = reply.split(/\r?\n/);
-  let matchIndex = -1;
-  for (let index = 0; index < lines.length; index += 1) {
-    if (lines[index] !== header) continue;
-    if (matchIndex !== -1) {
-      throw new BuilderGitRefusal(`The Builder reply must not repeat the ${header} header line.`);
+function extractStructuredReply(reply: string, expectedHeader: string): string | null {
+  let matchedHeader: string | null = null;
+  let payloadStart = -1;
+  let lineStart = 0;
+
+  while (lineStart <= reply.length) {
+    const newline = reply.indexOf("\n", lineStart);
+    const hasNewline = newline !== -1;
+    const rawLineEnd = hasNewline ? newline : reply.length;
+    const lineEnd =
+      rawLineEnd > lineStart && reply.charCodeAt(rawLineEnd - 1) === 13
+        ? rawLineEnd - 1
+        : rawLineEnd;
+    const lineLength = lineEnd - lineStart;
+
+    for (const candidate of structuredHeaders) {
+      if (lineLength === candidate.length && reply.startsWith(candidate, lineStart)) {
+        if (matchedHeader !== null) {
+          throw new BuilderGitRefusal(
+            "The Builder reply must not contain multiple structured reply header lines.",
+          );
+        }
+        matchedHeader = candidate;
+        payloadStart = hasNewline ? newline + 1 : reply.length;
+        break;
+      }
     }
-    matchIndex = index;
+
+    if (!hasNewline) break;
+    lineStart = newline + 1;
   }
-  if (matchIndex === -1) return null;
-  return lines.slice(matchIndex + 1).join("\n");
+
+  if (matchedHeader !== expectedHeader) return null;
+  return reply.slice(payloadStart);
 }
 
 function parseReply(raw: string) {
