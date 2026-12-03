@@ -680,3 +680,70 @@ test.each([{ wakeBeforeDefer: false }, { wakeBeforeDefer: true }])(
     expect(delivered).toEqual(["a", "b", "c", "d"]);
   },
 );
+
+test("an interrupt overtakes a deferred steer, and a completion wait ignores later messages", async () => {
+  const clock = createClock();
+  const delivered: string[] = [];
+  let busy = true;
+  let gate: (() => void) | null = null;
+  const delivery = createAgentMessageDelivery({
+    schedule: clock.schedule,
+    now: clock.now,
+    dispatch: async (batch) => {
+      if (batch.messageIds.includes("late")) await new Promise<void>((resolve) => (gate = resolve));
+      if (busy && batch.deferWhenBusy) return "deferred";
+      delivered.push(...batch.messageIds);
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const steer = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "steer",
+    prompt: "Steer",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  clock.advance(2000);
+  await settle();
+  const interrupt = delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "interrupt",
+    prompt: "Interrupt",
+    source: { kind: "agent-message", agentId: "worker" },
+    activeTurnBehavior: "interrupt",
+  });
+  clock.advance(2000);
+  await settle();
+  await expect(interrupt.dispatched).resolves.toBe("turn_started");
+  expect(delivered).toEqual(["interrupt"]);
+  busy = false;
+  delivery.retry("coordinator");
+  await settle();
+  await expect(steer.dispatched).resolves.toBe("turn_started");
+  // A wait covers what was admitted before it, not a slow message sent afterwards.
+  delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "before",
+    prompt: "Before",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  let waited = false;
+  void delivery.waitForDispatch("coordinator", new AbortController().signal).finally(() => {
+    waited = true;
+  });
+  clock.advance(2000);
+  await settle();
+  delivery.enqueue({
+    recipientId: "coordinator",
+    messageId: "late",
+    prompt: "Late",
+    source: { kind: "agent-message", agentId: "worker" },
+  });
+  clock.advance(2000);
+  await settle();
+  expect(waited).toBe(true);
+  gate!();
+  await delivery.close();
+});

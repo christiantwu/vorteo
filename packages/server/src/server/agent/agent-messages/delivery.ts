@@ -185,6 +185,21 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return group;
   }
 
+  /** Remove and return the earliest ready interrupts that share a mode, wherever they sit. */
+  function takeInterrupts(current: Lane): Admitted[] | null {
+    const group: Admitted[] = [];
+    let mode: string | undefined;
+    for (const message of current.messages) {
+      if (!message.ready || isSteer(message)) continue;
+      if (group.length && mode && message.sessionMode && mode !== message.sessionMode) break;
+      group.push(message);
+      mode ??= message.sessionMode;
+    }
+    if (!group.length) return null;
+    current.messages = current.messages.filter((message) => !group.includes(message));
+    return group;
+  }
+
   /** Return a group to the head of its lane, keeping admission order. */
   function putBack(current: Lane, group: Admitted[]): void {
     // After shutdown began, a replayable message is refused instead, so its sender stores it.
@@ -237,9 +252,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         current.woken = false;
         continue;
       }
-      // Interrupts may overtake waiting steers: their senders asked to replace the turn.
+      // Interrupts may overtake waiting steers: their senders asked to replace the turn. Take
+      // them from anywhere in the lane, in order, consecutive ones with the same mode together.
       for (;;) {
-        const interrupt = takeGroup(current, (message) => !isSteer(message));
+        const interrupt = takeInterrupts(current);
         if (!interrupt) break;
         try {
           await dispatchNow(recipientId, interrupt);
@@ -416,7 +432,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       });
       try {
         await Promise.race([
-          Promise.all([lanes.get(recipientId)?.worker, ...admitted]),
+          // Only receipts admitted before the wait: later traffic must not extend it.
+          Promise.all(admitted),
           cancellation,
         ]);
       } finally {
