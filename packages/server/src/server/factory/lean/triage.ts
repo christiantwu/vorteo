@@ -177,8 +177,6 @@ interface ApprovedFingerprintRecord {
   approvedAt: string;
   /** Stable operation ID binding local state to the shared GitHub approval marker lifecycle. */
   operationId?: string | null;
-  /** Exact count of factory:ready LabeledEvents present in timelineItems before this pending operation. */
-  priorReadyLabelCount?: number | null;
   /** Latest trusted factory:ready LabeledEvent timestamp observed after Factory's POST, used to avoid mistaking Factory's own label for a later manual re-approval. */
   labelEventAt?: string | null;
   /** Superseded pending approval marker comment awaiting verified-marker finalization and cleanup. */
@@ -462,7 +460,6 @@ export const TriageApprovalMarkerSchema = z.strictObject({
   status: z.enum(["pending", "verified", "rolled-back"]),
   approvedAt: z.string().min(1),
   labelEventAt: z.string().min(1).optional(),
-  priorReadyLabelCount: z.number().int().nonnegative().optional(),
 });
 export type TriageApprovalMarker = z.infer<typeof TriageApprovalMarkerSchema>;
 
@@ -497,7 +494,6 @@ interface EffectiveApprovalRecord {
   approvedAt: string;
   commentCreatedAt: string | null;
   labelEventAt: string | null;
-  priorReadyLabelCount: number | null;
   verified: boolean;
   rolledBack: boolean;
   provenance: "auto" | "owner";
@@ -535,7 +531,6 @@ async function readLatestTrustedApprovalMarkerInNodes(
       approvedAt: marker.approvedAt,
       commentCreatedAt: comment.createdAt,
       labelEventAt: marker.labelEventAt ?? null,
-      priorReadyLabelCount: marker.priorReadyLabelCount ?? null,
       verified: marker.status === "verified",
       rolledBack: marker.status === "rolled-back",
       provenance: marker.provenance,
@@ -581,7 +576,6 @@ function selectAuthoritativeApproval(
         approvedAt: local.approvedAt,
         commentCreatedAt: null,
         labelEventAt: local.labelEventAt ?? null,
-        priorReadyLabelCount: local.priorReadyLabelCount ?? null,
         verified: local.verified,
         rolledBack: false,
         provenance: local.provenance,
@@ -1020,17 +1014,12 @@ export function createLeanTriage(options: LeanTriageOptions) {
 
     const operationId = randomUUID();
     const writeAheadAt = now().toISOString();
-    const priorReadyLabelCount =
-      beforeFacts.timelineItems.nodes.length < 100
-        ? readyLabelEvents(beforeFacts).length
-        : undefined;
     await store.update((data) => {
       data.approvedFingerprints[String(issue)] = {
         operationId,
         fingerprint: expectedFingerprint,
         approvedAt: writeAheadAt,
         labelEventAt: null,
-        priorReadyLabelCount: priorReadyLabelCount ?? null,
         pendingCommentId: null,
         verified: false,
         provenance,
@@ -1056,7 +1045,6 @@ export function createLeanTriage(options: LeanTriageOptions) {
         provenance,
         status: "pending",
         approvedAt: writeAheadAt,
-        ...(priorReadyLabelCount !== undefined ? { priorReadyLabelCount } : {}),
       }),
     );
 
@@ -1124,6 +1112,15 @@ export function createLeanTriage(options: LeanTriageOptions) {
   }): Promise<"done" | "fenced"> {
     const { pending, item, approved, excludes, epoch, at, summary } = input;
     if (!approved) {
+      await serializeMutation(async () => {
+        if (!(await isActivePrimary(epoch))) return;
+        const freshSummary = await options.github.readIssueSummary(item.issue);
+        if (!freshSummary || !hasReadyLabel(freshSummary.labels)) return;
+        const freshFacts = await options.github.readIssueFacts(item.issue);
+        if (issueTriageFingerprint(freshFacts) !== item.fingerprint) return;
+        if (!(await isActivePrimary(epoch))) return;
+        await options.github.removeReadyLabel(item.issue);
+      });
       summary.reconciledDeclined.push(item.issue);
       await store.update((data) => {
         data.decisions[String(item.issue)] = {
@@ -1508,11 +1505,15 @@ export function createLeanTriage(options: LeanTriageOptions) {
     };
 
     const hadPending = Boolean((await store.read()).pendingQuestion);
-    const stillHasOpenQuestion = await reconcilePendingQuestion(excludes, epoch, summary);
+    let stillHasOpenQuestion = await reconcilePendingQuestion(excludes, epoch, summary);
     if (!(await stillAuthorized(epoch))) return summary;
 
-    await reconcileReadyIssues(epoch, summary);
+    const confirmItems = await reconcileReadyIssues(epoch, summary);
     if (!(await stillAuthorized(epoch))) return summary;
+    if (!stillHasOpenQuestion && confirmItems.length > 0) {
+      await persistAndPostOwnerBatch(confirmItems, epoch, now().toISOString(), summary);
+      stillHasOpenQuestion = true;
+    }
 
     const state = await store.read();
     if (!isScanDue(state, policy, force, hadPending && !stillHasOpenQuestion)) return summary;
@@ -1561,7 +1562,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
 
   type ApprovalEvaluation =
     | { outcome: "admit"; clearLocalRecord: boolean }
-    | { outcome: "refuse"; reason: string; stale: boolean };
+    | { outcome: "refuse"; reason: string; stale: boolean; needsConfirmation?: boolean };
 
   async function checkManualReapproval(
     entry: EffectiveApprovalRecord,
@@ -1583,31 +1584,16 @@ export function createLeanTriage(options: LeanTriageOptions) {
       manualReadyMs > baselineMs &&
       manualReadyMs > latestEditMs;
 
-    // GitHub's timelineItems(first: 100) is append-only in creation order. Exclude the exact
-    // preexisting factory:ready LabeledEvents recorded before this pending operation so an earlier
-    // same-second label can never be counted alongside Factory's own raced label POST.
-    let pendingReapproved = false;
-    if (
+    // For an unverified pending marker whose fingerprint changed, Factory's single label POST can
+    // produce at most one LabeledEvent after latestEditMs. Require >= 2 distinct trusted label
+    // events strictly AFTER latestEditMs as independent proof of approval; otherwise treat a
+    // single post-edit label as ambiguous (refuse dispatch, preserve label, and ask owner).
+    const postEditTrustedTimestamps = readyTimestamps.filter((ms) => ms > latestEditMs);
+    const pendingReapproved =
       !entry.verified &&
       !entry.rolledBack &&
       facts.timelineItems.nodes.length < 100 &&
-      entry.priorReadyLabelCount !== null
-    ) {
-      const newEvents = readyLabelEvents(facts).slice(entry.priorReadyLabelCount);
-      const trustedNewTimestamps: number[] = [];
-      for (const item of newEvents) {
-        if (!(await trusted(item.actor?.login ?? null))) continue;
-        const ms = Date.parse(item.createdAt);
-        if (Number.isFinite(ms)) trustedNewTimestamps.push(ms);
-      }
-      trustedNewTimestamps.sort((a, b) => a - b);
-      pendingReapproved =
-        trustedNewTimestamps.length >= 2 &&
-        trustedNewTimestamps[trustedNewTimestamps.length - 1]! > latestEditMs;
-    }
-    // If pending has a label strictly after the latest edit but ordering vs Factory's POST is
-    // ambiguous (e.g. single post-edit label or truncated timeline), refuse dispatch fail-closed
-    // while preserving the GitHub label so cleanup never strips a valid owner relabel.
+      postEditTrustedTimestamps.length >= 2;
     const ambiguousPendingOrder =
       !entry.verified &&
       !entry.rolledBack &&
@@ -1677,6 +1663,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
     return {
       outcome: "refuse",
       stale: !ambiguousPendingOrder,
+      needsConfirmation: ambiguousPendingOrder,
       reason: `Issue #${issue} changed after triage approval; refusing dispatch until re-approved.`,
     };
   }
@@ -1835,44 +1822,88 @@ export function createLeanTriage(options: LeanTriageOptions) {
     });
   }
 
-  async function reconcileReadyIssues(epoch: number, summary: TriagePassSummary): Promise<void> {
-    if (!(await stillAuthorized(epoch))) return;
+  async function reconcileOneReadyIssue(
+    issueNumber: number,
+    trusted: TrustedAccounts,
+    openQuestionIssues: ReadonlySet<number>,
+    epoch: number,
+    summary: TriagePassSummary,
+  ): Promise<PendingQuestionItem | null> {
+    const facts = await options.github.readIssueFacts(issueNumber);
+    const { marker: sharedMarker, historyVerified } = await resolveSharedApprovalMarker(
+      issueNumber,
+      facts,
+      trusted,
+      options.github.readCommentHistoryPages,
+    );
+    if (!historyVerified) return null;
+
+    if (sharedMarker && !sharedMarker.verified && !sharedMarker.rolledBack) {
+      const fingerprintMatches = issueTriageFingerprint(facts) === sharedMarker.fingerprint;
+      const trustMatches =
+        sharedMarker.provenance === "auto"
+          ? (await isTrustedAuthorOnly(facts, trusted)).trustedAuthorOnly
+          : true;
+      if (fingerprintMatches && trustMatches) {
+        await finalizeSharedPendingOperation(issueNumber, sharedMarker, epoch, summary);
+        return null;
+      }
+    }
+
+    const evaluation = await evaluateApprovalSnapshot(issueNumber, facts, trusted);
+    if (evaluation.outcome === "refuse" && evaluation.stale) {
+      await removeStaleReadyLabelFenced(issueNumber, sharedMarker?.operationId ?? null, epoch);
+      return null;
+    }
+    if (
+      evaluation.outcome === "refuse" &&
+      evaluation.needsConfirmation &&
+      !openQuestionIssues.has(issueNumber)
+    ) {
+      const authorTrust = await isTrustedAuthorOnly(facts, trusted);
+      return {
+        issue: issueNumber,
+        title: facts.title,
+        fingerprint: issueTriageFingerprint(facts),
+        trustedAuthorOnly: authorTrust.trustedAuthorOnly,
+        actor: authorTrust.trustedAuthorOnly ? authorTrust.author : authorTrust.actor,
+        summary: truncate(facts.title, 140),
+        reason:
+          "Issue changed while an earlier triage approval remained pending; confirm this exact revision before dispatch.",
+      };
+    }
+    return null;
+  }
+
+  async function reconcileReadyIssues(
+    epoch: number,
+    summary: TriagePassSummary,
+  ): Promise<PendingQuestionItem[]> {
+    if (!(await stillAuthorized(epoch))) return [];
+    const confirmItems: PendingQuestionItem[] = [];
+    const currentState = await store.read();
+    const openQuestionIssues = new Set(
+      currentState.pendingQuestion?.items.map((item) => item.issue) ?? [],
+    );
     const [openIssues, leased, trusted] = await Promise.all([
       options.github.listOpenIssues(),
       options.github.leasedIssues(),
       options.github.readTrustedAccounts(),
     ]);
     for (const item of openIssues) {
-      if (!(await stillAuthorized(epoch))) return;
+      if (!(await stillAuthorized(epoch))) return confirmItems;
       if (item.state !== "open" || item.pullRequest || leased.has(item.number)) continue;
       if (!hasReadyLabel(item.labels)) continue;
-      const facts = await options.github.readIssueFacts(item.number);
-      const { marker: sharedMarker, historyVerified } = await resolveSharedApprovalMarker(
+      const confirmItem = await reconcileOneReadyIssue(
         item.number,
-        facts,
         trusted,
-        options.github.readCommentHistoryPages,
+        openQuestionIssues,
+        epoch,
+        summary,
       );
-      if (!historyVerified) continue;
-
-      // Reconcile unfinished pending operations directly from GitHub on any authorized primary Host.
-      if (sharedMarker && !sharedMarker.verified && !sharedMarker.rolledBack) {
-        const fingerprintMatches = issueTriageFingerprint(facts) === sharedMarker.fingerprint;
-        const trustMatches =
-          sharedMarker.provenance === "auto"
-            ? (await isTrustedAuthorOnly(facts, trusted)).trustedAuthorOnly
-            : true;
-        if (fingerprintMatches && trustMatches) {
-          await finalizeSharedPendingOperation(item.number, sharedMarker, epoch, summary);
-          continue;
-        }
-      }
-
-      const evaluation = await evaluateApprovalSnapshot(item.number, facts, trusted);
-      if (evaluation.outcome === "refuse" && evaluation.stale) {
-        await removeStaleReadyLabelFenced(item.number, sharedMarker?.operationId ?? null, epoch);
-      }
+      if (confirmItem) confirmItems.push(confirmItem);
     }
+    return confirmItems;
   }
 
   return {

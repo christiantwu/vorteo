@@ -1740,7 +1740,9 @@ describe("createLeanTriage", () => {
       label: { name: "factory:ready" },
     });
 
-    // Empty Host B MUST honor the owner's distinct later manual relabel and MUST NOT strip factory:ready on its first pass!
+    // Empty Host B MUST preserve factory:ready, refuse unconfirmed dispatch, ask owner confirmation
+    // for the changed revision, and admit #96 once the owner confirms!
+    const questionsB = makeQuestionHarness();
     const hostB = createLeanTriage({
       paseoHome: homeB,
       projectId: "prj_reverse_relabel",
@@ -1750,13 +1752,22 @@ describe("createLeanTriage", () => {
       verifyAuthority: async () => true,
       github: makeGitHub(),
       ownerThread: async () => "lead-b",
-      questions: makeQuestionHarness(),
+      questions: questionsB,
       evaluator: { evaluate: async () => readyJson(96) },
     });
-    expect(await hostB.verifyDispatchSafety(96)).toBe(true);
-    await hostB.tick(true);
+    expect(await hostB.verifyDispatchSafety(96)).toBe(false);
+    const passB1 = await hostB.tick(true);
     expect(removed).toEqual([]);
     expect(summary.labels).toContain("factory:ready");
+    expect(passB1?.askedOwner).toEqual([96]);
+
+    // Owner confirms the edited revision -> Host B posts verified marker and admits #96!
+    const confirmQ = (await questionsB.readQuestions("lead-b"))[0]!;
+    questionsB.answerQuestion("lead-b", confirmQ.id, ["yes"]);
+    const passB2 = await hostB.tick(true);
+    expect(passB2?.reconciledApprovals).toEqual([96]);
+    expect(await hostB.verifyDispatchSafety(96)).toBe(true);
+    expect(removed).toEqual([]);
   });
 
   it("fences existing-label recovery against authority loss and never reuses another revision's operationId", async () => {
@@ -2027,7 +2038,9 @@ describe("createLeanTriage", () => {
       label: { name: "factory:ready" },
     });
 
-    // Host B counts BOTH the 12:00:00Z Factory label and 12:02:00Z owner relabel, admits #99, and preserves factory:ready!
+    // Host B preserves factory:ready instead of stripping it, refuses unconfirmed dispatch, asks
+    // owner confirmation, and admits #99 cleanly once the owner confirms!
+    const questionsB = makeQuestionHarness();
     const hostB = createLeanTriage({
       paseoHome: homeB,
       projectId: "prj_same_second",
@@ -2037,16 +2050,23 @@ describe("createLeanTriage", () => {
       verifyAuthority: async () => true,
       github: makeGitHub(),
       ownerThread: async () => "lead-b",
-      questions: makeQuestionHarness(),
+      questions: questionsB,
       evaluator: { evaluate: async () => readyJson(99) },
     });
-    expect(await hostB.verifyDispatchSafety(99)).toBe(true);
-    await hostB.tick(true);
+    expect(await hostB.verifyDispatchSafety(99)).toBe(false);
+    const passB1 = await hostB.tick(true);
     expect(removed).toEqual([]);
     expect(summary.labels).toContain("factory:ready");
+    expect(passB1?.askedOwner).toEqual([99]);
+
+    const q = (await questionsB.readQuestions("lead-b"))[0]!;
+    questionsB.answerQuestion("lead-b", q.id, ["yes"]);
+    const passB2 = await hostB.tick(true);
+    expect(passB2?.reconciledApprovals).toEqual([99]);
+    expect(await hostB.verifyDispatchSafety(99)).toBe(true);
   });
 
-  it("refuses dispatch when an earlier same-second label preceded pending and Factory's raced POST is the only event after the edit", async () => {
+  it("refuses dispatch and requests owner confirmation when a label event lands AFTER beforeFacts and BEFORE the edit and Factory's POST is the only event after the edit", async () => {
     const homeA = await makeTempHome();
     const homeB = await makeTempHome();
     const summary = makeSummary(100);
@@ -2057,17 +2077,9 @@ describe("createLeanTriage", () => {
       createdAt: string;
       editor: { login: string } | null;
     }> = [];
-    // Pre-existing trusted LabeledEvent in the SAME second (12:00:00Z), applied and removed BEFORE pending!
-    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [
-      {
-        __typename: "LabeledEvent",
-        createdAt: "2026-12-03T12:00:00Z",
-        actor: { login: "AubreyF" },
-        label: { name: "factory:ready" },
-      },
-    ];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
     const edits: Array<{ editedAt: string; editor: string | null }> = [];
-    let body = "Original spec before pending";
+    let body = "Original spec revision A";
     let nextCommentId = 1000;
     let crashAfterLabel = true;
     const removed: number[] = [];
@@ -2097,13 +2109,21 @@ describe("createLeanTriage", () => {
       leasedIssues: async () => new Set(),
       isIssueLeased: async () => false,
       addReadyLabel: async () => {
-        // Edit races BEFORE Factory's own label POST; Factory's POST is the ONLY label event after the edit!
-        body = "Unapproved edit racing between pending and Factory label POST";
-        edits.push({ editedAt: "2026-12-03T12:00:01Z", editor: "AubreyF" });
+        // 1. After beforeFacts (and pending POST), a trusted user applies & removes factory:ready on rev A (BEFORE the edit!).
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: "2026-12-03T12:00:01Z",
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+        // 2. Issue is then edited to rev B at 12:00:02Z.
+        body = "Unapproved revision B edited right before Factory label POST";
+        edits.push({ editedAt: "2026-12-03T12:00:02Z", editor: "AubreyF" });
+        // 3. Factory's own addReadyLabel lands at 12:00:03Z (the ONLY label event after the edit!), then Host A crashes.
         summary.labels.push("factory:ready");
         timelineNodes.push({
           __typename: "LabeledEvent",
-          createdAt: "2026-12-03T12:00:02Z",
+          createdAt: "2026-12-03T12:00:03Z",
           actor: { login: "AubreyF" },
           label: { name: "factory:ready" },
         });
@@ -2133,11 +2153,9 @@ describe("createLeanTriage", () => {
       },
     });
 
-    // Host A records priorReadyLabelCount=1 in pending (at 12:00:00.450Z), edit races at 12:00:01Z,
-    // Factory's label POST lands at 12:00:02Z, and Host A stops before verification!
     const hostA = createLeanTriage({
       paseoHome: homeA,
-      projectId: "prj_prior_same_second",
+      projectId: "prj_post_before_facts_race",
       repository: "terran-labs/mira",
       now: () => new Date("2026-12-03T12:00:00.450Z"),
       readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
@@ -2148,27 +2166,37 @@ describe("createLeanTriage", () => {
       evaluator: { evaluate: async () => readyJson(100) },
     });
     expect(await hostA.tick()).toBeNull();
-    expect(comments[0]!.body).toContain('"priorReadyLabelCount":1');
+    expect(timelineNodes).toHaveLength(2);
 
-    // Fresh Host B excludes the pre-existing 12:00:00Z event, sees only 1 new event (12:00:02Z),
-    // refuses dispatch on BOTH checks, and preserves the ambiguous label instead of deleting it!
+    // Fresh Host B sees two new label events total, but ONLY ONE after the edit -> MUST refuse
+    // dispatch, preserve factory:ready, and ask owner confirmation for rev B's fingerprint!
+    const questionsB = makeQuestionHarness();
     const hostB = createLeanTriage({
       paseoHome: homeB,
-      projectId: "prj_prior_same_second",
+      projectId: "prj_post_before_facts_race",
       repository: "terran-labs/mira",
       now: () => new Date("2026-12-03T12:01:00Z"),
       readAuthority: async () => ({ epoch: 2, policy: { enabled: true } }),
       verifyAuthority: async () => true,
       github: makeGitHub(),
       ownerThread: async () => "lead-b",
-      questions: makeQuestionHarness(),
+      questions: questionsB,
       evaluator: { evaluate: async () => readyJson(100) },
     });
     await expect(hostB.verifyBriefSnapshot(100, currentFacts(), TRUSTED)).rejects.toThrow(
       /changed after triage approval/i,
     );
     expect(await hostB.verifyDispatchSafety(100)).toBe(false);
-    await hostB.tick(true);
+    const passB1 = await hostB.tick(true);
     expect(removed).toEqual([]);
+    expect(passB1?.askedOwner).toEqual([100]);
+
+    // When owner declines rev B, Host B removes the preserved ambiguous label under its primary fence!
+    const confirmQ = (await questionsB.readQuestions("lead-b"))[0]!;
+    questionsB.answerQuestion("lead-b", confirmQ.id, ["no"]);
+    const passB2 = await hostB.tick(true);
+    expect(passB2?.reconciledDeclined).toEqual([100]);
+    expect(removed).toEqual([100]);
+    expect(summary.labels).not.toContain("factory:ready");
   });
 });
