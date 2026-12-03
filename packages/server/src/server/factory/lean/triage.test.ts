@@ -4,9 +4,10 @@ import { join } from "node:path";
 import type { AgentQuestion, QuestionMutation } from "@getpaseo/protocol/agent-questions";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { IssueFacts, TrustedAccounts } from "../project/trust.js";
-import { isTrustedAuthorOnly } from "../project/trust.js";
+import { issueTrust, isTrustedAuthorOnly } from "../project/trust.js";
 import {
   createLeanTriage,
+  formatTriageApprovalComment,
   issueTriageFingerprint,
   parseTrustedTriageVerdict,
   parseUntrustedTriageSummary,
@@ -320,6 +321,8 @@ describe("createLeanTriage", () => {
           summaries.get(n)!.labels.push("factory:ready");
         },
         removeReadyLabel: async () => {},
+        postApprovalComment: async () => ({ id: 101 }),
+        deleteApprovalComment: async () => {},
       },
       ownerThread: async () => "lead-thread",
       questions,
@@ -404,6 +407,8 @@ describe("createLeanTriage", () => {
           const s = summaries.get(n)!;
           s.labels = s.labels.filter((l) => l !== "factory:ready");
         },
+        postApprovalComment: async () => ({ id: 201 }),
+        deleteApprovalComment: async () => {},
       },
       ownerThread: async () => "lead-thread",
       questions,
@@ -471,6 +476,8 @@ describe("createLeanTriage", () => {
             if (n === 30) currentEpoch += 1;
           },
           removeReadyLabel: async () => {},
+          postApprovalComment: async () => ({ id: 301 }),
+          deleteApprovalComment: async () => {},
         },
         ownerThread: async () => "lead-thread",
         questions,
@@ -530,6 +537,8 @@ describe("createLeanTriage", () => {
           added.push(n);
         },
         removeReadyLabel: async () => {},
+        postApprovalComment: async () => ({ id: 401 }),
+        deleteApprovalComment: async () => {},
       },
       ownerThread: async () => "lead-thread",
       questions: makeQuestionHarness(),
@@ -565,6 +574,8 @@ describe("createLeanTriage", () => {
         isIssueLeased: async () => false,
         addReadyLabel: async () => {},
         removeReadyLabel: async () => {},
+        postApprovalComment: async () => ({ id: 501 }),
+        deleteApprovalComment: async () => {},
       },
       ownerThread: async () => "lead-thread",
       questions: makeQuestionHarness(),
@@ -613,6 +624,8 @@ describe("createLeanTriage", () => {
           const s = summaries.get(n)!;
           s.labels = s.labels.filter((l) => l !== "factory:ready");
         },
+        postApprovalComment: async () => ({ id: 601 }),
+        deleteApprovalComment: async () => {},
       },
       ownerThread: async () => "lead-thread",
       questions,
@@ -685,5 +698,161 @@ describe("createLeanTriage", () => {
     questions.answerQuestion("lead-thread", savedId, ["yes"]);
     const afterRestore = await triage.tick(true);
     expect(afterRestore?.reconciledApprovals).toEqual([61]);
+  });
+
+  it("enforces revision-bound approval across two primary Hosts with separate state directories", async () => {
+    const homeA = await makeTempHome();
+    const homeB = await makeTempHome();
+    let clockMs = Date.parse("2026-12-03T12:00:00Z");
+    const nextIso = (stepMs = 1000) => {
+      clockMs += stepMs;
+      return new Date(clockMs).toISOString();
+    };
+
+    const summary = makeSummary(70);
+    const comments: Array<{
+      id: number;
+      author: { login: string } | null;
+      body: string;
+      createdAt: string;
+      editor: { login: string } | null;
+    }> = [];
+    const timelineNodes: IssueFacts["timelineItems"]["nodes"] = [];
+    const edits: Array<{ editedAt: string; editor: string | null }> = [];
+    let body = "Initial trusted spec for #70";
+    const removed: number[] = [];
+    let nextCommentId = 700;
+
+    const currentFacts = (): IssueFacts =>
+      makeFacts(70, {
+        authorLogin: "AubreyF",
+        body,
+        edits: [...edits],
+        timelineItems: { nodes: [...timelineNodes] },
+        comments: {
+          totalCount: comments.length,
+          nodes: comments.map(({ author, body: text, createdAt, editor }) => ({
+            author,
+            body: text,
+            createdAt,
+            editor,
+          })),
+        },
+      });
+
+    const makeSharedGitHub = (): Parameters<typeof createLeanTriage>[0]["github"] => ({
+      listOpenIssues: async () => [summary],
+      readIssueSummary: async (n) => (n === 70 ? summary : null),
+      readIssueFacts: async () => currentFacts(),
+      readTrustedAccounts: async () => TRUSTED,
+      leasedIssues: async () => new Set(),
+      isIssueLeased: async () => false,
+      addReadyLabel: async () => {
+        if (!summary.labels.includes("factory:ready")) summary.labels.push("factory:ready");
+        timelineNodes.push({
+          __typename: "LabeledEvent",
+          createdAt: nextIso(1000),
+          actor: { login: "AubreyF" },
+          label: { name: "factory:ready" },
+        });
+      },
+      removeReadyLabel: async (n) => {
+        removed.push(n);
+        summary.labels = summary.labels.filter((l) => l !== "factory:ready");
+      },
+      postApprovalComment: async (_issue, text) => {
+        const id = ++nextCommentId;
+        comments.push({
+          id,
+          author: { login: "AubreyF" },
+          body: text,
+          createdAt: nextIso(1000),
+          editor: null,
+        });
+        return { id };
+      },
+      deleteApprovalComment: async (commentId) => {
+        const index = comments.findIndex((entry) => entry.id === commentId);
+        if (index >= 0) comments.splice(index, 1);
+      },
+    });
+
+    // Host A evaluates and approves #70 at revision 1, storing local state in homeA and shared marker on GitHub.
+    const hostA = createLeanTriage({
+      paseoHome: homeA,
+      projectId: "prj_two_host",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeSharedGitHub(),
+      ownerThread: async () => "lead-a",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(70) },
+    });
+
+    const passA = await hostA.tick();
+    expect(passA?.autoReady).toEqual([70]);
+    expect(summary.labels).toContain("factory:ready");
+    expect(comments).toHaveLength(1);
+    expect(comments[0]!.body.startsWith("(AI Generated)\n\n")).toBe(true);
+
+    // Trusted author edits #70 AFTER Host A labeled it, with NO manual factory:ready re-label.
+    body = "Edited spec by trusted author after Host A triage approval";
+    edits.push({ editedAt: nextIso(60_000), editor: "AubreyF" });
+
+    // Confirm ordinary issueTrust alone STILL considers the edited issue trusted!
+    const editedFacts = currentFacts();
+    expect(await issueTrust(editedFacts, TRUSTED)).toEqual({ trusted: true });
+
+    // An untrusted account tries to spoof a verified triage approval comment for the edited revision.
+    const editedFingerprint = issueTriageFingerprint(editedFacts);
+    comments.push({
+      id: ++nextCommentId,
+      author: { login: "mallory" },
+      body: formatTriageApprovalComment({
+        version: 1,
+        fingerprint: editedFingerprint,
+        provenance: "auto",
+        status: "verified",
+        approvedAt: nextIso(1000),
+        labelEventAt: nextIso(1000),
+      }),
+      createdAt: nextIso(1000),
+      editor: null,
+    });
+
+    // Primary transfers to Host B with a brand-new empty paseoHomeB (no local triage-state.json).
+    const hostB = createLeanTriage({
+      paseoHome: homeB,
+      projectId: "prj_two_host",
+      repository: "terran-labs/mira",
+      now: () => new Date(nextIso(1000)),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => true,
+      github: makeSharedGitHub(),
+      ownerThread: async () => "lead-b",
+      questions: makeQuestionHarness(),
+      evaluator: { evaluate: async () => readyJson(70) },
+    });
+
+    // Host B MUST refuse the edited issue on both dispatch and brief checks, ignoring Mallory's spoofed marker.
+    await expect(hostB.verifyBriefSnapshot(70, currentFacts(), TRUSTED)).rejects.toThrow(
+      /changed after triage approval/i,
+    );
+    expect(removed).toEqual([70]);
+    expect(summary.labels).not.toContain("factory:ready");
+
+    // Put factory:ready back without a fresh label event after the edit: verifyDispatchSafety also rejects and clears it.
+    summary.labels.push("factory:ready");
+    expect(await hostB.verifyDispatchSafety(70)).toBe(false);
+    expect(removed).toEqual([70, 70]);
+    expect(summary.labels).not.toContain("factory:ready");
+
+    // Once Host B triages and approves the NEW revision (or a trusted owner re-labels after the edit), Host B admits it!
+    const passB = await hostB.tick(true);
+    expect(passB?.autoReady).toEqual([70]);
+    expect(await hostB.verifyDispatchSafety(70)).toBe(true);
+    await expect(hostB.verifyBriefSnapshot(70, currentFacts(), TRUSTED)).resolves.toBeUndefined();
   });
 });

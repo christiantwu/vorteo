@@ -141,6 +141,31 @@ export function createTriageGitHubAdapter(input: {
         `GitHub refused removing factory:ready label on #${issue} (${response.status}).`,
       );
     },
+    async postApprovalComment(issue, body) {
+      const response = await github.rest("POST", `repos/${repository}/issues/${issue}/comments`, {
+        body,
+      });
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(
+          `GitHub refused posting triage approval marker on #${issue} (${response.status}).`,
+        );
+      }
+      const parsed = z.object({ id: z.number().int().positive() }).safeParse(response.body);
+      if (!parsed.success) {
+        throw new Error(`GitHub returned an unreadable comment response for #${issue}.`);
+      }
+      return parsed.data;
+    },
+    async deleteApprovalComment(commentId) {
+      const response = await github.rest(
+        "DELETE",
+        `repos/${repository}/issues/comments/${commentId}`,
+      );
+      if (response.status === 404 || (response.status >= 200 && response.status < 300)) return;
+      throw new Error(
+        `GitHub refused deleting superseded triage approval comment ${commentId} (${response.status}).`,
+      );
+    },
   };
 }
 

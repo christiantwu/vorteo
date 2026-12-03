@@ -2035,12 +2035,13 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     async function admitDiscoveredIssues(
       discovered: readonly number[],
       publisher: Options["builderPublication"],
+      mode: ExecutionMode,
     ) {
       const slots = Math.max(1, (await state.read(projectId)).local.runners);
       for (const issue of discovered) {
         if (children.has(issue)) continue;
         if (children.size >= slots) break;
-        if (!(await triage.verifyDispatchSafety(issue))) continue;
+        if (mode === "live" && !(await triage.verifyDispatchSafety(issue))) continue;
         const runtime = createLeanRuntime(
           {
             ...options,
@@ -2106,7 +2107,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             "Factory could not finish cleaning closed issue claims",
           ),
         );
-      await admitDiscoveredIssues(discovered, publisher);
+      await admitDiscoveredIssues(discovered, publisher, mode);
       if (children.size === 0) {
         await group.noteIdlePoll();
         return;
