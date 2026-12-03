@@ -120,30 +120,7 @@ interface FixtureOptions {
   now?: Date;
 }
 
-let activeStateOps = 0;
-let idleWaiters: Array<() => void> = [];
-
-function trackStateOp<T>(promise: Promise<T>): Promise<T> {
-  activeStateOps += 1;
-  return promise.finally(() => {
-    activeStateOps -= 1;
-    if (activeStateOps === 0) {
-      const waiters = idleWaiters;
-      idleWaiters = [];
-      for (const resolve of waiters) resolve();
-    }
-  });
-}
-
-async function waitForStateIdle(): Promise<void> {
-  for (let round = 0; round < 5; round += 1) {
-    if (activeStateOps > 0) {
-      await new Promise<void>((resolve) => idleWaiters.push(resolve));
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    if (activeStateOps === 0) return;
-  }
-}
+let createdGroups: Array<{ drain(): Promise<void> }> = [];
 
 async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   let currentNow = new Date((opts.now ?? baseTime).getTime());
@@ -160,27 +137,22 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
 
   const rawState = createLeanStateStore(root);
   let failedRecordOpen = false;
-  const state: ReturnType<typeof createLeanStateStore> = {
-    ...rawState,
-    read: (pid) => trackStateOp(rawState.read(pid)),
-    mutate(pid, fn) {
-      return trackStateOp(
-        rawState.mutate(pid, (draft) => {
-          const before = Object.keys(draft.runners).length;
-          const out = fn(draft);
-          if (
-            opts.failFirstRecordOpenWrite &&
-            !failedRecordOpen &&
-            Object.keys(draft.runners).length > before
-          ) {
-            failedRecordOpen = true;
-            throw new Error("Simulated recordOpen ledger write failure.");
-          }
-          return out;
-        }),
-      );
-    },
-  };
+  const state: ReturnType<typeof createLeanStateStore> = opts.failFirstRecordOpenWrite
+    ? {
+        ...rawState,
+        mutate(pid, fn) {
+          return rawState.mutate(pid, (draft) => {
+            const before = Object.keys(draft.runners).length;
+            const out = fn(draft);
+            if (!failedRecordOpen && Object.keys(draft.runners).length > before) {
+              failedRecordOpen = true;
+              throw new Error("Simulated recordOpen ledger write failure.");
+            }
+            return out;
+          });
+        },
+      }
+    : rawState;
   const planScope = { projectId, repository, installation: here, issue, branch };
   const hostGeneration = "72faabf5-f529-4127-847c-01801862edac";
   const hostConfigCommit = "a".repeat(40);
@@ -877,6 +849,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
   function startRuntime() {
     const optsBuilt = runtimeOptions();
     const group = createLeanOperationGroup(optsBuilt);
+    createdGroups.push(group);
     const runtime = createLeanRuntime(optsBuilt, group);
     return { runtime, group };
   }
@@ -946,9 +919,11 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
 
   afterEach(async () => {
     resolveWorkspaceOverride = null;
-    await waitForStateIdle();
+    const groups = createdGroups;
+    createdGroups = [];
+    for (const group of groups) await group.drain();
     vi.restoreAllMocks();
-    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await rm(root, { recursive: true, force: true });
   });
 
   it("recovers already-paused/released state, re-claims preserving attemptId, and consumes saved reply once", async () => {

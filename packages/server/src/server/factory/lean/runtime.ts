@@ -4166,6 +4166,8 @@ export interface LeanOperationGroup {
   tickWatchdog(): Promise<void>;
   syncCapacityWaits(ready: readonly number[]): Promise<void>;
   noteIdlePoll(): Promise<void>;
+  /** Wait for any already-started background operational reconciliation passes to settle. */
+  drain(): Promise<void>;
 }
 
 /** One operational sidecar and question registry per project. Its sessions are keyed by issue. */
@@ -4190,6 +4192,7 @@ export function createLeanOperationGroup(
   const claimReaders = new Map<number, () => Promise<BuilderClaimObservation | null>>();
   const recovered = new Set<number>();
   const advancing = new Set<number>();
+  const inFlightReconciles = new Set<Promise<void>>();
   const { projectId, here, now } = options;
   const state = executionState(options);
   const active = async () => executing(await options.executionMode());
@@ -4451,7 +4454,7 @@ export function createLeanOperationGroup(
         async reconcile() {
           if (advancing.has(issue)) return;
           advancing.add(issue);
-          void operations
+          const run = operations
             .reconcile()
             .catch((error: unknown) => {
               options.runner.logger.warn(
@@ -4459,7 +4462,11 @@ export function createLeanOperationGroup(
                 "Factory operational reconciliation failed",
               );
             })
-            .finally(() => advancing.delete(issue));
+            .finally(() => {
+              advancing.delete(issue);
+              inFlightReconciles.delete(run);
+            });
+          inFlightReconciles.add(run);
         },
       };
     },
@@ -4477,6 +4484,11 @@ export function createLeanOperationGroup(
       inputs.delete(issue);
       recovered.delete(issue);
       claimReaders.delete(issue);
+    },
+    async drain() {
+      while (inFlightReconciles.size > 0) {
+        await Promise.allSettled(inFlightReconciles);
+      }
     },
   };
 }
