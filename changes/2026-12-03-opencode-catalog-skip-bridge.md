@@ -1,6 +1,6 @@
 ### Fixes
 
-- Fetch OpenCode model and agent catalogs without loading the Paseo session bridge plugin, avoiding plugin dependency installation during catalog refresh. Session servers retain the bridge and user OpenCode configuration remains intact. Forced catalog refresh also retires the session generation so subsequent sessions pick up provider and configuration changes.
+- Fetch OpenCode model and agent catalogs without loading the Paseo session bridge plugin, avoiding plugin dependency installation during catalog refresh. Session servers retain the bridge and user OpenCode configuration remains intact. Forced catalog refresh also retires the session generation so subsequent sessions pick up provider and configuration changes. Cold bridge session creation gets a bounded two-minute allowance while plugin dependencies are absent; warm and undecorated sessions retain the thirty-second budget.
 
 ## Maintenance review
 
