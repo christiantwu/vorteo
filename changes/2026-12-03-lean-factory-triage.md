@@ -4,4 +4,4 @@
 
 ## Maintenance review
 
-Added optional `triage` settings to `.github/vorteo-factory.json`, deterministic trusted-author-only verification (`isTrustedAuthorOnly`), per-issue isolated zero-tool-effects evaluation with pinned-epoch cancellation, post-write TOCTOU rollback and dispatch fingerprint checks, crash-safe owner question persistence, and unit and security tests.
+Added optional `triage` settings to `.github/vorteo-factory.json`, deterministic trusted-author-only verification (`isTrustedAuthorOnly`), per-issue isolated zero-tool-effects evaluation with lifecycle authority-generation cancellation, revision-bound approval fingerprints with provenance verified on the exact Builder brief snapshot, crash-safe owner question persistence, and unit and security tests.

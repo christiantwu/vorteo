@@ -1565,6 +1565,24 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       };
     }
 
+    let intakeHeld = false;
+    let intakeGeneration = 0;
+    async function observeIntakeGeneration(): Promise<number | null> {
+      const held = await holds("intake");
+      if (!held) {
+        if (intakeHeld) {
+          intakeHeld = false;
+          intakeGeneration += 1;
+        }
+        return null;
+      }
+      if (!intakeHeld) {
+        intakeHeld = true;
+        intakeGeneration += 1;
+      }
+      return intakeGeneration;
+    }
+
     return {
       projectId,
       repository,
@@ -1695,10 +1713,15 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         },
       },
       async laneEpoch(lane) {
+        if (lane === "intake") return observeIntakeGeneration();
         return (await holds(lane)) ? 1 : null;
       },
       async fenceLane(lane, epoch) {
         if (usesCoordination) await refreshAuthority();
+        if (lane === "intake") {
+          const current = await observeIntakeGeneration();
+          return current !== null && current === epoch;
+        }
         return epoch === 1 && (await holds(lane));
       },
       async context() {
@@ -1834,11 +1857,15 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     let triageStopped = false;
     let triageEpoch = 0;
     let triageActive = false;
+    let triageLaneEpoch: number | null = null;
+    let invalidateActiveTriage: (() => void) | null = null;
     function invalidateTriageEpoch() {
-      if (triageActive) {
+      if (triageActive || triageLaneEpoch !== null) {
         triageActive = false;
+        triageLaneEpoch = null;
         triageEpoch += 1;
       }
+      invalidateActiveTriage?.();
     }
     const triageAccounts = createAccountTable({
       projectId,
@@ -1864,21 +1891,29 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
           invalidateTriageEpoch();
           return null;
         }
-        if (!triageActive) {
+        if (!triageActive || triageLaneEpoch !== lane) {
           triageActive = true;
+          triageLaneEpoch = lane;
           triageEpoch += 1;
         }
         return { epoch: triageEpoch, policy: config.triage };
       },
       async verifyAuthority(pinnedEpoch) {
-        if (triageStopped || !triageActive || pinnedEpoch !== triageEpoch) return false;
+        if (
+          triageStopped ||
+          !triageActive ||
+          triageLaneEpoch === null ||
+          pinnedEpoch !== triageEpoch
+        ) {
+          return false;
+        }
         const config = await options.refreshAuthority();
         const mode = await options.executionMode();
         if (mode !== "live" || !config?.triage?.enabled) {
           invalidateTriageEpoch();
           return false;
         }
-        const laneOk = await options.fenceLane("intake", 1);
+        const laneOk = await options.fenceLane("intake", triageLaneEpoch);
         if (!laneOk) {
           invalidateTriageEpoch();
           return false;
@@ -1911,6 +1946,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         deps.logger.warn({ err, projectId }, "Lean Factory triage pass failed");
       },
     });
+    invalidateActiveTriage = () => triage.invalidateAuthority();
     async function triggerTriage() {
       const result = await triage.tick();
       if (result && (result.autoReady.length > 0 || result.reconciledApprovals.length > 0)) {
@@ -1963,6 +1999,8 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             github: options.githubForIssue(issue),
             builderPublication: publisher,
             pausedMachineCleanup: options.pausedMachineCleanupForIssue?.(issue),
+            verifyTriageApproval: (facts, trusted) =>
+              triage.verifyBriefSnapshot(issue, facts, trusted),
             async executionMode() {
               const current = await options.executionMode();
               if (

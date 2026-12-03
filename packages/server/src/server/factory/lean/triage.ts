@@ -161,15 +161,19 @@ interface RememberedDecision {
   at: string;
 }
 
+interface ApprovedFingerprintRecord {
+  fingerprint: string;
+  approvedAt: string;
+  verified: boolean;
+  provenance: "auto" | "owner";
+}
+
 interface TriageState {
   version: 1;
   lastScanAt: string | null;
   pendingQuestion: PendingQuestionState | null;
   decisions: Record<string, RememberedDecision>;
-  approvedFingerprints: Record<
-    string,
-    { fingerprint: string; approvedAt: string; verified: boolean }
-  >;
+  approvedFingerprints: Record<string, ApprovedFingerprintRecord>;
 }
 
 function emptyState(): TriageState {
@@ -444,6 +448,28 @@ export function createLeanTriage(options: LeanTriageOptions) {
   let stopped = false;
   let activeAbort: AbortController | null = null;
   let running: Promise<TriagePassSummary | null> | null = null;
+  let mutationChain: Promise<unknown> = Promise.resolve();
+
+  function serializeMutation<T>(work: () => Promise<T>): Promise<T> {
+    const next = mutationChain.catch(() => undefined).then(work);
+    mutationChain = next;
+    return next;
+  }
+
+  async function latestTrustedReadyLabelAt(
+    facts: IssueFacts,
+    trusted: TrustedAccounts,
+  ): Promise<number | null> {
+    let latest: number | null = null;
+    for (const item of facts.timelineItems.nodes) {
+      if (item.__typename !== "LabeledEvent") continue;
+      if (item.label?.name?.toLowerCase() !== "factory:ready") continue;
+      if (!(await trusted(item.actor?.login ?? null))) continue;
+      const ms = Date.parse(item.createdAt);
+      if (Number.isFinite(ms) && (latest === null || ms > latest)) latest = ms;
+    }
+    return latest;
+  }
 
   async function log(entry: TriageActivityEntry) {
     await options.logActivity?.(entry).catch(() => {});
@@ -455,11 +481,43 @@ export function createLeanTriage(options: LeanTriageOptions) {
   }
 
   /**
-   * Apply `factory:ready` under a pinned authority epoch with pre-write and post-write TOCTOU
-   * verification. If the issue changed between pre-read and POST (or lost trust), immediately
-   * roll back `factory:ready` on GitHub and refuse to record approval.
+   * Apply the advisory `factory:ready` label under a pinned authority generation and serialized
+   * mutation queue. Because GitHub's label POST is unconditional, the persisted revision-bound
+   * `approvedFingerprints` record (with provenance) is the authoritative dispatch gate verified
+   * against the exact Builder input snapshot; post-POST re-read + rollback is best-effort cleanup.
    */
-  async function applyLabelVerified(input: {
+  function applyLabelVerified(input: {
+    issue: number;
+    expectedFingerprint: string;
+    requireTrustedAuthorOnly: boolean;
+    excludes: ReadonlySet<string>;
+    epoch: number;
+    at: string;
+    summary: TriagePassSummary;
+  }): Promise<"applied" | "recovered" | "changed" | "fenced" | "leased" | "untrusted"> {
+    return serializeMutation(() => applyLabelVerifiedSerialized(input));
+  }
+
+  async function checkPrePostAdmission(
+    issue: number,
+    epoch: number,
+    excludes: ReadonlySet<string>,
+  ): Promise<"ok" | "fenced" | "leased" | "changed"> {
+    if (!(await stillAuthorized(epoch))) return "fenced";
+    if (await options.github.isIssueLeased(issue)) return "leased";
+    const summary = await options.github.readIssueSummary(issue);
+    if (
+      !summary ||
+      summary.state !== "open" ||
+      summary.pullRequest ||
+      hasExcludedLabel(summary.labels, excludes)
+    ) {
+      return "changed";
+    }
+    return "ok";
+  }
+
+  async function applyLabelVerifiedSerialized(input: {
     issue: number;
     expectedFingerprint: string;
     requireTrustedAuthorOnly: boolean;
@@ -470,6 +528,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
   }): Promise<"applied" | "recovered" | "changed" | "fenced" | "leased" | "untrusted"> {
     const { issue, expectedFingerprint, requireTrustedAuthorOnly, excludes, epoch, at, summary } =
       input;
+    const provenance: "auto" | "owner" = requireTrustedAuthorOnly ? "auto" : "owner";
     if (!(await stillAuthorized(epoch))) return "fenced";
     if (await options.github.isIssueLeased(issue)) return "leased";
 
@@ -487,13 +546,14 @@ export function createLeanTriage(options: LeanTriageOptions) {
       if (!authorCheck.trustedAuthorOnly) return "untrusted";
     }
 
-    // Crash recovery: only treat an existing factory:ready label as recovered AFTER verifying exact fingerprint!
+    // Crash recovery: only accept an existing factory:ready label AFTER verifying exact fingerprint & provenance trust.
     if (hasReadyLabel(beforeSummary.labels)) {
       await store.update((data) => {
         data.approvedFingerprints[String(issue)] = {
           fingerprint: expectedFingerprint,
           approvedAt: at,
           verified: true,
+          provenance,
         };
       });
       return "recovered";
@@ -501,18 +561,28 @@ export function createLeanTriage(options: LeanTriageOptions) {
     if (hasExcludedLabel(beforeSummary.labels, excludes)) return "changed";
     if (!(await stillAuthorized(epoch))) return "fenced";
 
-    // Write-ahead unverified fingerprint before mutating GitHub so crash recovery & dispatch verify it.
+    // Write-ahead unverified fingerprint with provenance before mutating GitHub.
     await store.update((data) => {
       data.approvedFingerprints[String(issue)] = {
         fingerprint: expectedFingerprint,
         approvedAt: at,
         verified: false,
+        provenance,
       };
     });
 
+    // Re-check authority, lease, and exclusion state AFTER persistence right before the GitHub POST.
+    const admission = await checkPrePostAdmission(issue, epoch, excludes);
+    if (admission !== "ok") {
+      await store.update((data) => {
+        delete data.approvedFingerprints[String(issue)];
+      });
+      return admission;
+    }
+
     await options.github.addReadyLabel(issue);
 
-    // Post-POST TOCTOU check: detect any edit/rename that raced between pre-read and POST.
+    // Best-effort post-POST TOCTOU check: remove advisory label if a concurrent edit raced the POST.
     const afterFacts = await options.github.readIssueFacts(issue);
     const afterFingerprint = issueTriageFingerprint(afterFacts);
     let afterTrustOk = true;
@@ -550,8 +620,8 @@ export function createLeanTriage(options: LeanTriageOptions) {
   async function ensurePendingQuestionPosted(
     pending: PendingQuestionState,
     epoch: number,
-  ): Promise<boolean> {
-    if (!(await stillAuthorized(epoch))) return false;
+  ): Promise<"present" | "missing" | "fenced"> {
+    if (!(await stillAuthorized(epoch))) return "fenced";
     const existing = (await options.questions.readQuestions(pending.threadId)).find(
       (q) => q.id === pending.questionId,
     );
@@ -563,9 +633,10 @@ export function createLeanTriage(options: LeanTriageOptions) {
           }
         });
       }
-      return true;
+      return "present";
     }
-    if (pending.posted) return false;
+    if (pending.posted) return "missing";
+    if (!(await stillAuthorized(epoch))) return "fenced";
     const { mutation } = buildOwnerQuestion(options.repository, pending.questionId, pending.items);
     await options.questions.mutateQuestions(pending.threadId, mutation);
     await store.update((data) => {
@@ -573,7 +644,7 @@ export function createLeanTriage(options: LeanTriageOptions) {
         data.pendingQuestion.posted = true;
       }
     });
-    return true;
+    return "present";
   }
 
   async function reconcileAnsweredItem(input: {
@@ -663,8 +734,9 @@ export function createLeanTriage(options: LeanTriageOptions) {
     const pending = state.pendingQuestion;
     if (!pending) return false;
 
-    const present = await ensurePendingQuestionPosted(pending, epoch);
-    if (!present) {
+    const presence = await ensurePendingQuestionPosted(pending, epoch);
+    if (presence === "fenced") return true;
+    if (presence === "missing") {
       await store.update((data) => {
         if (data.pendingQuestion?.questionId === pending.questionId) data.pendingQuestion = null;
       });
@@ -1018,6 +1090,65 @@ export function createLeanTriage(options: LeanTriageOptions) {
     return summary;
   }
 
+  async function clearStaleApproval(issue: number): Promise<void> {
+    await options.github.removeReadyLabel(issue);
+    await store.update((data) => {
+      delete data.approvedFingerprints[String(issue)];
+      delete data.decisions[String(issue)];
+    });
+  }
+
+  async function verifyBriefSnapshot(
+    issue: number,
+    facts: IssueFacts,
+    trusted: TrustedAccounts,
+  ): Promise<void> {
+    const state = await store.read();
+    const entry = state.approvedFingerprints[String(issue)];
+    if (!entry) return;
+    const currentFingerprint = issueTriageFingerprint(facts);
+    if (currentFingerprint === entry.fingerprint) {
+      if (!entry.verified) {
+        if (entry.provenance === "auto") {
+          const trust = await isTrustedAuthorOnly(facts, trusted);
+          if (!trust.trustedAuthorOnly) {
+            await clearStaleApproval(issue);
+            throw new Error(
+              `Triage auto-approval for #${issue} failed trust verification; removed factory:ready for owner review.`,
+            );
+          }
+        }
+        await store.update((data) => {
+          const saved = data.approvedFingerprints[String(issue)];
+          if (saved && saved.fingerprint === entry.fingerprint) saved.verified = true;
+        });
+      }
+      return;
+    }
+
+    const approvedAtMs = Date.parse(entry.approvedAt);
+    const manualReadyMs = await latestTrustedReadyLabelAt(facts, trusted);
+    if (
+      entry.verified &&
+      manualReadyMs !== null &&
+      Number.isFinite(approvedAtMs) &&
+      manualReadyMs > approvedAtMs
+    ) {
+      await store.update((data) => {
+        const saved = data.approvedFingerprints[String(issue)];
+        if (saved && saved.approvedAt === entry.approvedAt) {
+          delete data.approvedFingerprints[String(issue)];
+        }
+      });
+      return;
+    }
+
+    await clearStaleApproval(issue);
+    throw new Error(
+      `Issue #${issue} changed after triage approval; removed factory:ready and returned it for review.`,
+    );
+  }
+
   return {
     tick(force = false): Promise<TriagePassSummary | null> {
       if (stopped) return Promise.resolve(null);
@@ -1036,33 +1167,23 @@ export function createLeanTriage(options: LeanTriageOptions) {
       const state = await store.read();
       return state.approvedFingerprints[String(issue)]?.fingerprint ?? null;
     },
-    /**
-     * Dispatch consumer guard: if triage recorded a fingerprint for this issue, verify the live
-     * GitHub content still matches it before dispatching a Builder (and roll back any unverified
-     * crash-window label whose revision drifted). Manually labeled issues pass through untouched.
-     */
+    verifyBriefSnapshot,
     async verifyDispatchSafety(issue: number): Promise<boolean> {
       const state = await store.read();
-      const entry = state.approvedFingerprints[String(issue)];
-      if (!entry) return true;
-      const facts = await options.github.readIssueFacts(issue);
-      const currentFingerprint = issueTriageFingerprint(facts);
-      if (currentFingerprint === entry.fingerprint) {
-        if (!entry.verified) {
-          await store.update((data) => {
-            const saved = data.approvedFingerprints[String(issue)];
-            if (saved && saved.fingerprint === entry.fingerprint) saved.verified = true;
-          });
-        }
+      if (!state.approvedFingerprints[String(issue)]) return true;
+      const [facts, trusted] = await Promise.all([
+        options.github.readIssueFacts(issue),
+        options.github.readTrustedAccounts(),
+      ]);
+      try {
+        await verifyBriefSnapshot(issue, facts, trusted);
         return true;
+      } catch {
+        return false;
       }
-      if (!entry.verified) {
-        await options.github.removeReadyLabel(issue);
-        await store.update((data) => {
-          delete data.approvedFingerprints[String(issue)];
-        });
-      }
-      return false;
+    },
+    invalidateAuthority() {
+      activeAbort?.abort();
     },
     stop() {
       stopped = true;

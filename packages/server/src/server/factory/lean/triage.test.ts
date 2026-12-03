@@ -576,4 +576,102 @@ describe("createLeanTriage", () => {
       issueTriageFingerprint(makeFacts(1, { title: "B" })),
     );
   });
+
+  it("verifies exact Builder brief snapshot, reconciles stale and manually superseded approvals, and preserves pendingQuestion when fenced", async () => {
+    const home = await makeTempHome();
+    let authorized = true;
+    const removed: number[] = [];
+    const questions = makeQuestionHarness();
+    const summaries = new Map<number, TriageIssueSummary>([
+      [60, makeSummary(60)],
+      [61, makeSummary(61)],
+    ]);
+    const factsByIssue = new Map<number, IssueFacts>([
+      [60, makeFacts(60, { authorLogin: "AubreyF", body: "Original trusted body 60" })],
+      [61, makeFacts(61, { authorLogin: "outsider", body: "Third party body 61" })],
+    ]);
+
+    const triage = createLeanTriage({
+      paseoHome: home,
+      projectId: "prj_r3",
+      repository: "terran-labs/mira",
+      now: () => new Date("2026-12-03T12:00:00Z"),
+      readAuthority: async () => ({ epoch: 1, policy: { enabled: true } }),
+      verifyAuthority: async () => authorized,
+      github: {
+        listOpenIssues: async () => [...summaries.values()],
+        readIssueSummary: async (n) => summaries.get(n) ?? null,
+        readIssueFacts: async (n) => factsByIssue.get(n)!,
+        readTrustedAccounts: async () => TRUSTED,
+        leasedIssues: async () => new Set(),
+        isIssueLeased: async () => false,
+        addReadyLabel: async (n) => {
+          summaries.get(n)!.labels.push("factory:ready");
+        },
+        removeReadyLabel: async (n) => {
+          removed.push(n);
+          const s = summaries.get(n)!;
+          s.labels = s.labels.filter((l) => l !== "factory:ready");
+        },
+      },
+      ownerThread: async () => "lead-thread",
+      questions,
+      evaluator: {
+        evaluate: async ({ candidate }) =>
+          candidate.issue === 60
+            ? readyJson(60)
+            : JSON.stringify({ summary: "Third party 61", reason: "Needs owner." }),
+      },
+    });
+
+    const pass1 = await triage.tick();
+    expect(pass1?.autoReady).toEqual([60]);
+    expect(pass1?.askedOwner).toEqual([61]);
+    const postedBeforeFence = await questions.readQuestions("lead-thread");
+    expect(postedBeforeFence).toHaveLength(1);
+
+    // 1. Edit after admission and before Builder brief construction -> verifyBriefSnapshot rejects & clears label!
+    const driftedFacts = makeFacts(60, {
+      authorLogin: "AubreyF",
+      body: "Edited after admission before brief!",
+    });
+    await expect(triage.verifyBriefSnapshot(60, driftedFacts, TRUSTED)).rejects.toThrow(
+      /changed after triage approval/i,
+    );
+    expect(removed).toEqual([60]);
+    expect(await triage.readApprovedFingerprint(60)).toBeNull();
+
+    // 2. Manual re-approval after triage approval supersedes stale record cleanly.
+    summaries.get(60)!.labels = [];
+    factsByIssue.set(60, makeFacts(60, { authorLogin: "AubreyF", body: "Fresh trusted body" }));
+    await triage.tick(true);
+    expect(await triage.readApprovedFingerprint(60)).not.toBeNull();
+    const manuallySuperseded = makeFacts(60, {
+      authorLogin: "AubreyF",
+      body: "Edited and manually re-approved by owner",
+      timelineItems: {
+        nodes: [
+          {
+            __typename: "LabeledEvent",
+            createdAt: "2026-12-03T12:05:00Z",
+            actor: { login: "AubreyF" },
+            label: { name: "factory:ready" },
+          },
+        ],
+      },
+    });
+    await expect(
+      triage.verifyBriefSnapshot(60, manuallySuperseded, TRUSTED),
+    ).resolves.toBeUndefined();
+    expect(await triage.readApprovedFingerprint(60)).toBeNull();
+
+    // 3. Losing authority right before pendingQuestion presence check preserves the durable batch!
+    authorized = false;
+    await triage.tick(true);
+    authorized = true;
+    const savedId = postedBeforeFence[0]!.id;
+    questions.answerQuestion("lead-thread", savedId, ["yes"]);
+    const afterRestore = await triage.tick(true);
+    expect(afterRestore?.reconciledApprovals).toEqual([61]);
+  });
 });
