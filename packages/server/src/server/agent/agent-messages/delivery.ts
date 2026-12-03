@@ -62,6 +62,11 @@ interface DispatchRequest {
   unarchive: boolean;
   /** Leave a running turn alone when it cannot take the batch; see AgentMessageDispatchResult. */
   deferWhenBusy: boolean;
+  /**
+   * May yield once to queued owner messages at an idle turn boundary. Every non-interrupt batch
+   * may, including one that sets a mode: owner priority does not depend on deferral.
+   */
+  yieldToOwner: boolean;
   /** The batch already waited for one owner message, so it goes next (fair interleaving). */
   yieldedToOwner: boolean;
   onDispatch(disposition: PromptDispatchDisposition): void;
@@ -305,6 +310,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       // the steer lands.
       deferWhenBusy:
         !closed && isSteer(messages[0]!) && !messages.some((message) => message.sessionMode),
+      yieldToOwner: !closed && isSteer(messages[0]!),
       yieldedToOwner: messages.some((message) => message.yieldedToOwner),
       onDispatch: (disposition) => {
         handedOff = true;

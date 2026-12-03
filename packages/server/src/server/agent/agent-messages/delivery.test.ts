@@ -750,13 +750,19 @@ test("an interrupt overtakes a deferred steer, and a completion wait ignores lat
   await delivery.close();
 });
 
-test("a message that sets the recipient's mode is never deferred", async () => {
+test("a message that sets the recipient's mode is never deferred but still yields to the owner", async () => {
   const clock = createClock();
   const requests: Array<{ ids: string[]; deferWhenBusy: boolean }> = [];
+  let ownerWaiting = true;
   const delivery = createAgentMessageDelivery({
     schedule: clock.schedule,
     now: clock.now,
     dispatch: async (batch) => {
+      // An idle boundary with an owner message queued: a non-interrupt batch yields once.
+      if (batch.yieldToOwner && !batch.yieldedToOwner && ownerWaiting) {
+        ownerWaiting = false;
+        return "yield_to_owner";
+      }
       requests.push({ ids: [...batch.messageIds], deferWhenBusy: batch.deferWhenBusy });
       return batch.deferWhenBusy ? "deferred" : "steered";
     },
@@ -772,6 +778,9 @@ test("a message that sets the recipient's mode is never deferred", async () => {
     sessionMode: "plan",
   });
   clock.advance(2000);
+  await settle();
+  expect(requests).toEqual([]);
+  clock.advance(5000);
   await settle();
   await expect(receipt.dispatched).resolves.toBe("steered");
   expect(requests).toEqual([{ ids: ["switch"], deferWhenBusy: false }]);
