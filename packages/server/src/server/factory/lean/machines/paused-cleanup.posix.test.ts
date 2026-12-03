@@ -21,6 +21,9 @@ import { signMachinePayload, verifyMachinePayload } from "./host-key.js";
 import { createPausedMachineCleanup } from "./paused-cleanup.js";
 import { retryPausedHostClaims } from "./paused-retry.js";
 import { resolveMachineRoles } from "./roles.js";
+import * as provisioning from "../builder-provisioning.js";
+import { createBuilderExecutableResolver } from "../runner-provenance.js";
+import type { LaunchLedger } from "../runners.js";
 import { verifiedHostBuilderPool } from "./host-worktree-custody.js";
 
 let root: string;
@@ -461,6 +464,81 @@ async function linkedHostWorktree() {
   };
   return { input, seed };
 }
+
+it("selects the project executable only for the sealed local Builder and managed account", async () => {
+  const { input } = await linkedHostWorktree();
+  const { projectId, workspace, runner } = input;
+  const record = createPersistedWorkspaceRecord({
+    ...workspace,
+    kind: "worktree",
+    displayName: "fixture",
+    createdAt: now().toISOString(),
+    updatedAt: now().toISOString(),
+  });
+  await writeFile(
+    join(root, "factory", "projects.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      projects: {
+        [projectId]: {
+          repository,
+          enabled: true,
+          paused: false,
+          mode: "lean",
+          home: { environment: "host", projectId },
+          workers: { workerProfileId: null, reviewerProfileId: null },
+          roles: {},
+        },
+      },
+    }),
+  );
+  await createLeanStateStore(root).mutate(projectId, (data: LaunchLedger) => {
+    data.pendingRunnerLaunches = {
+      [runner.agentId]: {
+        issue,
+        workspaceId: workspace.workspaceId,
+        runner: {
+          ...runner,
+          role: "lead",
+          providerType: "codex",
+          accountDefinition: "definition",
+          openedAt: now().toISOString(),
+          attempt: 1,
+        },
+        choice: {
+          providerType: "codex",
+          account: "account",
+          accountDefinition: "definition",
+          profileId: null,
+          expectedQuotaModel: null,
+        },
+      },
+    };
+  });
+  const select = createBuilderExecutableResolver(root, "fixture", {
+    get: async (id) => (id === record.workspaceId ? record : null),
+    list: async () => [record],
+  });
+  const provision = vi
+    .spyOn(provisioning, "readManagedBuilderExecutable")
+    .mockResolvedValue("/opt/factory/bin/codex");
+  try {
+    const session = { agentId: runner.agentId, cwd: record.cwd };
+    expect(await select(session, "account", "definition")).toBe("/opt/factory/bin/codex");
+    expect(provision).toHaveBeenCalledWith(root, "fixture", projectId, repository);
+    await expect(select(session, "other", "definition")).rejects.toThrow(
+      /assigned managed account/,
+    );
+    await expect(
+      select({ ...session, agentId: "unassigned" }, "account", "definition"),
+    ).rejects.toThrow(/assigned managed account/);
+    expect(await select({ ...session, cwd: root }, "account", "definition")).toBeNull();
+    provision.mockResolvedValue(null);
+    expect(await select(session, "account", "definition")).toBeNull();
+  } finally {
+    provision.mockRestore();
+  }
+});
 
 it("accepts the exact assigned Host linked worktree and fences overlapping or missing inventory", async () => {
   const { input, seed } = await linkedHostWorktree();
