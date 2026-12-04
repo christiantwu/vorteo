@@ -73,14 +73,14 @@ export function FloorOverview({
       {!data.sample && !children ? <FactoryOwnerAnswerPanel entries={data.factories} /> : null}
       <KpiStrip data={data} kpis={FLOOR_KPIS} />
       {data.queue.data || data.queue.error || data.queue.loading ? (
-        <SettingsSection title={t("projectFactory.board.title")} trailing={boardMeta}>
+        <SettingsSection title={t("projectFactory.board.title")} trailing={boardMeta} flush>
           <QueueNotices data={data} />
           {data.queue.data ? <FactoryBoard lanes={data.lanes} context={context} /> : null}
         </SettingsSection>
       ) : null}
       {children}
       {hasReports ? (
-        <SettingsSection title={t("projectFactory.reports.title")}>
+        <SettingsSection title={t("projectFactory.reports.title")} flush>
           <View style={styles.reports}>
             <ReportPanels data={data} items={FLOOR_PANELS} />
             <ReportsFootnote data={data} />
@@ -92,8 +92,8 @@ export function FloorOverview({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  page: {},
-  block: { marginBottom: theme.spacing[6], gap: theme.spacing[3] },
+  page: { gap: theme.spacing[6] },
+  block: { gap: theme.spacing[3] },
   meta: { flexDirection: "row", alignItems: "center", gap: theme.spacing[3], flexWrap: "wrap" },
   reports: { gap: theme.spacing[3] },
 }));

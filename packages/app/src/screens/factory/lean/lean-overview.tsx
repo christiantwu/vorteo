@@ -180,6 +180,6 @@ export function LeanReadError({ message, retry }: { message: string; retry: () =
 }
 
 const styles = StyleSheet.create((theme) => ({
-  page: { gap: theme.spacing[3] },
+  page: { gap: theme.spacing[6] },
   error: { color: theme.colors.statusDanger, fontSize: theme.fontSize.sm },
 }));
