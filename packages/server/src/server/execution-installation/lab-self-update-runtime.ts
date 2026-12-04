@@ -1,3 +1,4 @@
+import { requiredDevParticipationModule } from "./effective-installation-config.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -393,6 +394,11 @@ export function createLabSelfUpdateRuntime(input: {
         throw new Error("The installed coordinator release has no static interface to keep.");
       await rm(web, { recursive: true, force: true });
       await clone(currentWeb, web, "web-ui.log");
+      const participationModule = requiredDevParticipationModule(config, release);
+      if (participationModule && !(await exists(participationModule)))
+        throw new Error(
+          "The candidate release does not support the current Dev participation setting.",
+        );
       for (const file of [SUPERVISOR_ENTRYPOINT, COORDINATOR_ENTRYPOINT])
         if (!(await exists(path.join(release, file))))
           throw new Error(`The build did not produce ${file}.`);
