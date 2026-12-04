@@ -1647,7 +1647,7 @@ function ComposerContentImpl({
         setAttachments: (nextAttachments) => {
           setSelectedAttachments(composerWorkspaceAttachment.userAttachmentsOnly(nextAttachments));
         },
-        getUserInput: () => textSource.getSnapshot(),
+        getUserInput: () => messageInputRef.current?.getText() ?? textSource.getSnapshot(),
         getAttachments: () => attachmentsRef.current,
         setSendError: isParentManagedSubmit ? ignoreSubmitFailure : setSendError,
         reportConnectionError: isParentManagedSubmit ? ignoreSubmitFailure : reportActionError,
