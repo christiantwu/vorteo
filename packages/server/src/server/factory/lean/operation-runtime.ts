@@ -232,6 +232,48 @@ function findBalancedObjectEnd(text: string, start: number, budget: ScanBudget):
   return -1;
 }
 
+function isOnlyHorizontalAsciiSpace(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return true;
+}
+
+function trimHorizontalAsciiSpace(text: string): string {
+  let start = 0;
+  while (start < text.length && (text[start] === " " || text[start] === "\t")) start++;
+  let end = text.length;
+  while (end > start && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+  return text.slice(start, end);
+}
+
+function trimReplyForScan(text: string): string {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  let start = 0;
+  let lineStart = 0;
+  while (start < normalized.length) {
+    const ch = normalized[start];
+    if (ch === " " || ch === "\t") {
+      start++;
+      continue;
+    }
+    if (ch === "\n") {
+      start++;
+      lineStart = start;
+      continue;
+    }
+    break;
+  }
+  let end = normalized.length;
+  while (end > lineStart) {
+    const ch = normalized[end - 1];
+    if (ch === " " || ch === "\t" || ch === "\n") end--;
+    else break;
+  }
+  return normalized.slice(lineStart, end);
+}
+
 function parseFenceLine(text: string, lineStart: number): OpenFence | null {
   let cursor = lineStart;
   while (cursor < text.length && cursor - lineStart < 3 && text[cursor] === " ") {
@@ -247,12 +289,16 @@ function parseFenceLine(text: string, lineStart: number): OpenFence | null {
   if (len < 3) return null;
   const newline = text.indexOf("\n", endMarker);
   const lineEnd = newline < 0 ? text.length : newline;
-  const info = text.slice(endMarker, lineEnd).replace(/\r$/, "");
+  const info = text.slice(endMarker, lineEnd);
   return { char: ch, len, lineStart, lineEnd, info };
 }
 
 function isClosingFenceLine(fence: OpenFence, openFence: OpenFence): boolean {
-  return fence.char === openFence.char && fence.len >= openFence.len && fence.info.trim() === "";
+  return (
+    fence.char === openFence.char &&
+    fence.len >= openFence.len &&
+    isOnlyHorizontalAsciiSpace(fence.info)
+  );
 }
 
 function updateFenceStateAtLineStart(
@@ -317,7 +363,7 @@ function isStandaloneTrailingDecision(trimmed: string, candidate: CandidateReply
   }
   const { openFence } = candidate;
   if (openFence.char !== "`" || openFence.len !== 3) return false;
-  const info = openFence.info.trim().toLowerCase();
+  const info = trimHorizontalAsciiSpace(openFence.info).toLowerCase();
   if (info !== "" && info !== "json") return false;
   if (openFence.lineEnd >= candidate.start) return false;
   if (!isOnlyWhitespace(trimmed, openFence.lineEnd, candidate.start)) return false;
@@ -333,8 +379,9 @@ function isStandaloneTrailingDecision(trimmed: string, candidate: CandidateReply
 }
 
 function runnerReply(text: string): RunnerReply | null {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.length > maxRunnerReplyScanBytes) return null;
+  if (text.length > maxRunnerReplyScanBytes) return null;
+  const trimmed = trimReplyForScan(text);
+  if (!trimmed) return null;
   const matches = findDecisionObjects(trimmed);
   if (!matches || matches.length !== 1) return null;
   return isStandaloneTrailingDecision(trimmed, matches[0]) ? matches[0].reply : null;

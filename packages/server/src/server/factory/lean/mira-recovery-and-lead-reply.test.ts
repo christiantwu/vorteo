@@ -1065,6 +1065,37 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       );
       expect(fx.applyDecision).not.toHaveBeenCalled();
 
+      // A closing fence followed by non-ASCII whitespace (U+00A0) is not a valid CommonMark closer; both mid-reply and trailing forms must fail closed.
+      const nbspApparentCloser = [
+        "```json",
+        "```\u00A0",
+        JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "replan", issue: 157, reason: "NBSP apparent closer" } },
+        }),
+      ].join("\n");
+      fx.setReceiptTurnId("turn-nbsp-closer");
+      fx.lastReply.mockResolvedValue(nbspApparentCloser);
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision. Expected one JSON object.",
+      );
+      expect(fx.applyDecision).not.toHaveBeenCalled();
+
+      const nbspTrailingCloser = [
+        "```json",
+        JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "replan", issue: 157, reason: "NBSP trailing closer" } },
+        }),
+        "```\u00A0",
+      ].join("\n");
+      fx.setReceiptTurnId("turn-nbsp-trailing-closer");
+      fx.lastReply.mockResolvedValue(nbspTrailingCloser);
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision. Expected one JSON object.",
+      );
+      expect(fx.applyDecision).not.toHaveBeenCalled();
+
       // Fence-heavy malformed input (many openers, ending right at `}` with no closing fence) also fails closed without quadratic backtracking.
       const fenceHeavy = `${"```json\n".repeat(10_000)}${JSON.stringify({
         method: "decide",
