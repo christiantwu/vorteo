@@ -343,13 +343,7 @@ test.describe("Projects settings — compact navigation", () => {
     await expect(page).toHaveURL(projectsListUrl());
 
     await openProjectSettings(page, editableProject.name);
-    await expect(page.getByRole("button", { name: "Back", exact: true })).toHaveCount(1);
-    await expect(page.getByRole("button", { name: "Back to projects", exact: true })).toHaveCount(
-      0,
-    );
-
-    await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(page).toHaveURL(projectsListUrl());
+    await returnToProjectsList(page);
 
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await expect(page).toHaveURL(buildSettingsRoute());

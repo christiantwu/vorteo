@@ -1,6 +1,6 @@
 # Vorteo customizations beyond Paseo
 
-Settings detail editors use adaptive dialogs. Provider profiles and project configuration keep their save actions outside the scrolling fields. Direct links open over the relevant settings section.
+Settings detail editors use adaptive dialogs. Provider profiles and project configuration keep their save actions outside the scrolling fields. Direct links open over the relevant settings section. Browser checks cover dismissing these dialogs and returning to the project or plugin list.
 
 Maintenance review (2026-12-03): Host threads use the served Lab checkout for immediate interface edits. Builds handles subsequent GitHub integration and tracked lifecycle operations. The startup guide links to the detailed delivery rules.
 

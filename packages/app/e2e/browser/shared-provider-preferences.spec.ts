@@ -96,6 +96,7 @@ test("shared choices survive account changes and protect an open editor", async 
       .getByRole("button", { name: "Edit defaults", exact: true })
       .click();
     await expect(page.getByTestId("agent-profile-page")).toBeVisible();
+    await expect(page.getByTestId("agent-profile-save-button")).toBeInViewport();
     await page.getByRole("button", { name: /^Preferred reasoning/ }).click();
     await page.getByRole("button", { name: "High", exact: true }).click();
     await page.keyboard.press("Escape");
