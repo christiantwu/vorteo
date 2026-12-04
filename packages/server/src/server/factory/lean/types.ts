@@ -381,6 +381,7 @@ export interface LeanStateStore {
     projectId: string,
     change: (ledger: LeanLedger) => T,
     expectedRevision?: number,
+    beforeCommit?: () => Promise<void>,
   ): Promise<T>;
 }
 

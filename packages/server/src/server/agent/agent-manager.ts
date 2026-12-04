@@ -3670,16 +3670,26 @@ export class AgentManager {
   }
 
   async readFactoryAcceptanceReply(agentId: string): Promise<string | null> {
+    return (await this.readFactoryAcceptanceReplyReceipt(agentId))?.text ?? null;
+  }
+
+  async readFactoryAcceptanceReplyReceipt(
+    agentId: string,
+  ): Promise<{ text: string; id: string } | null> {
     const binding = await this.factoryHostRunner(agentId);
     const record = await this.requireRegistry().get(agentId);
     if (
       !binding.privateAcceptance ||
       !this.isPrivateFactoryAcceptance(agentId) ||
       !record?.factoryPrivateAcceptance ||
-      record.archivedAt
+      record.archivedAt ||
+      !record.factoryAcceptanceReply
     )
       return null;
-    return record.factoryAcceptanceReply ?? null;
+    return {
+      text: record.factoryAcceptanceReply,
+      id: `acceptance:${record.factoryAcceptanceReplySeq ?? 0}`,
+    };
   }
 
   async assertPublicNativeHistory(handle: AgentPersistenceHandle, cwd: string | undefined) {
@@ -8773,6 +8783,68 @@ export class AgentManager {
       return (await this.durableTimelineStore?.getLastAssistantMessage(agentId)) ?? null;
     }
     return await this.getLastAssistantMessageFromStores(agentId);
+  }
+
+  async getLastAssistantMessageReceipt(
+    agentId: string,
+  ): Promise<{ text: string; id: string } | null> {
+    if (this.isPrivateFactoryAcceptance(agentId)) return null;
+    if (!this.timelineStore.has(agentId)) {
+      const durableRows = await this.durableTimelineStore?.getCommittedRows(agentId);
+      const durable = durableRows ? this.getLastAssistantReceiptFromRows(durableRows) : null;
+      return durable ? { text: durable.text, id: durable.id } : null;
+    }
+    const liveRows = this.timelineStore.getRows(agentId);
+    const liveSegment = this.getLastAssistantReceiptFromRows(liveRows);
+    if (!this.durableTimelineStore) {
+      return liveSegment ? { text: liveSegment.text, id: liveSegment.id } : null;
+    }
+    if (!liveSegment) {
+      const durableRows = await this.durableTimelineStore.getCommittedRows(agentId);
+      const durable = this.getLastAssistantReceiptFromRows(durableRows);
+      return durable ? { text: durable.text, id: durable.id } : null;
+    }
+    if (!liveSegment.startsAtBeginning) {
+      return { text: liveSegment.text, id: liveSegment.id };
+    }
+    const durableRows = await this.durableTimelineStore.getCommittedRows(agentId);
+    const lastDurableRow = durableRows.at(-1);
+    if (lastDurableRow?.item.type !== "assistant_message") {
+      return { text: liveSegment.text, id: liveSegment.id };
+    }
+    const durableSegment = this.getLastAssistantReceiptFromRows(durableRows);
+    return {
+      text: durableSegment ? `${durableSegment.text}${liveSegment.text}` : liveSegment.text,
+      id: liveSegment.id,
+    };
+  }
+
+  private getLastAssistantReceiptFromRows(
+    rows: readonly AgentTimelineRow[],
+  ): { text: string; id: string; startsAtBeginning: boolean } | null {
+    const chunks: string[] = [];
+    let endSeq = -1;
+    let endTurnId = "";
+    let startsAtBeginning = false;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.item.type !== "assistant_message") {
+        if (chunks.length) break;
+        continue;
+      }
+      if (endSeq < 0) {
+        endSeq = row.seq;
+        endTurnId = row.turnId ?? "";
+      }
+      chunks.push(row.item.text);
+      startsAtBeginning = i === 0;
+    }
+    if (!chunks.length) return null;
+    return {
+      text: chunks.toReversed().join(""),
+      id: `timeline:${endSeq}:${endTurnId}`,
+      startsAtBeginning,
+    };
   }
 
   private getLastAssistantMessageFromTimeline(

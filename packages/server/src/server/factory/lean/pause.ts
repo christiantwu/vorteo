@@ -544,6 +544,7 @@ async function reconcileClosedLegacyPausedWork(
       settlePinnedClosedIssues(current, pinnedIssues, closedAt);
     },
     freshLedger.revision,
+    requirePaused,
   );
 }
 

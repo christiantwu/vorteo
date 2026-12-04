@@ -2,15 +2,17 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { StoredAgentRecord } from "../../agent/agent-storage.js";
+import { AgentStorage, type StoredAgentRecord } from "../../agent/agent-storage.js";
 import type { WorkspaceRecord } from "../../workspace-registry.js";
+import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createAppliedSeqStore } from "../../session-host/applied-store.js";
 import { sessionHostPaths } from "../../session-host/host-files.js";
 import type { ClaimState } from "../project/state.js";
 import { createOperationRuntime, type OperationRuntimeInput } from "./operation-runtime.js";
 import { recoverPausedLean } from "./pause.js";
+import { createLocalRunnerRuntime } from "./runner-adapters.js";
 import { createLeanStateStore } from "./state.js";
-import type { LeanLedger, RunnerRef, RunnerStatus } from "./types.js";
+import type { LeanLedger, LeanStateStore, RunnerRef, RunnerStatus } from "./types.js";
 
 const now = () => new Date("2026-12-04T02:55:00.000Z");
 
@@ -524,6 +526,52 @@ describe("paused recovery for closed legacy local runners after machine transiti
     } finally {
       await rm(home3, { recursive: true, force: true });
     }
+
+    // 4. Owner resumes Factory AFTER the final outer pause check while state.mutate is queued -> beforeCommit aborts.
+    const home4 = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-queued-resume-"));
+    try {
+      const fx = await createClosedLegacyFixture(home4);
+      const rest = vi.fn(async () => ({ status: 200, body: { number: 157, state: "closed" } }));
+      const queuedState: LeanStateStore = {
+        read: (id) => fx.state.read(id),
+        mutate: async (id, change, expectedRevision, beforeCommit) => {
+          // Simulate resume arriving after outer requirePaused() passed while mutate is waiting in the write queue.
+          fx.setPaused(false, undefined);
+          return fx.state.mutate(id, change, expectedRevision, beforeCommit);
+        },
+      };
+      await expect(
+        recoverPausedLean({
+          projectId: fx.projectId,
+          paseoHome: home4,
+          serverId: fx.serverId,
+          environment: "host",
+          readProject: fx.readProject,
+          state: queuedState,
+          now,
+          workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
+          runner: {
+            agentStorage: { get: async (id) => fx.storedAgents.get(id) ?? null },
+            agentManager: {
+              getAgent: () => null,
+              hasInFlightRun: () => false,
+              cancelAgentRun: vi.fn(),
+              closeAgent: vi.fn(),
+            },
+          },
+          github: { rest },
+          claimMode: async () => "machine",
+          retryMachineClaims: vi.fn(async () => {}),
+          canReleaseLeases: vi.fn(async () => false),
+        }),
+      ).rejects.toThrow("Factory pause authority changed during cleanup.");
+      const saved: ExtendedLedger = await fx.state.read(fx.projectId);
+      expect(saved.runners[fx.builderId].closedAt).toBeNull();
+      expect(saved.runtimeClaims?.["157"]?.status).toBe("held");
+      expect(saved.answeredEvents["evt-157-building"]).toBeUndefined();
+    } finally {
+      await rm(home4, { recursive: true, force: true });
+    }
   });
 
   it("refuses fail-closed when a runner still has a session-host applied sequence, missing lease, or machine hostBuilderAssignment", async () => {
@@ -846,6 +894,161 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       );
       await expect(operations.onRunnerIdle(runner)).resolves.toBeUndefined();
       expect(fx.prompt).toHaveBeenCalledTimes(2);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed within bounded scan work on brace-heavy adversarial input", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "lean-lead-dos-"));
+    try {
+      const fx = createLeadFixture(home);
+      fx.prompt.mockResolvedValue("gone");
+      const operations = fx.open();
+      await operations.router.route({
+        kind: "stall",
+        issue: 157,
+        stage: "building",
+        waitingSince: "2026-12-03T03:21:26.693Z",
+        deadline: "2026-12-03T06:21:50.332Z",
+      });
+      await operations.reconcile();
+      const runner = (await fx.state.read("fixture")).runners["session-1"];
+
+      const adversarial = `${"{".repeat(40_000)}\n${JSON.stringify({
+        method: "decide",
+        input: { decision: { kind: "replan", issue: 157, reason: "Hidden behind braces" } },
+      })}`;
+      fx.setReceiptTurnId("turn-dos");
+      fx.lastReply.mockResolvedValue(adversarial);
+
+      const started = Date.now();
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision. Expected one JSON object.",
+      );
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(fx.applyDecision).not.toHaveBeenCalled();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("reads production lastReplyReceipt from a single snapshot without pairing old text with a newer turn ID, including private acceptance replies", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "lean-adapter-receipt-"));
+    try {
+      const storage = new AgentStorage(path.join(home, "agents"), createTestLogger());
+      const projectId = "prj_mira";
+      const workspaceId = "wks_lead_157";
+      const normalId = "87621aa4-5e0a-52cd-813b-a85c09ccef91";
+      const acceptanceId = "11111111-2222-4333-8444-555555555555";
+      const baseRecord = {
+        cwd: home,
+        workspaceId,
+        provider: "claude-account-1",
+        factoryRunnerProjectId: projectId,
+        config: {
+          provider: "claude-account-1",
+          cwd: home,
+          toolAccess: "none" as const,
+          modeId: "default",
+        },
+        createdAt: now().toISOString(),
+        updatedAt: now().toISOString(),
+        labels: {},
+        lastStatus: "idle" as const,
+      };
+      await storage.upsert({ ...baseRecord, id: normalId });
+      await storage.upsert({ ...baseRecord, id: acceptanceId });
+      await storage.recordFactoryRunnerProject(normalId, projectId);
+      await storage.recordFactoryRunnerProject(acceptanceId, projectId, undefined, true);
+
+      let currentTurn = 1;
+      const getLastAssistantMessageReceipt = vi.fn(async () => {
+        const snapshot = { text: "old invalid reply", id: `timeline:2:turn-${currentTurn}` };
+        // Simulate a new turn starting right after the atomic snapshot was captured.
+        currentTurn = 2;
+        return snapshot;
+      });
+      const readFactoryAcceptanceReplyReceipt = vi.fn(async (agentId: string) => {
+        const rec = await storage.get(agentId);
+        if (!rec?.factoryAcceptanceReply) return null;
+        return {
+          text: rec.factoryAcceptanceReply,
+          id: `acceptance:${rec.factoryAcceptanceReplySeq ?? 0}`,
+        };
+      });
+
+      const state = createLeanStateStore(home);
+      const normalRunner: RunnerRef = {
+        agentId: normalId,
+        role: "foreman-op",
+        serverId: null,
+        account: "claude-account-1",
+        accountDefinition: "managed/claude-1",
+        providerType: "claude",
+        openedAt: now().toISOString(),
+        attempt: 1,
+      };
+      const accRunner: RunnerRef = {
+        ...normalRunner,
+        agentId: acceptanceId,
+        privateAcceptance: true,
+      };
+      await state.mutate(projectId, (ledger) => {
+        ledger.runners[normalId] = {
+          ...normalRunner,
+          issue: 157,
+          closedAt: null,
+          closeReason: null,
+          workspaceId,
+        };
+        ledger.runners[acceptanceId] = {
+          ...accRunner,
+          issue: 157,
+          closedAt: null,
+          closeReason: null,
+          workspaceId,
+        };
+      });
+
+      const runtime = createLocalRunnerRuntime({
+        projectId,
+        repository: "terran-labs/mira",
+        installation: `srv_m2/${projectId}`,
+        state,
+        now,
+        listProviderAccounts: () => [],
+        readSettings: () => ({}),
+        readProfiles: () => [],
+        resolveWorkspace: async () => ({ workspaceId, cwd: home }),
+        workspaces: {
+          get: async () =>
+            ({
+              workspaceId,
+              projectId,
+              archivedAt: null,
+            }) as WorkspaceRecord,
+        },
+        agentStorage: storage,
+        createAgent: vi.fn() as never,
+        logger: createTestLogger(),
+        agentManager: {
+          getAgent: () => null,
+          getLastAssistantMessageReceipt,
+          readFactoryAcceptanceReplyReceipt,
+        } as never,
+      });
+
+      const receipt1 = await runtime.runners.lastReplyReceipt!(normalRunner);
+      expect(receipt1).toEqual({ text: "old invalid reply", id: "timeline:2:turn-1" });
+
+      // Private acceptance storage increments factoryAcceptanceReplySeq even on identical reply text.
+      await storage.recordFactoryAcceptanceReply(acceptanceId, "same invalid text");
+      const acc1 = await runtime.runners.lastReplyReceipt!(accRunner);
+      expect(acc1).toEqual({ text: "same invalid text", id: "acceptance:1" });
+      await storage.recordFactoryAcceptanceReply(acceptanceId, "same invalid text");
+      const acc2 = await runtime.runners.lastReplyReceipt!(accRunner);
+      expect(acc2).toEqual({ text: "same invalid text", id: "acceptance:2" });
     } finally {
       await rm(home, { recursive: true, force: true });
     }

@@ -149,6 +149,7 @@ function createOperationalStore(home: string, projectId: string) {
 const maxPrivateFollowUpLength = 500;
 const maxInvalidLeadReplyRetries = 2;
 const maxRunnerReplyScanBytes = 256 * 1024;
+const maxRunnerReplyScanWork = maxRunnerReplyScanBytes * 2;
 const allowedLeadMethods = new Set(["accept", "send-back", "ask", "decide", "escalate"]);
 
 interface RunnerReply {
@@ -161,6 +162,11 @@ interface CandidateReply {
   reply: RunnerReply;
   start: number;
   end: number;
+}
+
+interface ScanBudget {
+  remaining: number;
+  exhausted: boolean;
 }
 
 function parseRunnerReplyValue(value: unknown): RunnerReply | null {
@@ -185,11 +191,21 @@ function tryParseRunnerReply(raw: string): RunnerReply | null {
   }
 }
 
-function findBalancedObjectEnd(text: string, start: number): number {
+function consumeScanBudget(budget: ScanBudget, cost: number): boolean {
+  budget.remaining -= cost;
+  if (budget.remaining < 0) {
+    budget.exhausted = true;
+    return false;
+  }
+  return true;
+}
+
+function findBalancedObjectEnd(text: string, start: number, budget: ScanBudget): number {
   let depth = 0;
   let inString = false;
   let escaped = false;
   for (let i = start; i < text.length; i++) {
+    if (!consumeScanBudget(budget, 1)) return -1;
     const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
@@ -207,13 +223,18 @@ function findBalancedObjectEnd(text: string, start: number): number {
   return -1;
 }
 
-function findDecisionObjects(trimmed: string): CandidateReply[] {
+function findDecisionObjects(trimmed: string): CandidateReply[] | null {
+  const budget: ScanBudget = { remaining: maxRunnerReplyScanWork, exhausted: false };
   const matches: CandidateReply[] = [];
   for (let i = 0; i < trimmed.length; i++) {
+    if (!consumeScanBudget(budget, 1)) return null;
     if (trimmed[i] !== "{") continue;
-    const end = findBalancedObjectEnd(trimmed, i);
+    const end = findBalancedObjectEnd(trimmed, i, budget);
+    if (budget.exhausted) return null;
     if (end < 0) continue;
-    const reply = tryParseRunnerReply(trimmed.slice(i, end + 1));
+    const candidateText = trimmed.slice(i, end + 1);
+    if (!consumeScanBudget(budget, candidateText.length)) return null;
+    const reply = tryParseRunnerReply(candidateText);
     if (!reply) continue;
     matches.push({ reply, start: i, end: end + 1 });
     if (matches.length > 1) return matches;
@@ -244,7 +265,7 @@ function runnerReply(text: string): RunnerReply | null {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > maxRunnerReplyScanBytes) return null;
   const matches = findDecisionObjects(trimmed);
-  if (matches.length !== 1) return null;
+  if (!matches || matches.length !== 1) return null;
   return isStandaloneTrailingDecision(trimmed, matches[0]) ? matches[0].reply : null;
 }
 
