@@ -3,7 +3,6 @@ import { EnvironmentPresetMenu } from "./environment-preset-menu";
 import { AccountDisconnectedIcon } from "@/provider-usage/reconnect-control";
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { AgentProfile } from "@getpaseo/protocol/messages";
-import type { ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
 import { Text, View } from "react-native";
 import { useWindowDimensions } from "@/appearance/interface-geometry";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -21,7 +20,7 @@ import { useCompactProfileName } from "./use-compact-profile-name";
 import { canonicalProfileId } from "@getpaseo/protocol/provider-preferences";
 import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import { selectedPresetPresentation } from "./selected-preset-presentation";
-import { effectiveReasoning } from "./shared-choices";
+import { presentationChoices } from "./presentation-choices";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 
 const PROFILE_SNAP_POINTS = ["90%"];
@@ -61,6 +60,7 @@ interface PresetControlsProps {
   selectedProfileId?: string;
   selectedProfileName?: string;
   activeProfileId?: string;
+  existingConversation?: boolean;
   currentProvider?: string;
   currentModel?: string | null;
   currentThinkingOptionId?: string | null;
@@ -102,22 +102,6 @@ export function activePresetPicker(input: {
 }) {
   return input.enabled && input.supported ? input.picker : null;
 }
-/** The composer's live choices win; the selected profile fills anything not yet resolved. */
-function selectedReasoning(input: {
-  definition: AgentProfile | undefined;
-  entries: readonly ProviderSnapshotEntry[] | undefined;
-  currentProvider?: string;
-  currentModel?: string | null;
-  currentThinkingOptionId?: string | null;
-}) {
-  const provider = input.currentProvider ?? input.definition?.provider;
-  return effectiveReasoning({
-    entry: input.entries?.find((entry) => entry.provider === provider),
-    model: input.currentModel ?? input.definition?.model,
-    thinkingOptionId: input.currentThinkingOptionId ?? input.definition?.thinkingOptionId,
-  });
-}
-
 /** Opens the picker, first fitting it to the window when the placement is "fit". */
 function usePickerFit(
   desktopPlacement: ComboboxDesktopPlacement | "fit",
@@ -153,6 +137,7 @@ export function PresetControls({
   selectedProfileId: storedProfileId,
   selectedProfileName,
   activeProfileId,
+  existingConversation,
   currentProvider,
   currentModel,
   currentThinkingOptionId,
@@ -226,8 +211,12 @@ export function PresetControls({
   }, [active, setOpen]);
   const selected = profiles.rows.find((row) => row.id === selectedProfileId);
   const compactName = useCompactProfileName(controlsRef, isCompact);
-  const reasoning = selectedReasoning({
-    definition: definitions?.find((row) => row.id === selectedProfileId),
+  const presentation = presentationChoices({
+    existingConversation,
+    selectedProfileId,
+    accountIndependent,
+    providers: config?.providers ?? {},
+    definitions,
     entries,
     currentProvider,
     currentModel,
@@ -245,7 +234,7 @@ export function PresetControls({
       view,
       now,
       resetCounts,
-      reasoningLabel: reasoning?.label,
+      ...presentation,
     });
   const fit = usePickerFit(desktopPlacement, anchorRef, setOpen);
   const show = fit.show;
