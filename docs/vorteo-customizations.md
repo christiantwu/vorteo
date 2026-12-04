@@ -1,5 +1,7 @@
 # Vorteo customizations beyond Paseo
 
+Settings detail editors use adaptive dialogs. Provider profiles and project configuration keep their save actions outside the scrolling fields. Direct links open over the relevant settings section.
+
 Maintenance review (2026-12-03): Host threads use the served Lab checkout for immediate interface edits. Builds handles subsequent GitHub integration and tracked lifecycle operations. The startup guide links to the detailed delivery rules.
 
 Lab owner pages show their interface source after unlock, including pages opened before the owner session began. General settings reports the current document source. Signed-in Lab pages automatically return to the live interface at the same URL when ready. The web bundle includes the browser status control even when the tab starts on the published interface.

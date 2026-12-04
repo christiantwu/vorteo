@@ -217,7 +217,7 @@ export async function expectProjectSettingsFormHidden(page: Page): Promise<void>
 }
 
 export async function expectNoEditableTarget(page: Page): Promise<void> {
-  await expect(page.getByTestId("project-settings-back-button")).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId("project-no-editable-target")).toBeVisible({ timeout: 30_000 });
 }
 
 export async function expectProjectHostContextHidden(page: Page): Promise<void> {

@@ -143,7 +143,7 @@ test("shared choices survive account changes and protect an open editor", async 
     await expect(page.getByTestId("agent-profile-save-button")).toBeInViewport({ ratio: 1 });
     await page.screenshot({ path: test.info().outputPath("shared-preferences-conflict.png") });
     page.once("dialog", (dialog) => void dialog.accept());
-    await page.getByTestId("agent-profile-back-button").click();
+    await page.getByTestId("agent-profile-cancel-button").click();
     await page.keyboard.press("Escape");
   } finally {
     await workspace.cleanup();
@@ -394,7 +394,7 @@ for (const viewport of [
       await expect(page.getByTestId("agent-profile-page")).toBeVisible();
       await expect(page.getByTestId("agent-profile-worker-account-field")).toHaveCount(0);
       await expect(page.getByTestId("agent-profile-worker-field")).toHaveCount(0);
-      await page.getByTestId("agent-profile-back-button").click();
+      await page.getByTestId("agent-profile-cancel-button").click();
       await expect(page.getByTestId("agent-profile-page")).toHaveCount(0);
       await openProviderProfiles(page, "Worker account one");
       await page.getByTestId("agent-profile-edit-supervisor").click();
@@ -428,10 +428,10 @@ for (const viewport of [
       await expect(page.getByTestId("agent-profile-worker-field")).toContainText("Worker");
       await page.getByTestId("agent-profile-worker-field").scrollIntoViewIfNeeded();
       await expect(page.getByTestId("agent-profile-worker-account-field")).toBeInViewport();
-      await expect(page.getByTestId("profile-save-bar")).toHaveCount(0);
-      await expect(page.getByTestId("agent-profile-back-button")).toBeVisible();
+      await expect(page.getByTestId("agent-profile-save-button")).toBeDisabled();
+      await expect(page.getByTestId("agent-profile-cancel-button")).toBeVisible();
       await page.screenshot({ path: test.info().outputPath("profile-worker-account.png") });
-      await page.getByTestId("agent-profile-back-button").click();
+      await page.getByTestId("agent-profile-cancel-button").click();
     } finally {
       await workspace.cleanup();
       const current = (await client.getDaemonConfig()).config.sharedProviderPreferences!;

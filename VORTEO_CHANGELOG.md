@@ -4,6 +4,8 @@ The initial baseline is cumulative; older entries do not cover every maintenance
 
 ## Unreleased - 2026-12-03
 
+- Provider profiles, project settings, plugin settings, and keyboard shortcuts open in dialogs over Settings. Long forms scroll between the title and save controls.
+
 - Add provider now includes missing providers. Copy gives you the shell install command for each built-in CLI.
 - Projects can allow an enrolled secondary Host to build trusted ready issues while the primary is offline. Sensitive plans still require approval, and the primary reviews the published changes.
 - After provider reconnection succeeds, Done is the primary action.

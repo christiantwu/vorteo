@@ -209,7 +209,7 @@ test.describe("Projects settings", () => {
       await openProjectSettingsFromSidebar(page, projectViewKey);
 
       await expectProjectSettingsFormVisible(page);
-      await expect(page.getByTestId("project-settings-back-button")).not.toBeVisible();
+      await expect(page.getByTestId("project-no-editable-target")).not.toBeVisible();
     } finally {
       if (projectViewKey) {
         const project = (await client.listProjects()).projects.find(
