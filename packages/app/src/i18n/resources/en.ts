@@ -158,7 +158,7 @@ export const en = {
       },
     },
     overview: "Factory Overview",
-    projectHeading: "{{project}} Factory",
+    projectHeading: "Factory: {{project}}",
     overviewHost: "Factory Overview ({{host}})",
     unknownHost: "Environment",
     turnOnHint: "Open the project menu and choose Turn on Factory to get started.",
