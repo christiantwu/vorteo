@@ -17,6 +17,7 @@ import type {
 } from "../project/account-choice.js";
 import { ACCOUNT_READING_MAX_AGE_MS } from "../project/account-choice.js";
 import { createFactoryAccountPolicy, type FactoryAccountSnapshot } from "./account-policy.js";
+import { BuilderGitRefusal } from "./builder-git.js";
 import { createAccountTable } from "./accounts.js";
 import {
   createDeliveryRunner,
@@ -946,7 +947,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
                 return github.rest(method, route, body);
               }
             }
-            throw new Error(
+            throw new BuilderGitRefusal(
               "Factory Builder publication has no authority for this GitHub request.",
             );
           },
