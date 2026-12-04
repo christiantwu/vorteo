@@ -10,12 +10,13 @@ import { createPersistedWorkspaceRecord } from "../../workspace-registry.js";
 import type { FactoryGitHub } from "../project/claims.js";
 import type { ClaimState } from "../project/state.js";
 import type { AtomicWorkRef } from "./machines/claims.js";
-import type { LaunchLedger } from "./runners.js";
+import type { LaunchLedger, RunnerRecord } from "./runners.js";
+import type { ReplyLedger } from "./builder-runtime.js";
 import { recoverPausedLean } from "./pause.js";
 import { makePrivatePlan } from "./private-plan.js";
 import { createLeanOperationGroup, createLeanRuntime, type LeanRuntimeOptions } from "./runtime.js";
 import { createLeanStateStore } from "./state.js";
-import { LEAN_PROTOCOL_MAJOR, type LeanLedger, type RunnerRecord } from "./types.js";
+import { LEAN_PROTOCOL_MAJOR, type LeanLedger } from "./types.js";
 
 let resolveWorkspaceOverride:
   | (() => Promise<{
@@ -118,6 +119,8 @@ interface FixtureOptions {
   failBranchReadAt?: number;
   startLoaded?: boolean;
   hostDispatchMode?: boolean;
+  publishedSecondary?: boolean;
+  questions?: LeanRuntimeOptions["operations"]["questions"];
   secondaryRecovery?: {
     cwd: string;
     remote: string;
@@ -169,9 +172,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       }
     : rawState;
   const planScope = { projectId, repository, installation: here, issue, branch };
-  const primary = opts.secondaryRecovery ? "other-host/primary" : here;
+  const secondary = opts.secondaryRecovery || opts.publishedSecondary;
+  const primary = secondary ? "other-host/primary" : here;
   const hostGeneration = "72faabf5-f529-4127-847c-01801862edac";
-  const hostConfigCommit = opts.secondaryRecovery?.target ?? "a".repeat(40);
+  const hostConfigCommit = opts.secondaryRecovery?.target ?? baseHead;
   let claimBody: string | null = null;
   let claimRevision = "f".repeat(40);
   let atomicUpdates = 0;
@@ -304,7 +308,15 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       if (!opts.omitSavedPlan) {
         ledger.privatePlans = { [issue]: privatePlan };
         ledger.runtimeGo = {
-          [issue]: { plan: privatePlan.record, at: "2026-12-03T03:20:36.258Z" },
+          [issue]: {
+            plan: privatePlan.record,
+            at: "2026-12-03T03:20:36.258Z",
+            ...(opts.publishedSecondary && {
+              direct: true,
+              builderAgentId: agentId,
+              claimGeneration: hostGeneration,
+            }),
+          },
         };
         ledger.runtimeBuilderHead = {
           [issue]: { planId: privatePlan.record.revision, head: baseHead },
@@ -335,6 +347,17 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         };
       } else if (!opts.omitInitialRunner) {
         ledger.runners[agentId] = runnerRecord;
+        if (opts.publishedSecondary)
+          ledger.hostBuilderAssignments = {
+            [agentId]: {
+              issue,
+              generation: hostGeneration,
+              workspaceId,
+              branch,
+              account: runnerRecord.account!,
+              headSha: baseHead,
+            },
+          };
       }
       ledger.rehearsalLeaseComments = {
         [receiptKey]: {
@@ -354,6 +377,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
             planId: privatePlan.record.revision,
             branch,
             previousHead: baseHead,
+            ...(opts.publishedSecondary && {
+              claimGeneration: hostGeneration,
+              builderProviderType: "codex",
+            }),
             head: preseedHead,
             paths: planProposal.files,
             preparedAt: "2026-12-03T03:23:47.000Z",
@@ -597,6 +624,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     throw new Error(`Unexpected GitHub request GET ${route}`);
   }
 
+  let pullStatus = 201;
   const github: FactoryGitHub = {
     async rest(method, route, body) {
       if (method === "GET") return handleGet(route);
@@ -608,6 +636,8 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
         return { status: 200, body: listComments()[0] };
       }
       if (method === "POST" && route === `repos/${repository}/pulls`) {
+        if (pullStatus !== 201)
+          return { status: pullStatus, body: { message: "private response canary" } };
         pullPosts.push(body);
         const created = {
           number: 201,
@@ -711,7 +741,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     getLastAssistantMessage,
     getTimeline: (id: string) =>
       id === trackedAgentId ? [{ type: "assistant_message", text: savedReply }] : [],
-    hasInFlightRun: () => false,
+    hasInFlightRun: vi.fn(() => false),
     cancelAgentRun: vi.fn(async () => ({ status: "idle" as const })),
     closeAgent,
     archiveAgent,
@@ -774,7 +804,7 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     paseoHome: root,
     leaseTtlMs: 60 * 60_000,
     executionMode: async () => "live",
-    laneEpoch: async () => (opts.secondaryRecovery ? null : 1),
+    laneEpoch: async () => (secondary ? null : 1),
     fenceLane: async () => true,
     canClaim: async () => true,
     releaseRecipeFiles: async () => (opts.secondaryRecovery ? recipeInputs : []),
@@ -786,10 +816,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
           version: 1,
           mode: "lean",
           order: [primary],
-          ...(opts.secondaryRecovery && { machines: { [here]: {}, [primary]: {} } }),
+          ...(secondary && { machines: { [here]: {}, [primary]: {} } }),
           runners: {
             placement: "host",
-            ...(opts.secondaryRecovery && { secondaryDispatch: "direct" as const }),
+            ...(secondary && { secondaryDispatch: "direct" as const }),
           },
         },
         capacity: {
@@ -916,7 +946,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
     } as unknown as LeanRuntimeOptions["workspace"],
     operations: {
       ownerThread: async () => "owner-thread",
-      questions: { readQuestions: async () => [], mutateQuestions: async () => [] },
+      questions: opts.questions ?? {
+        readQuestions: async () => [],
+        mutateQuestions: async () => [],
+      },
     },
     operationActions: {
       applyAnswer: async () => {},
@@ -987,6 +1020,10 @@ async function createPauseResumeFixture(root: string, opts: FixtureOptions) {
       currentNow = new Date(currentNow.getTime() + ms);
     },
     publicationKey,
+    hasInFlightRun: agentManager.hasInFlightRun,
+    setPullStatus: (status: number) => {
+      pullStatus = status;
+    },
   };
 }
 
@@ -1209,6 +1246,83 @@ describe("Lean local pause/resume Builder continuity (design b)", () => {
       }
     },
   );
+
+  it("recovers a secondary's pushed commit after another turn replaces READY and reports repeated PR refusals", async () => {
+    const mutateQuestions = vi.fn<NonNullable<FixtureOptions["questions"]>["mutateQuestions"]>(
+      async () => [],
+    );
+    const readQuestions = vi.fn<NonNullable<FixtureOptions["questions"]>["readQuestions"]>(
+      async () => [],
+    );
+    const fx = await createPauseResumeFixture(root, {
+      initialReleased: false,
+      hostDispatchMode: true,
+      publishedSecondary: true,
+      questions: { mutateQuestions, readQuestions },
+    });
+    const { runtime, group } = fx.startRuntime();
+    try {
+      await runtime.recover();
+      fx.hasInFlightRun.mockReturnValue(true);
+      await runtime.reconcile();
+      expect((await group.rpc.status()).issues[0]?.waitingOn).toMatch(/active turn/);
+      expect(fx.pullPosts).toHaveLength(0);
+
+      fx.hasInFlightRun.mockReturnValue(false);
+      fx.getLastAssistantMessage.mockResolvedValue("GPU measurements are still outstanding.");
+      fx.setPullStatus(403);
+      await runtime.reconcile();
+      expect((await group.rpc.status()).issues[0]?.waitingOn).toContain("HTTP 403");
+      expect(mutateQuestions).not.toHaveBeenCalled();
+      await runtime.reconcile();
+      expect(mutateQuestions).toHaveBeenCalledTimes(1);
+      const [to, question] = mutateQuestions.mock.calls[0]!;
+      expect(to).toBe(agentId);
+      expect(question).toMatchObject({
+        operation: "ask",
+        why: expect.stringContaining("HTTP 403"),
+      });
+      expect(JSON.stringify(question)).not.toContain("private response canary");
+      if (question.operation !== "ask" || !question.id) throw new Error("Missing issue question");
+      readQuestions.mockResolvedValue([
+        {
+          ...question,
+          id: question.id,
+          status: "open",
+          askedBy: "factory",
+          askedAt: baseTime.toISOString(),
+        },
+      ]);
+
+      fx.setPullStatus(201);
+      await runtime.reconcile();
+      await runtime.reconcile();
+      expect(fx.pullPosts).toHaveLength(1);
+      expect(mutateQuestions.mock.calls[1]).toEqual([
+        agentId,
+        { operation: "withdraw", id: question.id },
+      ]);
+      expect((await group.rpc.status()).issues[0]?.waitingOn).not.toContain("HTTP 403");
+      // Simulate losing the local PR acknowledgement. A new runtime must adopt the exact open PR.
+      await fx.state.mutate(projectId, (ledger: ReplyLedger) => {
+        ledger.builderReplyPublications![fx.publicationKey]!.pull = null;
+      });
+      runtime.detach();
+      const restarted = fx.startRuntime().runtime;
+      try {
+        await restarted.recover();
+        await restarted.reconcile();
+        const saved: ReplyLedger = await fx.state.read(projectId);
+        expect(saved.builderReplyPublications?.[fx.publicationKey]?.pull).toBe(201);
+        expect(fx.pullPosts).toHaveLength(1);
+      } finally {
+        restarted.detach();
+      }
+      expect(fx.createAgent).not.toHaveBeenCalled();
+    } finally {
+      runtime.detach();
+    }
+  });
 
   it("recovers already-paused/released state, re-claims preserving attemptId, and consumes saved reply once", async () => {
     const fx = await createPauseResumeFixture(root, { initialReleased: true });

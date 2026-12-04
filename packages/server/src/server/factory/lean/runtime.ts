@@ -11,6 +11,7 @@ import {
   createProjectBuilderRuntime,
   readBuilderPlanReply,
   type BuilderPublicationOptions,
+  type ReplyLedger,
 } from "./builder-runtime.js";
 import { plan } from "./dispatcher.js";
 import {
@@ -35,6 +36,7 @@ import {
   type IssueComment,
 } from "./issue-comments.js";
 import { createLeanGitHub, type LeanGitHubFacts, type LeanGitHubOptions } from "./github.js";
+import { GitHubWriteBudgetExceeded } from "./github-write-budget.js";
 import { deriveStages, type IssueLedger } from "./issue-state.js";
 import { allowsMachineAction, resolveMachineRoles } from "./machines/roles.js";
 import type { ObservedSubmissionOptions } from "./machines/observed-submission.js";
@@ -304,6 +306,8 @@ function executionState(
   };
 }
 
+const builderBusyReason = "Waiting for the assigned Builder to finish its active turn.";
+
 type PlanRecord = NonNullable<AdmissionFacts["plan"]>;
 type NonMergeAction = Exclude<DispatchAction, { kind: "merge" }>;
 type OpenEvidence = Extract<MergeEvidence, { kind: "open" }>;
@@ -316,7 +320,14 @@ interface RuntimeGo {
   claimGeneration?: string;
 }
 
+interface BuilderPublicationWait {
+  agentId: string;
+  reason: string;
+  questionId: string;
+}
+
 interface RuntimeLedger extends IssueLedger, IssueJudgmentLedger {
+  builderPublicationWaits?: Record<string, BuilderPublicationWait>;
   runners: LaunchLedger["runners"];
   pendingRunnerLaunches?: LaunchLedger["pendingRunnerLaunches"];
   builderPublications?: Record<string, BuilderPublishReceipt>;
@@ -1495,24 +1506,34 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
           const target = data.runtimeBuilderHead?.[issue];
           if (
             assigned?.agentId !== agentId ||
-            currentStatus(assigned)?.kind !== "idle" ||
-            options.runner.agentManager.hasInFlightRun(agentId) ||
             !go ||
             !go.plan.revision ||
             target?.planId !== go.plan.revision
           )
             return null;
+          if (
+            currentStatus(assigned)?.kind !== "idle" ||
+            options.runner.agentManager.hasInFlightRun(agentId)
+          )
+            throw new BuilderGitRefusal(builderBusyReason);
           const facts = await adapter.readFacts([issue]);
           const admission = facts.issues.find((entry) => entry.number === issue);
-          if (
-            !admission?.trust.trusted ||
-            admission.labels.includes("factory:blocked") ||
-            !admission.go ||
-            !isDeepStrictEqual(admission.plan, go.plan) ||
-            !(await verifyLease(facts))
-          )
-            return null;
-          if (!(await publicationAuthority(go.plan))) return null;
+          if (!admission?.trust.trusted || admission.labels.includes("factory:blocked"))
+            throw new BuilderGitRefusal(
+              "The issue is blocked or lacks a current trusted approval.",
+            );
+          if (!admission.go || !isDeepStrictEqual(admission.plan, go.plan))
+            throw new BuilderGitRefusal(
+              "The current private plan and go approval no longer match.",
+            );
+          if (!(await verifyLease(facts)))
+            throw new BuilderGitRefusal(
+              "Factory could not verify exclusive ownership of the issue lease.",
+            );
+          if (!(await publicationAuthority(go.plan)))
+            throw new BuilderGitRefusal(
+              "The current Host policy or claim does not authorize this Builder plan.",
+            );
           const [repo, protectedPaths] = await Promise.all([
             get(root, z.object({ default_branch: z.string() })),
             options.releaseRecipeFiles(),
@@ -3613,6 +3634,68 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     wake();
   }
 
+  async function clearPublicationWait(wait: BuilderPublicationWait) {
+    const questions = operationInput.questions;
+    const old = (await questions.readQuestions(wait.agentId)).find((q) => q.id === wait.questionId);
+    if (old?.status === "open")
+      await questions.mutateQuestions(wait.agentId, { operation: "withdraw", id: wait.questionId });
+    await state.mutate(projectId, (current: RuntimeLedger) => {
+      if (current.builderPublicationWaits?.[issue]?.questionId === wait.questionId)
+        delete current.builderPublicationWaits[issue];
+    });
+  }
+
+  async function publicationWait(runner: RunnerRecord, reason: string | null) {
+    const data: RuntimeLedger & ReplyLedger = await ledger();
+    const wait = data.builderPublicationWaits?.[issue];
+    if (wait && (wait.agentId !== runner.agentId || !reason)) await clearPublicationWait(wait);
+    if (!reason) return;
+    if (!wait || wait.agentId !== runner.agentId || wait.reason !== reason) {
+      await state.mutate(projectId, (current: RuntimeLedger) => {
+        const waits = (current.builderPublicationWaits ??= {});
+        const previous = waits[issue];
+        waits[issue] = {
+          agentId: runner.agentId,
+          reason,
+          questionId: previous?.questionId ?? randomUUID(),
+        };
+      });
+      return;
+    }
+    // A local question is visible in the global Open questions card. It grants no issue action.
+    const pending = Object.values(data.builderReplyPublications ?? {}).some(
+      (entry) => entry.issue === issue && entry.agentId === runner.agentId && entry.pull === null,
+    );
+    if (
+      reason === builderBusyReason ||
+      !pending ||
+      !(await builderAuthority()) ||
+      builder(data)?.agentId !== runner.agentId
+    )
+      return;
+    const questions = operationInput.questions;
+    const prior = (await questions.readQuestions(runner.agentId)).find(
+      (q) => q.id === wait.questionId,
+    );
+    if (prior) {
+      if (prior.status === "open" && prior.why !== reason)
+        await questions.mutateQuestions(runner.agentId, {
+          operation: "update",
+          id: prior.id,
+          why: reason,
+        });
+      return;
+    }
+    await questions.mutateQuestions(runner.agentId, {
+      operation: "ask",
+      id: wait.questionId,
+      question: `How should the Factory operator resolve the blocked review pull request for issue #${issue}?`,
+      why: reason,
+      recommendedDefault:
+        "Keep the pushed commit for review and resolve the reported publication refusal.",
+    });
+  }
+
   async function captureBuilder(runner: RunnerRecord): Promise<void> {
     if (!publication) return;
     try {
@@ -3620,6 +3703,11 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       if (!reply) {
         if ((await ledger()).replanRequests?.[issue])
           await captureBuilderPlan(runner.agentId, null);
+        return;
+      }
+      if (await publication.resumePendingPull(runner)) {
+        await publicationWait(runner, null);
+        wake();
         return;
       }
       const proposed = readBuilderPlanReply(reply, issue);
@@ -3630,12 +3718,15 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       } else {
         await captureBuilderPlan(runner.agentId, null);
       }
+      await publicationWait(runner, null);
     } catch (error) {
-      if (!(error instanceof BuilderGitRefusal)) throw error;
+      if (!(error instanceof BuilderGitRefusal || error instanceof GitHubWriteBudgetExceeded))
+        throw error;
       options.runner.logger.warn(
-        { issue, agentId: runner.agentId, error },
+        { issue, agentId: runner.agentId, reason: error.message },
         "Factory refused Builder publication",
       );
+      await publicationWait(runner, error.message);
     }
   }
 
@@ -4223,7 +4314,9 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     const hold = activeIssueHold(data, issue, now());
     let stageName = stage?.kind ?? "queued";
     let waitingOn =
-      privatePlanRecoveryWait ?? issueWaitReason(stage, entry, data.runtimeClaims?.[issue]?.status);
+      data.builderPublicationWaits?.[issue]?.reason ??
+      privatePlanRecoveryWait ??
+      issueWaitReason(stage, entry, data.runtimeClaims?.[issue]?.status);
     const deadlines = Object.entries(data.deadlines)
       .filter(([id, wait]) => id.startsWith(waitPrefix(issue)) && wait.firedAt === null)
       .map(([, wait]) => wait.deadline)
