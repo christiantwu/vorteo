@@ -1034,11 +1034,26 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       expect(Date.now() - started).toBeLessThan(1000);
       expect(fx.applyDecision).not.toHaveBeenCalled();
 
-      // Fence-heavy malformed input (many openers, no valid closing fence) also fails closed without quadratic backtracking.
+      // An unterminated opening JSON fence ending right at the object's `}` must never dispatch.
+      const unclosedSingleFence = [
+        "```json",
+        JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "replan", issue: 157, reason: "Unterminated fence" } },
+        }),
+      ].join("\n");
+      fx.setReceiptTurnId("turn-unclosed-fence");
+      fx.lastReply.mockResolvedValue(unclosedSingleFence);
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision. Expected one JSON object.",
+      );
+      expect(fx.applyDecision).not.toHaveBeenCalled();
+
+      // Fence-heavy malformed input (many openers, ending right at `}` with no closing fence) also fails closed without quadratic backtracking.
       const fenceHeavy = `${"```json\n".repeat(10_000)}${JSON.stringify({
         method: "decide",
         input: { decision: { kind: "replan", issue: 157, reason: "Unclosed fence" } },
-      })}\ntrailing`;
+      })}`;
       fx.setReceiptTurnId("turn-fence-dos");
       fx.lastReply.mockResolvedValue(fenceHeavy);
       const fenceStarted = Date.now();

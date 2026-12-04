@@ -158,10 +158,19 @@ interface RunnerReply {
   privateFollowUp?: string;
 }
 
+interface OpenFence {
+  char: "`" | "~";
+  len: number;
+  lineStart: number;
+  lineEnd: number;
+  openLine: string;
+}
+
 interface CandidateReply {
   reply: RunnerReply;
   start: number;
   end: number;
+  openFence: OpenFence | null;
 }
 
 interface ScanBudget {
@@ -223,11 +232,51 @@ function findBalancedObjectEnd(text: string, start: number, budget: ScanBudget):
   return -1;
 }
 
+function updateFenceStateAtLineStart(
+  text: string,
+  lineStart: number,
+  current: OpenFence | null,
+): OpenFence | null {
+  let cursor = lineStart;
+  while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) {
+    cursor++;
+  }
+  const ch = text[cursor];
+  if (ch !== "`" && ch !== "~") return current;
+  let endMarker = cursor;
+  while (endMarker < text.length && text[endMarker] === ch) {
+    endMarker++;
+  }
+  const markerLen = endMarker - cursor;
+  if (markerLen < 3) return current;
+  const newline = text.indexOf("\n", endMarker);
+  const lineEnd = newline < 0 ? text.length : newline;
+  const rest = text.slice(endMarker, lineEnd).replace(/\r$/, "");
+  if (current) {
+    if (ch === current.char && markerLen >= current.len && rest.trim() === "") {
+      return null;
+    }
+    return current;
+  }
+  if (ch === "`" && rest.includes("`")) return null;
+  return {
+    char: ch,
+    len: markerLen,
+    lineStart,
+    lineEnd,
+    openLine: text.slice(lineStart, lineEnd).replace(/\r$/, "").trimEnd().toLowerCase(),
+  };
+}
+
 function findDecisionObjects(trimmed: string): CandidateReply[] | null {
   const budget: ScanBudget = { remaining: maxRunnerReplyScanWork, exhausted: false };
   const matches: CandidateReply[] = [];
+  let openFence: OpenFence | null = null;
   for (let i = 0; i < trimmed.length; i++) {
     if (!consumeScanBudget(budget, 1)) return null;
+    if (i === 0 || trimmed[i - 1] === "\n") {
+      openFence = updateFenceStateAtLineStart(trimmed, i, openFence);
+    }
     if (trimmed[i] !== "{") continue;
     const end = findBalancedObjectEnd(trimmed, i, budget);
     if (budget.exhausted) return null;
@@ -236,7 +285,7 @@ function findDecisionObjects(trimmed: string): CandidateReply[] | null {
     if (!consumeScanBudget(budget, candidateText.length)) return null;
     const reply = tryParseRunnerReply(candidateText);
     if (!reply) continue;
-    matches.push({ reply, start: i, end: end + 1 });
+    matches.push({ reply, start: i, end: end + 1, openFence });
     if (matches.length > 1) return matches;
     i = end;
   }
@@ -261,34 +310,20 @@ function isOnlyWhitespace(text: string, start: number, end: number): boolean {
 }
 
 function isStandaloneTrailingDecision(trimmed: string, candidate: CandidateReply): boolean {
-  if (candidate.end === trimmed.length) {
+  if (!candidate.openFence) {
+    if (candidate.end !== trimmed.length) return false;
     return candidate.start === 0 || isOnlyHorizontalSpaceOnLineBefore(trimmed, candidate.start);
   }
+  const { openFence } = candidate;
+  if (openFence.char !== "`" || openFence.len !== 3) return false;
+  if (openFence.openLine !== "```" && openFence.openLine !== "```json") return false;
+  if (openFence.lineEnd >= candidate.start) return false;
+  if (!isOnlyWhitespace(trimmed, openFence.lineEnd, candidate.start)) return false;
   if (!trimmed.endsWith("```")) return false;
   const closeFenceStart = trimmed.length - 3;
-  const closeNewline = closeFenceStart - 1;
-  if (closeNewline < candidate.end || trimmed[closeNewline] !== "\n") return false;
-  if (!isOnlyWhitespace(trimmed, candidate.end, closeNewline)) return false;
-
-  let cursor = candidate.start - 1;
-  while (
-    cursor >= 0 &&
-    (trimmed[cursor] === " " ||
-      trimmed[cursor] === "\t" ||
-      trimmed[cursor] === "\r" ||
-      trimmed[cursor] === "\n")
-  ) {
-    cursor--;
-  }
-  const openLineEnd = trimmed.indexOf("\n", cursor + 1);
-  if (openLineEnd < 0 || openLineEnd >= candidate.start) return false;
-  const openLineStart = cursor < 0 ? 0 : trimmed.lastIndexOf("\n", cursor) + 1;
-  const openLine = trimmed
-    .slice(openLineStart, openLineEnd)
-    .replace(/\r$/, "")
-    .trimEnd()
-    .toLowerCase();
-  return openLine === "```" || openLine === "```json";
+  const closeLineStart = trimmed.lastIndexOf("\n", closeFenceStart - 1) + 1;
+  if (closeLineStart !== closeFenceStart || closeLineStart <= candidate.end) return false;
+  return isOnlyWhitespace(trimmed, candidate.end, closeLineStart);
 }
 
 function runnerReply(text: string): RunnerReply | null {
