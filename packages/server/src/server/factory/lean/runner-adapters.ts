@@ -661,6 +661,28 @@ export function createLocalRunnerRuntime(deps: LocalRunnerDependencies) {
         ? reply.slice(separator.length)
         : reply;
     },
+    async lastReplyReceipt(runner) {
+      const text = await this.lastReply(runner);
+      if (!text) return null;
+      const live = agentManager.getAgent(runner.agentId);
+      const stored = await agentStorage.get(runner.agentId);
+      const timeline = live ? agentManager.getTimeline(runner.agentId) : [];
+      const assistantCount = timeline.filter((item) => item.type === "assistant_message").length;
+      const liveActivity =
+        live && "lastActivityAt" in live && live.lastActivityAt instanceof Date
+          ? live.lastActivityAt.toISOString()
+          : null;
+      const liveUserMessage =
+        live && "lastUserMessageAt" in live && live.lastUserMessageAt instanceof Date
+          ? live.lastUserMessageAt.toISOString()
+          : null;
+      const id = JSON.stringify({
+        assistantCount,
+        lastUserMessageAt: liveUserMessage ?? stored?.lastUserMessageAt ?? null,
+        lastActivityAt: liveActivity ?? stored?.lastActivityAt ?? null,
+      });
+      return { text, id };
+    },
     async readUsage({ serverId, agentId }) {
       requireLocal(serverId);
       const live = agentManager.getAgent(agentId)?.lastUsage;

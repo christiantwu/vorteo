@@ -6,18 +6,16 @@ import type { StoredAgentRecord } from "../../agent/agent-storage.js";
 import type { WorkspaceRecord } from "../../workspace-registry.js";
 import { createAppliedSeqStore } from "../../session-host/applied-store.js";
 import { sessionHostPaths } from "../../session-host/host-files.js";
+import type { ClaimState } from "../project/state.js";
 import { createOperationRuntime, type OperationRuntimeInput } from "./operation-runtime.js";
 import { recoverPausedLean } from "./pause.js";
 import { createLeanStateStore } from "./state.js";
-import type { LeanLedger } from "./types.js";
+import type { LeanLedger, RunnerRef, RunnerStatus } from "./types.js";
 
 const now = () => new Date("2026-12-04T02:55:00.000Z");
 
 type ExtendedLedger = LeanLedger & {
-  runtimeClaims?: Record<
-    string,
-    { status: "held"; branch: string; attemptId: string; baseSha: string; startedAt: string }
-  >;
+  runtimeClaims?: Record<string, ClaimState>;
   runtimeMerges?: Record<number, { settled?: boolean }>;
   pausedHostReleaseIntents?: Record<number, { pauseId: string }>;
 };
@@ -44,6 +42,17 @@ async function createClosedLegacyFixture(home: string) {
       seenUnchangedSince: "2026-12-03T20:03:44.586Z",
       released: true,
     };
+    // Unrelated foreign lease on issue #204 (e.g. VortLab M5) must stay untouched.
+    ledger.leases[204] = {
+      issue: 204,
+      branch: "factory/issue-204",
+      installation: "srv_m5/prj_m5",
+      protocol: 1,
+      expiresAt: "2026-12-04T04:48:03.000Z",
+      renewedAt: "2026-12-04T02:48:03.000Z",
+      seenUnchangedSince: "2026-12-04T02:48:03.000Z",
+      released: false,
+    };
     ledger.runtimeClaims = {
       "157": {
         status: "held",
@@ -51,6 +60,17 @@ async function createClosedLegacyFixture(home: string) {
         attemptId: "ef5d93b9-967a-4987-9ddf-58138fdcbaa8",
         baseSha: "944fcff1ce426019e26f9c13a2f395491fff391e",
         startedAt: "2026-12-02T22:39:34.154Z",
+        claimedAt: "2026-12-02T22:39:34.154Z",
+        archivesAtClaim: [],
+      },
+      "204": {
+        status: "held",
+        branch: "factory/issue-204",
+        attemptId: "foreign-204",
+        baseSha: "1111111111111111111111111111111111111111",
+        startedAt: "2026-12-03T20:00:00.000Z",
+        claimedAt: "2026-12-03T20:00:00.000Z",
+        archivesAtClaim: [],
       },
     };
     ledger.runners[builderId] = {
@@ -89,6 +109,12 @@ async function createClosedLegacyFixture(home: string) {
       firedAt: null,
       breaches: 1,
     };
+    ledger.deadlines["runtime-wait:204:building:def"] = {
+      since: "2026-12-04T02:00:00.000Z",
+      deadline: "2026-12-04T05:00:00.000Z",
+      firedAt: null,
+      breaches: 0,
+    };
     ledger.pendingEvents.push(
       {
         routed: {
@@ -122,6 +148,23 @@ async function createClosedLegacyFixture(home: string) {
           },
         },
         queuedAt: "2026-12-03T07:07:14.671Z",
+        deliveredAt: null,
+      },
+      {
+        routed: {
+          id: "evt-204-unrelated",
+          at: "2026-12-04T02:10:00.000Z",
+          class: "judgment",
+          issue: 204,
+          event: {
+            kind: "stall",
+            issue: 204,
+            stage: "building",
+            waitingSince: "2026-12-04T02:00:00.000Z",
+            deadline: "2026-12-04T02:10:00.000Z",
+          },
+        },
+        queuedAt: "2026-12-04T02:10:00.000Z",
         deliveredAt: null,
       },
     );
@@ -183,6 +226,9 @@ async function createClosedLegacyFixture(home: string) {
     ],
   ]);
 
+  let paused = true;
+  let leanPauseId: string | undefined = "pause-157";
+
   return {
     projectId,
     serverId,
@@ -192,13 +238,17 @@ async function createClosedLegacyFixture(home: string) {
     leadId,
     storedAgents,
     workspaces,
+    setPaused(next: boolean, nextPauseId?: string) {
+      paused = next;
+      leanPauseId = nextPauseId;
+    },
     readProject: async () => ({
       mode: "lean" as const,
       repository,
       enabled: true,
-      paused: true,
+      paused,
       cleanupPending: true,
-      leanPauseId: "pause-157",
+      leanPauseId,
       roles: {},
       workers: {
         planning: true,
@@ -212,63 +262,18 @@ async function createClosedLegacyFixture(home: string) {
 }
 
 describe("paused recovery for closed legacy local runners after machine transition", () => {
-  it("settles closed Builder and foreman-op ledger records, stale claim, deadlines, and pending events for a closed GitHub issue while preserving remote branch evidence", async () => {
+  it("settles closed Builder and foreman-op ledger records, stale claim, deadlines, and pending events on a 200 closed GitHub response, stays idempotent on repeat, and preserves foreign custody", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-"));
     try {
       const fx = await createClosedLegacyFixture(home);
       const rest = vi.fn(async (method: string, route: string) => {
         if (method === "GET" && route === "repos/terran-labs/mira/issues/157") {
-          return { number: 157, state: "closed" };
+          return { status: 200, body: { number: 157, state: "closed" } };
         }
         throw new Error(`Unexpected GitHub call: ${method} ${route}`);
       });
 
-      await recoverPausedLean({
-        projectId: fx.projectId,
-        paseoHome: home,
-        serverId: fx.serverId,
-        environment: "host",
-        readProject: fx.readProject,
-        state: fx.state,
-        now,
-        workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
-        runner: {
-          agentStorage: { get: async (id) => fx.storedAgents.get(id) ?? null },
-          agentManager: {
-            getAgent: () => null,
-            hasInFlightRun: () => false,
-            cancelAgentRun: vi.fn(),
-            closeAgent: vi.fn(),
-          },
-        },
-        github: { rest },
-        claimMode: async () => "machine",
-        retryMachineClaims: vi.fn(async () => {}),
-        canReleaseLeases: vi.fn(async () => false),
-      });
-
-      expect(rest).toHaveBeenCalledTimes(1);
-      expect(rest).toHaveBeenCalledWith("GET", "repos/terran-labs/mira/issues/157");
-      const saved: ExtendedLedger = await fx.state.read(fx.projectId);
-      expect(saved.runners[fx.builderId].closedAt).toBe(now().toISOString());
-      expect(saved.runners[fx.leadId].closedAt).toBe(now().toISOString());
-      expect(saved.runtimeClaims?.["157"]).toBeUndefined();
-      expect(saved.deadlines["runtime-wait:157:parked:abc"]).toBeUndefined();
-      expect(saved.answeredEvents["evt-157-building"]).toBe(now().toISOString());
-      expect(saved.answeredEvents["evt-157-parked"]).toBe(now().toISOString());
-      expect(saved.leases[157].released).toBe(true);
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
-  });
-
-  it("refuses fail-closed when the GitHub issue is still open", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-open-"));
-    try {
-      const fx = await createClosedLegacyFixture(home);
-      const rest = vi.fn(async () => ({ number: 157, state: "open" }));
-
-      await expect(
+      const runRecovery = () =>
         recoverPausedLean({
           projectId: fx.projectId,
           paseoHome: home,
@@ -291,25 +296,243 @@ describe("paused recovery for closed legacy local runners after machine transiti
           claimMode: async () => "machine",
           retryMachineClaims: vi.fn(async () => {}),
           canReleaseLeases: vi.fn(async () => false),
-        }),
-      ).rejects.toThrow("machine claims or runners still in custody");
+        });
 
+      await runRecovery();
+      // Repeated cleanup call after settlement is idempotent and makes no further GitHub calls.
+      await runRecovery();
+
+      expect(rest).toHaveBeenCalledTimes(1);
+      expect(rest).toHaveBeenCalledWith("GET", "repos/terran-labs/mira/issues/157");
       const saved: ExtendedLedger = await fx.state.read(fx.projectId);
-      expect(saved.runners[fx.builderId].closedAt).toBeNull();
-      expect(saved.runners[fx.leadId].closedAt).toBeNull();
-      expect(saved.runtimeClaims?.["157"]?.status).toBe("held");
+      expect(saved.runners[fx.builderId].closedAt).toBe(now().toISOString());
+      expect(saved.runners[fx.leadId].closedAt).toBe(now().toISOString());
+      expect(saved.runtimeClaims?.["157"]).toBeUndefined();
+      expect(saved.deadlines["runtime-wait:157:parked:abc"]).toBeUndefined();
+      expect(saved.answeredEvents["evt-157-building"]).toBe(now().toISOString());
+      expect(saved.answeredEvents["evt-157-parked"]).toBe(now().toISOString());
+      expect(saved.leases[157].released).toBe(true);
+      // Foreign lease, unrelated claim, unrelated deadline, and unrelated pending event are preserved.
+      expect(saved.leases[204].released).toBe(false);
+      expect(saved.runtimeClaims?.["204"]?.attemptId).toBe("foreign-204");
+      expect(saved.deadlines["runtime-wait:204:building:def"]).toBeDefined();
+      expect(saved.answeredEvents["evt-204-unrelated"]).toBeUndefined();
     } finally {
       await rm(home, { recursive: true, force: true });
     }
   });
 
-  it("refuses fail-closed when a runner still has a session-host applied sequence or machine hostBuilderAssignment", async () => {
+  it("refuses fail-closed on non-200 GitHub status or open issue, and recovers on a later clean retry", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-open-"));
+    try {
+      const fx = await createClosedLegacyFixture(home);
+      const rest = vi
+        .fn()
+        .mockResolvedValueOnce({ status: 500, body: { number: 157, state: "closed" } })
+        .mockResolvedValueOnce({ status: 200, body: { number: 157, state: "open" } })
+        .mockResolvedValueOnce({ status: 200, body: { number: 157, state: "closed" } });
+
+      const runRecovery = () =>
+        recoverPausedLean({
+          projectId: fx.projectId,
+          paseoHome: home,
+          serverId: fx.serverId,
+          environment: "host",
+          readProject: fx.readProject,
+          state: fx.state,
+          now,
+          workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
+          runner: {
+            agentStorage: { get: async (id) => fx.storedAgents.get(id) ?? null },
+            agentManager: {
+              getAgent: () => null,
+              hasInFlightRun: () => false,
+              cancelAgentRun: vi.fn(),
+              closeAgent: vi.fn(),
+            },
+          },
+          github: { rest },
+          claimMode: async () => "machine",
+          retryMachineClaims: vi.fn(async () => {}),
+          canReleaseLeases: vi.fn(async () => false),
+        });
+
+      await expect(runRecovery()).rejects.toThrow("machine claims or runners still in custody");
+      await expect(runRecovery()).rejects.toThrow("machine claims or runners still in custody");
+      const unchanged: ExtendedLedger = await fx.state.read(fx.projectId);
+      expect(unchanged.runners[fx.builderId].closedAt).toBeNull();
+      expect(unchanged.runtimeClaims?.["157"]?.status).toBe("held");
+
+      // Interrupted/failed pass leaves state intact for a subsequent valid retry.
+      await expect(runRecovery()).resolves.toBeUndefined();
+      const settled: ExtendedLedger = await fx.state.read(fx.projectId);
+      expect(settled.runners[fx.builderId].closedAt).toBe(now().toISOString());
+      expect(settled.runtimeClaims?.["157"]).toBeUndefined();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses fail-closed on conflict claims, missing released lease, replaced claim during GitHub I/O, and resume during the second storage read", async () => {
+    // 1. Disputed conflict claim must never be erased.
+    const home1 = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-conflict-"));
+    try {
+      const fx = await createClosedLegacyFixture(home1);
+      await fx.state.mutate(fx.projectId, (ledger: ExtendedLedger) => {
+        ledger.runtimeClaims!["157"].status = "conflict";
+      });
+      const rest = vi.fn(async () => ({ status: 200, body: { number: 157, state: "closed" } }));
+      await expect(
+        recoverPausedLean({
+          projectId: fx.projectId,
+          paseoHome: home1,
+          serverId: fx.serverId,
+          environment: "host",
+          readProject: fx.readProject,
+          state: fx.state,
+          now,
+          workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
+          runner: {
+            agentStorage: { get: async (id) => fx.storedAgents.get(id) ?? null },
+            agentManager: {
+              getAgent: () => null,
+              hasInFlightRun: () => false,
+              cancelAgentRun: vi.fn(),
+              closeAgent: vi.fn(),
+            },
+          },
+          github: { rest },
+          claimMode: async () => "machine",
+          retryMachineClaims: vi.fn(async () => {}),
+          canReleaseLeases: vi.fn(async () => false),
+        }),
+      ).rejects.toThrow("machine claims or runners still in custody");
+      expect(rest).not.toHaveBeenCalled();
+      expect(
+        ((await fx.state.read(fx.projectId)) as ExtendedLedger).runtimeClaims?.["157"]?.status,
+      ).toBe("conflict");
+    } finally {
+      await rm(home1, { recursive: true, force: true });
+    }
+
+    // 2. Claim replaced and new event queued during GitHub I/O aborts without modifying new state.
+    const home2 = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-race-"));
+    try {
+      const fx = await createClosedLegacyFixture(home2);
+      const replaceClaimAndQueueEvent = (ledger: ExtendedLedger) => {
+        ledger.runtimeClaims!["157"] = {
+          ...ledger.runtimeClaims!["157"],
+          attemptId: "replacement-attempt",
+        };
+        ledger.pendingEvents.push({
+          routed: {
+            id: "evt-157-new-during-io",
+            at: "2026-12-04T02:55:00.000Z",
+            class: "judgment",
+            issue: 157,
+            event: {
+              kind: "stall",
+              issue: 157,
+              stage: "building",
+              waitingSince: "2026-12-04T02:54:00.000Z",
+              deadline: "2026-12-04T02:55:00.000Z",
+            },
+          },
+          queuedAt: "2026-12-04T02:55:00.000Z",
+          deliveredAt: null,
+        });
+      };
+      const rest = vi.fn(async () => {
+        await fx.state.mutate(fx.projectId, replaceClaimAndQueueEvent);
+        return { status: 200, body: { number: 157, state: "closed" } };
+      });
+      await expect(
+        recoverPausedLean({
+          projectId: fx.projectId,
+          paseoHome: home2,
+          serverId: fx.serverId,
+          environment: "host",
+          readProject: fx.readProject,
+          state: fx.state,
+          now,
+          workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
+          runner: {
+            agentStorage: { get: async (id) => fx.storedAgents.get(id) ?? null },
+            agentManager: {
+              getAgent: () => null,
+              hasInFlightRun: () => false,
+              cancelAgentRun: vi.fn(),
+              closeAgent: vi.fn(),
+            },
+          },
+          github: { rest },
+          claimMode: async () => "machine",
+          retryMachineClaims: vi.fn(async () => {}),
+          canReleaseLeases: vi.fn(async () => false),
+        }),
+      ).rejects.toThrow("machine claims or runners still in custody");
+      const saved: ExtendedLedger = await fx.state.read(fx.projectId);
+      expect(saved.runtimeClaims?.["157"]?.attemptId).toBe("replacement-attempt");
+      expect(saved.answeredEvents["evt-157-new-during-io"]).toBeUndefined();
+      expect(saved.runners[fx.builderId].closedAt).toBeNull();
+    } finally {
+      await rm(home2, { recursive: true, force: true });
+    }
+
+    // 3. Owner resumes Factory during the second round of agentStorage reads -> aborts without mutating.
+    const home3 = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-resume-"));
+    try {
+      const fx = await createClosedLegacyFixture(home3);
+      let storageReads = 0;
+      const rest = vi.fn(async () => ({ status: 200, body: { number: 157, state: "closed" } }));
+      await expect(
+        recoverPausedLean({
+          projectId: fx.projectId,
+          paseoHome: home3,
+          serverId: fx.serverId,
+          environment: "host",
+          readProject: fx.readProject,
+          state: fx.state,
+          now,
+          workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
+          runner: {
+            agentStorage: {
+              get: async (id) => {
+                storageReads++;
+                // First pass reads both runners (reads 1 & 2); resume happens during the second pass (read 3).
+                if (storageReads === 3) fx.setPaused(false, undefined);
+                return fx.storedAgents.get(id) ?? null;
+              },
+            },
+            agentManager: {
+              getAgent: () => null,
+              hasInFlightRun: () => false,
+              cancelAgentRun: vi.fn(),
+              closeAgent: vi.fn(),
+            },
+          },
+          github: { rest },
+          claimMode: async () => "machine",
+          retryMachineClaims: vi.fn(async () => {}),
+          canReleaseLeases: vi.fn(async () => false),
+        }),
+      ).rejects.toThrow("Factory pause authority changed during cleanup.");
+      const saved: ExtendedLedger = await fx.state.read(fx.projectId);
+      expect(saved.runners[fx.builderId].closedAt).toBeNull();
+      expect(saved.runtimeClaims?.["157"]?.status).toBe("held");
+      expect(saved.answeredEvents["evt-157-building"]).toBeUndefined();
+    } finally {
+      await rm(home3, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses fail-closed when a runner still has a session-host applied sequence, missing lease, or machine hostBuilderAssignment", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-hosted-"));
     try {
       const fx = await createClosedLegacyFixture(home);
       const applied = createAppliedSeqStore(sessionHostPaths(home));
       await applied.write(fx.builderId, { hostId: "host-1", lastAppliedSeq: 42 });
-      const rest = vi.fn(async () => ({ number: 157, state: "closed" }));
+      const rest = vi.fn(async () => ({ status: 200, body: { number: 157, state: "closed" } }));
 
       await expect(
         recoverPausedLean({
@@ -342,14 +565,7 @@ describe("paused recovery for closed legacy local runners after machine transiti
       try {
         const fx2 = await createClosedLegacyFixture(home2);
         await fx2.state.mutate(fx2.projectId, (ledger) => {
-          ledger.hostBuilderAssignments = {
-            [fx2.builderId]: {
-              issue: 157,
-              generation: "gen-1",
-              workspaceId: "wks_builder_157",
-              cwd: "/tmp/builder-157",
-            },
-          };
+          delete ledger.leases[157];
         });
         await expect(
           recoverPausedLean({
@@ -392,6 +608,8 @@ function createLeadFixture(paseoHome: string) {
   const applyDecision = vi.fn<OperationRuntimeInput["actions"]["applyDecision"]>(async () => {});
   const prompt = vi.fn<OperationRuntimeInput["runners"]["prompt"]>(async () => "sent");
   const lastReply = vi.fn<OperationRuntimeInput["runners"]["lastReply"]>(async () => null);
+  const statusListeners = new Set<(runner: RunnerRef, status: RunnerStatus) => void>();
+  let receiptTurnId: string | null = null;
   const input: OperationRuntimeInput = {
     paseoHome,
     projectId,
@@ -449,7 +667,15 @@ function createLeadFixture(paseoHome: string) {
       }),
       reattach: async () => ({ attached: [], gone: [] }),
       lastReply,
-      onStatus: () => () => {},
+      async lastReplyReceipt(runner) {
+        const text = await lastReply(runner);
+        if (!text) return null;
+        return { text, id: receiptTurnId ?? "" };
+      },
+      onStatus(listener) {
+        statusListeners.add(listener);
+        return () => statusListeners.delete(listener);
+      },
     },
   };
   return {
@@ -458,6 +684,12 @@ function createLeadFixture(paseoHome: string) {
     applyDecision,
     prompt,
     lastReply,
+    setReceiptTurnId(id: string | null) {
+      receiptTurnId = id;
+    },
+    emitStatus(runner: RunnerRef, status: RunnerStatus) {
+      for (const listener of statusListeners) listener(runner, status);
+    },
     open: () => createOperationRuntime(input),
   };
 }
@@ -480,6 +712,7 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       expect(fx.briefs[0]).toContain("You have no tools in this session");
       expect(fx.briefs[0]).toContain('kind "replan" (issue, reason)');
 
+      fx.setReceiptTurnId("turn-1");
       fx.lastReply.mockResolvedValueOnce(
         [
           "The builder has stalled for three hours without pushing.",
@@ -503,7 +736,7 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
     }
   });
 
-  it("prompts on unparseable or schema-invalid Lead replies, avoids infinite loops on static replies, and accepts a corrected turn", async () => {
+  it("rejects inline conflicting decisions and two decisions inside one fence, prompts on schema-invalid replies, and accepts a corrected turn", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "lean-lead-retry-"));
     try {
       const fx = createLeadFixture(home);
@@ -518,39 +751,46 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       await operations.reconcile();
       const runner = (await fx.state.read("fixture")).runners["session-1"];
 
-      // 1. Ambiguous double-fenced reply -> prompts once, does not throw or loop on unchanged text.
-      const ambiguous = [
-        "```json",
+      // 1. Inline first decision on prose line + standalone trailing second decision -> rejected as ambiguous.
+      const inlineConflict = [
+        `Avoid ${JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "block", issue: 157, reason: "First inline" } },
+        })}`,
         JSON.stringify({
           method: "decide",
-          input: { decision: { kind: "replan", issue: 157, reason: "First" } },
+          input: { decision: { kind: "replan", issue: 157, reason: "Second trailing" } },
         }),
-        "```",
-        "```json",
-        JSON.stringify({
-          method: "decide",
-          input: { decision: { kind: "block", issue: 157, reason: "Second" } },
-        }),
-        "```",
       ].join("\n");
-      fx.lastReply.mockResolvedValue(ambiguous);
+      fx.setReceiptTurnId("turn-1");
+      fx.lastReply.mockResolvedValue(inlineConflict);
       await operations.onRunnerIdle(runner);
       await operations.onRunnerIdle(runner);
       expect(fx.prompt).toHaveBeenCalledTimes(1);
       expect(fx.applyDecision).not.toHaveBeenCalled();
 
-      // 2. Schema-invalid JSON (matches 87621aa4's actual mistake: string decision) -> second retry prompt.
-      const wrongSchema = JSON.stringify({
-        method: "decide",
-        input: { decision: "replan", issue: 157, reason: "Wrong shape" },
-      });
-      fx.lastReply.mockResolvedValue(wrongSchema);
+      // 2. Two conflicting decisions inside a single fenced block -> rejected as ambiguous.
+      const doubleInOneFence = [
+        "```json",
+        JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "block", issue: 157, reason: "First" } },
+        }),
+        JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "replan", issue: 157, reason: "Second" } },
+        }),
+        "```",
+      ].join("\n");
+      fx.setReceiptTurnId("turn-2");
+      fx.lastReply.mockResolvedValue(doubleInOneFence);
       await operations.onRunnerIdle(runner);
       await operations.onRunnerIdle(runner);
       expect(fx.prompt).toHaveBeenCalledTimes(2);
       expect(fx.applyDecision).not.toHaveBeenCalled();
 
-      // 3. Corrected standalone trailing JSON object -> succeeds cleanly.
+      // 3. Corrected standalone trailing JSON object on turn 3 -> succeeds cleanly.
+      fx.setReceiptTurnId("turn-3");
       fx.lastReply.mockResolvedValue(
         `Decision ready.\n${JSON.stringify({
           method: "decide",
@@ -565,11 +805,10 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
     }
   });
 
-  it("throws once after exhausting invalid-reply retries and skips identical unchanged replies thereafter", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "lean-lead-exhaust-"));
+  it("counts identical invalid replies on new turns toward exhaustion without stranding the session, while ignoring repeated idle ticks for the same turn", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "lean-lead-identical-turns-"));
     try {
       const fx = createLeadFixture(home);
-      fx.prompt.mockResolvedValue("gone");
       const operations = fx.open();
       await operations.router.route({
         kind: "stall",
@@ -581,13 +820,32 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       await operations.reconcile();
       const runner = (await fx.state.read("fixture")).runners["session-1"];
 
-      fx.lastReply.mockResolvedValue("Plain prose with no JSON decision.");
-      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
-        "Factory Lead returned an invalid decision. Expected one JSON object.",
-      );
-      // Subsequent idle ticks on the exact same unchanged reply do not throw in a loop.
-      await expect(operations.onRunnerIdle(runner)).resolves.toBeUndefined();
+      // Same invalid text returned on three separate completed turns (schema-invalid decision string).
+      const identicalBadReply = JSON.stringify({
+        method: "decide",
+        input: { decision: "replan", issue: 157, reason: "Wrong shape" },
+      });
+      fx.lastReply.mockResolvedValue(identicalBadReply);
+
+      // Turn 1: sends retry 1; repeated idle for Turn 1 is ignored.
+      fx.setReceiptTurnId("turn-1");
+      await operations.onRunnerIdle(runner);
+      await operations.onRunnerIdle(runner);
       expect(fx.prompt).toHaveBeenCalledTimes(1);
+
+      // Turn 2 (identical text, new turn id): sends retry 2; repeated idle for Turn 2 is ignored.
+      fx.setReceiptTurnId("turn-2");
+      await operations.onRunnerIdle(runner);
+      await operations.onRunnerIdle(runner);
+      expect(fx.prompt).toHaveBeenCalledTimes(2);
+
+      // Turn 3 (identical text, new turn id): retries exhausted -> throws once, then skips duplicate idle ticks.
+      fx.setReceiptTurnId("turn-3");
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision schema.",
+      );
+      await expect(operations.onRunnerIdle(runner)).resolves.toBeUndefined();
+      expect(fx.prompt).toHaveBeenCalledTimes(2);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

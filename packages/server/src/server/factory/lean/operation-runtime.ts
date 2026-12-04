@@ -43,7 +43,7 @@ interface SessionAssignment {
   eventIds: string[];
   agentId: string | null;
   replyHash: string | null;
-  invalidReplyHash?: string | null;
+  invalidReplyId?: string | null;
   invalidReplyAttempts?: number;
 }
 
@@ -148,12 +148,19 @@ function createOperationalStore(home: string, projectId: string) {
 
 const maxPrivateFollowUpLength = 500;
 const maxInvalidLeadReplyRetries = 2;
+const maxRunnerReplyScanBytes = 256 * 1024;
 const allowedLeadMethods = new Set(["accept", "send-back", "ask", "decide", "escalate"]);
 
 interface RunnerReply {
   method: string;
   input: Record<string, unknown>;
   privateFollowUp?: string;
+}
+
+interface CandidateReply {
+  reply: RunnerReply;
+  start: number;
+  end: number;
 }
 
 function parseRunnerReplyValue(value: unknown): RunnerReply | null {
@@ -178,32 +185,6 @@ function tryParseRunnerReply(raw: string): RunnerReply | null {
   }
 }
 
-interface CandidateReply {
-  reply: RunnerReply;
-  end: number;
-}
-
-function collectFencedReplies(trimmed: string): {
-  ranges: Array<[number, number]>;
-  matches: CandidateReply[];
-} {
-  const fencePattern = /```(?:[a-z0-9_-]+)?[ \t]*\r?\n([\s\S]*?)\r?\n```/gi;
-  const ranges: Array<[number, number]> = [];
-  const matches: CandidateReply[] = [];
-  for (const match of trimmed.matchAll(fencePattern)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    ranges.push([start, end]);
-    const reply = tryParseRunnerReply(match[1]);
-    if (reply) matches.push({ reply, end });
-  }
-  return { ranges, matches };
-}
-
-function insideRanges(index: number, ranges: readonly [number, number][]): boolean {
-  return ranges.some(([start, end]) => index >= start && index < end);
-}
-
 function findBalancedObjectEnd(text: string, start: number): number {
   let depth = 0;
   let inString = false;
@@ -226,38 +207,57 @@ function findBalancedObjectEnd(text: string, start: number): number {
   return -1;
 }
 
-function collectRawReplies(
-  trimmed: string,
-  excludedRanges: readonly [number, number][],
-): CandidateReply[] {
-  const lineStartPattern = /(?:^|\r?\n)[ \t]*\{/g;
+function findDecisionObjects(trimmed: string): CandidateReply[] {
   const matches: CandidateReply[] = [];
-  for (const match of trimmed.matchAll(lineStartPattern)) {
-    const start = (match.index ?? 0) + match[0].length - 1;
-    if (insideRanges(start, excludedRanges)) continue;
-    const end = findBalancedObjectEnd(trimmed, start);
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== "{") continue;
+    const end = findBalancedObjectEnd(trimmed, i);
     if (end < 0) continue;
-    const reply = tryParseRunnerReply(trimmed.slice(start, end + 1));
-    if (reply) matches.push({ reply, end: end + 1 });
+    const reply = tryParseRunnerReply(trimmed.slice(i, end + 1));
+    if (!reply) continue;
+    matches.push({ reply, start: i, end: end + 1 });
+    if (matches.length > 1) return matches;
+    i = end;
   }
   return matches;
 }
 
+function isStandaloneTrailingDecision(trimmed: string, candidate: CandidateReply): boolean {
+  if (candidate.end === trimmed.length) {
+    if (candidate.start === 0) return true;
+    const before = trimmed.slice(0, candidate.start);
+    return /(?:^|\r?\n)[ \t]*$/.test(before);
+  }
+  const trailingFence = /```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+  if (!trailingFence) return false;
+  const fenceBodyStart = trailingFence.index + trailingFence[0].indexOf("\n") + 1;
+  const fenceBodyEnd = fenceBodyStart + trailingFence[1].length;
+  return (
+    candidate.start >= fenceBodyStart &&
+    candidate.end <= fenceBodyEnd &&
+    trimmed.slice(fenceBodyStart, candidate.start).trim() === "" &&
+    trimmed.slice(candidate.end, fenceBodyEnd).trim() === ""
+  );
+}
+
 function runnerReply(text: string): RunnerReply | null {
   const trimmed = text.trim();
-  if (!trimmed) return null;
-  const direct = tryParseRunnerReply(trimmed);
-  if (direct) return direct;
-  const fenced = collectFencedReplies(trimmed);
-  const raw = collectRawReplies(trimmed, fenced.ranges);
-  const all = [...fenced.matches, ...raw];
-  return all.length === 1 && all[0].end === trimmed.length ? all[0].reply : null;
+  if (!trimmed || trimmed.length > maxRunnerReplyScanBytes) return null;
+  const matches = findDecisionObjects(trimmed);
+  if (matches.length !== 1) return null;
+  return isStandaloneTrailingDecision(trimmed, matches[0]) ? matches[0].reply : null;
 }
 
 export function createOperationRuntime(input: OperationRuntimeInput) {
   const { paseoHome, projectId, state, runners, actions } = input;
   const now = input.now ?? (() => new Date());
   const local = createOperationalStore(paseoHome, projectId);
+  const observedTurns = new Map<string, number>();
+  runners.onStatus((runner, status) => {
+    if (runner.role === "foreman-op" && status.kind === "running") {
+      observedTurns.set(runner.agentId, (observedTurns.get(runner.agentId) ?? 0) + 1);
+    }
+  });
   const intent = createIntentStore(projectId, state, now);
   const activity = createActivityLog(paseoHome, projectId, now);
   const judgmentRouter = createRouter({ projectId, state, now, planAcceptanceEnabled: () => true });
@@ -764,11 +764,27 @@ export function createOperationRuntime(input: OperationRuntimeInput) {
     ].join("\n\n");
   }
 
+  async function readReplyReceipt(
+    runner: RunnerRef,
+  ): Promise<{ text: string; replyId: string } | null> {
+    if (runners.lastReplyReceipt) {
+      const receipt = await runners.lastReplyReceipt(runner);
+      if (!receipt) return null;
+      return {
+        text: receipt.text,
+        replyId: digest([receipt.id || observedTurns.get(runner.agentId) || 0, receipt.text]),
+      };
+    }
+    const text = await runners.lastReply(runner);
+    if (!text) return null;
+    return { text, replyId: digest([observedTurns.get(runner.agentId) ?? 0, text]) };
+  }
+
   async function handleInvalidReply(
     key: string,
     runner: RunnerRef,
     session: SessionAssignment,
-    hash: string,
+    replyId: string,
     issue: number | null,
     reason: string,
   ): Promise<void> {
@@ -783,7 +799,7 @@ export function createOperationRuntime(input: OperationRuntimeInput) {
         await local.update((data) => {
           const current = data.sessions[key];
           if (current?.agentId !== runner.agentId) return;
-          current.invalidReplyHash = hash;
+          current.invalidReplyId = replyId;
           current.invalidReplyAttempts = attempts + 1;
         });
         return;
@@ -791,9 +807,9 @@ export function createOperationRuntime(input: OperationRuntimeInput) {
     }
     await local.update((data) => {
       const current = data.sessions[key];
-      if (current?.agentId === runner.agentId) current.invalidReplyHash = hash;
+      if (current?.agentId === runner.agentId) current.invalidReplyId = replyId;
     });
-    await log(`invalid-lead-reply:${runner.agentId}:${hash}`, {
+    await log(`invalid-lead-reply:${runner.agentId}:${replyId}`, {
       class: "owner",
       kind: "invalid-lead-reply",
       issue,
@@ -854,18 +870,18 @@ export function createOperationRuntime(input: OperationRuntimeInput) {
     if (!(await sessionOwnsEvent(runner, session.eventIds[0]))) return;
     const before = await state.read(projectId);
     if (session.eventIds.every((id) => Object.hasOwn(before.answeredEvents, id))) return;
-    const text = await runners.lastReply(runner);
-    if (!text) return;
-    const hash = digest(text);
-    if (hash === session.replyHash || hash === session.invalidReplyHash) return;
+    const latest = await readReplyReceipt(runner);
+    if (!latest) return;
+    const hash = digest(latest.text);
+    if (hash === session.replyHash || latest.replyId === session.invalidReplyId) return;
     const recordedIssue = before.runners[runner.agentId]?.issue ?? null;
-    const reply = runnerReply(text);
+    const reply = runnerReply(latest.text);
     if (!reply) {
       await handleInvalidReply(
         key,
         runner,
         session,
-        hash,
+        latest.replyId,
         recordedIssue,
         "Factory Lead returned an invalid decision. Expected one JSON object.",
       );
@@ -881,7 +897,7 @@ export function createOperationRuntime(input: OperationRuntimeInput) {
           key,
           runner,
           session,
-          hash,
+          latest.replyId,
           recordedIssue,
           "Factory Lead returned an invalid decision schema.",
         );

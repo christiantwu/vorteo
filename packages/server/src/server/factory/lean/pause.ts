@@ -23,6 +23,7 @@ import type { FactoryGitHub } from "../project/claims.js";
 import {
   ProjectFactoryStateStore,
   projectFactoryStatePath,
+  type ClaimState,
   type ProjectState,
 } from "../project/state.js";
 import { releasePausedLease } from "./issue-comments.js";
@@ -113,7 +114,7 @@ function sealedRunner(ledger: LaunchLedger, agentId: string) {
 type RecoveryLedger = LaunchLedger &
   SecurityLedger & {
     mergeIntents?: Record<string, { issue: number }>;
-    runtimeClaims?: Record<string, { status: string; branch: string }>;
+    runtimeClaims?: Record<string, ClaimState>;
     runtimeMerges?: Record<number, { settled?: boolean }>;
     pausedHostReleaseIntents?: Record<number, unknown>;
   };
@@ -307,9 +308,33 @@ function pausedWork(ledger: LaunchLedger & SecurityLedger, installation: string)
 
 type OpenRunner = LaunchLedger["runners"][string];
 
-function hasBlockingIssueState(ledger: RecoveryLedger, issue: number): boolean {
+interface PinnedClosedIssue {
+  issue: number;
+  lease: LaunchLedger["leases"][number];
+  claim: ClaimState | undefined;
+  deadlineKeys: string[];
+  pendingEventIds: string[];
+}
+
+function hasValidReleasedLeaseAndClaim(
+  ledger: RecoveryLedger,
+  issue: number,
+  installation: string,
+): boolean {
+  const branch = `factory/issue-${issue}`;
   const lease = ledger.leases[issue];
-  if (lease && !lease.released) return true;
+  if (!lease?.released || lease.installation !== installation || lease.branch !== branch)
+    return false;
+  const claim = ledger.runtimeClaims?.[issue];
+  return claim === undefined || (claim.status === "held" && claim.branch === branch);
+}
+
+function hasBlockingIssueState(
+  ledger: RecoveryLedger,
+  issue: number,
+  installation: string,
+): boolean {
+  if (!hasValidReleasedLeaseAndClaim(ledger, issue, installation)) return true;
   if (ledger.pausedHostReleaseIntents?.[issue]) return true;
   if (Object.values(ledger.mergeIntents ?? {}).some((intent) => intent.issue === issue))
     return true;
@@ -327,14 +352,15 @@ function isEligibleLegacyRunnerRecord(
   if (
     runner.closedAt !== null ||
     runner.serverId !== null ||
-    (runner.installation && runner.installation !== installation) ||
+    runner.installation !== installation ||
     runner.issue === null ||
     !Number.isSafeInteger(runner.issue) ||
     runner.issue <= 0
   )
     return false;
   return (
-    !ledger.hostBuilderAssignments?.[runner.agentId] && !hasBlockingIssueState(ledger, runner.issue)
+    !ledger.hostBuilderAssignments?.[runner.agentId] &&
+    !hasBlockingIssueState(ledger, runner.issue, installation)
   );
 }
 
@@ -375,8 +401,9 @@ async function isGitHubIssueClosed(
   issue: number,
 ): Promise<boolean> {
   try {
-    const raw = await github.rest("GET", `repos/${repository}/issues/${issue}`);
-    const parsed = closedGitHubIssueSchema.safeParse(raw);
+    const response = await github.rest("GET", `repos/${repository}/issues/${issue}`);
+    if (response.status !== 200) return false;
+    const parsed = closedGitHubIssueSchema.safeParse(response.body);
     return (
       parsed.success &&
       parsed.data.number === issue &&
@@ -403,11 +430,58 @@ async function allClosedLegacyRunners(
   return true;
 }
 
+function pinClosedIssues(
+  ledger: RecoveryLedger,
+  closedIssues: readonly number[],
+): PinnedClosedIssue[] {
+  return closedIssues.map((issue) => {
+    const waitPrefix = `runtime-wait:${issue}:`;
+    const capacityPrefix = `capacity:${issue}:`;
+    return {
+      issue,
+      lease: structuredClone(ledger.leases[issue]),
+      claim: ledger.runtimeClaims?.[issue]
+        ? structuredClone(ledger.runtimeClaims[issue])
+        : undefined,
+      deadlineKeys: Object.keys(ledger.deadlines).filter(
+        (key) => key.startsWith(waitPrefix) || key.startsWith(capacityPrefix),
+      ),
+      pendingEventIds: ledger.pendingEvents
+        .filter((entry) => entry.routed.issue === issue)
+        .map((entry) => entry.routed.id),
+    };
+  });
+}
+
+function settlePinnedClosedIssues(
+  current: RecoveryLedger,
+  pinnedIssues: readonly PinnedClosedIssue[],
+  closedAt: string,
+): void {
+  for (const pinned of pinnedIssues) {
+    if (
+      !isDeepStrictEqual(current.leases[pinned.issue], pinned.lease) ||
+      !isDeepStrictEqual(current.runtimeClaims?.[pinned.issue], pinned.claim)
+    )
+      throw new Error("Factory paused custody changed during closed-issue recovery.");
+    if (pinned.claim && current.runtimeClaims) delete current.runtimeClaims[pinned.issue];
+    for (const key of pinned.deadlineKeys) delete current.deadlines[key];
+    const pinnedEvents = new Set(pinned.pendingEventIds);
+    for (const entry of current.pendingEvents) {
+      if (entry.routed.issue === pinned.issue && pinnedEvents.has(entry.routed.id)) {
+        entry.deliveredAt ??= closedAt;
+        current.answeredEvents[entry.routed.id] ??= closedAt;
+      }
+    }
+  }
+}
+
 /**
  * After a repository moves from local leases to machine coordination, paused cleanup can still
  * hold legacy local runner records whose agents already closed cleanly and whose issue is closed
  * on GitHub with its lease released. Verify every local and GitHub precondition fail-closed,
- * then settle only those ledger records without touching remote branches or workspaces.
+ * pin the exact custody records before I/O, and settle only those records without touching
+ * remote branches, workspaces, or unrelated sessions.
  */
 async function reconcileClosedLegacyPausedWork(
   input: PauseRecovery,
@@ -433,50 +507,44 @@ async function reconcileClosedLegacyPausedWork(
   if (!(await allClosedLegacyRunners(input, installation, ledger, openRunners, hostedApplied)))
     return;
   const closedIssues = [...new Set(openRunners.map((runner) => runner.issue as number))];
+  const pinnedIssues = pinClosedIssues(ledger, closedIssues);
   for (const issue of closedIssues) {
     if (!(await isGitHubIssueClosed(input.github, repository, issue))) return;
   }
-  await requirePaused();
   const freshLedger: RecoveryLedger = await input.state.read(input.projectId);
-  if (!(await allClosedLegacyRunners(input, installation, freshLedger, openRunners, hostedApplied)))
+  if (
+    freshLedger.revision !== ledger.revision ||
+    !(await allClosedLegacyRunners(input, installation, freshLedger, openRunners, hostedApplied))
+  )
     return;
+  await requirePaused();
   const closedAt = input.now().toISOString();
-  await input.state.mutate(input.projectId, (current: RecoveryLedger) => {
-    const work = pausedWork(current, installation);
-    if (
-      work.issues.size > 0 ||
-      work.pendingLaunches.length > 0 ||
-      work.securityLaunches.length > 0 ||
-      work.openRunners.length !== openRunners.length
-    )
-      throw new Error("Factory paused custody changed during closed-issue recovery.");
-    for (const runner of openRunners) {
-      const saved = current.runners[runner.agentId];
+  await input.state.mutate(
+    input.projectId,
+    (current: RecoveryLedger) => {
+      const work = pausedWork(current, installation);
       if (
-        !isDeepStrictEqual(saved, runner) ||
-        current.hostBuilderAssignments?.[runner.agentId] ||
-        (runner.issue !== null && hasBlockingIssueState(current, runner.issue))
+        work.issues.size > 0 ||
+        work.pendingLaunches.length > 0 ||
+        work.securityLaunches.length > 0 ||
+        work.openRunners.length !== openRunners.length
       )
         throw new Error("Factory paused custody changed during closed-issue recovery.");
-      saved.closedAt = closedAt;
-      saved.closeReason = `Paused recovery: verified closed local runner for closed issue #${runner.issue}.`;
-    }
-    for (const issue of closedIssues) {
-      if (current.runtimeClaims) delete current.runtimeClaims[issue];
-      const waitPrefix = `runtime-wait:${issue}:`;
-      const capacityPrefix = `capacity:${issue}:`;
-      for (const key of Object.keys(current.deadlines)) {
-        if (key.startsWith(waitPrefix) || key.startsWith(capacityPrefix))
-          delete current.deadlines[key];
+      for (const runner of openRunners) {
+        const saved = current.runners[runner.agentId];
+        if (
+          !isDeepStrictEqual(saved, runner) ||
+          current.hostBuilderAssignments?.[runner.agentId] ||
+          (runner.issue !== null && hasBlockingIssueState(current, runner.issue, installation))
+        )
+          throw new Error("Factory paused custody changed during closed-issue recovery.");
+        saved.closedAt = closedAt;
+        saved.closeReason = `Paused recovery: verified closed local runner for closed issue #${runner.issue}.`;
       }
-      for (const entry of current.pendingEvents) {
-        if (entry.routed.issue === issue) {
-          entry.deliveredAt ??= closedAt;
-          current.answeredEvents[entry.routed.id] ??= closedAt;
-        }
-      }
-    }
-  });
+      settlePinnedClosedIssues(current, pinnedIssues, closedAt);
+    },
+    freshLedger.revision,
+  );
 }
 
 async function needsLegacyPause(
@@ -511,6 +579,7 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
   const { repository } = record;
   if (!isRunnerRepository(repository))
     throw new Error("Factory pause requires its saved repository.");
+  const initialPauseId = record.leanPauseId;
   async function requirePaused() {
     const current = await readProject();
     if (
@@ -518,7 +587,8 @@ export async function recoverPausedLean(input: PauseRecovery): Promise<void> {
       !current.paused ||
       current.mode !== "lean" ||
       current.repository !== repository ||
-      current.home?.environment !== record?.home?.environment
+      current.home?.environment !== record?.home?.environment ||
+      current.leanPauseId !== initialPauseId
     )
       throw new Error("Factory pause authority changed during cleanup.");
   }
