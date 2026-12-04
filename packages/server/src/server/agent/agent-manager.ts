@@ -68,7 +68,7 @@ import type {
 import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { ensureAgentLoaded } from "./agent-loading.js";
-import { projectTimelineRows } from "./timeline-projection.js";
+import { projectTimelineRows, type ProjectedTimelineRow } from "./timeline-projection.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
@@ -8808,23 +8808,49 @@ export class AgentManager {
       return { text: liveSegment.text, id: liveSegment.id };
     }
     const durableRows = await this.durableTimelineStore.getCommittedRows(agentId);
-    const lastDurableRow = durableRows.at(-1);
-    if (lastDurableRow?.item.type !== "assistant_message") {
-      return { text: liveSegment.text, id: liveSegment.id };
-    }
-    const durableSegment = this.getLastAssistantReceiptFromRows(durableRows);
+    const prefix = this.getContiguousPrecedingAssistantPrefix(
+      durableRows,
+      liveSegment.startSeq,
+      liveSegment.turnId,
+    );
     return {
-      text: durableSegment ? `${durableSegment.text}${liveSegment.text}` : liveSegment.text,
+      text: prefix ? `${prefix}${liveSegment.text}` : liveSegment.text,
       id: liveSegment.id,
     };
   }
 
+  private getContiguousPrecedingAssistantPrefix(
+    durableRows: readonly AgentTimelineRow[],
+    liveStartSeq: number,
+    turnId: string,
+  ): string {
+    const chunks: string[] = [];
+    let expectedSeq = liveStartSeq - 1;
+    for (let i = durableRows.length - 1; i >= 0; i--) {
+      const row = durableRows[i];
+      if (row.seq > expectedSeq) continue;
+      if (row.seq < expectedSeq) break;
+      if (row.item.type !== "assistant_message" || (row.turnId ?? "") !== turnId) break;
+      chunks.push(row.item.text);
+      expectedSeq -= 1;
+    }
+    return chunks.toReversed().join("");
+  }
+
   private getLastAssistantReceiptFromRows(
-    rows: readonly AgentTimelineRow[],
-  ): { text: string; id: string; startsAtBeginning: boolean } | null {
+    rows: readonly (AgentTimelineRow | ProjectedTimelineRow)[],
+  ): {
+    text: string;
+    id: string;
+    startSeq: number;
+    endSeq: number;
+    turnId: string;
+    startsAtBeginning: boolean;
+  } | null {
     const chunks: string[] = [];
     let endSeq = -1;
-    let endTurnId = "";
+    let startSeq = -1;
+    let turnId = "";
     let startsAtBeginning = false;
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
@@ -8832,17 +8858,27 @@ export class AgentManager {
         if (chunks.length) break;
         continue;
       }
+      const rowStartSeq =
+        "seqStart" in row && typeof row.seqStart === "number" ? row.seqStart : row.seq;
+      const rowEndSeq = "seqEnd" in row && typeof row.seqEnd === "number" ? row.seqEnd : row.seq;
+      const rowTurnId = row.turnId ?? "";
       if (endSeq < 0) {
-        endSeq = row.seq;
-        endTurnId = row.turnId ?? "";
+        endSeq = rowEndSeq;
+        turnId = rowTurnId;
+      } else if (rowTurnId !== turnId || rowEndSeq !== startSeq - 1) {
+        break;
       }
+      startSeq = rowStartSeq;
       chunks.push(row.item.text);
       startsAtBeginning = i === 0;
     }
     if (!chunks.length) return null;
     return {
       text: chunks.toReversed().join(""),
-      id: `timeline:${endSeq}:${endTurnId}`,
+      id: `timeline:${endSeq}:${turnId}`,
+      startSeq,
+      endSeq,
+      turnId,
       startsAtBeginning,
     };
   }

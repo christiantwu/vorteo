@@ -56,6 +56,7 @@ interface PauseRecovery {
   serverId: string;
   environment?: NonNullable<ProjectState["home"]>["environment"];
   readProject(): Promise<ProjectState | undefined>;
+  withLifecycleLock?<T>(operation: () => Promise<T>): Promise<T>;
   runner: {
     agentManager: Pick<AgentManager, "hasInFlightRun" | "cancelAgentRun" | "closeAgent"> & {
       getAgent(id: string): {
@@ -517,35 +518,39 @@ async function reconcileClosedLegacyPausedWork(
     !(await allClosedLegacyRunners(input, installation, freshLedger, openRunners, hostedApplied))
   )
     return;
-  await requirePaused();
-  const closedAt = input.now().toISOString();
-  await input.state.mutate(
-    input.projectId,
-    (current: RecoveryLedger) => {
-      const work = pausedWork(current, installation);
-      if (
-        work.issues.size > 0 ||
-        work.pendingLaunches.length > 0 ||
-        work.securityLaunches.length > 0 ||
-        work.openRunners.length !== openRunners.length
-      )
-        throw new Error("Factory paused custody changed during closed-issue recovery.");
-      for (const runner of openRunners) {
-        const saved = current.runners[runner.agentId];
+  const commit = async () => {
+    await requirePaused();
+    const closedAt = input.now().toISOString();
+    await input.state.mutate(
+      input.projectId,
+      (current: RecoveryLedger) => {
+        const work = pausedWork(current, installation);
         if (
-          !isDeepStrictEqual(saved, runner) ||
-          current.hostBuilderAssignments?.[runner.agentId] ||
-          (runner.issue !== null && hasBlockingIssueState(current, runner.issue, installation))
+          work.issues.size > 0 ||
+          work.pendingLaunches.length > 0 ||
+          work.securityLaunches.length > 0 ||
+          work.openRunners.length !== openRunners.length
         )
           throw new Error("Factory paused custody changed during closed-issue recovery.");
-        saved.closedAt = closedAt;
-        saved.closeReason = `Paused recovery: verified closed local runner for closed issue #${runner.issue}.`;
-      }
-      settlePinnedClosedIssues(current, pinnedIssues, closedAt);
-    },
-    freshLedger.revision,
-    requirePaused,
-  );
+        for (const runner of openRunners) {
+          const saved = current.runners[runner.agentId];
+          if (
+            !isDeepStrictEqual(saved, runner) ||
+            current.hostBuilderAssignments?.[runner.agentId] ||
+            (runner.issue !== null && hasBlockingIssueState(current, runner.issue, installation))
+          )
+            throw new Error("Factory paused custody changed during closed-issue recovery.");
+          saved.closedAt = closedAt;
+          saved.closeReason = `Paused recovery: verified closed local runner for closed issue #${runner.issue}.`;
+        }
+        settlePinnedClosedIssues(current, pinnedIssues, closedAt);
+      },
+      freshLedger.revision,
+      requirePaused,
+    );
+  };
+  if (input.withLifecycleLock) await input.withLifecycleLock(commit);
+  else await commit();
 }
 
 async function needsLegacyPause(

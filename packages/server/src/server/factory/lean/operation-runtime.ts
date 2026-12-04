@@ -243,22 +243,52 @@ function findDecisionObjects(trimmed: string): CandidateReply[] | null {
   return matches;
 }
 
+function isOnlyHorizontalSpaceOnLineBefore(text: string, offset: number): boolean {
+  for (let i = offset - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === "\n") return true;
+    if (ch !== " " && ch !== "\t") return false;
+  }
+  return true;
+}
+
+function isOnlyWhitespace(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const ch = text[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") return false;
+  }
+  return true;
+}
+
 function isStandaloneTrailingDecision(trimmed: string, candidate: CandidateReply): boolean {
   if (candidate.end === trimmed.length) {
-    if (candidate.start === 0) return true;
-    const before = trimmed.slice(0, candidate.start);
-    return /(?:^|\r?\n)[ \t]*$/.test(before);
+    return candidate.start === 0 || isOnlyHorizontalSpaceOnLineBefore(trimmed, candidate.start);
   }
-  const trailingFence = /```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
-  if (!trailingFence) return false;
-  const fenceBodyStart = trailingFence.index + trailingFence[0].indexOf("\n") + 1;
-  const fenceBodyEnd = fenceBodyStart + trailingFence[1].length;
-  return (
-    candidate.start >= fenceBodyStart &&
-    candidate.end <= fenceBodyEnd &&
-    trimmed.slice(fenceBodyStart, candidate.start).trim() === "" &&
-    trimmed.slice(candidate.end, fenceBodyEnd).trim() === ""
-  );
+  if (!trimmed.endsWith("```")) return false;
+  const closeFenceStart = trimmed.length - 3;
+  const closeNewline = closeFenceStart - 1;
+  if (closeNewline < candidate.end || trimmed[closeNewline] !== "\n") return false;
+  if (!isOnlyWhitespace(trimmed, candidate.end, closeNewline)) return false;
+
+  let cursor = candidate.start - 1;
+  while (
+    cursor >= 0 &&
+    (trimmed[cursor] === " " ||
+      trimmed[cursor] === "\t" ||
+      trimmed[cursor] === "\r" ||
+      trimmed[cursor] === "\n")
+  ) {
+    cursor--;
+  }
+  const openLineEnd = trimmed.indexOf("\n", cursor + 1);
+  if (openLineEnd < 0 || openLineEnd >= candidate.start) return false;
+  const openLineStart = cursor < 0 ? 0 : trimmed.lastIndexOf("\n", cursor) + 1;
+  const openLine = trimmed
+    .slice(openLineStart, openLineEnd)
+    .replace(/\r$/, "")
+    .trimEnd()
+    .toLowerCase();
+  return openLine === "```" || openLine === "```json";
 }
 
 function runnerReply(text: string): RunnerReply | null {

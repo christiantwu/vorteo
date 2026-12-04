@@ -2,12 +2,22 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { AgentManager } from "../../agent/agent-manager.js";
 import { AgentStorage, type StoredAgentRecord } from "../../agent/agent-storage.js";
+import { InMemoryAgentTimelineStore } from "../../agent/agent-timeline-store.js";
+import type {
+  AgentTimelineRow,
+  AgentTimelineStore,
+} from "../../agent/agent-timeline-store-types.js";
 import type { WorkspaceRecord } from "../../workspace-registry.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { createAppliedSeqStore } from "../../session-host/applied-store.js";
 import { sessionHostPaths } from "../../session-host/host-files.js";
-import type { ClaimState } from "../project/state.js";
+import {
+  ProjectFactoryStateStore,
+  projectFactoryStatePath,
+  type ClaimState,
+} from "../project/state.js";
 import { createOperationRuntime, type OperationRuntimeInput } from "./operation-runtime.js";
 import { recoverPausedLean } from "./pause.js";
 import { createLocalRunnerRuntime } from "./runner-adapters.js";
@@ -572,6 +582,101 @@ describe("paused recovery for closed legacy local runners after machine transiti
     } finally {
       await rm(home4, { recursive: true, force: true });
     }
+
+    // 5. Shared ProjectFactoryStateStore lifecycle lock serializes cleanup through ledger rename against concurrent resume.
+    const home5 = await mkdtemp(path.join(os.tmpdir(), "lean-closed-legacy-lock-"));
+    try {
+      const fx = await createClosedLegacyFixture(home5);
+      const stateFile = projectFactoryStatePath(home5);
+      const serviceStore = new ProjectFactoryStateStore(stateFile);
+      const bootstrapStore = new ProjectFactoryStateStore(stateFile);
+      await serviceStore.mutate((file) => {
+        file.projects[fx.projectId] = {
+          mode: "lean",
+          repository: fx.repository,
+          enabled: true,
+          paused: true,
+          cleanupPending: true,
+          leanPauseId: "de5051b9-31c8-4eb1-b5e8-237a6465a817",
+          roles: {},
+          workers: {
+            planning: true,
+            plannerProfileId: null,
+            workerProfileId: null,
+            reviewerProfileId: null,
+          },
+          home: { environment: "host", projectId: fx.projectId },
+        };
+      });
+
+      const order: string[] = [];
+      let resumePromise: Promise<void> | null = null;
+      const runConcurrentResume = async () => {
+        await serviceStore.mutate((file) => {
+          file.projects[fx.projectId].paused = false;
+          delete file.projects[fx.projectId].leanPauseId;
+        });
+        order.push("resume-committed");
+      };
+      const delay = () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 25);
+        });
+      const slowRenameState: LeanStateStore = {
+        read: (id) => fx.state.read(id),
+        mutate: (id, change, expectedRevision, beforeCommit) =>
+          fx.state.mutate(id, change, expectedRevision, async () => {
+            if (beforeCommit) await beforeCommit();
+            // Immediately after beforeCommit returns and BEFORE ledger atomic write/rename completes,
+            // trigger a concurrent resume on the separate ProjectFactoryStateStore instance.
+            order.push("beforeCommit-passed");
+            resumePromise = runConcurrentResume();
+            await delay();
+            order.push("ledger-committing");
+          }),
+      };
+
+      const rest = vi.fn(async () => ({ status: 200, body: { number: 157, state: "closed" } }));
+      await recoverPausedLean({
+        projectId: fx.projectId,
+        paseoHome: home5,
+        serverId: fx.serverId,
+        environment: "host",
+        readProject: async () => (await bootstrapStore.read()).projects[fx.projectId],
+        withLifecycleLock: (operation) => bootstrapStore.withLock(operation),
+        state: slowRenameState,
+        now,
+        workspaces: { get: async (id) => fx.workspaces.get(id) ?? null },
+        runner: {
+          agentStorage: { get: async (id) => fx.storedAgents.get(id) ?? null },
+          agentManager: {
+            getAgent: () => null,
+            hasInFlightRun: () => false,
+            cancelAgentRun: vi.fn(),
+            closeAgent: vi.fn(),
+          },
+        },
+        github: { rest },
+        claimMode: async () => "machine",
+        retryMachineClaims: vi.fn(async () => {}),
+        canReleaseLeases: vi.fn(async () => false),
+      });
+      order.push("cleanup-finished");
+      await resumePromise;
+
+      expect(order).toEqual([
+        "beforeCommit-passed",
+        "ledger-committing",
+        "cleanup-finished",
+        "resume-committed",
+      ]);
+      expect((await fx.state.read(fx.projectId)).runners[fx.builderId].closedAt).toBe(
+        now().toISOString(),
+      );
+      expect((await serviceStore.read()).projects[fx.projectId].paused).toBe(false);
+    } finally {
+      await rm(home5, { recursive: true, force: true });
+    }
   });
 
   it("refuses fail-closed when a runner still has a session-host applied sequence, missing lease, or machine hostBuilderAssignment", async () => {
@@ -928,8 +1033,88 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       );
       expect(Date.now() - started).toBeLessThan(1000);
       expect(fx.applyDecision).not.toHaveBeenCalled();
+
+      // Fence-heavy malformed input (many openers, no valid closing fence) also fails closed without quadratic backtracking.
+      const fenceHeavy = `${"```json\n".repeat(10_000)}${JSON.stringify({
+        method: "decide",
+        input: { decision: { kind: "replan", issue: 157, reason: "Unclosed fence" } },
+      })}\ntrailing`;
+      fx.setReceiptTurnId("turn-fence-dos");
+      fx.lastReply.mockResolvedValue(fenceHeavy);
+      const fenceStarted = Date.now();
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision. Expected one JSON object.",
+      );
+      expect(Date.now() - fenceStarted).toBeLessThan(1000);
+      expect(fx.applyDecision).not.toHaveBeenCalled();
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("joins only contiguous nonoverlapping same-turn rows in AgentManager.getLastAssistantMessageReceipt even if durable store overlaps or advances", async () => {
+    const agentId = "87621aa4-5e0a-52cd-813b-a85c09ccef91";
+    const liveStore = new InMemoryAgentTimelineStore();
+    liveStore.initialize(agentId, {
+      rows: [
+        {
+          seq: 2,
+          timestamp: now().toISOString(),
+          turnId: "t1",
+          item: { type: "assistant_message", text: "part2" },
+        },
+        {
+          seq: 3,
+          timestamp: now().toISOString(),
+          turnId: "t1",
+          item: { type: "assistant_message", text: "part3" },
+        },
+      ],
+    });
+    const durableRows: AgentTimelineRow[] = [
+      {
+        seq: 1,
+        timestamp: now().toISOString(),
+        turnId: "t1",
+        item: { type: "assistant_message", text: "part1" },
+      },
+      // Overlapping rows (seq 2, 3) plus a newer turn (seq 4, turnId t2) committed concurrently during the durable read.
+      {
+        seq: 2,
+        timestamp: now().toISOString(),
+        turnId: "t1",
+        item: { type: "assistant_message", text: "part2" },
+      },
+      {
+        seq: 3,
+        timestamp: now().toISOString(),
+        turnId: "t1",
+        item: { type: "assistant_message", text: "part3" },
+      },
+      {
+        seq: 4,
+        timestamp: now().toISOString(),
+        turnId: "t2",
+        item: { type: "assistant_message", text: "newer-turn" },
+      },
+    ];
+    const durableStore = {
+      getCommittedRows: vi.fn(async () => durableRows),
+      getLastAssistantMessage: vi.fn(async () => "newer-turn"),
+      getLastItem: vi.fn(async () => durableRows.at(-1)?.item ?? null),
+    } as unknown as AgentTimelineStore;
+
+    const manager = new AgentManager({
+      clients: {},
+      timelineStore: liveStore,
+      durableTimelineStore: durableStore,
+      logger: createTestLogger(),
+    });
+    try {
+      const receipt = await manager.getLastAssistantMessageReceipt(agentId);
+      expect(receipt).toEqual({ text: "part1part2part3", id: "timeline:3:t1" });
+    } finally {
+      await manager.flush();
     }
   });
 
