@@ -151,7 +151,8 @@ function isOpenColumnCard(
   bodyVisible: boolean,
   compact: boolean,
 ) {
-  return Boolean(column) && bodyVisible && !compact;
+  // Dragging splits vertical space between open cards; a lone open card sizes automatically.
+  return Boolean(column) && (column?.openCount ?? 0) > 1 && bodyVisible && !compact;
 }
 
 /** Fit sidebar cards to their shared height budget; embedded cards cap at half the viewport. */
@@ -214,8 +215,15 @@ function TaskCardView({
   // A dragged height replaces the content's demand, so the column honors it first.
   const naturalHeight = dragged.height ?? contentHeight;
   useLayoutEffect(() => {
-    measure?.(id, retainedActive ? naturalHeight : null, compact, bodyVisible, fixed);
-  }, [measure, id, naturalHeight, retainedActive, compact, bodyVisible, fixed]);
+    measure?.(
+      id,
+      retainedActive ? naturalHeight : null,
+      compact,
+      bodyVisible,
+      fixed,
+      fixed ? contentHeight : undefined,
+    );
+  }, [measure, id, naturalHeight, contentHeight, retainedActive, compact, bodyVisible, fixed]);
   useLayoutEffect(() => () => measure?.(id, null), [measure, id]);
   const onHeaderLayout = useCallback((event: import("react-native").LayoutChangeEvent) => {
     const { height } = event.nativeEvent.layout;
