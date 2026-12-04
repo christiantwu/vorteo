@@ -1049,6 +1049,22 @@ describe("operational Factory Lead reply parsing and bounded invalid-reply recov
       );
       expect(fx.applyDecision).not.toHaveBeenCalled();
 
+      // A four-space-indented backtick line is code content, not a closing fence; the decision at EOF stays inside the unterminated fence.
+      const indentedApparentCloser = [
+        "```json",
+        "    ```",
+        JSON.stringify({
+          method: "decide",
+          input: { decision: { kind: "replan", issue: 157, reason: "Four-space apparent closer" } },
+        }),
+      ].join("\n");
+      fx.setReceiptTurnId("turn-indented-closer");
+      fx.lastReply.mockResolvedValue(indentedApparentCloser);
+      await expect(operations.onRunnerIdle(runner)).rejects.toThrow(
+        "Factory Lead returned an invalid decision. Expected one JSON object.",
+      );
+      expect(fx.applyDecision).not.toHaveBeenCalled();
+
       // Fence-heavy malformed input (many openers, ending right at `}` with no closing fence) also fails closed without quadratic backtracking.
       const fenceHeavy = `${"```json\n".repeat(10_000)}${JSON.stringify({
         method: "decide",

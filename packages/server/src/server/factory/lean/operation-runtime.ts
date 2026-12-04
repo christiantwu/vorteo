@@ -163,7 +163,7 @@ interface OpenFence {
   len: number;
   lineStart: number;
   lineEnd: number;
-  openLine: string;
+  info: string;
 }
 
 interface CandidateReply {
@@ -232,40 +232,41 @@ function findBalancedObjectEnd(text: string, start: number, budget: ScanBudget):
   return -1;
 }
 
+function parseFenceLine(text: string, lineStart: number): OpenFence | null {
+  let cursor = lineStart;
+  while (cursor < text.length && cursor - lineStart < 3 && text[cursor] === " ") {
+    cursor++;
+  }
+  const ch = text[cursor];
+  if (ch !== "`" && ch !== "~") return null;
+  let endMarker = cursor;
+  while (endMarker < text.length && text[endMarker] === ch) {
+    endMarker++;
+  }
+  const len = endMarker - cursor;
+  if (len < 3) return null;
+  const newline = text.indexOf("\n", endMarker);
+  const lineEnd = newline < 0 ? text.length : newline;
+  const info = text.slice(endMarker, lineEnd).replace(/\r$/, "");
+  return { char: ch, len, lineStart, lineEnd, info };
+}
+
+function isClosingFenceLine(fence: OpenFence, openFence: OpenFence): boolean {
+  return fence.char === openFence.char && fence.len >= openFence.len && fence.info.trim() === "";
+}
+
 function updateFenceStateAtLineStart(
   text: string,
   lineStart: number,
   current: OpenFence | null,
 ): OpenFence | null {
-  let cursor = lineStart;
-  while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) {
-    cursor++;
-  }
-  const ch = text[cursor];
-  if (ch !== "`" && ch !== "~") return current;
-  let endMarker = cursor;
-  while (endMarker < text.length && text[endMarker] === ch) {
-    endMarker++;
-  }
-  const markerLen = endMarker - cursor;
-  if (markerLen < 3) return current;
-  const newline = text.indexOf("\n", endMarker);
-  const lineEnd = newline < 0 ? text.length : newline;
-  const rest = text.slice(endMarker, lineEnd).replace(/\r$/, "");
+  const parsed = parseFenceLine(text, lineStart);
+  if (!parsed) return current;
   if (current) {
-    if (ch === current.char && markerLen >= current.len && rest.trim() === "") {
-      return null;
-    }
-    return current;
+    return isClosingFenceLine(parsed, current) ? null : current;
   }
-  if (ch === "`" && rest.includes("`")) return null;
-  return {
-    char: ch,
-    len: markerLen,
-    lineStart,
-    lineEnd,
-    openLine: text.slice(lineStart, lineEnd).replace(/\r$/, "").trimEnd().toLowerCase(),
-  };
+  if (parsed.char === "`" && parsed.info.includes("`")) return null;
+  return parsed;
 }
 
 function findDecisionObjects(trimmed: string): CandidateReply[] | null {
@@ -316,14 +317,19 @@ function isStandaloneTrailingDecision(trimmed: string, candidate: CandidateReply
   }
   const { openFence } = candidate;
   if (openFence.char !== "`" || openFence.len !== 3) return false;
-  if (openFence.openLine !== "```" && openFence.openLine !== "```json") return false;
+  const info = openFence.info.trim().toLowerCase();
+  if (info !== "" && info !== "json") return false;
   if (openFence.lineEnd >= candidate.start) return false;
   if (!isOnlyWhitespace(trimmed, openFence.lineEnd, candidate.start)) return false;
-  if (!trimmed.endsWith("```")) return false;
-  const closeFenceStart = trimmed.length - 3;
-  const closeLineStart = trimmed.lastIndexOf("\n", closeFenceStart - 1) + 1;
-  if (closeLineStart !== closeFenceStart || closeLineStart <= candidate.end) return false;
-  return isOnlyWhitespace(trimmed, candidate.end, closeLineStart);
+  const closeLineStart = trimmed.lastIndexOf("\n") + 1;
+  if (closeLineStart <= candidate.end) return false;
+  if (!isOnlyWhitespace(trimmed, candidate.end, closeLineStart)) return false;
+  const closeFence = parseFenceLine(trimmed, closeLineStart);
+  return Boolean(
+    closeFence &&
+    closeFence.lineEnd === trimmed.length &&
+    isClosingFenceLine(closeFence, openFence),
+  );
 }
 
 function runnerReply(text: string): RunnerReply | null {
