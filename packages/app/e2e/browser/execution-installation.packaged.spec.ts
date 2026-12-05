@@ -2140,7 +2140,7 @@ test("shared profile editor renders cross-environment model compatibility", asyn
     ).toBeVisible();
     await capture("explicit-incompatible");
     await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Explicit incompatible");
-    await dialog.getByTestId("agent-profile-save-button").click();
+    await page.getByTestId("agent-profile-save-button").click();
     await expect(dialog).not.toBeVisible();
     const saved = await readProfiles();
     const incompatible = saved.providers.claude.workflows.find(
@@ -2154,7 +2154,7 @@ test("shared profile editor renders cross-environment model compatibility", asyn
       modelField.getByText("Dev container does not support this model.", { exact: true }),
     ).toBeVisible();
     await capture("saved-incompatible");
-    await dialog.getByTestId("agent-profile-back-button").click();
+    await page.getByTestId("agent-profile-cancel-button").click();
     await expect(dialog).not.toBeVisible();
 
     await settings.getByTestId(`agent-profile-edit-${savedAliasId}`).click();
@@ -2163,7 +2163,7 @@ test("shared profile editor renders cross-environment model compatibility", asyn
     await expect(dialog).not.toContainText("compatibility is unknown");
     await capture("saved-alias");
     await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Saved alias reviewed");
-    await dialog.getByTestId("agent-profile-save-button").click();
+    await page.getByTestId("agent-profile-save-button").click();
     await expect(dialog).not.toBeVisible();
     const aliasSaved = await readProfiles();
     expect(
@@ -4582,8 +4582,9 @@ test("catalog runtime enrollment reuses one disabled shared provider across both
   });
   expect(created.ok()).toBe(true);
   await page.goto(`${origin}/settings/providers`);
-  await page.getByTestId("shared-providers-available-toggle").click();
-  await expect(page.getByTestId("provider-family-auggie")).toBeVisible();
+  await expect(
+    page.getByTestId("shared-provider-off-list").getByTestId("provider-family-auggie"),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Add provider", exact: true }).click();
   for (const kind of ["host", "container"] as const) {
     // Installs run on Host by default; the Dev container is the explicit exception.
