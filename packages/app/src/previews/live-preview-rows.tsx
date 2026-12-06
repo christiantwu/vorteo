@@ -1,14 +1,15 @@
-import { ExternalLink, Play, Power, RotateCw, Trash2 } from "lucide-react-native";
+import { ExternalLink, Play, PowerOff, RotateCw, Trash2 } from "lucide-react-native";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Text, View, type GestureResponderEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToast } from "@/contexts/toast-context";
 import { previewRequestInFlight } from "@/preview-status/use-preview-description";
 import { useSessionStore } from "@/stores/session-store";
 import type { Theme } from "@/styles/theme";
 import { openExternalUrl } from "@/utils/open-external-url";
+import { useVortonTouch } from "@/vorton-touch";
 import type { LivePreviewRowItem, LivePreviewWorkspaceScript } from "./live-preview-model";
 
 export {
@@ -28,8 +29,13 @@ export {
 type WorkspaceScript = LivePreviewWorkspaceScript;
 
 const ThemedExternalLink = withUnistyles(ExternalLink);
+const ThemedPowerOff = withUnistyles(PowerOff);
+const ThemedPlay = withUnistyles(Play);
+const ThemedRotateCw = withUnistyles(RotateCw);
 const ThemedTrash = withUnistyles(Trash2);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const accentIcon = (theme: Theme) => ({ color: theme.colors.accent });
+const dangerIcon = (theme: Theme) => ({ color: theme.colors.statusDanger });
 const DISABLED_STATE = { disabled: true };
 const ENABLED_STATE = { disabled: false };
 
@@ -168,53 +174,98 @@ function LivePreviewRowAction({
   onDismiss: () => void;
   canDismiss: boolean;
 }) {
+  const touch = useVortonTouch();
+  const sizeStyle = touch ? styles.touchIconButton : styles.iconButton;
   if (!canControl) {
     if (!canDismiss) return null;
     return (
-      <PressHighlight
-        onPress={onDismiss}
-        style={styles.dismissButton}
-        accessibilityRole="button"
-        accessibilityLabel={`Remove ${item.title}`}
-      >
-        <ThemedTrash size={14} uniProps={mutedIcon} />
-      </PressHighlight>
+      <Tooltip enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <PressHighlight
+            onPress={onDismiss}
+            style={[styles.neutralActionButton, sizeStyle]}
+            accessibilityRole="button"
+            accessibilityLabel={`Remove ${item.title}`}
+            testID={`${testIDPrefix}-dismiss-${item.key}`}
+          >
+            <ThemedTrash size={14} uniProps={mutedIcon} />
+          </PressHighlight>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText label="Remove preview link" description="Unpin this live preview URL" />
+        </TooltipContent>
+      </Tooltip>
     );
   }
   if (busy) {
+    const busyLabel = visualState === "stopping" ? "Shutting down preview…" : "Starting preview…";
     return (
-      <View style={styles.spinnerBox} testID={`${testIDPrefix}-spinner-${item.key}`}>
-        <ActivityIndicator size="small" />
-      </View>
+      <Tooltip enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <View
+            style={[styles.spinnerBox, sizeStyle]}
+            accessibilityLabel={busyLabel}
+            testID={`${testIDPrefix}-spinner-${item.key}`}
+          >
+            <ActivityIndicator size="small" />
+          </View>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText label={busyLabel} />
+        </TooltipContent>
+      </Tooltip>
     );
   }
   if (visualState === "ready") {
     return (
-      <Button
-        variant="ghost"
-        size="sm"
-        leftIcon={Power}
-        onPress={onPrimaryAction}
-        accessibilityLabel={`Shut down ${item.title}`}
-        testID={`${testIDPrefix}-stop-${item.key}`}
-        style={styles.actionButton}
-      >
-        Shut down
-      </Button>
+      <Tooltip enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <PressHighlight
+            onPress={onPrimaryAction}
+            style={[styles.neutralActionButton, sizeStyle]}
+            accessibilityRole="button"
+            accessibilityLabel={`Shut down ${item.title}`}
+            testID={`${testIDPrefix}-stop-${item.key}`}
+          >
+            <ThemedPowerOff size={15} uniProps={mutedIcon} />
+          </PressHighlight>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText
+            label="Shut down preview"
+            description="Stop the preview server to free resources"
+          />
+        </TooltipContent>
+      </Tooltip>
     );
   }
+  const isDead = visualState === "dead";
   return (
-    <Button
-      variant="outline"
-      size="sm"
-      leftIcon={visualState === "dead" ? RotateCw : Play}
-      onPress={onPrimaryAction}
-      accessibilityLabel={`Start ${item.title}`}
-      testID={`${testIDPrefix}-start-${item.key}`}
-      style={styles.actionButton}
-    >
-      {visualState === "dead" ? "Restart" : "Start"}
-    </Button>
+    <Tooltip enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          onPress={onPrimaryAction}
+          style={[isDead ? styles.restartActionButton : styles.startActionButton, sizeStyle]}
+          accessibilityRole="button"
+          accessibilityLabel={isDead ? `Restart ${item.title}` : `Start ${item.title}`}
+          testID={`${testIDPrefix}-start-${item.key}`}
+        >
+          {isDead ? (
+            <ThemedRotateCw size={15} uniProps={dangerIcon} />
+          ) : (
+            <ThemedPlay size={15} uniProps={accentIcon} />
+          )}
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="top" offset={6}>
+        <TooltipText
+          label={isDead ? "Restart preview" : "Start preview"}
+          description={
+            isDead ? "Restart the stopped preview server" : "Turn this preview server back on"
+          }
+        />
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -415,17 +466,36 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
   },
-  actionButton: { minHeight: 36 },
-  spinnerBox: {
-    width: 44,
-    height: 36,
+  iconButton: {
+    width: 32,
+    height: 32,
+    borderRadius: theme.borderRadius.md,
     alignItems: "center",
     justifyContent: "center",
   },
-  dismissButton: {
-    width: 36,
-    height: 36,
+  touchIconButton: {
+    width: 44,
+    height: 44,
     borderRadius: theme.borderRadius.md,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  neutralActionButton: {
+    borderWidth: 1,
+    borderColor: theme.colors.divider,
+    backgroundColor: theme.colors.surface2,
+  },
+  startActionButton: {
+    borderWidth: 1,
+    borderColor: theme.colors.accent,
+    backgroundColor: theme.colors.accentSubtle,
+  },
+  restartActionButton: {
+    borderWidth: 1,
+    borderColor: theme.colors.statusDanger,
+    backgroundColor: theme.colors.surface1,
+  },
+  spinnerBox: {
     alignItems: "center",
     justifyContent: "center",
   },

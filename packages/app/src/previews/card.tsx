@@ -1,5 +1,5 @@
 import type { PreviewGallery } from "@getpaseo/protocol/previews";
-import { LayoutGrid, Rows2, Search, Trash2, X } from "lucide-react-native";
+import { LayoutGrid, ListFilter, Rows2, Search, Trash2, X } from "lucide-react-native";
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -8,10 +8,20 @@ import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { taskCardStyles } from "@/agent-stream/task-card-styles";
 import { useCardDisclosure } from "@/agent-stream/use-card-disclosure";
+import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
 import { CountBadge } from "@/components/ui/count-badge";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { EditingTextInput } from "@/components/ui/text-input";
+import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSessionStore } from "@/stores/session-store";
 import { CAN_HOVER, hoverGroup, revealOnGroupHover } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
@@ -46,6 +56,7 @@ type ArtifactViewMode = "cards" | "grid";
 const HEADING_ICON = <TaskCardIcon kind="previews" />;
 const ThemedClose = withUnistyles(X);
 const ThemedSearch = withUnistyles(Search);
+const ThemedListFilter = withUnistyles(ListFilter);
 const ThemedLayoutGrid = withUnistyles(LayoutGrid);
 const ThemedRows2 = withUnistyles(Rows2);
 const ThemedTrash = withUnistyles(Trash2);
@@ -55,16 +66,8 @@ const ThemedTextInput = withUnistyles(EditingTextInput, (theme) => ({
 }));
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const fgIcon = (theme: Theme) => ({ color: theme.colors.foreground });
+const accentIcon = (theme: Theme) => ({ color: theme.colors.accent });
 const EMPTY_GALLERY: PreviewGallery = { revision: 0, versions: [], variantSets: [] };
-
-const SCOPE_OPTIONS = [
-  { value: "thread" as const, label: "Thread", testID: "previews-scope-thread" },
-  { value: "all" as const, label: "Workspace", testID: "previews-scope-all" },
-];
-const SORT_OPTIONS = [
-  { value: "newest" as const, label: "Newest", testID: "previews-sort-newest" },
-  { value: "rating" as const, label: "Rated", testID: "previews-sort-rating" },
-];
 
 function matchesFilter(query: string, fields: readonly (string | null | undefined)[]): boolean {
   if (!query) return true;
@@ -225,7 +228,7 @@ function ArtifactsContent({
     [totalCount],
   );
 
-  // Pinned inside TaskCard's fixed header so the toolbar stays on top while scrolling artifacts.
+  // Pinned inside TaskCard's fixed header so the single-line toolbar stays on top while scrolling.
   const pinnedToolbar = useMemo(() => {
     if (!expanded) return null;
     return (
@@ -242,11 +245,8 @@ function ArtifactsContent({
         viewMode={viewMode}
         onViewModeChange={setViewMode}
         showClear={artifactsV2 && sortedLineages.length > 0}
-        confirmingClear={confirmClear}
         clearDisabled={!actions.canAct || actions.pending}
         onOpenConfirmClear={openConfirmClear}
-        onCancelConfirmClear={closeConfirmClear}
-        onConfirmClear={handleClearAll}
       />
     );
   }, [
@@ -254,12 +254,9 @@ function ArtifactsContent({
     actions.pending,
     artifactsV2,
     clearFilter,
-    closeConfirmClear,
-    confirmClear,
     expanded,
     filterQuery,
     filterResetKey,
-    handleClearAll,
     nonUrlVersions.length,
     openConfirmClear,
     scope,
@@ -343,6 +340,15 @@ function ArtifactsContent({
           onClose={closeZoom}
         />
       ) : null}
+      <ClearArtifactsModal
+        visible={confirmClear}
+        scope={scope}
+        count={sortedLineages.length}
+        hasLivePreviews={liveRows.length > 0}
+        disabled={!actions.canAct || actions.pending}
+        onCancel={closeConfirmClear}
+        onConfirm={handleClearAll}
+      />
     </TaskCard>
   );
 }
@@ -411,11 +417,8 @@ function ArtifactsToolbar({
   viewMode,
   onViewModeChange,
   showClear,
-  confirmingClear,
   clearDisabled,
   onOpenConfirmClear,
-  onCancelConfirmClear,
-  onConfirmClear,
 }: {
   filterQuery: string;
   filterResetKey: number;
@@ -429,11 +432,8 @@ function ArtifactsToolbar({
   viewMode: ArtifactViewMode;
   onViewModeChange: (value: ArtifactViewMode) => void;
   showClear: boolean;
-  confirmingClear: boolean;
   clearDisabled: boolean;
   onOpenConfirmClear: () => void;
-  onCancelConfirmClear: () => void;
-  onConfirmClear: () => void;
 }) {
   return (
     <View style={[styles.toolbar, taskCardStyles.proseInset]} testID="artifacts-toolbar">
@@ -451,48 +451,125 @@ function ArtifactsToolbar({
           testID="artifacts-filter-input"
         />
         {filterQuery.length > 0 ? (
-          <PressHighlight
-            onPress={onClearFilter}
-            style={styles.filterClear}
-            accessibilityRole="button"
-            accessibilityLabel="Clear filter"
-            testID="artifacts-filter-clear"
-          >
-            <ThemedClose size={12} uniProps={mutedIcon} />
-          </PressHighlight>
+          <Tooltip enabledOnDesktop enabledOnMobile={false}>
+            <TooltipTrigger asChild>
+              <PressHighlight
+                onPress={onClearFilter}
+                style={styles.filterClear}
+                accessibilityRole="button"
+                accessibilityLabel="Clear filter"
+                testID="artifacts-filter-clear"
+              >
+                <ThemedClose size={12} uniProps={mutedIcon} />
+              </PressHighlight>
+            </TooltipTrigger>
+            <TooltipContent side="top" offset={6}>
+              <TooltipText label="Clear filter" />
+            </TooltipContent>
+          </Tooltip>
         ) : null}
       </View>
 
       {hasArtifacts ? (
         <View style={styles.toolbarGroup}>
-          <CompactPillSwitch
-            options={SCOPE_OPTIONS}
-            value={scope}
-            onValueChange={onScopeChange}
-            accessibilityLabel="Artifact scope"
-            testID="previews-scope"
-          />
-          <CompactPillSwitch
-            options={SORT_OPTIONS}
-            value={sort}
-            onValueChange={onSortChange}
-            accessibilityLabel="Sort artifacts"
-            testID="previews-sort"
+          <FilterMenuButton
+            scope={scope}
+            onScopeChange={onScopeChange}
+            sort={sort}
+            onSortChange={onSortChange}
           />
           <ViewModeToggle value={viewMode} onChange={onViewModeChange} />
           {showClear ? (
-            <ClearArtifactsControl
+            <ClearArtifactsButton
               scope={scope}
-              confirming={confirmingClear}
               disabled={clearDisabled}
-              onOpenConfirm={onOpenConfirmClear}
-              onCancelConfirm={onCancelConfirmClear}
-              onConfirm={onConfirmClear}
+              onPress={onOpenConfirmClear}
             />
           ) : null}
         </View>
       ) : null}
     </View>
+  );
+}
+
+function FilterMenuButton({
+  scope,
+  onScopeChange,
+  sort,
+  onSortChange,
+}: {
+  scope: PreviewScope;
+  onScopeChange: (value: PreviewScope) => void;
+  sort: PreviewSort;
+  onSortChange: (value: PreviewSort) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const selectThread = useCallback(() => onScopeChange("thread"), [onScopeChange]);
+  const selectWorkspace = useCallback(() => onScopeChange("all"), [onScopeChange]);
+  const selectNewest = useCallback(() => onSortChange("newest"), [onSortChange]);
+  const selectRating = useCallback(() => onSortChange("rating"), [onSortChange]);
+  const nonDefault = scope === "all" || sort === "rating";
+  const summary = `${scope === "all" ? "This workspace" : "This thread"} · ${sort === "rating" ? "Highest rated" : "Newest"}`;
+  return (
+    <DropdownMenu open={open} onOpenChange={setOpen}>
+      <Tooltip enabledOnDesktop={!open} enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger
+            style={nonDefault ? styles.toolbarIconButtonActive : styles.toolbarIconButton}
+            accessibilityRole="button"
+            accessibilityLabel={`Filter and sort artifacts (${summary})`}
+            testID="artifacts-filter-menu-trigger"
+          >
+            <ThemedListFilter size={14} uniProps={nonDefault ? accentIcon : mutedIcon} />
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText label="Filter & sort" description={summary} />
+        </TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent
+        align="end"
+        width={200}
+        sheetTitle="Filter & sort artifacts"
+        testID="artifacts-filter-menu"
+      >
+        <DropdownMenuLabel>Scope</DropdownMenuLabel>
+        <DropdownMenuItem
+          selected={scope === "thread"}
+          showSelectedCheck
+          onSelect={selectThread}
+          testID="previews-scope-thread"
+        >
+          This thread
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          selected={scope === "all"}
+          showSelectedCheck
+          onSelect={selectWorkspace}
+          testID="previews-scope-all"
+        >
+          This workspace
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>Sort by</DropdownMenuLabel>
+        <DropdownMenuItem
+          selected={sort === "newest"}
+          showSelectedCheck
+          onSelect={selectNewest}
+          testID="previews-sort-newest"
+        >
+          Newest
+        </DropdownMenuItem>
+        <DropdownMenuItem
+          selected={sort === "rating"}
+          showSelectedCheck
+          onSelect={selectRating}
+          testID="previews-sort-rating"
+        >
+          Highest rated
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -514,141 +591,131 @@ function ViewModeToggle({
       accessibilityLabel="Artifacts layout"
       testID="artifacts-view-toggle"
     >
-      <PressHighlight
-        onPress={selectGrid}
-        accessibilityRole="radio"
-        accessibilityState={gridState}
-        accessibilityLabel="Small thumbnails"
-        style={value === "grid" ? styles.iconPillSelected : styles.iconPill}
-        testID="artifacts-view-grid"
-      >
-        <ThemedLayoutGrid size={13} uniProps={value === "grid" ? fgIcon : mutedIcon} />
-      </PressHighlight>
-      <PressHighlight
-        onPress={selectCards}
-        accessibilityRole="radio"
-        accessibilityState={cardsState}
-        accessibilityLabel="Full-width cards"
-        style={value === "cards" ? styles.iconPillSelected : styles.iconPill}
-        testID="artifacts-view-cards"
-      >
-        <ThemedRows2 size={13} uniProps={value === "cards" ? fgIcon : mutedIcon} />
-      </PressHighlight>
+      <Tooltip enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <PressHighlight
+            onPress={selectGrid}
+            accessibilityRole="radio"
+            accessibilityState={gridState}
+            accessibilityLabel="Small thumbnails"
+            style={value === "grid" ? styles.iconPillSelected : styles.iconPill}
+            testID="artifacts-view-grid"
+          >
+            <ThemedLayoutGrid size={13} uniProps={value === "grid" ? fgIcon : mutedIcon} />
+          </PressHighlight>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText label="Small thumbnails" description="Compact thumbnail grid" />
+        </TooltipContent>
+      </Tooltip>
+      <Tooltip enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <PressHighlight
+            onPress={selectCards}
+            accessibilityRole="radio"
+            accessibilityState={cardsState}
+            accessibilityLabel="Full-width cards"
+            style={value === "cards" ? styles.iconPillSelected : styles.iconPill}
+            testID="artifacts-view-cards"
+          >
+            <ThemedRows2 size={13} uniProps={value === "cards" ? fgIcon : mutedIcon} />
+          </PressHighlight>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText label="Full-width cards" description="Large single-column cards" />
+        </TooltipContent>
+      </Tooltip>
     </View>
   );
 }
 
-interface PillOption<T extends string> {
-  value: T;
-  label: string;
-  testID: string;
-}
-
-function CompactPillItem<T extends string>({
-  option,
-  selected,
-  onSelect,
-}: {
-  option: PillOption<T>;
-  selected: boolean;
-  onSelect: (value: T) => void;
-}) {
-  const press = useCallback(() => onSelect(option.value), [onSelect, option.value]);
-  const state = useMemo(() => ({ selected }), [selected]);
-  return (
-    <PressHighlight
-      onPress={press}
-      accessibilityRole="radio"
-      accessibilityState={state}
-      accessibilityLabel={option.label}
-      style={selected ? styles.pillSelected : styles.pill}
-      testID={option.testID}
-    >
-      <Text style={selected ? styles.pillLabelSelected : styles.pillLabel} numberOfLines={1}>
-        {option.label}
-      </Text>
-    </PressHighlight>
-  );
-}
-
-function CompactPillSwitch<T extends string>({
-  options,
-  value,
-  onValueChange,
-  accessibilityLabel,
-  testID,
-}: {
-  options: readonly PillOption<T>[];
-  value: T;
-  onValueChange: (value: T) => void;
-  accessibilityLabel: string;
-  testID: string;
-}) {
-  return (
-    <View
-      style={styles.pillTrack}
-      accessibilityRole="radiogroup"
-      accessibilityLabel={accessibilityLabel}
-      testID={testID}
-    >
-      {options.map((option) => (
-        <CompactPillItem
-          key={option.value}
-          option={option}
-          selected={option.value === value}
-          onSelect={onValueChange}
-        />
-      ))}
-    </View>
-  );
-}
-
-function ClearArtifactsControl({
+function ClearArtifactsButton({
   scope,
-  confirming,
   disabled,
-  onOpenConfirm,
-  onCancelConfirm,
-  onConfirm,
+  onPress,
 }: {
   scope: PreviewScope;
-  confirming: boolean;
   disabled: boolean;
-  onOpenConfirm: () => void;
-  onCancelConfirm: () => void;
+  onPress: () => void;
+}) {
+  const label = scope === "all" ? "Clear workspace artifacts" : "Clear thread artifacts";
+  return (
+    <Tooltip enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          onPress={onPress}
+          disabled={disabled}
+          style={styles.toolbarIconButton}
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          testID="artifacts-clear"
+        >
+          <ThemedTrash size={14} uniProps={mutedIcon} />
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="top" offset={6}>
+        <TooltipText label={label} description="Remove saved artifacts (live previews stay)" />
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function ClearArtifactsModal({
+  visible,
+  scope,
+  count,
+  hasLivePreviews,
+  disabled,
+  onCancel,
+  onConfirm,
+}: {
+  visible: boolean;
+  scope: PreviewScope;
+  count: number;
+  hasLivePreviews: boolean;
+  disabled: boolean;
+  onCancel: () => void;
   onConfirm: () => void;
 }) {
-  if (!confirming) {
-    return (
-      <PressHighlight
-        onPress={onOpenConfirm}
-        disabled={disabled}
-        style={styles.clearIconButton}
-        accessibilityRole="button"
-        accessibilityLabel={
-          scope === "all" ? "Clear workspace artifacts" : "Clear thread artifacts"
-        }
-        testID="artifacts-clear"
-      >
-        <ThemedTrash size={14} uniProps={mutedIcon} />
-      </PressHighlight>
-    );
-  }
+  const scopeNoun = scope === "all" ? "this workspace" : "this thread";
+  const header = useMemo(
+    () => ({
+      title: scope === "all" ? "Clear workspace artifacts?" : "Clear thread artifacts?",
+    }),
+    [scope],
+  );
+  const footer = useMemo(
+    () => (
+      <>
+        <Button variant="ghost" size="md" onPress={onCancel} testID="artifacts-clear-cancel">
+          Cancel
+        </Button>
+        <Button
+          variant="destructive"
+          size="md"
+          disabled={disabled}
+          onPress={onConfirm}
+          testID="artifacts-clear-confirm"
+        >
+          {scope === "all" ? "Clear workspace" : "Clear all"}
+        </Button>
+      </>
+    ),
+    [disabled, onCancel, onConfirm, scope],
+  );
   return (
-    <View style={styles.clearConfirm}>
-      <Button
-        variant="destructive"
-        size="sm"
-        disabled={disabled}
-        onPress={onConfirm}
-        testID="artifacts-clear-confirm"
-      >
-        {scope === "all" ? "Clear workspace" : "Clear thread"}
-      </Button>
-      <Button variant="ghost" size="sm" onPress={onCancelConfirm} testID="artifacts-clear-cancel">
-        Cancel
-      </Button>
-    </View>
+    <AdaptiveModalSheet
+      visible={visible}
+      onClose={onCancel}
+      header={header}
+      footer={footer}
+      desktopMaxWidth={440}
+      testID="artifacts-clear-modal"
+    >
+      <Text style={styles.confirmBody}>
+        {`Remove ${count === 1 ? "1 saved artifact" : `all ${count} saved artifacts`} from ${scopeNoun}?${hasLivePreviews ? " Active live preview links will remain pinned." : ""}`}
+      </Text>
+    </AdaptiveModalSheet>
   );
 }
 
@@ -704,16 +771,23 @@ function ArtifactTile({
         >
           <PreviewThumb version={version} httpBase={httpBase} />
         </PressHighlight>
-        <PressHighlight
-          onPress={dismiss}
-          disabled={!actions.canAct || actions.pending}
-          style={CAN_HOVER ? styles.dismissOnHover : styles.dismissAlways}
-          accessibilityRole="button"
-          accessibilityLabel={`Dismiss ${version.title}`}
-          testID={`artifact-dismiss-${lineage.lineage}`}
-        >
-          <ThemedClose size={14} uniProps={mutedIcon} />
-        </PressHighlight>
+        <Tooltip enabledOnDesktop enabledOnMobile={false}>
+          <TooltipTrigger asChild>
+            <PressHighlight
+              onPress={dismiss}
+              disabled={!actions.canAct || actions.pending}
+              style={CAN_HOVER ? styles.dismissOnHover : styles.dismissAlways}
+              accessibilityRole="button"
+              accessibilityLabel={`Dismiss ${version.title}`}
+              testID={`artifact-dismiss-${lineage.lineage}`}
+            >
+              <ThemedClose size={14} uniProps={mutedIcon} />
+            </PressHighlight>
+          </TooltipTrigger>
+          <TooltipContent side="top" offset={6}>
+            <TooltipText label="Dismiss artifact" />
+          </TooltipContent>
+        </Tooltip>
         {/* A sibling of the thumbnail button, not a child, so rating never opens the artifact. */}
         <TileRating
           rating={version.rating}
@@ -753,7 +827,7 @@ const styles = StyleSheet.create((theme) => ({
   body: { gap: theme.spacing[3], paddingTop: theme.spacing[1], paddingBottom: theme.spacing[2] },
   toolbar: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     alignItems: "center",
     gap: theme.spacing[1.5],
     paddingTop: theme.spacing[0.5],
@@ -763,9 +837,10 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[1],
-    flexGrow: 1,
-    flexBasis: 112,
-    minWidth: 96,
+    flex: 1,
+    minWidth: 72,
+    maxWidth: 168,
+    marginRight: "auto",
     height: 28,
     paddingHorizontal: theme.spacing[2],
     borderRadius: theme.borderRadius.md,
@@ -790,9 +865,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   toolbarGroup: {
     flexDirection: "row",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
+    flexShrink: 0,
     alignItems: "center",
-    gap: theme.spacing[1.5],
+    gap: theme.spacing[1],
   },
   pillTrack: {
     flexDirection: "row",
@@ -804,32 +880,15 @@ const styles = StyleSheet.create((theme) => ({
     padding: 2,
     gap: 2,
   },
-  pill: {
-    height: 22,
-    paddingHorizontal: theme.spacing[2],
-    borderRadius: theme.borderRadius.sm,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  pillSelected: {
-    height: 22,
-    paddingHorizontal: theme.spacing[2],
-    borderRadius: theme.borderRadius.sm,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: theme.colors.surface0,
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-  },
   iconPill: {
-    width: 26,
+    width: 24,
     height: 22,
     borderRadius: theme.borderRadius.sm,
     alignItems: "center",
     justifyContent: "center",
   },
   iconPillSelected: {
-    width: 26,
+    width: 24,
     height: 22,
     borderRadius: theme.borderRadius.sm,
     alignItems: "center",
@@ -838,17 +897,7 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 1,
     borderColor: theme.colors.border,
   },
-  pillLabel: {
-    color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.medium,
-  },
-  pillLabelSelected: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.semibold,
-  },
-  clearIconButton: {
+  toolbarIconButton: {
     width: 28,
     height: 28,
     borderRadius: theme.borderRadius.md,
@@ -858,7 +907,21 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
   },
-  clearConfirm: { flexDirection: "row", alignItems: "center", gap: theme.spacing[1] },
+  toolbarIconButtonActive: {
+    width: 28,
+    height: 28,
+    borderRadius: theme.borderRadius.md,
+    borderWidth: 1,
+    borderColor: theme.colors.accent,
+    backgroundColor: theme.colors.accentSubtle,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  confirmBody: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.base,
+    lineHeight: 22,
+  },
   liveSection: { gap: theme.spacing[1.5] },
   sectionLabel: {
     color: theme.colors.foregroundMuted,
