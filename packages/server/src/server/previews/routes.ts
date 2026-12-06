@@ -342,6 +342,22 @@ export function createPreviewsRouter(
   );
 
   router.get(
+    "/question-media/:mediaId",
+    route(async (req, res) => {
+      const resolved = await previews.resolveQuestionMedia(req.params.mediaId);
+      if (!resolved) {
+        res.status(404).end();
+        return;
+      }
+      await streamFile(res, resolved.file, {
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "Cross-Origin-Resource-Policy": "cross-origin",
+        "Content-Security-Policy": SNAPSHOT_CSP,
+      });
+    }),
+  );
+
+  router.get(
     "/thumb/:versionId",
     route(async (req, res) => {
       const version = await previews.store.getVersion(req.params.versionId);

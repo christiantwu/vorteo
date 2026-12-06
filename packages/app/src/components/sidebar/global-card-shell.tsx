@@ -23,8 +23,12 @@ import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
 import { useSidebarListReach } from "./list-reach";
 
 /** Cards that span every thread and account, as opposed to the focused tab's right-hand cards. */
-export type GlobalCardKind = "globalQuestions" | "globalQuota";
-export const GLOBAL_CARD_KINDS: readonly GlobalCardKind[] = ["globalQuestions", "globalQuota"];
+export type GlobalCardKind = "globalPreviews" | "globalQuestions" | "globalQuota";
+export const GLOBAL_CARD_KINDS: readonly GlobalCardKind[] = [
+  "globalPreviews",
+  "globalQuestions",
+  "globalQuota",
+];
 
 /** Below this height, one card opens at a time so the workspace list keeps its room. */
 const EXCLUSIVE_HEIGHT = 720;

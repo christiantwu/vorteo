@@ -192,6 +192,7 @@ function ThreadQuestionGroup({
       {thread.questions.map((question, index) => (
         <GlobalQuestion
           key={question.id}
+          serverId={thread.serverId}
           question={question}
           tasks={thread.tasks}
           first={index === 0}
