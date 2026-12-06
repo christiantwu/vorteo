@@ -373,10 +373,16 @@ const BoundedTaskCard = withUnistyles(TaskCardView, (theme) => ({
 type TaskCardProps = ComponentProps<typeof BoundedTaskCard> & {
   /** Question forms scroll with the conversation, without a nested viewport. */
   scrollBody?: boolean;
+  /** A collapsed sidebar heading fills its entire content card. */
+  flushFrame?: boolean;
 };
 
-export function TaskCard({ scrollBody = true, ...props }: TaskCardProps) {
-  return scrollBody ? <BoundedTaskCard {...props} /> : <ContentTaskCard {...props} />;
+export function TaskCard({ scrollBody = true, flushFrame = false, ...props }: TaskCardProps) {
+  return scrollBody ? (
+    <BoundedTaskCard {...props} />
+  ) : (
+    <ContentTaskCard {...props} flushFrame={flushFrame} />
+  );
 }
 
 /** The width-adaptive horizontal inset around a content card's body, for full-bleed dividers. */
@@ -387,6 +393,7 @@ function ContentTaskCard({
   testID,
   style,
   flushBody,
+  flushFrame,
   bodyVisible = true,
 }: TaskCardProps) {
   const { inset, onLayout } = usePanelSpacing();
@@ -400,8 +407,8 @@ function ContentTaskCard({
           style={[
             taskCardStyles.fixedHeader,
             inlineUnistylesStyle({
-              paddingHorizontal: inset,
-              paddingVertical: panelHeaderInset(inset),
+              paddingHorizontal: flushFrame ? 0 : inset,
+              paddingVertical: flushFrame ? 0 : panelHeaderInset(inset),
             }),
           ]}
         >
@@ -413,8 +420,8 @@ function ContentTaskCard({
             taskCardStyles.bodyContent,
             inlineUnistylesStyle({
               paddingHorizontal: (flushBody ? 0 : TASK_CARD_BODY_INSET) + inset,
-              paddingTop: 2,
-              paddingBottom: TASK_CARD_BOTTOM_INSET,
+              paddingTop: flushFrame ? 0 : 2,
+              paddingBottom: flushFrame ? 0 : TASK_CARD_BOTTOM_INSET,
             }),
             !bodyVisible && taskCardStyles.hiddenBody,
           ]}

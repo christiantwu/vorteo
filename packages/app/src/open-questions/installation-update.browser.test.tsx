@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/utils/navigate-to-agent", () => ({ navigateToAgent: vi.fn() }));
 vi.mock("./card", () => ({ OpenQuestion: () => null, useQuestionAnswer: vi.fn() }));
+vi.mock("./expanded-modal", () => ({ ExpandedOpenQuestionsModal: () => null }));
+vi.mock("@/previews/global-live-previews-card", () => ({ GlobalLivePreviewsCard: () => null }));
 vi.mock("./approval-item", () => ({ ApprovalItem: () => null }));
 vi.mock("expo-router", () => ({ useRouter: () => ({ push: mocks.push }) }));
 vi.mock("@/runtime/host-runtime", () => ({ useHosts: () => [] }));

@@ -1,3 +1,4 @@
+import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { SidebarDisclosureBody } from "./disclosure-body";
 import {
   createContext,
@@ -23,8 +24,12 @@ import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
 import { useSidebarListReach } from "./list-reach";
 
 /** Cards that span every thread and account, as opposed to the focused tab's right-hand cards. */
-export type GlobalCardKind = "globalQuestions" | "globalQuota";
-export const GLOBAL_CARD_KINDS: readonly GlobalCardKind[] = ["globalQuestions", "globalQuota"];
+export type GlobalCardKind = "globalPreviews" | "globalQuestions" | "globalQuota";
+export const GLOBAL_CARD_KINDS: readonly GlobalCardKind[] = [
+  "globalPreviews",
+  "globalQuestions",
+  "globalQuota",
+];
 
 /** Below this height, one card opens at a time so the workspace list keeps its room. */
 const EXCLUSIVE_HEIGHT = 720;
@@ -129,6 +134,7 @@ export function GlobalCard({
   icon,
   count,
   countLabel,
+  actions,
   testID,
   children,
 }: {
@@ -137,10 +143,20 @@ export function GlobalCard({
   icon: ReactNode;
   count: number;
   countLabel: string;
+  actions?: ReactNode;
   testID: string;
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
+  const flushPreview = kind === "globalPreviews" && !expanded;
+  const sidebarInset = useContext(SidebarInsetContext);
+  const sectionStyle = useMemo(
+    () => [
+      styles.section,
+      flushPreview && inlineUnistylesStyle({ marginHorizontal: -sidebarInset }),
+    ],
+    [flushPreview, sidebarInset],
+  );
   const { maxBodyHeight, shown } = useContext(GlobalCardLayoutContext);
   const listReaches = useSidebarListReach((state) => state.reaches);
   // The first section's rule is the footer block's top edge, drawn only where the list meets it.
@@ -187,16 +203,24 @@ export function GlobalCard({
           />
         ) : null}
       </SidebarSectionRule>
-      <TaskCard scrollBody={false} flushBody testID={testID} style={styles.section}>
+      <TaskCard
+        scrollBody={false}
+        flushBody
+        flushFrame={flushPreview}
+        testID={testID}
+        style={sectionStyle}
+      >
         <TaskCardHeader>
           <CardDisclosure
             icon={icon}
             title={title}
             expanded={expanded}
             onPress={toggle}
+            edgeToEdge={flushPreview}
             count={badge}
             testID={`${testID}-toggle`}
           />
+          {actions}
         </TaskCardHeader>
         <SidebarDisclosureBody expanded={expanded}>
           <SectionBody style={bodyStyle} onLayout={onBodyLayout} testID={`${testID}-body-scroll`}>

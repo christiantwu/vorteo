@@ -5,19 +5,26 @@ import {
   type QuestionOption,
 } from "@getpaseo/protocol/agent-questions";
 import { CheckSquare, Sparkles, Square } from "lucide-react-native";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { Button } from "@/components/ui/button";
 import { FormTextInput } from "@/components/ui/form-field";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { usePreviewsHttpBase } from "@/previews/use-previews";
 import { EVERY_CARD, useQuestionDraft, type DraftExtra } from "./drafts";
+import {
+  collectQuestionGallerySlides,
+  OptionMediaTile,
+  QuestionMediaGalleryModal,
+} from "./media-gallery";
 import { composeOptionAnswer, composeTextAnswer, type ComposedAnswer } from "./model";
 
 /** Long recommendations get a taller field so the owner can read what they are accepting. */
 const MULTILINE_THRESHOLD = 60;
 
 interface ControlsProps {
+  serverId?: string;
   question: AgentQuestion;
   canAnswer: boolean;
   pending: boolean;
@@ -92,9 +99,107 @@ function TextAnswer({ question, canAnswer, pending, onAnswer, testIDPrefix }: Co
 
 type Extra = DraftExtra;
 
-function OptionAnswer({ question, canAnswer, pending, onAnswer, testIDPrefix }: ControlsProps) {
+function OptionExtraControls({
+  question,
+  extra,
+  text,
+  extraResetKey,
+  multi,
+  canAnswer,
+  disabled,
+  onChangeText,
+  onOpenNote,
+  onOpenOther,
+  onSendOther,
+  testIDPrefix,
+}: {
+  question: AgentQuestion;
+  extra: Extra;
+  text: string;
+  extraResetKey: string;
+  multi: boolean;
+  canAnswer: boolean;
+  disabled: boolean;
+  onChangeText: (value: string) => void;
+  onOpenNote: () => void;
+  onOpenOther: () => void;
+  onSendOther: () => void;
+  testIDPrefix: string;
+}) {
+  return (
+    <>
+      {extra ? (
+        <FormTextInput
+          size="md"
+          initialValue={text}
+          resetKey={extraResetKey}
+          onChangeText={onChangeText}
+          onSubmitEditing={extra === "other" ? onSendOther : undefined}
+          editable={canAnswer}
+          maxLength={extra === "note" ? 2000 : 4000}
+          placeholder={extraPlaceholder(extra, multi)}
+          accessibilityLabel={extra === "note" ? "Note" : `Other answer: ${question.question}`}
+          testID={`${testIDPrefix}-${extra}-${question.id}`}
+        />
+      ) : null}
+      <View style={styles.actions}>
+        <Button
+          variant="ghost"
+          size="md"
+          onPress={onOpenNote}
+          disabled={!canAnswer}
+          testID={`${testIDPrefix}-add-note-${question.id}`}
+        >
+          {extra === "note" ? "Remove note" : "Add note"}
+        </Button>
+        {questionAllowsOther(question.input) ? (
+          <Button
+            variant="ghost"
+            size="md"
+            onPress={onOpenOther}
+            disabled={!canAnswer}
+            testID={`${testIDPrefix}-other-${question.id}`}
+          >
+            {extra === "other" ? "Cancel" : "Other answer"}
+          </Button>
+        ) : null}
+        {extra === "other" ? (
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={disabled || !text.trim()}
+            onPress={onSendOther}
+            testID={`${testIDPrefix}-send-other-${question.id}`}
+          >
+            Send
+          </Button>
+        ) : null}
+      </View>
+    </>
+  );
+}
+
+function OptionAnswer({
+  serverId,
+  question,
+  canAnswer,
+  pending,
+  onAnswer,
+  testIDPrefix,
+}: ControlsProps) {
   const input = question.input;
   const options = useMemo(() => questionOptions(input), [input]);
+  const slides = useMemo(() => collectQuestionGallerySlides(question), [question]);
+  const httpBase = usePreviewsHttpBase(serverId ?? "");
+  const [galleryIndex, setGalleryIndex] = useState<number | null>(null);
+  const openOptionMedia = useCallback(
+    (optionId: string) => {
+      const idx = slides.findIndex((slide) => slide.optionId === optionId);
+      setGalleryIndex(idx >= 0 ? idx : 0);
+    },
+    [slides],
+  );
+  const closeGallery = useCallback(() => setGalleryIndex(null), []);
   const recommended = useMemo(
     () => new Set(question.recommendedOptionIds ?? []),
     [question.recommendedOptionIds],
@@ -147,10 +252,26 @@ function OptionAnswer({ question, canAnswer, pending, onAnswer, testIDPrefix }: 
         recommended={recommended}
         selected={selected}
         disabled={disabled}
+        httpBase={httpBase}
         onChoose={choose}
         onToggle={toggle}
+        onOpenMedia={openOptionMedia}
         testIDPrefix={testIDPrefix}
       />
+      {galleryIndex !== null && slides.length > 0 ? (
+        <QuestionMediaGalleryModal
+          question={question}
+          slides={slides}
+          initialIndex={galleryIndex}
+          httpBase={httpBase}
+          canAnswer={canAnswer}
+          pending={pending}
+          selectedOptionIds={selected}
+          onSelectOption={choose}
+          onToggleMultiOption={toggle}
+          onClose={closeGallery}
+        />
+      ) : null}
       {multi ? (
         <View style={styles.actions}>
           <Button
@@ -168,53 +289,20 @@ function OptionAnswer({ question, canAnswer, pending, onAnswer, testIDPrefix }: 
           ) : null}
         </View>
       ) : null}
-      {extra ? (
-        <FormTextInput
-          size="md"
-          initialValue={text}
-          resetKey={draft.extraResetKey}
-          onChangeText={setExtraText}
-          onSubmitEditing={extra === "other" ? sendOther : undefined}
-          editable={canAnswer}
-          maxLength={extra === "note" ? 2000 : 4000}
-          placeholder={extraPlaceholder(extra, multi)}
-          accessibilityLabel={extra === "note" ? "Note" : `Other answer: ${question.question}`}
-          testID={`${testIDPrefix}-${extra}-${question.id}`}
-        />
-      ) : null}
-      <View style={styles.actions}>
-        <Button
-          variant="ghost"
-          size="md"
-          onPress={openNote}
-          disabled={!canAnswer}
-          testID={`${testIDPrefix}-add-note-${question.id}`}
-        >
-          {extra === "note" ? "Remove note" : "Add note"}
-        </Button>
-        {questionAllowsOther(input) ? (
-          <Button
-            variant="ghost"
-            size="md"
-            onPress={openOther}
-            disabled={!canAnswer}
-            testID={`${testIDPrefix}-other-${question.id}`}
-          >
-            {extra === "other" ? "Cancel" : "Other answer"}
-          </Button>
-        ) : null}
-        {extra === "other" ? (
-          <Button
-            variant="secondary"
-            size="md"
-            disabled={disabled || !text.trim()}
-            onPress={sendOther}
-            testID={`${testIDPrefix}-send-other-${question.id}`}
-          >
-            Send
-          </Button>
-        ) : null}
-      </View>
+      <OptionExtraControls
+        question={question}
+        extra={extra}
+        text={text}
+        extraResetKey={draft.extraResetKey}
+        multi={multi}
+        canAnswer={canAnswer}
+        disabled={disabled}
+        onChangeText={setExtraText}
+        onOpenNote={openNote}
+        onOpenOther={openOther}
+        onSendOther={sendOther}
+        testIDPrefix={testIDPrefix}
+      />
     </View>
   );
 }
@@ -225,8 +313,10 @@ function OptionList({
   recommended,
   selected,
   disabled,
+  httpBase,
   onChoose,
   onToggle,
+  onOpenMedia,
   testIDPrefix,
 }: {
   question: AgentQuestion;
@@ -234,8 +324,10 @@ function OptionList({
   recommended: ReadonlySet<string>;
   selected: readonly string[];
   disabled: boolean;
+  httpBase: string | null;
   onChoose: (id: string) => void;
   onToggle: (id: string) => void;
+  onOpenMedia: (optionId: string) => void;
   testIDPrefix: string;
 }) {
   const kind = question.input?.kind;
@@ -259,13 +351,23 @@ function OptionList({
       <>
         {options.map((option) => (
           <View key={option.id} style={styles.choice}>
-            <OptionButton
-              option={option}
-              recommended={recommended.has(option.id)}
-              disabled={disabled}
-              onChoose={onChoose}
-              testID={`${testIDPrefix}-option-${question.id}-${option.id}`}
-            />
+            <View style={styles.optionRow}>
+              <View style={styles.optionButtonWrap}>
+                <OptionButton
+                  option={option}
+                  recommended={recommended.has(option.id)}
+                  disabled={disabled}
+                  onChoose={onChoose}
+                  testID={`${testIDPrefix}-option-${question.id}-${option.id}`}
+                />
+              </View>
+              <OptionMediaTile
+                option={option}
+                httpBase={httpBase}
+                onOpen={onOpenMedia}
+                testID={`${testIDPrefix}-option-media-${question.id}-${option.id}`}
+              />
+            </View>
             {option.description ? (
               <Text style={styles.description}>{option.description}</Text>
             ) : null}
@@ -276,15 +378,24 @@ function OptionList({
   return (
     <>
       {options.map((option) => (
-        <CheckRow
-          key={option.id}
-          option={option}
-          checked={selected.includes(option.id)}
-          recommended={recommended.has(option.id)}
-          disabled={disabled}
-          onToggle={onToggle}
-          testID={`${testIDPrefix}-option-${question.id}-${option.id}`}
-        />
+        <View key={option.id} style={styles.optionRow}>
+          <View style={styles.optionCheckWrap}>
+            <CheckRow
+              option={option}
+              checked={selected.includes(option.id)}
+              recommended={recommended.has(option.id)}
+              disabled={disabled}
+              onToggle={onToggle}
+              testID={`${testIDPrefix}-option-${question.id}-${option.id}`}
+            />
+          </View>
+          <OptionMediaTile
+            option={option}
+            httpBase={httpBase}
+            onOpen={onOpenMedia}
+            testID={`${testIDPrefix}-option-media-${question.id}-${option.id}`}
+          />
+        </View>
       ))}
     </>
   );
@@ -383,7 +494,16 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[2],
   },
-  choice: { gap: theme.spacing[1], alignItems: "flex-start" },
+  choice: { gap: theme.spacing[1], width: "100%" },
+  optionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: theme.spacing[2],
+    width: "100%",
+  },
+  optionButtonWrap: { flexShrink: 1, alignItems: "flex-start" },
+  optionCheckWrap: { flex: 1, minWidth: 0 },
   checkRow: {
     flexDirection: "row",
     alignItems: "flex-start",
