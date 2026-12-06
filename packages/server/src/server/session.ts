@@ -7078,14 +7078,19 @@ export class Session {
     try {
       if (!previews) throw new Error("Previews are not available on this daemon.");
       if (msg.type === "previews.list.request") {
+        let gallery: Awaited<ReturnType<typeof previews.galleryFor>>;
+        if (msg.scope === "globalLiveUrls") {
+          gallery = await previews.globalLiveUrls();
+        } else if (msg.agentId) {
+          gallery = await previews.galleryFor(msg.agentId);
+        } else {
+          gallery = { revision: 0, versions: [], variantSets: [] };
+        }
         this.emit({
           type: "previews.list.response",
           payload: {
             requestId: msg.requestId,
-            // Previews belong to a workspace. A request that names no thread sees none.
-            gallery: msg.agentId
-              ? await previews.galleryFor(msg.agentId)
-              : { revision: 0, versions: [], variantSets: [] },
+            gallery,
             error: null,
           },
         });

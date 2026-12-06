@@ -1,16 +1,17 @@
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import { useMutation } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, ListTodo } from "lucide-react-native";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useConversationHighlight } from "./conversation-target";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
+import { CardColumnContext } from "@/agent-stream/columns/card-column";
 import { CardDisclosure } from "@/agent-stream/card-disclosure";
 import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { taskCardStyles } from "@/agent-stream/task-card-styles";
-import { useCardDisclosure } from "@/agent-stream/use-card-disclosure";
+import { CardDisclosureLayoutContext, useCardDisclosure } from "@/agent-stream/use-card-disclosure";
 import { Button } from "@/components/ui/button";
 import { CountBadge } from "@/components/ui/count-badge";
 import { useReportActionError } from "@/hooks/use-action-error";
@@ -19,6 +20,7 @@ import { useSessionStore } from "@/stores/session-store";
 import type { TodoEntry } from "@/types/stream";
 import { formatMessageTimestamp, formatTimeAgo } from "@/utils/time";
 import { QuestionAnswerControls } from "./answer-controls";
+import { useVisibleInlineQuestionIds } from "./inline-visibility";
 import { answeredFrom, blockedTasks, groupQuestions, type ComposedAnswer } from "./model";
 
 const EMPTY_QUESTIONS: AgentQuestion[] = [];
@@ -30,6 +32,10 @@ export interface AnswerInput extends ComposedAnswer {
 }
 
 export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; agentId: string }) {
+  const column = useContext(CardColumnContext);
+  const inheritedLayout = useContext(CardDisclosureLayoutContext);
+  const layout = inheritedLayout ?? (column ? "sidebar" : "inline");
+  const visibleInline = useVisibleInlineQuestionIds(serverId, agentId);
   const { supported, questions, tasks, readOnly } = useSessionStore(
     useShallow((state) => {
       const session = state.sessions[serverId];
@@ -43,12 +49,21 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
     }),
   );
   const groups = useMemo(() => groupQuestions(questions), [questions]);
-  if (!supported || groups.open.length + groups.answered.length === 0) return null;
+  // Only suppress questions that are already visible inline when this card sits in the
+  // bottom-of-conversation ("inline") dock; left and right sidebars always keep the full list.
+  const open = useMemo(
+    () =>
+      layout === "inline" && visibleInline.size > 0
+        ? groups.open.filter((question) => !visibleInline.has(question.id))
+        : groups.open,
+    [groups.open, layout, visibleInline],
+  );
+  if (!supported || open.length + groups.answered.length === 0) return null;
   return (
     <OpenQuestionsContent
       serverId={serverId}
       agentId={agentId}
-      open={groups.open}
+      open={open}
       answered={groups.answered}
       tasks={tasks}
       readOnly={readOnly}
@@ -110,6 +125,7 @@ function OpenQuestionsContent({
           {open.map((question, index) => (
             <OpenQuestion
               key={question.id}
+              serverId={serverId}
               question={question}
               tasks={tasks}
               first={index === 0}
@@ -162,6 +178,7 @@ export function useQuestionAnswer(serverId: string, agentId: string, readOnly: b
 }
 
 export function OpenQuestion({
+  serverId,
   question,
   tasks,
   first,
@@ -173,6 +190,7 @@ export function OpenQuestion({
   highlighted = false,
   testIDPrefix = "open-question",
 }: {
+  serverId?: string;
   question: AgentQuestion;
   tasks: readonly TodoEntry[];
   first: boolean;
@@ -219,6 +237,7 @@ export function OpenQuestion({
         {defaultAt ? ` · Recommended default applies after ${defaultAt}` : ""}
       </Text>
       <QuestionAnswerControls
+        serverId={serverId}
         question={question}
         canAnswer={canAnswer}
         pending={pending}

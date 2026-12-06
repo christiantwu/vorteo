@@ -7464,6 +7464,7 @@ export class AgentManager {
     mutation: import("@getpaseo/protocol/agent-questions").QuestionMutation,
   ): Promise<import("@getpaseo/protocol/agent-questions").AgentQuestion[]> {
     const agent = this.requireAgent(agentId);
+    const prepared = await this.prepareQuestionMedia(agentId, mutation);
     // Where the question was asked, so the owner's client can open the conversation there.
     // A sequence number means something only within its epoch, so both are recorded.
     const hasTimeline = this.timelineStore.has(agentId);
@@ -7471,13 +7472,80 @@ export class AgentManager {
       ? (this.timelineStore.getLatestSeq(agentId) ?? undefined)
       : undefined;
     const askedEpoch = hasTimeline ? this.timelineStore.getEpoch(agentId) : undefined;
-    const questions = await this.requireRegistry().mutateQuestions(agentId, mutation, {
+    const questions = await this.requireRegistry().mutateQuestions(agentId, prepared, {
       askedSeq,
       askedEpoch,
     });
     agent.questions = questions;
     this.emitState(agent, { persist: false });
     return structuredClone(questions);
+  }
+
+  /**
+   * Freeze any local image paths attached to question options into the private question-media
+   * store before persisting the question, stripping local filesystem paths from snapshots.
+   */
+  private async prepareQuestionMedia(
+    agentId: string,
+    mutation: import("@getpaseo/protocol/agent-questions").QuestionMutation,
+  ): Promise<import("@getpaseo/protocol/agent-questions").QuestionMutation> {
+    if (mutation.operation === "withdraw" || !mutation.input) return mutation;
+    if (mutation.input.kind !== "choice" && mutation.input.kind !== "multi") return mutation;
+    const hasMedia = mutation.input.options.some((option) => (option.media?.length ?? 0) > 0);
+    if (!hasMedia) return mutation;
+    // On an idempotent retry of an existing ask, reuse the already-frozen media items rather
+    // than copying files a second time.
+    const existing =
+      mutation.operation === "ask"
+        ? (await this.readQuestions(agentId)).find((item) => item.id === mutation.id)
+        : undefined;
+    const existingOptions =
+      existing?.input && (existing.input.kind === "choice" || existing.input.kind === "multi")
+        ? new Map(existing.input.options.map((opt) => [opt.id, opt.media]))
+        : null;
+    const options = await Promise.all(
+      mutation.input.options.map(async (option) => {
+        if (!option.media?.length) return option;
+        const prior = existingOptions?.get(option.id);
+        if (
+          prior &&
+          prior.length === option.media.length &&
+          prior.every((item, idx) => (item.caption ?? "") === (option.media![idx]?.caption ?? ""))
+        ) {
+          return { ...option, media: prior };
+        }
+        const frozen = await Promise.all(
+          option.media.map(async (item) => {
+            if (item.path) {
+              if (!this.previews)
+                throw new QuestionError(
+                  "unavailable",
+                  "Question media storage is unavailable on this daemon.",
+                );
+              const saved = await this.previews.freezeQuestionMedia(item.path);
+              return {
+                id: saved.id,
+                ...(item.caption ? { caption: item.caption } : {}),
+                mimeType: saved.mimeType,
+              };
+            }
+            if (item.id) {
+              return {
+                id: item.id,
+                ...(item.caption ? { caption: item.caption } : {}),
+                ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+              };
+            }
+            throw new QuestionError(
+              "invalid",
+              "Each option media item must provide either a local image path or an existing media id.",
+            );
+          }),
+        );
+        return { ...option, media: frozen };
+      }),
+    );
+    return { ...mutation, input: { ...mutation.input, options } };
   }
 
   /** The owner's answer is saved, then delivered once through the durable queue. */

@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 import { View, useWindowDimensions } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { GlobalOpenQuestionsCard } from "@/open-questions/global-card";
+import { GlobalLivePreviewsCard } from "@/previews/global-live-previews-card";
 import { usePanelStore } from "@/stores/panel-store";
 import { useReportSectionsShown } from "./footer-rules";
 import {
@@ -50,6 +51,7 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   return (
     <GlobalCardLayoutContext.Provider value={layout}>
       <View style={styles.stack} testID="sidebar-global-cards">
+        <GlobalLivePreviewsCard />
         <GlobalOpenQuestionsCard onBeforeNavigate={onBeforeNavigate} />
         {lastOpen ? <SidebarSectionRule testID="sidebar-global-cards-end-rule" /> : null}
       </View>
