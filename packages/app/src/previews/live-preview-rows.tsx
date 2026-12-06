@@ -1,4 +1,3 @@
-import type { PreviewVersion } from "@getpaseo/protocol/previews";
 import { ExternalLink, Play, Power, RotateCw, Trash2 } from "lucide-react-native";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Text, View, type GestureResponderEvent } from "react-native";
@@ -7,158 +6,32 @@ import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { useToast } from "@/contexts/toast-context";
 import { previewRequestInFlight } from "@/preview-status/use-preview-description";
-import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
+import { useSessionStore } from "@/stores/session-store";
 import type { Theme } from "@/styles/theme";
 import { openExternalUrl } from "@/utils/open-external-url";
+import type { LivePreviewRowItem, LivePreviewWorkspaceScript } from "./live-preview-model";
 
-type WorkspaceScript = WorkspaceDescriptor["scripts"][number];
+export {
+  collectGlobalLivePreviews,
+  collectHostLivePreviews,
+  collectWorkspaceLivePreviews,
+  indexLatestLiveUrlsByLineage,
+  liveUrlLineageKey,
+  normalizeLiveUrl,
+  normalizeOrigin,
+  scriptPublicPreviewUrl,
+  type HostPreviewEntry,
+  type LivePreviewRowItem,
+  type LivePreviewWorkspaceScript,
+} from "./live-preview-model";
+
+type WorkspaceScript = LivePreviewWorkspaceScript;
 
 const ThemedExternalLink = withUnistyles(ExternalLink);
 const ThemedTrash = withUnistyles(Trash2);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const DISABLED_STATE = { disabled: true };
 const ENABLED_STATE = { disabled: false };
-
-export interface LivePreviewRowItem {
-  key: string;
-  serverId: string;
-  workspaceId: string | null;
-  script: WorkspaceScript | null;
-  title: string;
-  description: string | null;
-  url: string;
-  /** Optional project + host context shown in the global sidebar accordion. */
-  projectLabel?: string | null;
-  workspaceTitle?: string | null;
-  hostLabel?: string | null;
-  /** Registered live-url artifact version (if present) for dismissing stale entries. */
-  artifactVersionId?: string;
-  artifactLineage?: string;
-}
-
-export function normalizeOrigin(url: string | null | undefined): string | null {
-  if (!url) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
-
-export function scriptPublicPreviewUrl(script: WorkspaceScript): string | null {
-  return script.preview?.origin ?? script.publicProxyUrl ?? script.proxyUrl ?? null;
-}
-
-export function indexLatestLiveUrlsByLineage(
-  versions: readonly PreviewVersion[],
-): Map<string, PreviewVersion> {
-  const latestByLineage = new Map<string, PreviewVersion>();
-  for (const version of versions) {
-    if (version.kind !== "url" || !version.liveUrl) continue;
-    const key = `${version.workspaceId ?? version.agentId}\n${version.lineage}`;
-    const existing = latestByLineage.get(key);
-    if (!existing || version.number > existing.number || version.createdAt > existing.createdAt) {
-      latestByLineage.set(key, version);
-    }
-  }
-  return latestByLineage;
-}
-
-export function indexLatestLiveUrlsByOrigin(
-  versions: readonly PreviewVersion[],
-): Map<string, PreviewVersion> {
-  const latestByOrigin = new Map<string, PreviewVersion>();
-  for (const version of versions) {
-    if (version.kind !== "url" || !version.liveUrl) continue;
-    const origin = normalizeOrigin(version.liveUrl);
-    if (!origin) continue;
-    const existing = latestByOrigin.get(origin);
-    if (!existing || version.createdAt > existing.createdAt) {
-      latestByOrigin.set(origin, version);
-    }
-  }
-  return latestByOrigin;
-}
-
-function buildScriptPreviewRow(
-  serverId: string,
-  workspaceId: string,
-  script: WorkspaceScript,
-  latestByOrigin: ReadonlyMap<string, PreviewVersion>,
-  matchedOrigins: Set<string>,
-): LivePreviewRowItem | null {
-  if (script.type !== "service" || !script.preview) return null;
-  const url = scriptPublicPreviewUrl(script);
-  if (!url) return null;
-  const origin = normalizeOrigin(url);
-  const meta = origin ? latestByOrigin.get(origin) : undefined;
-  if (origin && meta) matchedOrigins.add(origin);
-  return {
-    key: `script:${workspaceId}:${script.scriptName}`,
-    serverId,
-    workspaceId,
-    script,
-    title: meta?.title ?? script.scriptName,
-    description: meta?.description ?? meta?.note ?? null,
-    url: meta?.liveUrl ?? url,
-    artifactVersionId: meta?.id,
-    artifactLineage: meta?.lineage,
-  };
-}
-
-/**
- * Combines a workspace's managed Tailscale preview services with any `kind: "url"` artifact
- * entries so every active or crashed/stopped live preview shows its agent-provided title and
- * description, and intentionally destroyed previews disappear cleanly.
- */
-export function collectWorkspaceLivePreviews({
-  serverId,
-  workspace,
-  urlVersions,
-}: {
-  serverId: string;
-  workspace: WorkspaceDescriptor | undefined;
-  urlVersions: readonly PreviewVersion[];
-}): LivePreviewRowItem[] {
-  const latestByOrigin = indexLatestLiveUrlsByOrigin(urlVersions);
-  const matchedOrigins = new Set<string>();
-  const rows: LivePreviewRowItem[] = [];
-
-  if (workspace) {
-    for (const script of workspace.scripts) {
-      const row = buildScriptPreviewRow(
-        serverId,
-        workspace.id,
-        script,
-        latestByOrigin,
-        matchedOrigins,
-      );
-      if (row) rows.push(row);
-    }
-  }
-
-  const latestByLineage = indexLatestLiveUrlsByLineage(urlVersions);
-  for (const version of latestByLineage.values()) {
-    if (!version.liveUrl) continue;
-    const origin = normalizeOrigin(version.liveUrl);
-    if (origin && matchedOrigins.has(origin)) continue;
-    rows.push({
-      key: `url:${version.id}`,
-      serverId,
-      workspaceId: workspace?.id ?? version.workspaceId ?? null,
-      script: null,
-      title: version.title,
-      description: version.description ?? version.note ?? null,
-      url: version.liveUrl,
-      artifactVersionId: version.id,
-      artifactLineage: version.lineage,
-    });
-  }
-
-  return rows;
-}
 
 type RowVisualState = "ready" | "starting" | "stopping" | "dead" | "stopped";
 

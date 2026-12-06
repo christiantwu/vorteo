@@ -133,6 +133,7 @@ export function GlobalCard({
   icon,
   count,
   countLabel,
+  actions,
   testID,
   children,
 }: {
@@ -141,6 +142,7 @@ export function GlobalCard({
   icon: ReactNode;
   count: number;
   countLabel: string;
+  actions?: ReactNode;
   testID: string;
   children: ReactNode;
 }) {
@@ -201,6 +203,7 @@ export function GlobalCard({
             count={badge}
             testID={`${testID}-toggle`}
           />
+          {actions}
         </TaskCardHeader>
         <SidebarDisclosureBody expanded={expanded}>
           <SectionBody style={bodyStyle} onLayout={onBodyLayout} testID={`${testID}-body-scroll`}>

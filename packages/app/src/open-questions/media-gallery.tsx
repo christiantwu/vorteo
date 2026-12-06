@@ -12,13 +12,16 @@ import {
   Image as ImageIcon,
   X,
 } from "lucide-react-native";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Image, Modal, Text, View, type GestureResponderEvent } from "react-native";
+import { useCallback, useMemo, useState } from "react";
+import { Image, Text, View, type GestureResponderEvent } from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { Button } from "@/components/ui/button";
+import { Modal } from "@/components/ui/modal";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
-import { isWeb } from "@/constants/platform";
+import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
+import { useGlobalOverlayLayer } from "@/lib/overlay-root";
 import type { Theme } from "@/styles/theme";
 
 const ThemedImageIcon = withUnistyles(ImageIcon);
@@ -309,7 +312,9 @@ function GalleryStage({
   );
 }
 
-function useGalleryKeyboard({
+const GALLERY_KEYS = ["Escape", "ArrowLeft", "ArrowRight"] as const;
+
+function useGalleryOverlay({
   canNavigate,
   onPrev,
   onNext,
@@ -320,23 +325,37 @@ function useGalleryKeyboard({
   onNext: () => void;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    if (!isWeb || typeof window === "undefined") return;
-    const onKeyDown = (event: KeyboardEvent) => {
+  const modalLayer = useGlobalOverlayLayer("modal", true);
+  const handleKeyDown = useCallback(
+    (event: KeyboardInputEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         onClose();
-      } else if (event.key === "ArrowLeft" && canNavigate) {
-        event.preventDefault();
-        onPrev();
-      } else if (event.key === "ArrowRight" && canNavigate) {
-        event.preventDefault();
-        onNext();
+        return true;
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canNavigate, onClose, onNext, onPrev]);
+      if (event.key === "ArrowLeft" && canNavigate) {
+        event.preventDefault();
+        event.stopPropagation();
+        onPrev();
+        return true;
+      }
+      if (event.key === "ArrowRight" && canNavigate) {
+        event.preventDefault();
+        event.stopPropagation();
+        onNext();
+        return true;
+      }
+      return false;
+    },
+    [canNavigate, onClose, onNext, onPrev],
+  );
+  return useOverlayRegistration({
+    keys: GALLERY_KEYS,
+    active: true,
+    layer: modalLayer,
+    onKeyDown: handleKeyDown,
+  });
 }
 
 function GalleryFooter({
@@ -474,7 +493,12 @@ export function QuestionMediaGalleryModal({
     setShowAllGrid(false);
   }, []);
 
-  useGalleryKeyboard({ canNavigate, onPrev: goPrev, onNext: goNext, onClose });
+  const setOverlayScope = useGalleryOverlay({
+    canNavigate,
+    onPrev: goPrev,
+    onNext: goNext,
+    onClose,
+  });
 
   const isMulti = question.input?.kind === "multi";
   const isOpen = question.status === "open";
@@ -504,83 +528,85 @@ export function QuestionMediaGalleryModal({
 
   return (
     <Modal visible transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
-      <View style={styles.backdrop} testID="question-media-gallery">
-        <View style={styles.header}>
-          <View style={styles.headerText}>
-            <Text style={styles.headerQuestion} numberOfLines={1}>
-              {question.question}
-            </Text>
-            <Text style={styles.headerMeta} numberOfLines={1}>
-              {`${current.optionLabel}${current.caption ? ` · ${current.caption}` : ""} (${safeIndex + 1} / ${slides.length})`}
-            </Text>
-          </View>
-          <View style={styles.headerActions}>
-            {slides.length > 1 ? (
+      <SafeAreaProvider>
+        <View ref={setOverlayScope} style={styles.backdrop} testID="question-media-gallery">
+          <View style={styles.header}>
+            <View style={styles.headerText}>
+              <Text style={styles.headerQuestion} numberOfLines={1}>
+                {question.question}
+              </Text>
+              <Text style={styles.headerMeta} numberOfLines={1}>
+                {`${current.optionLabel}${current.caption ? ` · ${current.caption}` : ""} (${safeIndex + 1} / ${slides.length})`}
+              </Text>
+            </View>
+            <View style={styles.headerActions}>
+              {slides.length > 1 ? (
+                <PressHighlight
+                  onPress={toggleGrid}
+                  style={[styles.iconButton, showAllGrid && styles.iconButtonActive]}
+                  accessibilityRole="button"
+                  accessibilityLabel={showAllGrid ? "Single image view" : "View all tiles"}
+                  testID="question-gallery-grid-toggle"
+                >
+                  <ThemedGrid size={18} uniProps={fgIcon} />
+                </PressHighlight>
+              ) : null}
               <PressHighlight
-                onPress={toggleGrid}
-                style={[styles.iconButton, showAllGrid && styles.iconButtonActive]}
+                onPress={onClose}
+                style={styles.iconButton}
                 accessibilityRole="button"
-                accessibilityLabel={showAllGrid ? "Single image view" : "View all tiles"}
-                testID="question-gallery-grid-toggle"
+                accessibilityLabel="Close gallery"
+                testID="question-gallery-close"
               >
-                <ThemedGrid size={18} uniProps={fgIcon} />
+                <ThemedClose size={20} uniProps={fgIcon} />
               </PressHighlight>
-            ) : null}
-            <PressHighlight
-              onPress={onClose}
-              style={styles.iconButton}
-              accessibilityRole="button"
-              accessibilityLabel="Close gallery"
-              testID="question-gallery-close"
-            >
-              <ThemedClose size={20} uniProps={fgIcon} />
-            </PressHighlight>
+            </View>
           </View>
-        </View>
 
-        {showAllGrid ? (
-          <ScrollView
-            style={styles.gridScroll}
-            contentContainerStyle={styles.gridContent}
-            testID="question-gallery-grid"
-          >
-            {slides.map((slide, idx) => (
-              <GalleryGridTile
-                key={slide.key}
-                slide={slide}
-                idx={idx}
-                active={idx === safeIndex}
-                httpBase={httpBase}
-                onChooseSlide={chooseSlide}
-              />
-            ))}
-          </ScrollView>
-        ) : (
-          <GalleryStage
+          {showAllGrid ? (
+            <ScrollView
+              style={styles.gridScroll}
+              contentContainerStyle={styles.gridContent}
+              testID="question-gallery-grid"
+            >
+              {slides.map((slide, idx) => (
+                <GalleryGridTile
+                  key={slide.key}
+                  slide={slide}
+                  idx={idx}
+                  active={idx === safeIndex}
+                  httpBase={httpBase}
+                  onChooseSlide={chooseSlide}
+                />
+              ))}
+            </ScrollView>
+          ) : (
+            <GalleryStage
+              current={current}
+              httpBase={httpBase}
+              canNavigate={canNavigate}
+              onPrev={goPrev}
+              onNext={goNext}
+            />
+          )}
+
+          <GalleryFooter
             current={current}
+            slides={slides}
+            safeIndex={safeIndex}
+            showAllGrid={showAllGrid}
             httpBase={httpBase}
-            canNavigate={canNavigate}
-            onPrev={goPrev}
-            onNext={goNext}
+            isOpen={isOpen}
+            isMulti={isMulti}
+            isCurrentSelected={isCurrentSelected}
+            canAnswer={canAnswer}
+            pending={pending}
+            hasAction={Boolean(onSelectOption || onToggleMultiOption)}
+            onPrimaryAction={handlePrimaryAction}
+            onChooseSlide={chooseSlide}
           />
-        )}
-
-        <GalleryFooter
-          current={current}
-          slides={slides}
-          safeIndex={safeIndex}
-          showAllGrid={showAllGrid}
-          httpBase={httpBase}
-          isOpen={isOpen}
-          isMulti={isMulti}
-          isCurrentSelected={isCurrentSelected}
-          canAnswer={canAnswer}
-          pending={pending}
-          hasAction={Boolean(onSelectOption || onToggleMultiOption)}
-          onPrimaryAction={handlePrimaryAction}
-          onChooseSlide={chooseSlide}
-        />
-      </View>
+        </View>
+      </SafeAreaProvider>
     </Modal>
   );
 }

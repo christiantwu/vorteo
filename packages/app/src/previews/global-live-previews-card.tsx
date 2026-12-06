@@ -7,15 +7,13 @@ import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { taskCardStyles } from "@/agent-stream/task-card-styles";
 import { GlobalCard } from "@/components/sidebar/global-card-shell";
 import { useHosts } from "@/runtime/host-runtime";
-import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
+import { useSessionStore } from "@/stores/session-store";
 import {
-  indexLatestLiveUrlsByLineage,
-  indexLatestLiveUrlsByOrigin,
-  LivePreviewRow,
-  normalizeOrigin,
-  scriptPublicPreviewUrl,
+  collectGlobalLivePreviews,
+  type HostPreviewEntry,
   type LivePreviewRowItem,
-} from "./live-preview-rows";
+} from "./live-preview-model";
+import { LivePreviewRow } from "./live-preview-rows";
 import { useGlobalLivePreviews } from "./use-previews";
 
 const HEADING_ICON = <TaskCardIcon kind="livePreviews" />;
@@ -24,12 +22,6 @@ type SessionState = ReturnType<typeof useSessionStore.getState>;
 type HostSession = NonNullable<SessionState["sessions"][string]>;
 type HostPreviewSources = Array<string | HostSession["workspaces"] | boolean>;
 
-interface HostPreviewEntry {
-  serverId: string;
-  workspaces: HostSession["workspaces"];
-  artifactsV2: boolean;
-}
-
 function selectPreviewHostSources(state: SessionState): HostPreviewSources {
   const sources: HostPreviewSources = [];
   for (const [serverId, session] of Object.entries(state.sessions)) {
@@ -37,110 +29,6 @@ function selectPreviewHostSources(state: SessionState): HostPreviewSources {
     sources.push(serverId, session.workspaces, session.serverInfo?.features?.artifactsV2 === true);
   }
   return sources;
-}
-
-function resolveProjectLabel(workspace: WorkspaceDescriptor): string {
-  return (
-    workspace.projectCustomName?.trim() ||
-    workspace.projectDisplayName?.trim() ||
-    workspace.title?.trim() ||
-    workspace.name
-  );
-}
-
-function previewRank(item: LivePreviewRowItem): number {
-  const state = item.script?.preview?.state;
-  if (state === "ready" && item.script?.lifecycle === "running") return 0;
-  if (state === "starting") return 1;
-  if (state === "not_responding") return 2;
-  return 3;
-}
-
-function collectStandaloneLiveUrlRows(
-  entry: HostPreviewEntry,
-  hostLabel: string,
-  metaVersions: readonly PreviewVersion[],
-  matchedOrigins: ReadonlySet<string>,
-): LivePreviewRowItem[] {
-  const rows: LivePreviewRowItem[] = [];
-  for (const version of indexLatestLiveUrlsByLineage(metaVersions).values()) {
-    if (!version.liveUrl) continue;
-    const origin = normalizeOrigin(version.liveUrl);
-    if (origin && matchedOrigins.has(origin)) continue;
-    const workspace = version.workspaceId ? entry.workspaces.get(version.workspaceId) : undefined;
-    rows.push({
-      key: `${entry.serverId}:url:${version.id}`,
-      serverId: entry.serverId,
-      workspaceId: version.workspaceId ?? null,
-      script: null,
-      title: version.title,
-      description: version.description ?? version.note ?? null,
-      url: version.liveUrl,
-      projectLabel: workspace ? resolveProjectLabel(workspace) : (version.agentTitle ?? null),
-      workspaceTitle: workspace ? (workspace.title ?? workspace.name) : null,
-      hostLabel,
-      artifactVersionId: version.id,
-      artifactLineage: version.lineage,
-    });
-  }
-  return rows;
-}
-
-function collectHostLivePreviews(
-  entry: HostPreviewEntry,
-  hostLabel: string,
-  metaVersions: readonly PreviewVersion[],
-): LivePreviewRowItem[] {
-  const latestByOrigin = indexLatestLiveUrlsByOrigin(metaVersions);
-  const matchedOrigins = new Set<string>();
-  const rows: LivePreviewRowItem[] = [];
-  for (const workspace of entry.workspaces.values()) {
-    for (const script of workspace.scripts) {
-      if (script.type !== "service" || !script.preview) continue;
-      const url = scriptPublicPreviewUrl(script);
-      if (!url) continue;
-      const origin = normalizeOrigin(url);
-      const meta = origin ? latestByOrigin.get(origin) : undefined;
-      if (origin && meta) matchedOrigins.add(origin);
-      rows.push({
-        key: `${entry.serverId}:${workspace.id}:${script.scriptName}`,
-        serverId: entry.serverId,
-        workspaceId: workspace.id,
-        script,
-        title: meta?.title ?? script.scriptName,
-        description: meta?.description ?? meta?.note ?? null,
-        url: meta?.liveUrl ?? url,
-        projectLabel: resolveProjectLabel(workspace),
-        workspaceTitle: workspace.title ?? workspace.name,
-        hostLabel,
-        artifactVersionId: meta?.id,
-        artifactLineage: meta?.lineage,
-      });
-    }
-  }
-  rows.push(...collectStandaloneLiveUrlRows(entry, hostLabel, metaVersions, matchedOrigins));
-  return rows;
-}
-
-function collectGlobalLivePreviews(
-  hostEntries: readonly HostPreviewEntry[],
-  hostLabels: ReadonlyMap<string, string>,
-  metaByHost: ReadonlyMap<string, readonly PreviewVersion[]>,
-): LivePreviewRowItem[] {
-  const collected: LivePreviewRowItem[] = [];
-  const hostsWithPreviews = new Set<string>();
-  for (const entry of hostEntries) {
-    const label = hostLabels.get(entry.serverId) ?? entry.serverId;
-    const rows = collectHostLivePreviews(entry, label, metaByHost.get(entry.serverId) ?? []);
-    if (rows.length > 0) hostsWithPreviews.add(entry.serverId);
-    collected.push(...rows);
-  }
-  if (hostsWithPreviews.size <= 1) {
-    for (const item of collected) item.hostLabel = null;
-  }
-  return collected.sort(
-    (a, b) => previewRank(a) - previewRank(b) || a.title.localeCompare(b.title),
-  );
 }
 
 /**

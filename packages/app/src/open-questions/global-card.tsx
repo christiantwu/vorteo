@@ -1,7 +1,8 @@
-import { ArrowUpRight } from "lucide-react-native";
-import { useCallback, useMemo } from "react";
+import { ArrowUpRight, Maximize2 } from "lucide-react-native";
+import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { TaskCardAction } from "@/agent-stream/task-card";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { taskCardStyles } from "@/agent-stream/task-card-styles";
 import {
@@ -18,6 +19,7 @@ import { navigateToAgent } from "@/utils/navigate-to-agent";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import { openConversationTarget } from "./conversation-target";
 import { OpenQuestion, useQuestionAnswer } from "./card";
+import { ExpandedOpenQuestionsModal, type ExpandedQuestionEntry } from "./expanded-modal";
 import { ApprovalItem } from "./approval-item";
 import {
   collectThreadApprovals,
@@ -102,44 +104,163 @@ function useThreadApprovals(): ThreadApproval[] {
   }, [hosts, pending, sources]);
 }
 
+function ModalQuestionContext({
+  thread,
+  question,
+  origin,
+  onBeforeNavigate,
+}: {
+  thread: ThreadQuestions;
+  question: AgentQuestion;
+  origin: string;
+  onBeforeNavigate: () => void;
+}) {
+  const openInThread = useCallback(
+    (target: AgentQuestion) => {
+      onBeforeNavigate();
+      openConversationTarget(
+        {
+          serverId: thread.serverId,
+          agentId: thread.agentId,
+          kind: "question",
+          id: target.id,
+          seq: target.askedSeq ?? null,
+          epoch: target.askedEpoch ?? null,
+        },
+        navigateToAgent,
+      );
+    },
+    [onBeforeNavigate, thread.agentId, thread.serverId],
+  );
+  return (
+    <QuestionContext
+      question={question}
+      threadTitle={thread.threadTitle}
+      origin={origin}
+      onOpen={openInThread}
+    />
+  );
+}
+
 export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate?: () => void }) {
   const threads = useThreadQuestions();
   const approvals = useThreadApprovals();
   const update = useInstallationUpdate();
   const count = globalOpenQuestionCount(threads, approvals);
-  if (count === 0 && !update) return null;
-  return (
-    <>
-      {count > 0 ? (
-        <GlobalCard
-          kind="globalQuestions"
-          title="Open questions"
-          icon={HEADING_ICON}
-          count={count}
-          countLabel={
-            approvals.length > 0
-              ? `${count} open questions and approvals across all threads`
-              : `${count} open ${count === 1 ? "question" : "questions"} across all threads`
-          }
-          testID="global-open-questions-card"
-        >
+  const [modalOpen, setModalOpen] = useState(false);
+  const openModal = useCallback(() => setModalOpen(true), []);
+  const closeModal = useCallback(() => setModalOpen(false), []);
+  const beforeModalNavigate = useCallback(() => {
+    setModalOpen(false);
+    onBeforeNavigate?.();
+  }, [onBeforeNavigate]);
+  const modalEntries = useMemo<ExpandedQuestionEntry[]>(() => {
+    const items: ExpandedQuestionEntry[] = [];
+    for (const thread of threads) {
+      const origin = [thread.projectLabel, thread.hostLabel].filter(Boolean).join(" · ");
+      const railSubtitle = [thread.threadTitle, thread.projectLabel].filter(Boolean).join(" · ");
+      const showTasks = () => {
+        beforeModalNavigate();
+        navigateToAgent({ serverId: thread.serverId, agentId: thread.agentId });
+      };
+      for (const question of thread.questions) {
+        items.push({
+          key: `${thread.key}:${question.id}`,
+          serverId: thread.serverId,
+          agentId: thread.agentId,
+          question,
+          tasks: thread.tasks,
+          readOnly: false,
+          onShowTasks: showTasks,
+          context: (
+            <ModalQuestionContext
+              thread={thread}
+              question={question}
+              origin={origin}
+              onBeforeNavigate={beforeModalNavigate}
+            />
+          ),
+          searchContext: `${thread.threadTitle} ${origin}`,
+          railSubtitle,
+        });
+      }
+    }
+    return items;
+  }, [beforeModalNavigate, threads]);
+  const modalApprovals = useMemo(
+    () =>
+      approvals.length > 0 ? (
+        <View style={styles.modalApprovals}>
           {approvals.map((approval, index) => (
             <ApprovalItem
               key={approval.key}
               approval={approval}
               first={index === 0}
-              onBeforeNavigate={onBeforeNavigate}
+              onBeforeNavigate={beforeModalNavigate}
             />
           ))}
-          {threads.map((thread, index) => (
-            <ThreadQuestionGroup
-              key={thread.key}
-              thread={thread}
-              first={index === 0 && approvals.length === 0}
-              onBeforeNavigate={onBeforeNavigate}
-            />
-          ))}
-        </GlobalCard>
+        </View>
+      ) : null,
+    [approvals, beforeModalNavigate],
+  );
+  const headerActions = useMemo(
+    () => (
+      <TaskCardAction
+        iconOnly
+        leftIcon={Maximize2}
+        onPress={openModal}
+        accessibilityLabel="Expand all open questions"
+        tooltipDescription="Open in full-screen focus view"
+        testID="global-open-questions-expand"
+      />
+    ),
+    [openModal],
+  );
+  if (count === 0 && !update) return null;
+  return (
+    <>
+      {count > 0 ? (
+        <>
+          <GlobalCard
+            kind="globalQuestions"
+            title="Open questions"
+            icon={HEADING_ICON}
+            count={count}
+            countLabel={
+              approvals.length > 0
+                ? `${count} open questions and approvals across all threads`
+                : `${count} open ${count === 1 ? "question" : "questions"} across all threads`
+            }
+            actions={headerActions}
+            testID="global-open-questions-card"
+          >
+            {approvals.map((approval, index) => (
+              <ApprovalItem
+                key={approval.key}
+                approval={approval}
+                first={index === 0}
+                onBeforeNavigate={onBeforeNavigate}
+              />
+            ))}
+            {threads.map((thread, index) => (
+              <ThreadQuestionGroup
+                key={thread.key}
+                thread={thread}
+                first={index === 0 && approvals.length === 0}
+                onBeforeNavigate={onBeforeNavigate}
+              />
+            ))}
+          </GlobalCard>
+          <ExpandedOpenQuestionsModal
+            visible={modalOpen}
+            onClose={closeModal}
+            title="All open questions"
+            entries={modalEntries}
+            leadingContent={modalApprovals}
+            leadingCount={approvals.length}
+            testID="global-open-questions-modal"
+          />
+        </>
       ) : null}
       {update ? <InstallationUpdateItem {...update} onBeforeNavigate={onBeforeNavigate} /> : null}
     </>
@@ -282,4 +403,11 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.medium,
   },
   project: { color: theme.colors.foregroundExtraMuted, fontSize: theme.fontSize.base },
+  modalApprovals: {
+    borderRadius: theme.borderRadius.lg,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    backgroundColor: theme.colors.surface1,
+    overflow: "hidden",
+  },
 }));

@@ -1,6 +1,6 @@
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import { useMutation } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, ListTodo } from "lucide-react-native";
+import { ChevronDown, ChevronRight, ListTodo, Maximize2 } from "lucide-react-native";
 import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useConversationHighlight } from "./conversation-target";
 import { Text, View } from "react-native";
@@ -8,7 +8,7 @@ import { StyleSheet } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
 import { CardColumnContext } from "@/agent-stream/columns/card-column";
 import { CardDisclosure } from "@/agent-stream/card-disclosure";
-import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
+import { TaskCard, TaskCardAction, TaskCardHeader } from "@/agent-stream/task-card";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { taskCardStyles } from "@/agent-stream/task-card-styles";
 import { CardDisclosureLayoutContext, useCardDisclosure } from "@/agent-stream/use-card-disclosure";
@@ -20,6 +20,7 @@ import { useSessionStore } from "@/stores/session-store";
 import type { TodoEntry } from "@/types/stream";
 import { formatMessageTimestamp, formatTimeAgo } from "@/utils/time";
 import { QuestionAnswerControls } from "./answer-controls";
+import { ExpandedOpenQuestionsModal, type ExpandedQuestionEntry } from "./expanded-modal";
 import { useVisibleInlineQuestionIds } from "./inline-visibility";
 import { answeredFrom, blockedTasks, groupQuestions, type ComposedAnswer } from "./model";
 
@@ -64,6 +65,7 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
       serverId={serverId}
       agentId={agentId}
       open={open}
+      allOpen={groups.open}
       answered={groups.answered}
       tasks={tasks}
       readOnly={readOnly}
@@ -75,6 +77,7 @@ function OpenQuestionsContent({
   serverId,
   agentId,
   open,
+  allOpen,
   answered,
   tasks,
   readOnly,
@@ -82,12 +85,16 @@ function OpenQuestionsContent({
   serverId: string;
   agentId: string;
   open: AgentQuestion[];
+  allOpen: AgentQuestion[];
   answered: AgentQuestion[];
   tasks: TodoEntry[];
   readOnly: boolean;
 }) {
   const [expanded, setExpanded] = useCardDisclosure("questions");
   const toggle = useCallback(() => setExpanded((value) => !value), [setExpanded]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const openModal = useCallback(() => setModalOpen(true), []);
+  const closeModal = useCallback(() => setModalOpen(false), []);
   // "Open" in the global card lands here with its question expanded and highlighted (#660).
   const target = useConversationHighlight(serverId, agentId);
   const focusedId = target?.kind === "question" ? target.id : null;
@@ -97,6 +104,23 @@ function OpenQuestionsContent({
   const [showAnswered, setShowAnswered] = useState(false);
   const toggleAnswered = useCallback(() => setShowAnswered((value) => !value), []);
   const { canAnswer, pendingId, answer } = useQuestionAnswer(serverId, agentId, readOnly);
+  const modalEntries = useMemo<ExpandedQuestionEntry[]>(
+    () =>
+      allOpen.map((question) => ({
+        key: question.id,
+        serverId,
+        agentId,
+        question,
+        tasks,
+        readOnly,
+        answerState: {
+          canAnswer,
+          pending: pendingId === question.id,
+          onAnswer: answer,
+        },
+      })),
+    [agentId, allOpen, answer, canAnswer, pendingId, readOnly, serverId, tasks],
+  );
   const badge = useMemo(
     () => (
       <CountBadge
@@ -109,47 +133,64 @@ function OpenQuestionsContent({
     [open.length],
   );
   return (
-    <TaskCard flushBody testID="open-questions-card" bodyVisible={expanded}>
-      <TaskCardHeader>
-        <CardDisclosure
-          icon={HEADING_ICON}
-          title="Open questions"
-          expanded={expanded}
-          onPress={toggle}
-          count={badge}
-          testID="open-questions-toggle"
-        />
-      </TaskCardHeader>
-      {expanded ? (
-        <View>
-          {open.map((question, index) => (
-            <OpenQuestion
-              key={question.id}
-              serverId={serverId}
-              question={question}
-              tasks={tasks}
-              first={index === 0}
-              canAnswer={canAnswer}
-              pending={pendingId === question.id}
-              onAnswer={answer}
-              highlighted={question.id === focusedId}
-            />
-          ))}
-          {open.length === 0 ? (
-            <Text style={[styles.muted, styles.empty, taskCardStyles.proseInset]}>
-              No questions are waiting for you.
-            </Text>
-          ) : null}
-          {answered.length > 0 ? (
-            <AnsweredQuestions
-              answered={answered}
-              visible={showAnswered}
-              onToggle={toggleAnswered}
-            />
-          ) : null}
-        </View>
-      ) : null}
-    </TaskCard>
+    <>
+      <TaskCard flushBody testID="open-questions-card" bodyVisible={expanded}>
+        <TaskCardHeader>
+          <CardDisclosure
+            icon={HEADING_ICON}
+            title="Open questions"
+            expanded={expanded}
+            onPress={toggle}
+            count={badge}
+            testID="open-questions-toggle"
+          />
+          <TaskCardAction
+            iconOnly
+            leftIcon={Maximize2}
+            onPress={openModal}
+            accessibilityLabel="Expand open questions"
+            tooltipDescription="Open in full-screen focus view"
+            testID="open-questions-expand"
+          />
+        </TaskCardHeader>
+        {expanded ? (
+          <View>
+            {open.map((question, index) => (
+              <OpenQuestion
+                key={question.id}
+                serverId={serverId}
+                question={question}
+                tasks={tasks}
+                first={index === 0}
+                canAnswer={canAnswer}
+                pending={pendingId === question.id}
+                onAnswer={answer}
+                highlighted={question.id === focusedId}
+              />
+            ))}
+            {open.length === 0 ? (
+              <Text style={[styles.muted, styles.empty, taskCardStyles.proseInset]}>
+                No questions are waiting for you.
+              </Text>
+            ) : null}
+            {answered.length > 0 ? (
+              <AnsweredQuestions
+                answered={answered}
+                visible={showAnswered}
+                onToggle={toggleAnswered}
+              />
+            ) : null}
+          </View>
+        ) : null}
+      </TaskCard>
+      <ExpandedOpenQuestionsModal
+        visible={modalOpen}
+        onClose={closeModal}
+        entries={modalEntries}
+        answered={answered}
+        initialFocusedKey={focusedId}
+      />
+    </>
   );
 }
 
@@ -280,12 +321,12 @@ function BlockedTasks({
   );
 }
 
-function AnsweredQuestions({
+export function AnsweredQuestions({
   answered,
   visible,
   onToggle,
 }: {
-  answered: AgentQuestion[];
+  answered: readonly AgentQuestion[];
   visible: boolean;
   onToggle: () => void;
 }) {
