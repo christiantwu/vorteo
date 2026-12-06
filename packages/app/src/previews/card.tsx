@@ -1,5 +1,5 @@
 import type { PreviewGallery } from "@getpaseo/protocol/previews";
-import { Trash2, X } from "lucide-react-native";
+import { LayoutGrid, Rows2, Search, Trash2, X } from "lucide-react-native";
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -11,7 +11,7 @@ import { useCardDisclosure } from "@/agent-stream/use-card-disclosure";
 import { Button } from "@/components/ui/button";
 import { CountBadge } from "@/components/ui/count-badge";
 import { PressHighlight } from "@/components/ui/press-highlight";
-import { SegmentedControl } from "@/components/ui/segmented-control";
+import { EditingTextInput } from "@/components/ui/text-input";
 import { useSessionStore } from "@/stores/session-store";
 import { CAN_HOVER, hoverGroup, revealOnGroupHover } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
@@ -41,24 +41,64 @@ import {
 } from "./use-previews";
 import { PreviewZoom } from "./zoom";
 
+type ArtifactViewMode = "cards" | "grid";
+
 const HEADING_ICON = <TaskCardIcon kind="previews" />;
 const ThemedClose = withUnistyles(X);
+const ThemedSearch = withUnistyles(Search);
+const ThemedLayoutGrid = withUnistyles(LayoutGrid);
+const ThemedRows2 = withUnistyles(Rows2);
+const ThemedTrash = withUnistyles(Trash2);
+const ThemedTextInput = withUnistyles(EditingTextInput, (theme) => ({
+  placeholderTextColor: theme.colors.foregroundExtraMuted,
+  selectionColor: theme.colors.accent,
+}));
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const fgIcon = (theme: Theme) => ({ color: theme.colors.foreground });
 const EMPTY_GALLERY: PreviewGallery = { revision: 0, versions: [], variantSets: [] };
 
 const SCOPE_OPTIONS = [
-  { value: "thread" as const, label: "This thread", testID: "previews-scope-thread" },
-  { value: "all" as const, label: "This workspace", testID: "previews-scope-all" },
+  { value: "thread" as const, label: "Thread", testID: "previews-scope-thread" },
+  { value: "all" as const, label: "Workspace", testID: "previews-scope-all" },
 ];
 const SORT_OPTIONS = [
   { value: "newest" as const, label: "Newest", testID: "previews-sort-newest" },
-  { value: "rating" as const, label: "Rating", testID: "previews-sort-rating" },
+  { value: "rating" as const, label: "Rated", testID: "previews-sort-rating" },
 ];
 
+function matchesFilter(query: string, fields: readonly (string | null | undefined)[]): boolean {
+  if (!query) return true;
+  return fields.some((field) => field?.toLowerCase().includes(query));
+}
+
+function filterLineages(lineages: readonly PreviewLineage[], rawQuery: string): PreviewLineage[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [...lineages];
+  return lineages.filter((item) =>
+    matchesFilter(query, [
+      item.newest.title,
+      item.newest.description,
+      item.newest.note,
+      item.newest.lineage,
+      item.newest.kind,
+      item.newest.agentTitle,
+    ]),
+  );
+}
+
+function filterLiveRows(
+  rows: readonly LivePreviewRowItem[],
+  rawQuery: string,
+): LivePreviewRowItem[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [...rows];
+  return rows.filter((row) => matchesFilter(query, [row.title, row.description, row.url]));
+}
+
 /**
- * Artifacts card (formerly Previews): pins active and stopped live preview links at the top
- * with instant-spinner controls, followed by standalone artifacts (decks, images, web builds,
- * PDFs) with 5-star ratings and quick clearing controls.
+ * Artifacts card (formerly Previews): pins a single sticky filter/view control bar above the
+ * scrollable body, showing live preview rows with instant-spinner controls followed by
+ * standalone artifacts (decks, images, web builds, PDFs) with 5-star ratings.
  */
 export function PreviewsCard({ serverId, agentId }: { serverId: string; agentId: string }) {
   const supported = usePreviewsSupported(serverId);
@@ -111,6 +151,9 @@ function ArtifactsContent({
   const toggle = useCallback(() => setExpanded((value) => !value), [setExpanded]);
   const [scope, setScope] = useState<PreviewScope>("thread");
   const [sort, setSort] = useState<PreviewSort>("newest");
+  const [viewMode, setViewMode] = useState<ArtifactViewMode>("cards");
+  const [filterQuery, setFilterQuery] = useState("");
+  const [filterResetKey, setFilterResetKey] = useState(0);
   const [zoomLineage, setZoomLineage] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const httpBase = usePreviewsHttpBase(serverId);
@@ -125,13 +168,28 @@ function ArtifactsContent({
     () => scopeVersions(nonUrlVersions, scope, agentId),
     [agentId, nonUrlVersions, scope],
   );
-  const lineages = useMemo(() => sortLineages(groupByLineage(inScope), sort), [inScope, sort]);
+  const sortedLineages = useMemo(
+    () => sortLineages(groupByLineage(inScope), sort),
+    [inScope, sort],
+  );
+  const visibleLineages = useMemo(
+    () => filterLineages(sortedLineages, filterQuery),
+    [filterQuery, sortedLineages],
+  );
+  const visibleLiveRows = useMemo(
+    () => filterLiveRows(liveRows, filterQuery),
+    [filterQuery, liveRows],
+  );
   const zoomed =
-    lineages.find((item) => item.lineage === zoomLineage) ??
+    sortedLineages.find((item) => item.lineage === zoomLineage) ??
     groupByLineage(nonUrlVersions).find((item) => item.lineage === zoomLineage);
   const closeZoom = useCallback(() => setZoomLineage(null), []);
+  const clearFilter = useCallback(() => {
+    setFilterQuery("");
+    setFilterResetKey((n) => n + 1);
+  }, []);
 
-  const totalCount = liveRows.length + lineages.length;
+  const totalCount = liveRows.length + sortedLineages.length;
 
   const handleDismissLiveArtifact = useCallback(
     (versionId: string, lineage?: string) => {
@@ -167,8 +225,54 @@ function ArtifactsContent({
     [totalCount],
   );
 
+  // Pinned inside TaskCard's fixed header so the toolbar stays on top while scrolling artifacts.
+  const pinnedToolbar = useMemo(() => {
+    if (!expanded) return null;
+    return (
+      <ArtifactsToolbar
+        filterQuery={filterQuery}
+        filterResetKey={filterResetKey}
+        onFilterChange={setFilterQuery}
+        onClearFilter={clearFilter}
+        hasArtifacts={nonUrlVersions.length > 0}
+        scope={scope}
+        onScopeChange={setScope}
+        sort={sort}
+        onSortChange={setSort}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
+        showClear={artifactsV2 && sortedLineages.length > 0}
+        confirmingClear={confirmClear}
+        clearDisabled={!actions.canAct || actions.pending}
+        onOpenConfirmClear={openConfirmClear}
+        onCancelConfirmClear={closeConfirmClear}
+        onConfirmClear={handleClearAll}
+      />
+    );
+  }, [
+    actions.canAct,
+    actions.pending,
+    artifactsV2,
+    clearFilter,
+    closeConfirmClear,
+    confirmClear,
+    expanded,
+    filterQuery,
+    filterResetKey,
+    handleClearAll,
+    nonUrlVersions.length,
+    openConfirmClear,
+    scope,
+    sort,
+    sortedLineages.length,
+    viewMode,
+  ]);
+
+  const hasFilter = filterQuery.trim().length > 0;
+  const nothingMatched = hasFilter && visibleLiveRows.length === 0 && visibleLineages.length === 0;
+
   return (
-    <TaskCard flushBody testID="previews-card" bodyVisible={expanded}>
+    <TaskCard flushBody testID="previews-card" bodyVisible={expanded} notice={pinnedToolbar}>
       <TaskCardHeader>
         <CardDisclosure
           icon={HEADING_ICON}
@@ -181,14 +285,14 @@ function ArtifactsContent({
       </TaskCardHeader>
       {expanded ? (
         <View style={styles.body}>
-          {liveRows.length > 0 ? (
+          {visibleLiveRows.length > 0 ? (
             <View
               style={[styles.liveSection, taskCardStyles.proseInset]}
               testID="artifacts-live-previews"
             >
               <Text style={styles.sectionLabel}>Live previews</Text>
               <View style={styles.liveList}>
-                {liveRows.map((row) => (
+                {visibleLiveRows.map((row) => (
                   <LivePreviewRow
                     key={row.key}
                     item={row}
@@ -200,53 +304,26 @@ function ArtifactsContent({
             </View>
           ) : null}
 
-          {nonUrlVersions.length > 0 ? (
-            <>
-              <View style={[styles.controls, taskCardStyles.proseInset]}>
-                <SegmentedControl
-                  options={SCOPE_OPTIONS}
-                  value={scope}
-                  onValueChange={setScope}
-                  testID="previews-scope"
-                />
-                <SegmentedControl
-                  options={SORT_OPTIONS}
-                  value={sort}
-                  onValueChange={setSort}
-                  testID="previews-sort"
-                />
-                {artifactsV2 && lineages.length > 0 ? (
-                  <ClearArtifactsControl
-                    scope={scope}
-                    confirming={confirmClear}
-                    disabled={!actions.canAct || actions.pending}
-                    onOpenConfirm={openConfirmClear}
-                    onCancelConfirm={closeConfirmClear}
-                    onConfirm={handleClearAll}
-                  />
-                ) : null}
-              </View>
+          {nothingMatched ? (
+            <View style={[styles.emptyRow, taskCardStyles.proseInset]}>
+              <Text style={styles.empty}>{`No artifacts match "${filterQuery.trim()}".`}</Text>
+              <Button variant="ghost" size="sm" onPress={clearFilter}>
+                Clear filter
+              </Button>
+            </View>
+          ) : null}
 
-              {lineages.length === 0 ? (
-                <Text style={[styles.empty, taskCardStyles.proseInset]}>
-                  This thread has no artifacts. Switch to This workspace to see the rest.
-                </Text>
-              ) : (
-                <View style={[styles.grid, taskCardStyles.proseInset]}>
-                  {lineages.map((lineage) => (
-                    <ArtifactTile
-                      key={lineage.lineage}
-                      lineage={lineage}
-                      httpBase={httpBase}
-                      showAgent={scope === "all"}
-                      artifactsV2={artifactsV2}
-                      actions={actions}
-                      onOpen={setZoomLineage}
-                    />
-                  ))}
-                </View>
-              )}
-            </>
+          {nonUrlVersions.length > 0 && !nothingMatched ? (
+            <ArtifactsGridSection
+              lineages={visibleLineages}
+              hasFilter={hasFilter}
+              httpBase={httpBase}
+              showAgent={scope === "all"}
+              artifactsV2={artifactsV2}
+              viewMode={viewMode}
+              actions={actions}
+              onOpen={setZoomLineage}
+            />
           ) : null}
 
           {httpBase || nonUrlVersions.length === 0 ? null : (
@@ -270,6 +347,262 @@ function ArtifactsContent({
   );
 }
 
+function ArtifactsGridSection({
+  lineages,
+  hasFilter,
+  httpBase,
+  showAgent,
+  artifactsV2,
+  viewMode,
+  actions,
+  onOpen,
+}: {
+  lineages: readonly PreviewLineage[];
+  hasFilter: boolean;
+  httpBase: string | null;
+  showAgent: boolean;
+  artifactsV2: boolean;
+  viewMode: ArtifactViewMode;
+  actions: PreviewsActions;
+  onOpen: (lineage: string) => void;
+}) {
+  if (lineages.length === 0) {
+    if (hasFilter) return null;
+    return (
+      <Text style={[styles.empty, taskCardStyles.proseInset]}>
+        This thread has no artifacts. Switch to Workspace to see the rest.
+      </Text>
+    );
+  }
+  return (
+    <View
+      style={[
+        viewMode === "grid" ? styles.gridCompact : styles.gridCards,
+        taskCardStyles.proseInset,
+      ]}
+      testID={`artifacts-list-${viewMode}`}
+    >
+      {lineages.map((lineage) => (
+        <ArtifactTile
+          key={lineage.lineage}
+          lineage={lineage}
+          httpBase={httpBase}
+          showAgent={showAgent}
+          artifactsV2={artifactsV2}
+          compact={viewMode === "grid"}
+          actions={actions}
+          onOpen={onOpen}
+        />
+      ))}
+    </View>
+  );
+}
+
+function ArtifactsToolbar({
+  filterQuery,
+  filterResetKey,
+  onFilterChange,
+  onClearFilter,
+  hasArtifacts,
+  scope,
+  onScopeChange,
+  sort,
+  onSortChange,
+  viewMode,
+  onViewModeChange,
+  showClear,
+  confirmingClear,
+  clearDisabled,
+  onOpenConfirmClear,
+  onCancelConfirmClear,
+  onConfirmClear,
+}: {
+  filterQuery: string;
+  filterResetKey: number;
+  onFilterChange: (value: string) => void;
+  onClearFilter: () => void;
+  hasArtifacts: boolean;
+  scope: PreviewScope;
+  onScopeChange: (value: PreviewScope) => void;
+  sort: PreviewSort;
+  onSortChange: (value: PreviewSort) => void;
+  viewMode: ArtifactViewMode;
+  onViewModeChange: (value: ArtifactViewMode) => void;
+  showClear: boolean;
+  confirmingClear: boolean;
+  clearDisabled: boolean;
+  onOpenConfirmClear: () => void;
+  onCancelConfirmClear: () => void;
+  onConfirmClear: () => void;
+}) {
+  return (
+    <View style={[styles.toolbar, taskCardStyles.proseInset]} testID="artifacts-toolbar">
+      <View style={styles.filterBox}>
+        <ThemedSearch size={13} uniProps={mutedIcon} />
+        <ThemedTextInput
+          key={filterResetKey}
+          initialValue={filterQuery}
+          onChangeText={onFilterChange}
+          placeholder="Filter…"
+          accessibilityLabel="Filter artifacts"
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={styles.filterInput}
+          testID="artifacts-filter-input"
+        />
+        {filterQuery.length > 0 ? (
+          <PressHighlight
+            onPress={onClearFilter}
+            style={styles.filterClear}
+            accessibilityRole="button"
+            accessibilityLabel="Clear filter"
+            testID="artifacts-filter-clear"
+          >
+            <ThemedClose size={12} uniProps={mutedIcon} />
+          </PressHighlight>
+        ) : null}
+      </View>
+
+      {hasArtifacts ? (
+        <View style={styles.toolbarGroup}>
+          <CompactPillSwitch
+            options={SCOPE_OPTIONS}
+            value={scope}
+            onValueChange={onScopeChange}
+            accessibilityLabel="Artifact scope"
+            testID="previews-scope"
+          />
+          <CompactPillSwitch
+            options={SORT_OPTIONS}
+            value={sort}
+            onValueChange={onSortChange}
+            accessibilityLabel="Sort artifacts"
+            testID="previews-sort"
+          />
+          <ViewModeToggle value={viewMode} onChange={onViewModeChange} />
+          {showClear ? (
+            <ClearArtifactsControl
+              scope={scope}
+              confirming={confirmingClear}
+              disabled={clearDisabled}
+              onOpenConfirm={onOpenConfirmClear}
+              onCancelConfirm={onCancelConfirmClear}
+              onConfirm={onConfirmClear}
+            />
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function ViewModeToggle({
+  value,
+  onChange,
+}: {
+  value: ArtifactViewMode;
+  onChange: (next: ArtifactViewMode) => void;
+}) {
+  const selectGrid = useCallback(() => onChange("grid"), [onChange]);
+  const selectCards = useCallback(() => onChange("cards"), [onChange]);
+  const gridState = useMemo(() => ({ selected: value === "grid" }), [value]);
+  const cardsState = useMemo(() => ({ selected: value === "cards" }), [value]);
+  return (
+    <View
+      style={styles.pillTrack}
+      accessibilityRole="radiogroup"
+      accessibilityLabel="Artifacts layout"
+      testID="artifacts-view-toggle"
+    >
+      <PressHighlight
+        onPress={selectGrid}
+        accessibilityRole="radio"
+        accessibilityState={gridState}
+        accessibilityLabel="Small thumbnails"
+        style={value === "grid" ? styles.iconPillSelected : styles.iconPill}
+        testID="artifacts-view-grid"
+      >
+        <ThemedLayoutGrid size={13} uniProps={value === "grid" ? fgIcon : mutedIcon} />
+      </PressHighlight>
+      <PressHighlight
+        onPress={selectCards}
+        accessibilityRole="radio"
+        accessibilityState={cardsState}
+        accessibilityLabel="Full-width cards"
+        style={value === "cards" ? styles.iconPillSelected : styles.iconPill}
+        testID="artifacts-view-cards"
+      >
+        <ThemedRows2 size={13} uniProps={value === "cards" ? fgIcon : mutedIcon} />
+      </PressHighlight>
+    </View>
+  );
+}
+
+interface PillOption<T extends string> {
+  value: T;
+  label: string;
+  testID: string;
+}
+
+function CompactPillItem<T extends string>({
+  option,
+  selected,
+  onSelect,
+}: {
+  option: PillOption<T>;
+  selected: boolean;
+  onSelect: (value: T) => void;
+}) {
+  const press = useCallback(() => onSelect(option.value), [onSelect, option.value]);
+  const state = useMemo(() => ({ selected }), [selected]);
+  return (
+    <PressHighlight
+      onPress={press}
+      accessibilityRole="radio"
+      accessibilityState={state}
+      accessibilityLabel={option.label}
+      style={selected ? styles.pillSelected : styles.pill}
+      testID={option.testID}
+    >
+      <Text style={selected ? styles.pillLabelSelected : styles.pillLabel} numberOfLines={1}>
+        {option.label}
+      </Text>
+    </PressHighlight>
+  );
+}
+
+function CompactPillSwitch<T extends string>({
+  options,
+  value,
+  onValueChange,
+  accessibilityLabel,
+  testID,
+}: {
+  options: readonly PillOption<T>[];
+  value: T;
+  onValueChange: (value: T) => void;
+  accessibilityLabel: string;
+  testID: string;
+}) {
+  return (
+    <View
+      style={styles.pillTrack}
+      accessibilityRole="radiogroup"
+      accessibilityLabel={accessibilityLabel}
+      testID={testID}
+    >
+      {options.map((option) => (
+        <CompactPillItem
+          key={option.value}
+          option={option}
+          selected={option.value === value}
+          onSelect={onValueChange}
+        />
+      ))}
+    </View>
+  );
+}
+
 function ClearArtifactsControl({
   scope,
   confirming,
@@ -287,16 +620,18 @@ function ClearArtifactsControl({
 }) {
   if (!confirming) {
     return (
-      <Button
-        variant="ghost"
-        size="sm"
-        leftIcon={Trash2}
-        disabled={disabled}
+      <PressHighlight
         onPress={onOpenConfirm}
+        disabled={disabled}
+        style={styles.clearIconButton}
+        accessibilityRole="button"
+        accessibilityLabel={
+          scope === "all" ? "Clear workspace artifacts" : "Clear thread artifacts"
+        }
         testID="artifacts-clear"
       >
-        Clear
-      </Button>
+        <ThemedTrash size={14} uniProps={mutedIcon} />
+      </PressHighlight>
     );
   }
   return (
@@ -322,6 +657,7 @@ function ArtifactTile({
   httpBase,
   showAgent,
   artifactsV2,
+  compact,
   actions,
   onOpen,
 }: {
@@ -329,6 +665,7 @@ function ArtifactTile({
   httpBase: string | null;
   showAgent: boolean;
   artifactsV2: boolean;
+  compact: boolean;
   actions: PreviewsActions;
   onOpen: (lineage: string) => void;
 }) {
@@ -354,7 +691,10 @@ function ArtifactTile({
     .filter(Boolean)
     .join(" · ");
   return (
-    <View style={styles.tile} testID={`preview-tile-${lineage.lineage}`}>
+    <View
+      style={compact ? styles.tileCompact : styles.tileFull}
+      testID={`preview-tile-${lineage.lineage}`}
+    >
       <View style={styles.thumbArea}>
         <PressHighlight
           onPress={open}
@@ -386,12 +726,12 @@ function ArtifactTile({
         onPress={open}
         accessibilityRole="button"
         accessibilityLabel={`Open ${version.title}`}
-        style={styles.tileButton}
+        style={compact ? styles.tileButtonCompact : styles.tileButton}
       >
-        <Text style={styles.title} numberOfLines={2}>
+        <Text style={compact ? styles.titleCompact : styles.title} numberOfLines={compact ? 1 : 2}>
           {version.title}
         </Text>
-        {version.description ? (
+        {!compact && version.description ? (
           <Text style={styles.meta} numberOfLines={1}>
             {version.description}
           </Text>
@@ -410,7 +750,115 @@ function ArtifactTile({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  body: { gap: theme.spacing[3], paddingBottom: theme.spacing[2] },
+  body: { gap: theme.spacing[3], paddingTop: theme.spacing[1], paddingBottom: theme.spacing[2] },
+  toolbar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: theme.spacing[1.5],
+    paddingTop: theme.spacing[0.5],
+    paddingBottom: theme.spacing[1.5],
+  },
+  filterBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
+    flexGrow: 1,
+    flexBasis: 112,
+    minWidth: 96,
+    height: 28,
+    paddingHorizontal: theme.spacing[2],
+    borderRadius: theme.borderRadius.md,
+    backgroundColor: theme.colors.surface2,
+    borderWidth: 1,
+    borderColor: theme.colors.divider,
+  },
+  filterInput: {
+    flex: 1,
+    minWidth: 0,
+    height: 26,
+    paddingVertical: 0,
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.sm,
+  },
+  filterClear: {
+    width: 18,
+    height: 18,
+    borderRadius: theme.borderRadius.full,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  toolbarGroup: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: theme.spacing[1.5],
+  },
+  pillTrack: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: theme.colors.surface2,
+    borderRadius: theme.borderRadius.md,
+    borderWidth: 1,
+    borderColor: theme.colors.divider,
+    padding: 2,
+    gap: 2,
+  },
+  pill: {
+    height: 22,
+    paddingHorizontal: theme.spacing[2],
+    borderRadius: theme.borderRadius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pillSelected: {
+    height: 22,
+    paddingHorizontal: theme.spacing[2],
+    borderRadius: theme.borderRadius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: theme.colors.surface0,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+  },
+  iconPill: {
+    width: 26,
+    height: 22,
+    borderRadius: theme.borderRadius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  iconPillSelected: {
+    width: 26,
+    height: 22,
+    borderRadius: theme.borderRadius.sm,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: theme.colors.surface0,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+  },
+  pillLabel: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.medium,
+  },
+  pillLabelSelected: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.semibold,
+  },
+  clearIconButton: {
+    width: 28,
+    height: 28,
+    borderRadius: theme.borderRadius.md,
+    borderWidth: 1,
+    borderColor: theme.colors.divider,
+    backgroundColor: theme.colors.surface2,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  clearConfirm: { flexDirection: "row", alignItems: "center", gap: theme.spacing[1] },
   liveSection: { gap: theme.spacing[1.5] },
   sectionLabel: {
     color: theme.colors.foregroundMuted,
@@ -420,15 +868,18 @@ const styles = StyleSheet.create((theme) => ({
     letterSpacing: 0.4,
   },
   liveList: { gap: theme.spacing[1.5] },
-  controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.spacing[2] },
-  clearConfirm: { flexDirection: "row", alignItems: "center", gap: theme.spacing[1] },
-  grid: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[3] },
-  // Wide enough for five stars over the thumbnail; tiles wrap to one per row on phones.
-  tile: {
+  gridCards: { flexDirection: "column", gap: theme.spacing[3] },
+  gridCompact: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[2] },
+  tileFull: {
+    width: "100%",
+    gap: theme.spacing[1],
+    ...hoverGroup(PREVIEW_TILE_HOVER_GROUP),
+  },
+  tileCompact: {
     flexGrow: 1,
-    flexBasis: 228,
-    minWidth: 228,
-    maxWidth: 320,
+    flexBasis: 136,
+    minWidth: 124,
+    maxWidth: 196,
     gap: theme.spacing[1],
     ...hoverGroup(PREVIEW_TILE_HOVER_GROUP),
   },
@@ -464,11 +915,23 @@ const styles = StyleSheet.create((theme) => ({
     ...theme.shadow.sm,
   },
   tileButton: { gap: theme.spacing[0.5], minHeight: 44, borderRadius: theme.borderRadius.md },
+  tileButtonCompact: { gap: 2, minHeight: 36, borderRadius: theme.borderRadius.md },
   title: {
     color: theme.colors.foreground,
     fontSize: theme.fontSize.base,
     fontWeight: theme.fontWeight.medium,
   },
+  titleCompact: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.medium,
+  },
   meta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
   empty: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
+  emptyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: theme.spacing[2],
+  },
 }));

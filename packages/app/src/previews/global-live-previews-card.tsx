@@ -9,6 +9,7 @@ import { GlobalCard } from "@/components/sidebar/global-card-shell";
 import { useHosts } from "@/runtime/host-runtime";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
 import {
+  indexLatestLiveUrlsByLineage,
   indexLatestLiveUrlsByOrigin,
   LivePreviewRow,
   normalizeOrigin,
@@ -55,12 +56,43 @@ function previewRank(item: LivePreviewRowItem): number {
   return 3;
 }
 
+function collectStandaloneLiveUrlRows(
+  entry: HostPreviewEntry,
+  hostLabel: string,
+  metaVersions: readonly PreviewVersion[],
+  matchedOrigins: ReadonlySet<string>,
+): LivePreviewRowItem[] {
+  const rows: LivePreviewRowItem[] = [];
+  for (const version of indexLatestLiveUrlsByLineage(metaVersions).values()) {
+    if (!version.liveUrl) continue;
+    const origin = normalizeOrigin(version.liveUrl);
+    if (origin && matchedOrigins.has(origin)) continue;
+    const workspace = version.workspaceId ? entry.workspaces.get(version.workspaceId) : undefined;
+    rows.push({
+      key: `${entry.serverId}:url:${version.id}`,
+      serverId: entry.serverId,
+      workspaceId: version.workspaceId ?? null,
+      script: null,
+      title: version.title,
+      description: version.description ?? version.note ?? null,
+      url: version.liveUrl,
+      projectLabel: workspace ? resolveProjectLabel(workspace) : (version.agentTitle ?? null),
+      workspaceTitle: workspace ? (workspace.title ?? workspace.name) : null,
+      hostLabel,
+      artifactVersionId: version.id,
+      artifactLineage: version.lineage,
+    });
+  }
+  return rows;
+}
+
 function collectHostLivePreviews(
   entry: HostPreviewEntry,
   hostLabel: string,
   metaVersions: readonly PreviewVersion[],
 ): LivePreviewRowItem[] {
   const latestByOrigin = indexLatestLiveUrlsByOrigin(metaVersions);
+  const matchedOrigins = new Set<string>();
   const rows: LivePreviewRowItem[] = [];
   for (const workspace of entry.workspaces.values()) {
     for (const script of workspace.scripts) {
@@ -69,6 +101,7 @@ function collectHostLivePreviews(
       if (!url) continue;
       const origin = normalizeOrigin(url);
       const meta = origin ? latestByOrigin.get(origin) : undefined;
+      if (origin && meta) matchedOrigins.add(origin);
       rows.push({
         key: `${entry.serverId}:${workspace.id}:${script.scriptName}`,
         serverId: entry.serverId,
@@ -85,6 +118,7 @@ function collectHostLivePreviews(
       });
     }
   }
+  rows.push(...collectStandaloneLiveUrlRows(entry, hostLabel, metaVersions, matchedOrigins));
   return rows;
 }
 

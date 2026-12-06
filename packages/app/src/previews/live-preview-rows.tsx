@@ -51,6 +51,21 @@ export function scriptPublicPreviewUrl(script: WorkspaceScript): string | null {
   return script.preview?.origin ?? script.publicProxyUrl ?? script.proxyUrl ?? null;
 }
 
+export function indexLatestLiveUrlsByLineage(
+  versions: readonly PreviewVersion[],
+): Map<string, PreviewVersion> {
+  const latestByLineage = new Map<string, PreviewVersion>();
+  for (const version of versions) {
+    if (version.kind !== "url" || !version.liveUrl) continue;
+    const key = `${version.workspaceId ?? version.agentId}\n${version.lineage}`;
+    const existing = latestByLineage.get(key);
+    if (!existing || version.number > existing.number || version.createdAt > existing.createdAt) {
+      latestByLineage.set(key, version);
+    }
+  }
+  return latestByLineage;
+}
+
 export function indexLatestLiveUrlsByOrigin(
   versions: readonly PreviewVersion[],
 ): Map<string, PreviewVersion> {
@@ -124,8 +139,11 @@ export function collectWorkspaceLivePreviews({
     }
   }
 
-  for (const [origin, version] of latestByOrigin) {
-    if (matchedOrigins.has(origin) || !version.liveUrl) continue;
+  const latestByLineage = indexLatestLiveUrlsByLineage(urlVersions);
+  for (const version of latestByLineage.values()) {
+    if (!version.liveUrl) continue;
+    const origin = normalizeOrigin(version.liveUrl);
+    if (origin && matchedOrigins.has(origin)) continue;
     rows.push({
       key: `url:${version.id}`,
       serverId,
