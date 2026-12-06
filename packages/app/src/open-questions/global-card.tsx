@@ -1,8 +1,7 @@
 import { ArrowUpRight, Maximize2 } from "lucide-react-native";
 import { useCallback, useMemo, useState } from "react";
-import { Text, View } from "react-native";
-import { StyleSheet } from "react-native-unistyles";
-import { TaskCardAction } from "@/agent-stream/task-card";
+import { Text, View, type GestureResponderEvent } from "react-native";
+import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { taskCardStyles } from "@/agent-stream/task-card-styles";
 import {
@@ -10,15 +9,21 @@ import {
   sectionDividerBleedStyle,
   useSectionDividerBleed,
 } from "@/components/sidebar/global-card-shell";
+import { useSidebarActionSize } from "@/components/sidebar/use-sidebar-action-size";
 import { Button } from "@/components/ui/button";
+import { PressHighlight } from "@/components/ui/press-highlight";
+import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
+import { isWeb } from "@/constants/platform";
 import { selectPendingArchiveAgentIds, usePendingArchiveState } from "@/hooks/use-archive-agent";
 import { useHosts } from "@/runtime/host-runtime";
 import { useShallow } from "zustand/shallow";
 import { useSessionStore } from "@/stores/session-store";
+import { hoverStyle } from "@/styles/hover";
+import type { Theme } from "@/styles/theme";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import { openConversationTarget } from "./conversation-target";
-import { OpenQuestion, useQuestionAnswer } from "./card";
+import { OpenQuestion, useQuestionAnswer, useQuestionDismiss } from "./card";
 import { ExpandedOpenQuestionsModal, type ExpandedQuestionEntry } from "./expanded-modal";
 import { ApprovalItem } from "./approval-item";
 import {
@@ -32,6 +37,49 @@ import {
 import { InstallationUpdateItem, useInstallationUpdate } from "./installation-update";
 
 const HEADING_ICON = <TaskCardIcon kind="question" />;
+const ThemedMaximize = withUnistyles(Maximize2);
+const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+
+/** Compact sidebar-row icon action matching the New Workspace / Focus buttons above. */
+function SidebarExpandQuestionsButton({ onPress }: { onPress: () => void }) {
+  const actionSize = useSidebarActionSize();
+  const handlePress = useCallback(
+    (event: GestureResponderEvent) => {
+      event.stopPropagation?.();
+      onPress();
+    },
+    [onPress],
+  );
+  const buttonStyle = useMemo(
+    () => [styles.expandActionButton, actionSize, styles.expandActionButtonHoverable],
+    [actionSize],
+  );
+  return (
+    <Tooltip enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          onPress={handlePress}
+          style={buttonStyle}
+          accessibilityRole="button"
+          accessibilityLabel="Expand all open questions"
+          testID="global-open-questions-expand"
+        >
+          {isWeb ? (
+            <Maximize2 size={14} color="currentColor" />
+          ) : (
+            <ThemedMaximize size={14} uniProps={mutedIcon} />
+          )}
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="top" offset={6}>
+        <TooltipText
+          label="Expand all open questions"
+          description="Open in full-screen focus view"
+        />
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 type SessionState = ReturnType<typeof useSessionStore.getState>;
 type HostSession = NonNullable<SessionState["sessions"][string]>;
@@ -204,16 +252,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
     [approvals, beforeModalNavigate],
   );
   const headerActions = useMemo(
-    () => (
-      <TaskCardAction
-        iconOnly
-        leftIcon={Maximize2}
-        onPress={openModal}
-        accessibilityLabel="Expand all open questions"
-        tooltipDescription="Open in full-screen focus view"
-        testID="global-open-questions-expand"
-      />
-    ),
+    () => <SidebarExpandQuestionsButton onPress={openModal} />,
     [openModal],
   );
   if (count === 0 && !update) return null;
@@ -282,6 +321,12 @@ function ThreadQuestionGroup({
     thread.agentId,
     false,
   );
+  const {
+    supported: dismissSupported,
+    canDismiss,
+    pendingId: dismissingId,
+    dismiss,
+  } = useQuestionDismiss(thread.serverId, thread.agentId, false);
   const showTasks = useCallback(() => {
     onBeforeNavigate?.();
     navigateToAgent({ serverId: thread.serverId, agentId: thread.agentId });
@@ -320,6 +365,9 @@ function ThreadQuestionGroup({
           canAnswer={canAnswer}
           pending={pendingId === question.id}
           onAnswer={answer}
+          canDismiss={canDismiss}
+          dismissing={dismissingId === question.id}
+          onDismiss={dismissSupported ? dismiss : undefined}
           onShowTasks={showTasks}
           threadTitle={thread.threadTitle}
           origin={index === 0 ? origin : ""}
@@ -410,4 +458,18 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.surface1,
     overflow: "hidden",
   },
+  // Matches `projectIconActionButton` in sidebar-workspace-list.tsx (24x24 desktop, 44x44 touch).
+  expandActionButton: {
+    marginLeft: theme.spacing[1],
+    marginRight: 2,
+    borderRadius: theme.borderRadius.md,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+    _web: { color: theme.colors.foregroundMuted },
+  },
+  expandActionButtonHoverable: hoverStyle({
+    backgroundColor: theme.colors.surfaceSidebarHover,
+    color: theme.colors.foreground,
+  }),
 }));

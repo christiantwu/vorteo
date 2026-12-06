@@ -10,7 +10,7 @@ import { useSessionStore } from "@/stores/session-store";
 import type { Theme } from "@/styles/theme";
 import type { TodoEntry } from "@/types/stream";
 import { formatTimeAgo } from "@/utils/time";
-import { OpenQuestion, useQuestionAnswer } from "./card";
+import { OpenQuestion, useQuestionAnswer, useQuestionDismiss } from "./card";
 import { useConversationHighlight } from "./conversation-target";
 import { inlineVisibilityThreadKey, useInlineQuestionVisibilityStore } from "./inline-visibility";
 
@@ -56,6 +56,12 @@ export const InlineTimelineQuestion = memo(function InlineTimelineQuestion({
   const [expandedAnswered, setExpandedAnswered] = useState(false);
   const toggleAnswered = useCallback(() => setExpandedAnswered((v) => !v), []);
   const { canAnswer, pendingId, answer } = useQuestionAnswer(serverId, agentId, readOnly);
+  const {
+    supported: dismissSupported,
+    canDismiss,
+    pendingId: dismissingId,
+    dismiss,
+  } = useQuestionDismiss(serverId, agentId, readOnly);
   const containerRef = useRef<View>(null);
 
   // Report viewport visibility for open questions so the bottom-docked card can avoid
@@ -157,6 +163,9 @@ export const InlineTimelineQuestion = memo(function InlineTimelineQuestion({
           canAnswer={canAnswer}
           pending={pendingId === question.id}
           onAnswer={answer}
+          canDismiss={canDismiss}
+          dismissing={dismissingId === question.id}
+          onDismiss={dismissSupported && !readOnly ? dismiss : undefined}
           context={context}
           highlighted={highlighted}
           testIDPrefix="inline-open-question"

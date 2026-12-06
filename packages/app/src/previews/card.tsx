@@ -1,12 +1,12 @@
 import type { PreviewGallery } from "@getpaseo/protocol/previews";
-import { LayoutGrid, ListFilter, Rows2, Search, Trash2, X } from "lucide-react-native";
+import { BrushCleaning, LayoutGrid, ListFilter, Rows2, Search, X } from "lucide-react-native";
 import { useCallback, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { CardDisclosure } from "@/agent-stream/card-disclosure";
 import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
-import { taskCardStyles } from "@/agent-stream/task-card-styles";
+import { TASK_CARD_BODY_INSET, taskCardStyles } from "@/agent-stream/task-card-styles";
 import { useCardDisclosure } from "@/agent-stream/use-card-disclosure";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
@@ -39,7 +39,7 @@ import {
   type PreviewScope,
   type PreviewSort,
 } from "./model";
-import { PreviewThumb } from "./parts";
+import { kindLabel, PreviewThumb } from "./parts";
 import { PREVIEW_TILE_HOVER_GROUP, TileRating } from "./tile-rating";
 import {
   useArtifactsV2Supported,
@@ -59,7 +59,7 @@ const ThemedSearch = withUnistyles(Search);
 const ThemedListFilter = withUnistyles(ListFilter);
 const ThemedLayoutGrid = withUnistyles(LayoutGrid);
 const ThemedRows2 = withUnistyles(Rows2);
-const ThemedTrash = withUnistyles(Trash2);
+const ThemedBrushCleaning = withUnistyles(BrushCleaning);
 const ThemedTextInput = withUnistyles(EditingTextInput, (theme) => ({
   placeholderTextColor: theme.colors.foregroundExtraMuted,
   selectionColor: theme.colors.accent,
@@ -382,10 +382,9 @@ function ArtifactsGridSection({
   }
   return (
     <View
-      style={[
-        viewMode === "grid" ? styles.gridCompact : styles.gridCards,
-        taskCardStyles.proseInset,
-      ]}
+      style={
+        viewMode === "grid" ? styles.gridCompact : [styles.gridCards, taskCardStyles.proseInset]
+      }
       testID={`artifacts-list-${viewMode}`}
     >
       {lineages.map((lineage) => (
@@ -650,7 +649,7 @@ function ClearArtifactsButton({
           accessibilityLabel={label}
           testID="artifacts-clear"
         >
-          <ThemedTrash size={14} uniProps={mutedIcon} />
+          <ThemedBrushCleaning size={14} uniProps={mutedIcon} />
         </PressHighlight>
       </TooltipTrigger>
       <TooltipContent side="top" offset={6}>
@@ -719,6 +718,11 @@ function ClearArtifactsModal({
   );
 }
 
+function resolveDismissStyle(compact: boolean) {
+  if (!CAN_HOVER) return styles.dismissAlways;
+  return compact ? styles.dismissCompactOnHover : styles.dismissOnHover;
+}
+
 function ArtifactTile({
   lineage,
   httpBase,
@@ -751,12 +755,15 @@ function ArtifactTile({
   }, [actions, artifactsV2, lineage.lineage, version.id]);
   const count = lineage.versions.length;
   const meta = [
+    kindLabel(version.kind),
     `v${version.number}`,
     count > 1 ? `${count} versions` : null,
     formatTimeAgo(new Date(version.createdAt)),
+    showAgent && version.agentTitle ? version.agentTitle : null,
   ]
     .filter(Boolean)
     .join(" · ");
+  const dismissStyle = resolveDismissStyle(compact);
   return (
     <View
       style={compact ? styles.tileCompact : styles.tileFull}
@@ -770,55 +777,47 @@ function ArtifactTile({
           style={styles.thumbButton}
         >
           <PreviewThumb version={version} httpBase={httpBase} />
+          <View style={compact ? styles.captionBarCompact : styles.captionBar} pointerEvents="none">
+            <Text
+              style={compact ? styles.captionTitleCompact : styles.captionTitle}
+              numberOfLines={1}
+            >
+              {version.title}
+            </Text>
+            <Text
+              style={compact ? styles.captionMetaCompact : styles.captionMeta}
+              numberOfLines={1}
+            >
+              {meta}
+            </Text>
+          </View>
         </PressHighlight>
+        {/* Siblings of the thumbnail button, not children, so rating or dismissing never opens the artifact. */}
+        <TileRating
+          rating={version.rating}
+          disabled={!actions.canAct}
+          compact={compact}
+          onRate={rate}
+          testID={`preview-rating-${lineage.lineage}`}
+        />
         <Tooltip enabledOnDesktop enabledOnMobile={false}>
           <TooltipTrigger asChild>
             <PressHighlight
               onPress={dismiss}
               disabled={!actions.canAct || actions.pending}
-              style={CAN_HOVER ? styles.dismissOnHover : styles.dismissAlways}
+              style={dismissStyle}
               accessibilityRole="button"
-              accessibilityLabel={`Dismiss ${version.title}`}
+              accessibilityLabel={`Clear ${version.title}`}
               testID={`artifact-dismiss-${lineage.lineage}`}
             >
-              <ThemedClose size={14} uniProps={mutedIcon} />
+              <ThemedBrushCleaning size={compact && CAN_HOVER ? 12 : 14} uniProps={mutedIcon} />
             </PressHighlight>
           </TooltipTrigger>
           <TooltipContent side="top" offset={6}>
-            <TooltipText label="Dismiss artifact" />
+            <TooltipText label="Clear artifact" />
           </TooltipContent>
         </Tooltip>
-        {/* A sibling of the thumbnail button, not a child, so rating never opens the artifact. */}
-        <TileRating
-          rating={version.rating}
-          disabled={!actions.canAct}
-          onRate={rate}
-          testID={`preview-rating-${lineage.lineage}`}
-        />
       </View>
-      <PressHighlight
-        onPress={open}
-        accessibilityRole="button"
-        accessibilityLabel={`Open ${version.title}`}
-        style={compact ? styles.tileButtonCompact : styles.tileButton}
-      >
-        <Text style={compact ? styles.titleCompact : styles.title} numberOfLines={compact ? 1 : 2}>
-          {version.title}
-        </Text>
-        {!compact && version.description ? (
-          <Text style={styles.meta} numberOfLines={1}>
-            {version.description}
-          </Text>
-        ) : null}
-        <Text style={styles.meta} numberOfLines={1}>
-          {meta}
-        </Text>
-        {showAgent && version.agentTitle ? (
-          <Text style={styles.meta} numberOfLines={1}>
-            {version.agentTitle}
-          </Text>
-        ) : null}
-      </PressHighlight>
     </View>
   );
 }
@@ -922,7 +921,7 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.base,
     lineHeight: 22,
   },
-  liveSection: { gap: theme.spacing[1.5] },
+  liveSection: { gap: theme.spacing[1] },
   sectionLabel: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
@@ -930,30 +929,99 @@ const styles = StyleSheet.create((theme) => ({
     textTransform: "uppercase",
     letterSpacing: 0.4,
   },
-  liveList: { gap: theme.spacing[1.5] },
+  liveList: { gap: 2, marginHorizontal: -theme.spacing[2] },
   gridCards: { flexDirection: "column", gap: theme.spacing[3] },
-  gridCompact: { flexDirection: "row", flexWrap: "wrap", gap: theme.spacing[2] },
+  // Half-width columns with inner half-gutter padding keep gallery mode at 2 columns even in
+  // narrow sidebars while matching proseInset (12px) on both outer edges.
+  gridCompact: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    paddingHorizontal: TASK_CARD_BODY_INSET - theme.spacing[1],
+    rowGap: theme.spacing[2],
+  },
   tileFull: {
     width: "100%",
-    gap: theme.spacing[1],
     ...hoverGroup(PREVIEW_TILE_HOVER_GROUP),
   },
   tileCompact: {
-    flexGrow: 1,
-    flexBasis: 136,
-    minWidth: 124,
-    maxWidth: 196,
-    gap: theme.spacing[1],
+    width: "50%",
+    minWidth: 0,
+    paddingHorizontal: theme.spacing[1],
     ...hoverGroup(PREVIEW_TILE_HOVER_GROUP),
   },
-  thumbArea: { position: "relative" },
-  thumbButton: { borderRadius: theme.borderRadius.md },
+  thumbArea: {
+    position: "relative",
+    borderRadius: theme.borderRadius.md,
+    overflow: "hidden",
+  },
+  thumbButton: {
+    borderRadius: theme.borderRadius.md,
+    overflow: "hidden",
+    position: "relative",
+  },
+  captionBar: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: "rgba(10, 10, 12, 0.78)",
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255, 255, 255, 0.08)",
+    paddingHorizontal: theme.spacing[2],
+    paddingVertical: theme.spacing[1.5],
+    gap: 1,
+  },
+  captionBarCompact: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: "rgba(10, 10, 12, 0.8)",
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255, 255, 255, 0.08)",
+    paddingHorizontal: theme.spacing[1.5],
+    paddingVertical: theme.spacing[1],
+    gap: 1,
+  },
+  captionTitle: {
+    color: "#FFFFFF",
+    fontSize: theme.fontSize.sm,
+    fontWeight: theme.fontWeight.medium,
+  },
+  captionTitleCompact: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: theme.fontWeight.medium,
+  },
+  captionMeta: {
+    color: "rgba(255, 255, 255, 0.76)",
+    fontSize: 11,
+  },
+  captionMetaCompact: {
+    color: "rgba(255, 255, 255, 0.76)",
+    fontSize: 10,
+  },
   dismissOnHover: {
     position: "absolute",
     right: theme.spacing[1],
     top: theme.spacing[1],
     width: 28,
     height: 28,
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.surface0,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    alignItems: "center",
+    justifyContent: "center",
+    ...theme.shadow.sm,
+    ...revealOnGroupHover(PREVIEW_TILE_HOVER_GROUP),
+  },
+  dismissCompactOnHover: {
+    position: "absolute",
+    right: theme.spacing[1],
+    top: theme.spacing[1],
+    width: 22,
+    height: 22,
     borderRadius: theme.borderRadius.full,
     backgroundColor: theme.colors.surface0,
     borderWidth: 1,
@@ -977,19 +1045,6 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "center",
     ...theme.shadow.sm,
   },
-  tileButton: { gap: theme.spacing[0.5], minHeight: 44, borderRadius: theme.borderRadius.md },
-  tileButtonCompact: { gap: 2, minHeight: 36, borderRadius: theme.borderRadius.md },
-  title: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
-    fontWeight: theme.fontWeight.medium,
-  },
-  titleCompact: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.medium,
-  },
-  meta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
   empty: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
   emptyRow: {
     flexDirection: "row",

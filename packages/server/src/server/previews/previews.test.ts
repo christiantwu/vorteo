@@ -427,3 +427,53 @@ test("artifact removal, bulk clearing, and global live preview listing work clea
   expect(removed.removed).toBe(1);
   expect((await service.galleryFor("a1")).versions).toHaveLength(0);
 });
+
+test("kind url with thumbnailPath freezes the thumbnail, serves /thumb, and blocks /snap", async () => {
+  const localService = new PreviewsService({
+    store,
+    describeAgent: () => ({ workspaceId: "wks_a" }),
+    onChanged: () => undefined,
+    loopbackBaseUrl: () => null,
+    warn: () => undefined,
+  });
+  const thumbFile = path.join(root, "live-thumb.png");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+  await writeFile(thumbFile, pngBytes);
+  const notAnImage = path.join(root, "notes.txt");
+  await writeFile(notAnImage, "plain text");
+
+  const version = await localService.publish(
+    {
+      title: "App with Thumb",
+      description: "Live dev server",
+      kind: "url",
+      lineage: "live-thumb",
+      url: "https://preview.example.ts.net:44444/",
+      thumbnailPath: thumbFile,
+    },
+    "a1",
+  );
+  expect(version.hasThumbnail).toBe(true);
+  expect(version.sizeBytes).toBe(pngBytes.length);
+
+  const thumbRes = await fetch(`${baseUrl}/api/previews/thumb/${version.id}`);
+  expect(thumbRes.status).toBe(200);
+  expect(thumbRes.headers.get("content-type")).toBe("image/png");
+  expect(Buffer.from(await thumbRes.arrayBuffer())).toEqual(pngBytes);
+
+  const snapRes = await fetch(`${baseUrl}/api/previews/snap/${version.id}/`);
+  expect(snapRes.status).toBe(404);
+
+  await expect(
+    localService.publish(
+      {
+        title: "Bad Thumb",
+        kind: "url",
+        lineage: "live-bad-thumb",
+        url: "https://preview.example.ts.net:44445/",
+        thumbnailPath: notAnImage,
+      },
+      "a1",
+    ),
+  ).rejects.toThrow();
+});

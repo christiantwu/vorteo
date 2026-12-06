@@ -49,6 +49,7 @@ function makeUrlVersion({
   title,
   liveUrl,
   description,
+  hasThumbnail = false,
   number = 1,
   createdAt = "2026-12-06T01:00:00.000Z",
 }: {
@@ -58,6 +59,7 @@ function makeUrlVersion({
   title: string;
   liveUrl: string;
   description?: string;
+  hasThumbnail?: boolean;
   number?: number;
   createdAt?: string;
 }): PreviewVersion {
@@ -69,6 +71,7 @@ function makeUrlVersion({
     title,
     description,
     liveUrl,
+    hasThumbnail,
     workspaceId,
     agentId: "agent-1",
     createdAt,
@@ -313,5 +316,42 @@ describe("live-preview-model", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ title: "Alpha v2", artifactVersionId: "ver_2" });
     expect(rows[1]).toMatchObject({ title: "Storybook", artifactVersionId: "ver_sibling" });
+  });
+
+  it("propagates hasThumbnail for managed and standalone live preview rows", () => {
+    const workspace = makeWorkspace({
+      id: "wks_a",
+      name: "Alpha",
+      projectDisplayName: "Project Alpha",
+      origin: "https://lab.example.ts.net:44444",
+      scriptName: "web",
+    });
+    const urlVersions = [
+      makeUrlVersion({
+        id: "ver_managed",
+        workspaceId: "wks_a",
+        lineage: "live-app",
+        title: "Alpha App",
+        liveUrl: "https://lab.example.ts.net:44444/",
+        hasThumbnail: true,
+      }),
+      makeUrlVersion({
+        id: "ver_standalone",
+        workspaceId: "wks_a",
+        lineage: "live-docs",
+        title: "Alpha Docs",
+        liveUrl: "https://lab.example.ts.net:44444/docs",
+        hasThumbnail: true,
+      }),
+    ];
+
+    const rows = collectWorkspaceLivePreviews({
+      serverId: "srv_1",
+      workspace,
+      urlVersions,
+    });
+
+    expect(rows[0]).toMatchObject({ artifactVersionId: "ver_managed", hasThumbnail: true });
+    expect(rows[1]).toMatchObject({ artifactVersionId: "ver_standalone", hasThumbnail: true });
   });
 });

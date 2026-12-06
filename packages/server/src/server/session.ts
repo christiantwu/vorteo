@@ -4209,7 +4209,8 @@ export class Session {
       case "agent.checklist.mutate.request":
         return this.handleChecklistRequest(msg);
       case "agent.questions.answer.request":
-        return this.handleQuestionAnswerRequest(msg);
+      case "agent.questions.withdraw.request":
+        return this.handleQuestionRequest(msg);
       case "previews.list.request":
       case "previews.action.request":
         return this.handlePreviewsRequest(msg);
@@ -4228,18 +4229,24 @@ export class Session {
         this.handleRegisterPushToken(msg.token);
         return;
       case "push.unregister.request":
-        this.pushNotifications.revoke(msg.token);
-        if (this.currentClientMetadata().pushToken?.trim() === msg.token.trim()) {
-          this.currentClientMetadata().pushToken = null;
-        }
-        this.emit({
-          type: "push.unregister.response",
-          payload: { requestId: msg.requestId },
-        });
+        this.handlePushUnregisterRequest(msg);
         return;
       default:
         return this.dispatchBootstrapMessage(msg);
     }
+  }
+
+  private handlePushUnregisterRequest(
+    msg: Extract<SessionInboundMessage, { type: "push.unregister.request" }>,
+  ): void {
+    this.pushNotifications.revoke(msg.token);
+    if (this.currentClientMetadata().pushToken?.trim() === msg.token.trim()) {
+      this.currentClientMetadata().pushToken = null;
+    }
+    this.emit({
+      type: "push.unregister.response",
+      payload: { requestId: msg.requestId },
+    });
   }
 
   public resetPeakInflight(): void {
@@ -7122,6 +7129,18 @@ export class Session {
     }
   }
 
+  private async handleQuestionRequest(
+    msg: Extract<
+      SessionInboundMessage,
+      { type: "agent.questions.answer.request" | "agent.questions.withdraw.request" }
+    >,
+  ): Promise<void> {
+    if (msg.type === "agent.questions.withdraw.request") {
+      return this.handleQuestionWithdrawRequest(msg);
+    }
+    return this.handleQuestionAnswerRequest(msg);
+  }
+
   private async handleQuestionAnswerRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.questions.answer.request" }>,
   ): Promise<void> {
@@ -7154,6 +7173,29 @@ export class Session {
       );
     } catch (error) {
       reply(null, error instanceof Error ? error.message : "The answer could not be saved.");
+    }
+  }
+
+  private async handleQuestionWithdrawRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.questions.withdraw.request" }>,
+  ): Promise<void> {
+    const reply = (questions: AgentQuestion[] | null, error: string | null) =>
+      this.emit({
+        type: "agent.questions.withdraw.response",
+        payload: { agentId: msg.agentId, requestId: msg.requestId, questions, error },
+      });
+    try {
+      // Agent bridges, tools and hubs share the daemon credential but never speak for the owner.
+      if (this.clientType !== "mobile" && this.clientType !== "browser")
+        throw new Error("Delete open questions from the Vorteo app.");
+      await ensureUnarchivedAgentLoaded(msg.agentId, {
+        agentManager: this.agentManager,
+        agentStorage: this.agentStorage,
+        logger: this.sessionLogger,
+      });
+      reply(await this.agentManager.dismissQuestion(msg.agentId, msg.questionId), null);
+    } catch (error) {
+      reply(null, error instanceof Error ? error.message : "The question could not be deleted.");
     }
   }
 

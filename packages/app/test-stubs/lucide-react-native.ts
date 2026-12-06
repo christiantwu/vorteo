@@ -9,6 +9,8 @@ export type LucideIcon = ComponentType<{
 const StubIcon: LucideIcon = () => null;
 
 export const Activity = StubIcon;
+export const BrushCleaning = StubIcon;
+export const CalendarClock = StubIcon;
 export const Files = StubIcon;
 export const GitCompareArrows = StubIcon;
 export const AlertTriangle = StubIcon;
@@ -87,6 +89,7 @@ export const MousePointer2 = StubIcon;
 export const PackagePlus = StubIcon;
 export const PanelLeft = StubIcon;
 export const PanelLeftClose = StubIcon;
+export const PanelLeftOpen = StubIcon;
 export const PanelsTopLeft = StubIcon;
 export const Paperclip = StubIcon;
 export const Pencil = StubIcon;

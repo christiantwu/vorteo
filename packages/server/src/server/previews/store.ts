@@ -350,7 +350,6 @@ export class PreviewStore {
           ...(author.agentTitle ? { agentTitle: author.agentTitle.slice(0, 200) } : {}),
           ...(author.workspaceId ? { workspaceId: author.workspaceId } : {}),
           ...frozen,
-          hasThumbnail: false,
           ...(variantSetId ? { variantSetId, variantLabel: input.variantSet!.label } : {}),
           rating: null,
           approved: false,
@@ -383,7 +382,7 @@ export class PreviewStore {
   private async freeze(
     id: string,
     input: PublishPreviewInput,
-  ): Promise<Pick<PreviewVersion, "entry" | "liveUrl" | "sizeBytes">> {
+  ): Promise<Pick<PreviewVersion, "entry" | "liveUrl" | "sizeBytes" | "hasThumbnail">> {
     if (input.kind === "url") {
       let url: URL;
       try {
@@ -393,7 +392,37 @@ export class PreviewStore {
       }
       if (url.protocol !== "https:" && url.protocol !== "http:")
         throw new PreviewError("invalid", "Only http and https preview links can be published.");
-      return { liveUrl: url.toString(), sizeBytes: 0 };
+      if (!input.thumbnailPath) {
+        return { liveUrl: url.toString(), sizeBytes: 0, hasThumbnail: false };
+      }
+      if (!path.isAbsolute(input.thumbnailPath)) {
+        throw new PreviewError("invalid", "thumbnailPath must be an absolute image file path.");
+      }
+      const source = path.resolve(input.thumbnailPath);
+      const destination = this.filesDir(id);
+      await fs.mkdir(destination, { recursive: true, mode: 0o700 });
+      try {
+        const copied = await copySnapshot(source, destination);
+        if (!copied.entry) {
+          throw new PreviewError(
+            "invalid",
+            "thumbnailPath must point to a single image file, not a directory.",
+          );
+        }
+        if (copied.bytes > QUESTION_MEDIA_MAX_BYTES) {
+          throw new PreviewError("too_large", "Live preview thumbnails must be 25 MB or smaller.");
+        }
+        assertKindMatches("image", copied.entry);
+        return {
+          liveUrl: url.toString(),
+          entry: copied.entry,
+          sizeBytes: copied.bytes,
+          hasThumbnail: true,
+        };
+      } catch (error) {
+        await fs.rm(this.versionDir(id), { recursive: true, force: true });
+        throw error;
+      }
     }
     if (!input.path || !path.isAbsolute(input.path))
       throw new PreviewError("invalid", "path must be an absolute file or directory path.");
@@ -413,7 +442,7 @@ export class PreviewStore {
           throw new PreviewError("invalid", `Entry file ${entry} was not found in ${source}.`);
       }
       assertKindMatches(input.kind, entry);
-      return { entry, sizeBytes };
+      return { entry, sizeBytes, hasThumbnail: false };
     } catch (error) {
       await fs.rm(this.versionDir(id), { recursive: true, force: true });
       throw error;

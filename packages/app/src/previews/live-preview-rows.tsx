@@ -1,16 +1,23 @@
-import { ExternalLink, Play, PowerOff, RotateCw, Trash2 } from "lucide-react-native";
+import { useQueryClient } from "@tanstack/react-query";
+import { ArrowUpRight, Play, PowerOff, RotateCw, Trash2 } from "lucide-react-native";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Text, View, type GestureResponderEvent } from "react-native";
+import { ActivityIndicator, Image, Text, View, type GestureResponderEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
+import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
+import { isWeb } from "@/constants/platform";
 import { useToast } from "@/contexts/toast-context";
 import { previewRequestInFlight } from "@/preview-status/use-preview-description";
 import { useSessionStore } from "@/stores/session-store";
+import { hoverStyle } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
 import { openExternalUrl } from "@/utils/open-external-url";
 import { useVortonTouch } from "@/vorton-touch";
 import type { LivePreviewRowItem, LivePreviewWorkspaceScript } from "./live-preview-model";
+import { thumbnailUrl } from "./model";
+import { globalLivePreviewsQueryKey, previewsQueryKey, usePreviewsHttpBase } from "./use-previews";
 
 export {
   collectGlobalLivePreviews,
@@ -28,7 +35,7 @@ export {
 
 type WorkspaceScript = LivePreviewWorkspaceScript;
 
-const ThemedExternalLink = withUnistyles(ExternalLink);
+const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
 const ThemedPowerOff = withUnistyles(PowerOff);
 const ThemedPlay = withUnistyles(Play);
 const ThemedRotateCw = withUnistyles(RotateCw);
@@ -65,15 +72,15 @@ function statusCaption(state: RowVisualState, script: WorkspaceScript | null): s
     case "ready":
       return null;
     case "starting":
-      return "Starting preview…";
+      return "Starting…";
     case "stopping":
       return "Shutting down…";
     case "dead":
       return script?.preview?.state === "not_responding"
-        ? "Preview not responding"
-        : "Preview process stopped unexpectedly";
+        ? "Not responding"
+        : "Stopped unexpectedly";
     case "stopped":
-      return "Preview shut down";
+      return "Shut down";
   }
 }
 
@@ -84,8 +91,12 @@ function dotStyleForState(state: RowVisualState) {
   return styles.dotStopped;
 }
 
-function useLivePreviewControl(item: LivePreviewRowItem) {
+function useLivePreviewControl(
+  item: LivePreviewRowItem,
+  onDismissArtifact?: (versionId: string, lineage?: string) => void,
+) {
   const toast = useToast();
+  const queryClient = useQueryClient();
   const client = useSessionStore((state) => state.sessions[item.serverId]?.client ?? null);
   const previewRestartSupported = useSessionStore(
     (state) => state.sessions[item.serverId]?.serverInfo?.features?.previewRestart === true,
@@ -94,9 +105,13 @@ function useLivePreviewControl(item: LivePreviewRowItem) {
     const features = state.sessions[item.serverId]?.serverInfo?.features;
     return features?.previewStop === true && features?.previewStopOutcome === true;
   });
+  const artifactsV2 = useSessionStore(
+    (state) => state.sessions[item.serverId]?.serverInfo?.features?.artifactsV2 === true,
+  );
 
   // Optimistic local pending action so a spinner appears the exact millisecond the user clicks.
   const [optimistic, setOptimistic] = useState<"start" | "restart" | "stop" | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const brokerState = item.script?.preview?.state;
   const brokerRestartStatus = item.script?.preview?.restart?.status;
 
@@ -152,51 +167,76 @@ function useLivePreviewControl(item: LivePreviewRowItem) {
   );
 
   const canControl = Boolean(client && item.workspaceId && item.script);
-  return { optimistic, canControl, runPreviewAction };
+  const canDelete = Boolean(
+    item.artifactVersionId && (onDismissArtifact || (client && item.artifactAgentId)),
+  );
+
+  const deletePreview = useCallback(
+    async (isRunning: boolean) => {
+      if (!item.artifactVersionId || deleting) return;
+      setDeleting(true);
+      try {
+        if (canControl && isRunning) {
+          await runPreviewAction("stop");
+        }
+        if (onDismissArtifact) {
+          onDismissArtifact(item.artifactVersionId, item.artifactLineage);
+          return;
+        }
+        if (!client || !item.artifactAgentId) return;
+        const action =
+          artifactsV2 && item.artifactLineage
+            ? ({ kind: "removeLineage", lineage: item.artifactLineage } as const)
+            : ({ kind: "remove", versionId: item.artifactVersionId } as const);
+        await client.previewsAction(action, item.artifactAgentId);
+        void queryClient.invalidateQueries({
+          queryKey: globalLivePreviewsQueryKey(item.serverId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: previewsQueryKey(item.serverId, item.artifactAgentId),
+        });
+      } catch (error) {
+        toast.show(error instanceof Error ? error.message : "Could not delete preview.", {
+          variant: "error",
+        });
+      } finally {
+        setDeleting(false);
+      }
+    },
+    [
+      artifactsV2,
+      canControl,
+      client,
+      deleting,
+      item.artifactAgentId,
+      item.artifactLineage,
+      item.artifactVersionId,
+      item.serverId,
+      onDismissArtifact,
+      queryClient,
+      runPreviewAction,
+      toast,
+    ],
+  );
+
+  return { optimistic, deleting, canControl, canDelete, runPreviewAction, deletePreview };
 }
 
-function LivePreviewRowAction({
+function PowerActionButton({
   item,
-  canControl,
   busy,
   visualState,
+  sizeStyle,
   testIDPrefix,
-  onPrimaryAction,
-  onDismiss,
-  canDismiss,
+  onPress,
 }: {
   item: LivePreviewRowItem;
-  canControl: boolean;
   busy: boolean;
   visualState: RowVisualState;
+  sizeStyle: object;
   testIDPrefix: string;
-  onPrimaryAction: () => void;
-  onDismiss: () => void;
-  canDismiss: boolean;
+  onPress: () => void;
 }) {
-  const touch = useVortonTouch();
-  const sizeStyle = touch ? styles.touchIconButton : styles.iconButton;
-  if (!canControl) {
-    if (!canDismiss) return null;
-    return (
-      <Tooltip enabledOnDesktop enabledOnMobile={false}>
-        <TooltipTrigger asChild>
-          <PressHighlight
-            onPress={onDismiss}
-            style={[styles.neutralActionButton, sizeStyle]}
-            accessibilityRole="button"
-            accessibilityLabel={`Remove ${item.title}`}
-            testID={`${testIDPrefix}-dismiss-${item.key}`}
-          >
-            <ThemedTrash size={14} uniProps={mutedIcon} />
-          </PressHighlight>
-        </TooltipTrigger>
-        <TooltipContent side="top" offset={6}>
-          <TooltipText label="Remove preview link" description="Unpin this live preview URL" />
-        </TooltipContent>
-      </Tooltip>
-    );
-  }
   if (busy) {
     const busyLabel = visualState === "stopping" ? "Shutting down preview…" : "Starting preview…";
     return (
@@ -221,13 +261,17 @@ function LivePreviewRowAction({
       <Tooltip enabledOnDesktop enabledOnMobile={false}>
         <TooltipTrigger asChild>
           <PressHighlight
-            onPress={onPrimaryAction}
+            onPress={onPress}
             style={[styles.neutralActionButton, sizeStyle]}
             accessibilityRole="button"
             accessibilityLabel={`Shut down ${item.title}`}
             testID={`${testIDPrefix}-stop-${item.key}`}
           >
-            <ThemedPowerOff size={15} uniProps={mutedIcon} />
+            {isWeb ? (
+              <PowerOff size={13} color="currentColor" />
+            ) : (
+              <ThemedPowerOff size={13} uniProps={mutedIcon} />
+            )}
           </PressHighlight>
         </TooltipTrigger>
         <TooltipContent side="top" offset={6}>
@@ -244,16 +288,16 @@ function LivePreviewRowAction({
     <Tooltip enabledOnDesktop enabledOnMobile={false}>
       <TooltipTrigger asChild>
         <PressHighlight
-          onPress={onPrimaryAction}
+          onPress={onPress}
           style={[isDead ? styles.restartActionButton : styles.startActionButton, sizeStyle]}
           accessibilityRole="button"
           accessibilityLabel={isDead ? `Restart ${item.title}` : `Start ${item.title}`}
           testID={`${testIDPrefix}-start-${item.key}`}
         >
           {isDead ? (
-            <ThemedRotateCw size={15} uniProps={dangerIcon} />
+            <ThemedRotateCw size={13} uniProps={dangerIcon} />
           ) : (
-            <ThemedPlay size={15} uniProps={accentIcon} />
+            <ThemedPlay size={13} uniProps={accentIcon} />
           )}
         </PressHighlight>
       </TooltipTrigger>
@@ -269,6 +313,160 @@ function LivePreviewRowAction({
   );
 }
 
+function DeleteActionButton({
+  item,
+  canControl,
+  deleting,
+  sizeStyle,
+  testIDPrefix,
+  onDelete,
+}: {
+  item: LivePreviewRowItem;
+  canControl: boolean;
+  deleting: boolean;
+  sizeStyle: object;
+  testIDPrefix: string;
+  onDelete: () => void;
+}) {
+  if (deleting) {
+    return (
+      <View style={[styles.spinnerBox, sizeStyle]} testID={`${testIDPrefix}-deleting-${item.key}`}>
+        <ActivityIndicator size="small" />
+      </View>
+    );
+  }
+  return (
+    <Tooltip enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          onPress={onDelete}
+          style={[styles.deleteActionButton, sizeStyle]}
+          accessibilityRole="button"
+          accessibilityLabel={`Delete ${item.title}`}
+          testID={`${testIDPrefix}-dismiss-${item.key}`}
+        >
+          {isWeb ? (
+            <Trash2 size={13} color="currentColor" />
+          ) : (
+            <ThemedTrash size={13} uniProps={mutedIcon} />
+          )}
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="top" offset={6}>
+        <TooltipText
+          label={canControl ? "Delete preview" : "Delete preview link"}
+          description={
+            canControl ? "Stop and remove this live preview" : "Remove this live preview link"
+          }
+        />
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function OpenWorkspaceActionButton({
+  item,
+  sizeStyle,
+  testIDPrefix,
+  onPress,
+}: {
+  item: LivePreviewRowItem;
+  sizeStyle: object;
+  testIDPrefix: string;
+  onPress: () => void;
+}) {
+  const handlePress = useCallback(
+    (event: GestureResponderEvent) => {
+      event.stopPropagation?.();
+      onPress();
+    },
+    [onPress],
+  );
+  const destination = item.workspaceTitle ?? item.projectLabel ?? item.title;
+  return (
+    <Tooltip enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          onPress={handlePress}
+          style={[styles.neutralActionButton, sizeStyle]}
+          accessibilityRole="button"
+          accessibilityLabel={`Open workspace for ${item.title}`}
+          testID={`${testIDPrefix}-open-workspace-${item.key}`}
+        >
+          {isWeb ? (
+            <ArrowUpRight size={13} color="currentColor" />
+          ) : (
+            <ThemedArrowUpRight size={13} uniProps={mutedIcon} />
+          )}
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="top" offset={6}>
+        <TooltipText label="Open workspace" description={destination} />
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+function LivePreviewRowAction({
+  item,
+  canControl,
+  canDelete,
+  busy,
+  deleting,
+  visualState,
+  testIDPrefix,
+  onPrimaryAction,
+  onOpenWorkspace,
+  onDelete,
+}: {
+  item: LivePreviewRowItem;
+  canControl: boolean;
+  canDelete: boolean;
+  busy: boolean;
+  deleting: boolean;
+  visualState: RowVisualState;
+  testIDPrefix: string;
+  onPrimaryAction: () => void;
+  onOpenWorkspace?: () => void;
+  onDelete: () => void;
+}) {
+  const touch = useVortonTouch();
+  const sizeStyle = touch ? styles.touchIconButton : styles.iconButton;
+  if (!canControl && !onOpenWorkspace && !canDelete) return null;
+  return (
+    <View style={styles.actions}>
+      {canControl ? (
+        <PowerActionButton
+          item={item}
+          busy={busy}
+          visualState={visualState}
+          sizeStyle={sizeStyle}
+          testIDPrefix={testIDPrefix}
+          onPress={onPrimaryAction}
+        />
+      ) : null}
+      {onOpenWorkspace ? (
+        <OpenWorkspaceActionButton
+          item={item}
+          sizeStyle={sizeStyle}
+          testIDPrefix={testIDPrefix}
+          onPress={onOpenWorkspace}
+        />
+      ) : null}
+      {canDelete ? (
+        <DeleteActionButton
+          item={item}
+          canControl={canControl}
+          deleting={deleting}
+          sizeStyle={sizeStyle}
+          testIDPrefix={testIDPrefix}
+          onDelete={onDelete}
+        />
+      ) : null}
+    </View>
+  );
+}
+
 function formatDisplayUrl(url: string): string {
   try {
     const parsed = new URL(url);
@@ -276,6 +474,66 @@ function formatDisplayUrl(url: string): string {
   } catch {
     return url;
   }
+}
+
+function formatCompactRoute(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const hasPath = parsed.pathname && parsed.pathname !== "/";
+    if (parsed.port && hasPath) return `:${parsed.port}${parsed.pathname}`;
+    if (parsed.port) return `:${parsed.port}`;
+    if (hasPath) return parsed.pathname;
+    return parsed.hostname.split(".")[0] ?? parsed.host;
+  } catch {
+    return url;
+  }
+}
+
+function RowMetadataLine({
+  projectLabel,
+  compactRoute,
+  description,
+  caption,
+  visualState,
+}: {
+  projectLabel: string | null;
+  compactRoute: string;
+  description: string | null;
+  caption: string | null;
+  visualState: RowVisualState;
+}) {
+  if (caption) {
+    return (
+      <Text style={styles.metaLine} numberOfLines={1}>
+        {projectLabel ? (
+          <>
+            <Text style={styles.metaText}>{projectLabel}</Text>
+            <Text style={styles.metaSep}>{" · "}</Text>
+          </>
+        ) : null}
+        <Text style={visualState === "dead" ? styles.statusDead : styles.statusMuted}>
+          {caption}
+        </Text>
+      </Text>
+    );
+  }
+  return (
+    <Text style={styles.metaLine} numberOfLines={1}>
+      {projectLabel ? (
+        <>
+          <Text style={styles.metaText}>{projectLabel}</Text>
+          <Text style={styles.metaSep}>{" · "}</Text>
+        </>
+      ) : null}
+      <Text style={styles.routeChip}>{compactRoute}</Text>
+      {description ? (
+        <>
+          <Text style={styles.metaSep}>{" · "}</Text>
+          <Text style={styles.metaText}>{description}</Text>
+        </>
+      ) : null}
+    </Text>
+  );
 }
 
 function nextActionMode(
@@ -296,18 +554,102 @@ function isPreviewRowBusy(
   return Boolean(script?.preview && previewRequestInFlight(script.preview));
 }
 
+function DeleteLivePreviewModal({
+  visible,
+  item,
+  displayUrl,
+  canControl,
+  isRunning,
+  deleting,
+  testIDPrefix,
+  onCancel,
+  onConfirm,
+}: {
+  visible: boolean;
+  item: LivePreviewRowItem;
+  displayUrl: string;
+  canControl: boolean;
+  isRunning: boolean;
+  deleting: boolean;
+  testIDPrefix: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const header = useMemo(
+    () => ({ title: canControl ? "Delete live preview?" : "Remove live preview?" }),
+    [canControl],
+  );
+  const bodyCopy = useMemo(() => {
+    if (canControl && isRunning) {
+      return "Stop this running preview server and remove it from Live previews?";
+    }
+    if (canControl) {
+      return "Remove this live preview from Live previews?";
+    }
+    return "Remove this live preview link from Live previews?";
+  }, [canControl, isRunning]);
+  const footer = useMemo(
+    () => (
+      <>
+        <Button
+          variant="ghost"
+          size="md"
+          disabled={deleting}
+          onPress={onCancel}
+          testID={`${testIDPrefix}-delete-cancel-${item.key}`}
+        >
+          Cancel
+        </Button>
+        <Button
+          variant="destructive"
+          size="md"
+          disabled={deleting}
+          loading={deleting}
+          onPress={onConfirm}
+          testID={`${testIDPrefix}-delete-confirm-${item.key}`}
+        >
+          {canControl ? "Delete preview" : "Remove preview"}
+        </Button>
+      </>
+    ),
+    [canControl, deleting, item.key, onCancel, onConfirm, testIDPrefix],
+  );
+  return (
+    <AdaptiveModalSheet
+      visible={visible}
+      onClose={onCancel}
+      header={header}
+      footer={footer}
+      desktopMaxWidth={440}
+      testID={`${testIDPrefix}-delete-modal-${item.key}`}
+    >
+      <View style={styles.confirmContent}>
+        <Text style={styles.confirmTitle}>{item.title}</Text>
+        <Text style={styles.confirmUrl} numberOfLines={1}>
+          {displayUrl}
+        </Text>
+        <Text style={styles.confirmBody}>{bodyCopy}</Text>
+      </View>
+    </AdaptiveModalSheet>
+  );
+}
+
 export function LivePreviewRow({
   item,
   compactContext = false,
+  onOpenWorkspace,
   onDismissArtifact,
   testIDPrefix = "live-preview-row",
 }: {
   item: LivePreviewRowItem;
   compactContext?: boolean;
+  onOpenWorkspace?: (item: LivePreviewRowItem) => void;
   onDismissArtifact?: (versionId: string, lineage?: string) => void;
   testIDPrefix?: string;
 }) {
-  const { optimistic, canControl, runPreviewAction } = useLivePreviewControl(item);
+  const { optimistic, deleting, canControl, canDelete, runPreviewAction, deletePreview } =
+    useLivePreviewControl(item, onDismissArtifact);
+  const httpBase = usePreviewsHttpBase(item.serverId);
   const visualState = resolveRowVisualState(item.script, optimistic);
   const busy = isPreviewRowBusy(optimistic, visualState, item.script);
   const disabled = visualState === "dead" || visualState === "stopped";
@@ -322,112 +664,210 @@ export function LivePreviewRow({
   );
 
   const handlePrimaryAction = useCallback(() => {
-    if (!busy) void runPreviewAction(nextActionMode(visualState, item.script));
-  }, [busy, item.script, runPreviewAction, visualState]);
+    if (!busy && !deleting) void runPreviewAction(nextActionMode(visualState, item.script));
+  }, [busy, deleting, item.script, runPreviewAction, visualState]);
 
-  const handleDismiss = useCallback(() => {
-    if (item.artifactVersionId) onDismissArtifact?.(item.artifactVersionId, item.artifactLineage);
-  }, [item.artifactLineage, item.artifactVersionId, onDismissArtifact]);
+  const handleOpenWorkspace = useCallback(() => {
+    onOpenWorkspace?.(item);
+  }, [item, onOpenWorkspace]);
+
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  const handleOpenDeleteConfirm = useCallback(() => {
+    if (!deleting) setConfirmDeleteOpen(true);
+  }, [deleting]);
+
+  const handleCloseDeleteConfirm = useCallback(() => {
+    if (!deleting) setConfirmDeleteOpen(false);
+  }, [deleting]);
+
+  const handleConfirmDelete = useCallback(async () => {
+    if (deleting) return;
+    await deletePreview(visualState === "ready");
+    setConfirmDeleteOpen(false);
+  }, [deletePreview, deleting, visualState]);
 
   const displayUrl = useMemo(() => formatDisplayUrl(item.url), [item.url]);
+  const compactRoute = useMemo(() => formatCompactRoute(item.url), [item.url]);
+  const thumbSource = useMemo(
+    () =>
+      item.hasThumbnail && item.artifactVersionId && httpBase
+        ? { uri: thumbnailUrl(httpBase, item.artifactVersionId) }
+        : null,
+    [httpBase, item.artifactVersionId, item.hasThumbnail],
+  );
   const caption = statusCaption(visualState, item.script);
-  const originContext = compactContext
-    ? [item.projectLabel, item.hostLabel].filter(Boolean).join(" · ")
-    : null;
+  const projectLabel = compactContext ? (item.projectLabel ?? item.hostLabel ?? null) : null;
+  const tooltipDescription = caption
+    ? `${caption} · ${displayUrl}`
+    : (item.description ?? undefined);
 
   return (
     <View
-      style={[styles.row, disabled && styles.rowDisabled]}
+      style={[styles.row, styles.rowSidebarHoverable, disabled && styles.rowDisabled]}
       testID={`${testIDPrefix}-${item.key}`}
     >
-      <View style={styles.main}>
-        {originContext ? (
-          <Text style={styles.origin} numberOfLines={1}>
-            {originContext}
-          </Text>
-        ) : null}
-        <PressHighlight
-          disabled={disabled}
-          onPress={handleOpen}
-          accessibilityRole="link"
-          accessibilityState={disabled ? DISABLED_STATE : ENABLED_STATE}
-          accessibilityLabel={`${item.title}: ${item.url}`}
-          style={styles.linkArea}
-        >
-          <View style={styles.titleLine}>
-            <View style={[styles.dot, dotStyleForState(visualState)]} />
-            <Text style={[styles.title, disabled && styles.strikethrough]} numberOfLines={1}>
-              {item.title}
-            </Text>
-            {!disabled ? <ThemedExternalLink size={12} uniProps={mutedIcon} /> : null}
-          </View>
-          <Text style={[styles.url, disabled && styles.strikethrough]} numberOfLines={1}>
-            {displayUrl}
-          </Text>
-          {item.description ? (
-            <Text style={styles.description} numberOfLines={2}>
-              {item.description}
-            </Text>
-          ) : null}
-          {caption ? (
-            <Text style={visualState === "dead" ? styles.statusDead : styles.statusMuted}>
-              {caption}
-            </Text>
-          ) : null}
-        </PressHighlight>
-      </View>
-
-      <View style={styles.actions}>
-        <LivePreviewRowAction
+      <Tooltip enabledOnDesktop enabledOnMobile={false}>
+        <TooltipTrigger asChild>
+          <PressHighlight
+            disabled={disabled}
+            onPress={handleOpen}
+            accessibilityRole="link"
+            accessibilityState={disabled ? DISABLED_STATE : ENABLED_STATE}
+            accessibilityLabel={`${item.title}: ${item.url}`}
+            style={thumbSource ? styles.rowMainWithThumb : styles.rowMain}
+          >
+            {thumbSource ? (
+              <>
+                <View style={styles.thumbBox} testID={`${testIDPrefix}-thumb-${item.key}`}>
+                  <Image
+                    source={thumbSource}
+                    style={[styles.thumbImage, disabled && styles.thumbDisabled]}
+                    resizeMode="cover"
+                    accessibilityIgnoresInvertColors
+                  />
+                  <View
+                    style={[styles.thumbDot, dotStyleForState(visualState)]}
+                    pointerEvents="none"
+                  />
+                </View>
+                <View style={styles.thumbTextCol}>
+                  <Text style={[styles.title, disabled && styles.strikethrough]} numberOfLines={1}>
+                    {item.title}
+                  </Text>
+                  <RowMetadataLine
+                    projectLabel={projectLabel}
+                    compactRoute={compactRoute}
+                    description={item.description ?? null}
+                    caption={caption}
+                    visualState={visualState}
+                  />
+                </View>
+              </>
+            ) : (
+              <>
+                <View style={styles.titleLine}>
+                  <View style={[styles.dot, dotStyleForState(visualState)]} />
+                  <Text style={[styles.title, disabled && styles.strikethrough]} numberOfLines={1}>
+                    {item.title}
+                  </Text>
+                </View>
+                <View style={styles.metaIndent}>
+                  <RowMetadataLine
+                    projectLabel={projectLabel}
+                    compactRoute={compactRoute}
+                    description={item.description ?? null}
+                    caption={caption}
+                    visualState={visualState}
+                  />
+                </View>
+              </>
+            )}
+          </PressHighlight>
+        </TooltipTrigger>
+        <TooltipContent side="top" offset={6}>
+          <TooltipText label={displayUrl} description={tooltipDescription} />
+        </TooltipContent>
+      </Tooltip>
+      <LivePreviewRowAction
+        item={item}
+        canControl={canControl}
+        canDelete={canDelete}
+        busy={busy}
+        deleting={deleting}
+        visualState={visualState}
+        testIDPrefix={testIDPrefix}
+        onPrimaryAction={handlePrimaryAction}
+        onOpenWorkspace={onOpenWorkspace ? handleOpenWorkspace : undefined}
+        onDelete={handleOpenDeleteConfirm}
+      />
+      {canDelete ? (
+        <DeleteLivePreviewModal
+          visible={confirmDeleteOpen}
           item={item}
+          displayUrl={displayUrl}
           canControl={canControl}
-          busy={busy}
-          visualState={visualState}
+          isRunning={visualState === "ready"}
+          deleting={deleting}
           testIDPrefix={testIDPrefix}
-          onPrimaryAction={handlePrimaryAction}
-          onDismiss={handleDismiss}
-          canDismiss={Boolean(item.artifactVersionId && onDismissArtifact)}
+          onCancel={handleCloseDeleteConfirm}
+          onConfirm={handleConfirmDelete}
         />
-      </View>
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
+  // Borderless 2-line row matching workspace items directly above with the standard sidebar hover fill.
   row: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: theme.spacing[1.5],
+    paddingVertical: theme.spacing[2],
+    paddingHorizontal: theme.spacing[2],
+    borderRadius: theme.borderRadius.lg,
+  },
+  rowSidebarHoverable: hoverStyle({ backgroundColor: theme.colors.surfaceSidebarHover }),
+  rowDisabled: {
+    opacity: 0.72,
+  },
+  rowMain: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+    borderRadius: theme.borderRadius.sm,
+  },
+  rowMainWithThumb: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[2],
-    paddingVertical: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    borderRadius: theme.borderRadius.md,
+    borderRadius: theme.borderRadius.sm,
+  },
+  thumbBox: {
+    width: 48,
+    height: 34,
+    borderRadius: theme.borderRadius.sm,
     borderWidth: 1,
     borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surface1,
+    backgroundColor: theme.colors.surface2,
+    overflow: "hidden",
+    position: "relative",
+    flexShrink: 0,
   },
-  rowDisabled: {
-    opacity: 0.72,
-    backgroundColor: theme.colors.surface0,
+  thumbImage: {
+    width: "100%",
+    height: "100%",
   },
-  main: { flex: 1, minWidth: 0, gap: 2 },
-  origin: {
-    color: theme.colors.foregroundExtraMuted,
-    fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.medium,
+  thumbDisabled: {
+    opacity: 0.55,
   },
-  linkArea: {
+  thumbDot: {
+    position: "absolute",
+    top: 3,
+    left: 3,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 1.5,
+    borderColor: "rgba(0, 0, 0, 0.72)",
+  },
+  thumbTextCol: {
+    flex: 1,
+    minWidth: 0,
     gap: 2,
-    borderRadius: theme.borderRadius.sm,
   },
   titleLine: {
     flexDirection: "row",
     alignItems: "center",
-    gap: theme.spacing[1.5],
+    gap: theme.spacing[2],
   },
   dot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
     flexShrink: 0,
   },
   dotReady: { backgroundColor: theme.colors.statusSuccess },
@@ -437,39 +877,48 @@ const styles = StyleSheet.create((theme) => ({
   title: {
     color: theme.colors.foreground,
     fontSize: theme.fontSize.sm,
-    fontWeight: theme.fontWeight.semibold,
+    fontWeight: theme.fontWeight.medium,
     flexShrink: 1,
-  },
-  url: {
-    color: theme.colors.accent,
-    fontSize: theme.fontSize.sm,
   },
   strikethrough: {
     textDecorationLine: "line-through",
     color: theme.colors.foregroundMuted,
   },
-  description: {
-    color: theme.colors.foregroundMuted,
+  metaIndent: {
+    paddingLeft: 15,
+  },
+  metaLine: {
     fontSize: theme.fontSize.sm,
+    lineHeight: 16,
+  },
+  metaText: {
+    color: theme.colors.foregroundExtraMuted,
+  },
+  metaSep: {
+    color: theme.colors.foregroundExtraMuted,
+    opacity: 0.65,
+  },
+  routeChip: {
+    color: theme.colors.accent,
   },
   statusDead: {
     color: theme.colors.statusDanger,
-    fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
   },
   statusMuted: {
     color: theme.colors.foregroundExtraMuted,
-    fontSize: theme.fontSize.sm,
   },
   actions: {
     flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
+    gap: 2,
+    marginTop: -2,
   },
   iconButton: {
-    width: 32,
-    height: 32,
-    borderRadius: theme.borderRadius.md,
+    width: 24,
+    height: 24,
+    borderRadius: theme.borderRadius.sm,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -481,22 +930,45 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "center",
   },
   neutralActionButton: {
-    borderWidth: 1,
-    borderColor: theme.colors.divider,
-    backgroundColor: theme.colors.surface2,
+    _web: { color: theme.colors.foregroundMuted },
+    ...hoverStyle({
+      backgroundColor: theme.colors.surface2,
+      color: theme.colors.foreground,
+    }),
+  },
+  deleteActionButton: {
+    _web: { color: theme.colors.foregroundMuted },
+    ...hoverStyle({
+      backgroundColor: theme.colors.surface2,
+      color: theme.colors.statusDanger,
+    }),
   },
   startActionButton: {
-    borderWidth: 1,
-    borderColor: theme.colors.accent,
-    backgroundColor: theme.colors.accentSubtle,
+    ...hoverStyle({ backgroundColor: theme.colors.accentSubtle }),
   },
   restartActionButton: {
-    borderWidth: 1,
-    borderColor: theme.colors.statusDanger,
-    backgroundColor: theme.colors.surface1,
+    ...hoverStyle({ backgroundColor: theme.colors.surface2 }),
   },
   spinnerBox: {
     alignItems: "center",
     justifyContent: "center",
+  },
+  confirmContent: {
+    gap: theme.spacing[1.5],
+  },
+  confirmTitle: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+  },
+  confirmUrl: {
+    color: theme.colors.accent,
+    fontSize: theme.fontSize.sm,
+  },
+  confirmBody: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.base,
+    lineHeight: 20,
+    marginTop: theme.spacing[1],
   },
 }));

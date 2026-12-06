@@ -1,4 +1,5 @@
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { SidebarSurfaceContext } from "@/styles/surface-backdrop";
 import { SidebarDisclosureBody } from "./disclosure-body";
 import {
   createContext,
@@ -21,6 +22,10 @@ import { usePanelStore } from "@/stores/panel-store";
 import { SUPPORTING_CARD_DEFAULTS } from "@/stores/panel-store/state";
 import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
 import { useSidebarListReach } from "./list-reach";
+import { computeGlobalCardBudget, type GlobalCardAllocation } from "./global-card-budget";
+
+/** Measured height of the containing left sidebar (null falls back to window height). */
+export const SidebarHeightContext = createContext<number | null>(null);
 
 /** Cards that span every thread and account, as opposed to the focused tab's right-hand cards. */
 export type GlobalCardKind = "globalPreviews" | "globalQuestions" | "globalQuota";
@@ -39,12 +44,19 @@ interface GlobalCardLayout {
   /** Cards currently shown; a hidden card never closes a visible one. */
   shown: ReadonlySet<GlobalCardKind>;
   setShown: (kind: GlobalCardKind, shown: boolean) => void;
+  /** Per-card allocated height ceiling and drag limit from the shared sidebar budget. */
+  allocations: Partial<Record<GlobalCardKind, GlobalCardAllocation>>;
+  reportDraggedHeight: (kind: GlobalCardKind, height: number | undefined) => void;
+  reportContentHeight: (kind: GlobalCardKind, height: number | undefined) => void;
 }
 export const GlobalCardLayoutContext = createContext<GlobalCardLayout>({
   exclusive: false,
   maxBodyHeight: 240,
   shown: new Set(),
   setShown: () => {},
+  allocations: {},
+  reportDraggedHeight: () => {},
+  reportContentHeight: () => {},
 });
 
 /** Each card body is capped so the cards never take more than about half of the sidebar. */
@@ -115,11 +127,6 @@ export function sectionDividerBleedStyle(bleed: number, padding = 0) {
   return bleed > 0 ? { marginHorizontal: -bleed, paddingHorizontal: padding + bleed } : null;
 }
 
-/** Dragging never lets the cards take more than this share of the window. */
-const MAX_DRAGGED_SHARE = 0.75;
-// Keep the toolbar, notice, section heading and identity footer inside a short viewport.
-const SIDEBAR_FIXED_RESERVE = 280;
-
 /**
  * A collapsible section of the sidebar footer block. It sits inside the navigation card without
  * its own card chrome, below a partial-width rule. While open, that rule is the section's resize
@@ -145,13 +152,9 @@ export function GlobalCard({
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
-  const sidebarInset = useContext(SidebarInsetContext);
-  // Every footer section stays edge-to-edge collapsed and expanded so toggling never shifts margins.
-  const sectionStyle = useMemo(
-    () => [styles.section, inlineUnistylesStyle({ marginHorizontal: -sidebarInset })],
-    [sidebarInset],
-  );
-  const { maxBodyHeight, shown } = useContext(GlobalCardLayoutContext);
+  const { maxBodyHeight, shown, allocations, reportDraggedHeight, reportContentHeight } =
+    useContext(GlobalCardLayoutContext);
+  const sidebarHeight = useContext(SidebarHeightContext);
   const listReaches = useSidebarListReach((state) => state.reaches);
   // The first section's rule is the footer block's top edge, drawn only where the list meets it.
   const leading = GLOBAL_CARD_KINDS.find((candidate) => shown.has(candidate)) === kind;
@@ -169,21 +172,41 @@ export function GlobalCard({
   const { height: windowHeight } = useWindowDimensions();
   const dragged = useDraggedCardHeight(testID);
   const [bodyHeight, setBodyHeight] = useState(0);
-  const maxDraggedHeight = Math.max(
-    44,
-    Math.min(Math.round(windowHeight * MAX_DRAGGED_SHARE), windowHeight - SIDEBAR_FIXED_RESERVE),
-  );
-  // A height dragged on a taller window still leaves the workspace list its room here.
+
+  useLayoutEffect(() => {
+    reportDraggedHeight(kind, dragged.height);
+    return () => reportDraggedHeight(kind, undefined);
+  }, [dragged.height, kind, reportDraggedHeight]);
+
+  useLayoutEffect(() => {
+    return () => reportContentHeight(kind, undefined);
+  }, [kind, reportContentHeight]);
+
+  const fallbackBudget = computeGlobalCardBudget({
+    sidebarHeight: sidebarHeight ?? windowHeight,
+    shownCount: Math.max(1, shown.size),
+  });
+  const allocation = allocations[kind];
+  const effectiveMaxHeight = allocation ? allocation.maxHeight : fallbackBudget;
+  const maxDraggableHeight = allocation ? allocation.maxDraggable : fallbackBudget;
+
+  // Shared clamping across all open global sections guarantees the top workspace list keeps >=25%.
   const bodyStyle = useMemo(
     () =>
       dragged.height === undefined
-        ? { maxHeight: Math.min(maxBodyHeight, maxDraggedHeight) }
-        : { height: Math.min(dragged.height, maxDraggedHeight) },
-    [dragged.height, maxBodyHeight, maxDraggedHeight],
+        ? { maxHeight: Math.min(maxBodyHeight, effectiveMaxHeight) }
+        : { height: Math.min(dragged.height, effectiveMaxHeight) },
+    [dragged.height, effectiveMaxHeight, maxBodyHeight],
   );
   const onBodyLayout = useCallback((event: LayoutChangeEvent) => {
     setBodyHeight(event.nativeEvent.layout.height);
   }, []);
+  const onBodyContentSizeChange = useCallback(
+    (_width: number, height: number) => {
+      if (height > 0) reportContentHeight(kind, Math.round(height));
+    },
+    [kind, reportContentHeight],
+  );
   return (
     <View style={styles.sectionContainer} testID={`${testID}-section`}>
       <SidebarSectionRule testID={`${testID}-rule`} lineHidden={leading && !listReaches}>
@@ -192,55 +215,69 @@ export function GlobalCard({
             card={dragged}
             cardKey={testID}
             height={bodyHeight}
-            maxHeight={maxDraggedHeight}
+            maxHeight={maxDraggableHeight}
             placement="divider"
           />
         ) : null}
       </SidebarSectionRule>
-      <TaskCard scrollBody={false} flushBody flushFrame testID={testID} style={sectionStyle}>
-        <TaskCardHeader>
-          <CardDisclosure
-            icon={icon}
-            title={title}
-            expanded={expanded}
-            onPress={toggle}
-            edgeToEdge
-            count={badge}
-            testID={`${testID}-toggle`}
-          />
-          {actions}
-        </TaskCardHeader>
-        <SidebarDisclosureBody expanded={expanded}>
-          <SectionBody style={bodyStyle} onLayout={onBodyLayout} testID={`${testID}-body-scroll`}>
-            {children}
-          </SectionBody>
-        </SidebarDisclosureBody>
-      </TaskCard>
+      <SidebarSurfaceContext.Provider value>
+        <TaskCard scrollBody={false} flushBody flushFrame testID={testID} style={styles.section}>
+          <TaskCardHeader>
+            <CardDisclosure
+              icon={icon}
+              title={title}
+              expanded={expanded}
+              onPress={toggle}
+              sidebarRow
+              count={badge}
+              testID={`${testID}-toggle`}
+            />
+            {actions}
+          </TaskCardHeader>
+          <SidebarDisclosureBody expanded={expanded}>
+            <SectionBody
+              style={bodyStyle}
+              onLayout={onBodyLayout}
+              onContentSizeChange={onBodyContentSizeChange}
+              testID={`${testID}-body-scroll`}
+            >
+              {children}
+            </SectionBody>
+          </SidebarDisclosureBody>
+        </TaskCard>
+      </SidebarSurfaceContext.Provider>
     </View>
   );
 }
 
 /**
- * The scrolling body spans the navigation card's full width (matching the flush section frame),
- * while each child row keeps its own `proseInset` horizontal padding so margins stay identical
- * between collapsed and expanded states.
+ * The scrolling body bleeds through the sidebar inset to span the navigation card edge-to-edge
+ * (so internal dividers reach both card edges without clipping), while each child row keeps its
+ * own `proseInset` horizontal padding and the header stays aligned with sidebar rows above.
  */
 function SectionBody({
   style,
   onLayout,
+  onContentSizeChange,
   testID,
   children,
 }: {
   style: { maxHeight: number } | { height: number };
   onLayout: (event: LayoutChangeEvent) => void;
+  onContentSizeChange: (width: number, height: number) => void;
   testID: string;
   children: ReactNode;
 }) {
-  const scrollStyle = useMemo(() => [style, styles.flushScroll], [style]);
+  const sidebarInset = useContext(SidebarInsetContext);
+  const scrollStyle = useMemo(
+    () => [style, styles.flushScroll, inlineUnistylesStyle({ marginHorizontal: -sidebarInset })],
+    [sidebarInset, style],
+  );
   return (
     <ScrollView
       style={scrollStyle}
       onLayout={onLayout}
+      onContentSizeChange={onContentSizeChange}
       nestedScrollEnabled
       keyboardShouldPersistTaps="handled"
       testID={testID}
