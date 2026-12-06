@@ -15,8 +15,7 @@ import { StyleSheet } from "react-native-unistyles";
 import { useWindowDimensions } from "@/appearance/interface-geometry";
 import { DraggedCardHeightHandle, useDraggedCardHeight } from "@/components/card-height-handle";
 import { CardDisclosure } from "@/agent-stream/card-disclosure";
-import { TaskCard, TaskCardBodyInsetContext, TaskCardHeader } from "@/agent-stream/task-card";
-import { TASK_CARD_BOTTOM_INSET } from "@/agent-stream/task-card-styles";
+import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
 import { CountBadge } from "@/components/ui/count-badge";
 import { usePanelStore } from "@/stores/panel-store";
 import { SUPPORTING_CARD_DEFAULTS } from "@/stores/panel-store/state";
@@ -102,15 +101,13 @@ export function useGlobalCardDisclosure(kind: GlobalCardKind) {
 const SectionContext = createContext(false);
 
 /**
- * How far a divider inside a footer section extends past its content to reach the navigation
- * card's edges. Apply it as a negative horizontal margin with matching extra padding, so the line
- * spans the card while the content stays put. Zero outside a section.
+ * Horizontal divider bleed inside a footer section. Global sections now span the navigation card
+ * edge-to-edge in both collapsed and expanded states, so dividers inside their body already reach
+ * both edges without extra negative margins.
  */
 export function useSectionDividerBleed(): number {
-  const inSection = useContext(SectionContext);
-  const sidebarInset = useContext(SidebarInsetContext);
-  const bodyInset = useContext(TaskCardBodyInsetContext);
-  return inSection ? sidebarInset + bodyInset : 0;
+  useContext(SectionContext);
+  return 0;
 }
 
 /** Margin and padding that carry a top divider to the card edges; `padding` is the content's own. */
@@ -148,14 +145,11 @@ export function GlobalCard({
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
-  const flushPreview = kind === "globalPreviews" && !expanded;
   const sidebarInset = useContext(SidebarInsetContext);
+  // Every footer section stays edge-to-edge collapsed and expanded so toggling never shifts margins.
   const sectionStyle = useMemo(
-    () => [
-      styles.section,
-      flushPreview && inlineUnistylesStyle({ marginHorizontal: -sidebarInset }),
-    ],
-    [flushPreview, sidebarInset],
+    () => [styles.section, inlineUnistylesStyle({ marginHorizontal: -sidebarInset })],
+    [sidebarInset],
   );
   const { maxBodyHeight, shown } = useContext(GlobalCardLayoutContext);
   const listReaches = useSidebarListReach((state) => state.reaches);
@@ -203,20 +197,14 @@ export function GlobalCard({
           />
         ) : null}
       </SidebarSectionRule>
-      <TaskCard
-        scrollBody={false}
-        flushBody
-        flushFrame={flushPreview}
-        testID={testID}
-        style={sectionStyle}
-      >
+      <TaskCard scrollBody={false} flushBody flushFrame testID={testID} style={sectionStyle}>
         <TaskCardHeader>
           <CardDisclosure
             icon={icon}
             title={title}
             expanded={expanded}
             onPress={toggle}
-            edgeToEdge={flushPreview}
+            edgeToEdge
             count={badge}
             testID={`${testID}-toggle`}
           />
@@ -233,8 +221,9 @@ export function GlobalCard({
 }
 
 /**
- * The scrolling body spans the navigation card's full width, so dividers inside it can reach the
- * card edges without being clipped; its content padding puts everything else back in place.
+ * The scrolling body spans the navigation card's full width (matching the flush section frame),
+ * while each child row keeps its own `proseInset` horizontal padding so margins stay identical
+ * between collapsed and expanded states.
  */
 function SectionBody({
   style,
@@ -247,18 +236,10 @@ function SectionBody({
   testID: string;
   children: ReactNode;
 }) {
-  const bleed = useContext(SidebarInsetContext) + useContext(TaskCardBodyInsetContext);
-  const layout = useMemo(
-    () => ({
-      scroll: [style, styles.flushScroll, { marginHorizontal: -bleed }],
-      content: { paddingHorizontal: bleed },
-    }),
-    [bleed, style],
-  );
+  const scrollStyle = useMemo(() => [style, styles.flushScroll], [style]);
   return (
     <ScrollView
-      style={layout.scroll}
-      contentContainerStyle={layout.content}
+      style={scrollStyle}
       onLayout={onLayout}
       nestedScrollEnabled
       keyboardShouldPersistTaps="handled"
@@ -279,6 +260,5 @@ const styles = StyleSheet.create({
     borderWidth: 0,
     borderRadius: 0,
   },
-  // Scrolling content runs to the next section's rule instead of stopping at the body inset.
-  flushScroll: { flexShrink: 1, minHeight: 0, marginBottom: -TASK_CARD_BOTTOM_INSET },
+  flushScroll: { flexShrink: 1, minHeight: 0 },
 });

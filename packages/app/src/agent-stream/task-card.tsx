@@ -373,7 +373,7 @@ const BoundedTaskCard = withUnistyles(TaskCardView, (theme) => ({
 type TaskCardProps = ComponentProps<typeof BoundedTaskCard> & {
   /** Question forms scroll with the conversation, without a nested viewport. */
   scrollBody?: boolean;
-  /** A collapsed sidebar heading fills its entire content card. */
+  /** A flush sidebar section spans its navigation card edge-to-edge without extra frame padding. */
   flushFrame?: boolean;
 };
 
@@ -397,6 +397,7 @@ function ContentTaskCard({
   bodyVisible = true,
 }: TaskCardProps) {
   const { inset, onLayout } = usePanelSpacing();
+  const bodyInset = flushFrame ? 0 : (flushBody ? 0 : TASK_CARD_BODY_INSET) + inset;
   const parts = Children.toArray(children);
   const isHeader = (part: ReactNode) => isValidElement(part) && part.type === TaskCardHeader;
   return (
@@ -419,7 +420,7 @@ function ContentTaskCard({
           style={[
             taskCardStyles.bodyContent,
             inlineUnistylesStyle({
-              paddingHorizontal: (flushBody ? 0 : TASK_CARD_BODY_INSET) + inset,
+              paddingHorizontal: bodyInset,
               paddingTop: flushFrame ? 0 : 2,
               paddingBottom: flushFrame ? 0 : TASK_CARD_BOTTOM_INSET,
             }),
@@ -427,9 +428,7 @@ function ContentTaskCard({
           ]}
         >
           <CardColumnContext.Provider value={null}>
-            <TaskCardBodyInsetContext.Provider
-              value={(flushBody ? 0 : TASK_CARD_BODY_INSET) + inset}
-            >
+            <TaskCardBodyInsetContext.Provider value={bodyInset}>
               {parts.filter((part) => !isHeader(part))}
             </TaskCardBodyInsetContext.Provider>
           </CardColumnContext.Provider>
