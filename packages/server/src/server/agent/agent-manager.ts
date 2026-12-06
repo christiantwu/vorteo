@@ -7502,9 +7502,32 @@ export class AgentManager {
     return structuredClone(questions);
   }
 
+  private async reuseIfByteIdentical(
+    saved: { id: string; mimeType: string; sha256: string },
+    caption: string | undefined,
+    priorItem: import("@getpaseo/protocol/agent-questions").QuestionMediaItem | undefined,
+    newlyFrozenIds: string[],
+  ): Promise<import("@getpaseo/protocol/agent-questions").QuestionMediaItem> {
+    if (priorItem?.id && (priorItem.caption ?? "") === (caption ?? "")) {
+      const resolvedPrior = await this.previews?.resolveQuestionMedia(priorItem.id);
+      if (resolvedPrior && resolvedPrior.sha256 === saved.sha256) {
+        await this.previews?.removeQuestionMedia(saved.id).catch(() => undefined);
+        const pos = newlyFrozenIds.indexOf(saved.id);
+        if (pos !== -1) newlyFrozenIds.splice(pos, 1);
+        return priorItem;
+      }
+    }
+    return {
+      id: saved.id,
+      ...(caption ? { caption } : {}),
+      mimeType: saved.mimeType,
+    };
+  }
+
   private async freezeOptionMediaItem(
     item: import("@getpaseo/protocol/agent-questions").QuestionMediaItem,
     priorItem: import("@getpaseo/protocol/agent-questions").QuestionMediaItem | undefined,
+    ownedMediaIds: ReadonlySet<string>,
     newlyFrozenIds: string[],
   ): Promise<import("@getpaseo/protocol/agent-questions").QuestionMediaItem> {
     if (item.path) {
@@ -7515,28 +7538,28 @@ export class AgentManager {
         );
       const saved = await this.previews.freezeQuestionMedia(item.path);
       newlyFrozenIds.push(saved.id);
-      if (priorItem?.id && (priorItem.caption ?? "") === (item.caption ?? "")) {
-        const resolvedPrior = await this.previews.resolveQuestionMedia(priorItem.id);
-        if (resolvedPrior && resolvedPrior.sha256 === saved.sha256) {
-          // Byte-identical retry: remove the temporary copy and reuse the existing frozen ID.
-          await this.previews.removeQuestionMedia(saved.id).catch(() => undefined);
-          const pos = newlyFrozenIds.indexOf(saved.id);
-          if (pos !== -1) newlyFrozenIds.splice(pos, 1);
-          return priorItem;
-        }
-      }
-      return {
-        id: saved.id,
-        ...(item.caption ? { caption: item.caption } : {}),
-        mimeType: saved.mimeType,
-      };
+      return this.reuseIfByteIdentical(saved, item.caption, priorItem, newlyFrozenIds);
     }
     if (item.id) {
-      return {
-        id: item.id,
-        ...(item.caption ? { caption: item.caption } : {}),
-        ...(item.mimeType ? { mimeType: item.mimeType } : {}),
-      };
+      // Keep media IDs already owned by this question directly; clone foreign IDs into an
+      // independent asset so retiring or updating another question can never break this one.
+      if (ownedMediaIds.has(item.id)) {
+        return {
+          id: item.id,
+          ...(item.caption ? { caption: item.caption } : {}),
+          ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+        };
+      }
+      if (!this.previews)
+        throw new QuestionError(
+          "unavailable",
+          "Question media storage is unavailable on this daemon.",
+        );
+      const cloned = await this.previews.cloneQuestionMedia(item.id);
+      if (!cloned)
+        throw new QuestionError("invalid", `Referenced question media ${item.id} was not found.`);
+      newlyFrozenIds.push(cloned.id);
+      return this.reuseIfByteIdentical(cloned, item.caption, priorItem, newlyFrozenIds);
     }
     throw new QuestionError(
       "invalid",
@@ -7545,10 +7568,10 @@ export class AgentManager {
   }
 
   /**
-   * Freeze any local image paths attached to question options into the private question-media
-   * store before persisting the question, stripping local filesystem paths from snapshots.
-   * Every newly created media directory is recorded in `newlyFrozenIds` so any later failure
-   * rolls back cleanly with zero orphaned files on disk.
+   * Freeze any local image paths (and clone any foreign media IDs) attached to question options
+   * into independent per-question directories before persisting, stripping local paths from
+   * snapshots. Freezes run sequentially so an early failure never races with an in-flight sibling
+   * and every newly created directory is rolled back cleanly.
    */
   private async prepareQuestionMedia(
     agentId: string,
@@ -7559,26 +7582,34 @@ export class AgentManager {
     if (mutation.input.kind !== "choice" && mutation.input.kind !== "multi") return mutation;
     const hasMedia = mutation.input.options.some((option) => (option.media?.length ?? 0) > 0);
     if (!hasMedia) return mutation;
-    const existing =
-      mutation.operation === "ask"
-        ? (await this.readQuestions(agentId)).find((item) => item.id === mutation.id)
-        : undefined;
+    const existing = (await this.readQuestions(agentId)).find((item) => item.id === mutation.id);
+    const ownedMediaIds = new Set(collectQuestionMediaIds(existing));
     const existingOptions =
-      existing?.input && (existing.input.kind === "choice" || existing.input.kind === "multi")
+      mutation.operation === "ask" &&
+      existing?.input &&
+      (existing.input.kind === "choice" || existing.input.kind === "multi")
         ? new Map(existing.input.options.map((opt) => [opt.id, opt.media]))
         : null;
-    const options = await Promise.all(
-      mutation.input.options.map(async (option) => {
-        if (!option.media?.length) return option;
-        const prior = existingOptions?.get(option.id);
-        const frozen = await Promise.all(
-          option.media.map((item, idx) =>
-            this.freezeOptionMediaItem(item, prior?.[idx], newlyFrozenIds),
+    const options: typeof mutation.input.options = [];
+    for (const option of mutation.input.options) {
+      if (!option.media?.length) {
+        options.push(option);
+        continue;
+      }
+      const prior = existingOptions?.get(option.id);
+      const frozen: import("@getpaseo/protocol/agent-questions").QuestionMediaItem[] = [];
+      for (let idx = 0; idx < option.media.length; idx += 1) {
+        frozen.push(
+          await this.freezeOptionMediaItem(
+            option.media[idx]!,
+            prior?.[idx],
+            ownedMediaIds,
+            newlyFrozenIds,
           ),
         );
-        return { ...option, media: frozen };
-      }),
-    );
+      }
+      options.push({ ...option, media: frozen });
+    }
     return { ...mutation, input: { ...mutation.input, options } };
   }
 

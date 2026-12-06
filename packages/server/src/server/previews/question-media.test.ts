@@ -238,3 +238,129 @@ test("rejected ask and update mutations clean up newly copied question media on 
   expect(replacedId).not.toBe(originalId);
   expect(await listQuestionMediaDirs()).toEqual([replacedId]);
 });
+
+function firstOptionMediaId(
+  questions: Awaited<ReturnType<AgentManager["mutateQuestions"]>>,
+  questionId: string,
+): string | undefined {
+  const question = questions.find((item) => item.id === questionId);
+  return question?.input?.kind === "choice" ? question.input.options[0]?.media?.[0]?.id : undefined;
+}
+
+test("reusing a media id in another question clones an independent asset so updating Q1 preserves Q2", async () => {
+  const imgA = path.join(root, "shared-a.png");
+  const imgReplacement = path.join(root, "replacement.png");
+  const bytesA = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x41, 0x42, 0x43, 0x44]);
+  await writeFile(imgA, bytesA);
+  await writeFile(imgReplacement, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x51, 0x52, 0x53, 0x54]));
+
+  const q1Id = randomUUID();
+  const q1 = await manager.mutateQuestions(agentId, {
+    operation: "ask",
+    id: q1Id,
+    question: "First question",
+    why: "Needs visual choice.",
+    recommendedDefault: "A",
+    recommendedOptionIds: ["a"],
+    input: {
+      kind: "choice",
+      options: [
+        { id: "a", label: "A", media: [{ path: imgA, caption: "Shared" }] },
+        { id: "b", label: "B" },
+      ],
+    },
+  });
+  const q1MediaId = firstOptionMediaId(q1, q1Id);
+  expect(q1MediaId).toBeTruthy();
+
+  // Ask Q2 referencing Q1's frozen media ID. Q2 must receive its own independent copy.
+  const q2Id = randomUUID();
+  const q2Ask = {
+    operation: "ask" as const,
+    id: q2Id,
+    question: "Second question",
+    why: "Follow-up comparison.",
+    recommendedDefault: "A",
+    recommendedOptionIds: ["a"],
+    input: {
+      kind: "choice" as const,
+      options: [
+        { id: "a", label: "A", media: [{ id: q1MediaId!, caption: "Shared" }] },
+        { id: "b", label: "B" },
+      ],
+    },
+  };
+  const afterQ2 = await manager.mutateQuestions(agentId, q2Ask);
+  const q2MediaId = firstOptionMediaId(afterQ2, q2Id);
+  expect(q2MediaId).toBeTruthy();
+  expect(q2MediaId).not.toBe(q1MediaId);
+
+  // Retrying Q2 with the same Q1 media ID remains idempotent and reuses Q2's independent ID.
+  const afterQ2Retry = await manager.mutateQuestions(agentId, q2Ask);
+  expect(firstOptionMediaId(afterQ2Retry, q2Id)).toBe(q2MediaId);
+
+  // Update Q1 to remove/replace its image; Q1's old asset is retired while Q2's asset stays intact.
+  const afterQ1Update = await manager.mutateQuestions(agentId, {
+    operation: "update",
+    id: q1Id,
+    recommendedOptionIds: ["a"],
+    input: {
+      kind: "choice",
+      options: [
+        { id: "a", label: "A", media: [{ path: imgReplacement }] },
+        { id: "b", label: "B" },
+      ],
+    },
+  });
+  const q1NewMediaId = firstOptionMediaId(afterQ1Update, q1Id);
+  expect(await previews.resolveQuestionMedia(q1MediaId!)).toBeNull();
+  const resolvedQ2 = await previews.resolveQuestionMedia(q2MediaId!);
+  expect(resolvedQ2).not.toBeNull();
+  expect(await listQuestionMediaDirs()).toEqual([q1NewMediaId!, q2MediaId!].sort());
+});
+
+test("a sibling media failure rolls back all newly frozen media with zero orphans on disk", async () => {
+  const imgValid = path.join(root, "valid.png");
+  const imgMissing = path.join(root, "does-not-exist.png");
+  await writeFile(imgValid, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x61, 0x62]));
+
+  // Valid first, missing second.
+  await expect(
+    manager.mutateQuestions(agentId, {
+      operation: "ask",
+      id: randomUUID(),
+      question: "Two images, second missing",
+      why: "Test rollback.",
+      recommendedDefault: "A",
+      recommendedOptionIds: ["a"],
+      input: {
+        kind: "choice",
+        options: [
+          { id: "a", label: "A", media: [{ path: imgValid }, { path: imgMissing }] },
+          { id: "b", label: "B" },
+        ],
+      },
+    }),
+  ).rejects.toThrow();
+  expect(await listQuestionMediaDirs()).toEqual([]);
+
+  // Missing first, valid second across options.
+  await expect(
+    manager.mutateQuestions(agentId, {
+      operation: "ask",
+      id: randomUUID(),
+      question: "Two options, first missing",
+      why: "Test rollback.",
+      recommendedDefault: "A",
+      recommendedOptionIds: ["a"],
+      input: {
+        kind: "choice",
+        options: [
+          { id: "a", label: "A", media: [{ path: imgMissing }] },
+          { id: "b", label: "B", media: [{ path: imgValid }] },
+        ],
+      },
+    }),
+  ).rejects.toThrow();
+  expect(await listQuestionMediaDirs()).toEqual([]);
+});

@@ -165,6 +165,12 @@ export class PreviewsService {
     return this.options.store.removeQuestionMedia(mediaId);
   }
 
+  cloneQuestionMedia(
+    mediaId: string,
+  ): Promise<{ id: string; mimeType: string; sha256: string } | null> {
+    return this.options.store.cloneQuestionMedia(mediaId);
+  }
+
   async removeArtifact(input: RemoveArtifactInput, agentId: string): Promise<{ removed: number }> {
     if (!input.versionId && !input.lineage && !input.url) {
       throw new PreviewError(

@@ -243,6 +243,18 @@ export class PreviewStore {
     await fs.rm(this.questionMediaDir(mediaId), { recursive: true, force: true });
   }
 
+  /**
+   * Clone an existing frozen question media item into a new independent directory so each
+   * question owns its own assets and retiring one question's media never breaks another.
+   */
+  async cloneQuestionMedia(
+    mediaId: string,
+  ): Promise<{ id: string; mimeType: string; sha256: string } | null> {
+    const resolved = await this.resolveQuestionMedia(mediaId);
+    if (!resolved) return null;
+    return this.freezeQuestionMedia(resolved.file);
+  }
+
   private async load(): Promise<Index> {
     if (this.index) return this.index;
     try {
