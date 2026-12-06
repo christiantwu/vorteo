@@ -77,6 +77,7 @@ export function CardDisclosure({
   icon,
   trailing,
   compactIndicator,
+  edgeToEdge,
 }: {
   title: string;
   status?: string;
@@ -88,6 +89,7 @@ export function CardDisclosure({
   trailing?: ReactNode;
   /** Replaces the icon and count in a collapsed tile, for example to show live activity. */
   compactIndicator?: ReactNode;
+  edgeToEdge?: boolean;
 }) {
   const touch = useVortonTouch();
   const tile = useContext(CardTileContext);
@@ -119,6 +121,7 @@ export function CardDisclosure({
           style={[
             taskCardStyles.accordionTrigger,
             styles.trigger,
+            edgeToEdge && styles.edgeToEdge,
             styles.hoverable,
             touch && taskCardStyles.touchAccordionTrigger,
             touch && styles.touchTrigger,
@@ -194,6 +197,7 @@ const styles = StyleSheet.create((theme) => ({
     paddingLeft: TASK_CARD_ICON_CENTER - 10,
     paddingRight: theme.spacing[2],
   },
+  edgeToEdge: { borderRadius: 0 },
   touchTrigger: { paddingLeft: TASK_CARD_TOUCH_ICON_CENTER - 10 },
   metadata: {
     marginLeft: "auto",

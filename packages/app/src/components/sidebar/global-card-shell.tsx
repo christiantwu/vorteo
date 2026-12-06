@@ -1,3 +1,4 @@
+import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { SidebarDisclosureBody } from "./disclosure-body";
 import {
   createContext,
@@ -147,6 +148,15 @@ export function GlobalCard({
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
+  const flushPreview = kind === "globalPreviews" && !expanded;
+  const sidebarInset = useContext(SidebarInsetContext);
+  const sectionStyle = useMemo(
+    () => [
+      styles.section,
+      flushPreview && inlineUnistylesStyle({ marginHorizontal: -sidebarInset }),
+    ],
+    [flushPreview, sidebarInset],
+  );
   const { maxBodyHeight, shown } = useContext(GlobalCardLayoutContext);
   const listReaches = useSidebarListReach((state) => state.reaches);
   // The first section's rule is the footer block's top edge, drawn only where the list meets it.
@@ -193,13 +203,20 @@ export function GlobalCard({
           />
         ) : null}
       </SidebarSectionRule>
-      <TaskCard scrollBody={false} flushBody testID={testID} style={styles.section}>
+      <TaskCard
+        scrollBody={false}
+        flushBody
+        flushFrame={flushPreview}
+        testID={testID}
+        style={sectionStyle}
+      >
         <TaskCardHeader>
           <CardDisclosure
             icon={icon}
             title={title}
             expanded={expanded}
             onPress={toggle}
+            edgeToEdge={flushPreview}
             count={badge}
             testID={`${testID}-toggle`}
           />
