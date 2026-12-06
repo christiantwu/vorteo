@@ -169,7 +169,9 @@ export class PreviewStore {
    * Freeze one image file privately for a question option. Stored outside the Artifacts
    * gallery index so decision comparisons never clutter the Artifacts card.
    */
-  async freezeQuestionMedia(sourcePath: string): Promise<{ id: string; mimeType: string }> {
+  async freezeQuestionMedia(
+    sourcePath: string,
+  ): Promise<{ id: string; mimeType: string; sha256: string }> {
     if (!sourcePath || !path.isAbsolute(sourcePath))
       throw new PreviewError("invalid", "Question media path must be an absolute image file path.");
     const source = path.resolve(sourcePath);
@@ -187,14 +189,19 @@ export class PreviewStore {
       if (copied.bytes > QUESTION_MEDIA_MAX_BYTES)
         throw new PreviewError("too_large", "Question media images must be 25 MB or smaller.");
       assertKindMatches("image", copied.entry);
+      const frozenFile = resolveSnapshotPath(destination, copied.entry);
+      if (!frozenFile)
+        throw new PreviewError("invalid", "Could not resolve copied question media file.");
+      const bytes = await fs.readFile(frozenFile);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
       const mimeType =
         IMAGE_MIME_BY_EXT[path.extname(copied.entry).toLowerCase()] ?? "application/octet-stream";
       await fs.writeFile(
         path.join(mediaDir, "meta.json"),
-        JSON.stringify({ entry: copied.entry, mimeType }),
+        JSON.stringify({ entry: copied.entry, mimeType, sha256 }),
         { mode: 0o600 },
       );
-      return { id, mimeType };
+      return { id, mimeType, sha256 };
     } catch (error) {
       await fs.rm(mediaDir, { recursive: true, force: true });
       throw error;
@@ -202,12 +209,14 @@ export class PreviewStore {
   }
 
   /** Locate a frozen question media file by its unguessable token. */
-  async resolveQuestionMedia(mediaId: string): Promise<{ file: string; mimeType: string } | null> {
+  async resolveQuestionMedia(
+    mediaId: string,
+  ): Promise<{ file: string; mimeType: string; sha256: string } | null> {
     if (!QuestionMediaIdSchema.safeParse(mediaId).success) return null;
     const mediaDir = this.questionMediaDir(mediaId);
     try {
       const raw = await fs.readFile(path.join(mediaDir, "meta.json"), "utf8");
-      const meta = JSON.parse(raw) as { entry?: unknown; mimeType?: unknown };
+      const meta = JSON.parse(raw) as { entry?: unknown; mimeType?: unknown; sha256?: unknown };
       if (typeof meta.entry !== "string" || !meta.entry) return null;
       const file = resolveSnapshotPath(path.join(mediaDir, "files"), meta.entry);
       if (!file) return null;
@@ -216,10 +225,22 @@ export class PreviewStore {
           ? meta.mimeType
           : (IMAGE_MIME_BY_EXT[path.extname(meta.entry).toLowerCase()] ??
             "application/octet-stream");
-      return { file, mimeType };
+      const sha256 =
+        typeof meta.sha256 === "string" && meta.sha256
+          ? meta.sha256
+          : createHash("sha256")
+              .update(await fs.readFile(file))
+              .digest("hex");
+      return { file, mimeType, sha256 };
     } catch {
       return null;
     }
+  }
+
+  /** Delete one frozen question-media directory (used on rollback or replacement). */
+  async removeQuestionMedia(mediaId: string): Promise<void> {
+    if (!QuestionMediaIdSchema.safeParse(mediaId).success) return;
+    await fs.rm(this.questionMediaDir(mediaId), { recursive: true, force: true });
   }
 
   private async load(): Promise<Index> {

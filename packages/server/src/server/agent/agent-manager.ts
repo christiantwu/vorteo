@@ -7464,37 +7464,101 @@ export class AgentManager {
     mutation: import("@getpaseo/protocol/agent-questions").QuestionMutation,
   ): Promise<import("@getpaseo/protocol/agent-questions").AgentQuestion[]> {
     const agent = this.requireAgent(agentId);
-    const prepared = await this.prepareQuestionMedia(agentId, mutation);
-    // Where the question was asked, so the owner's client can open the conversation there.
-    // A sequence number means something only within its epoch, so both are recorded.
-    const hasTimeline = this.timelineStore.has(agentId);
-    const askedSeq = hasTimeline
-      ? (this.timelineStore.getLatestSeq(agentId) ?? undefined)
-      : undefined;
-    const askedEpoch = hasTimeline ? this.timelineStore.getEpoch(agentId) : undefined;
-    const questions = await this.requireRegistry().mutateQuestions(agentId, prepared, {
-      askedSeq,
-      askedEpoch,
-    });
+    const priorQuestion =
+      mutation.operation === "update"
+        ? (await this.readQuestions(agentId)).find((item) => item.id === mutation.id)
+        : undefined;
+    const newlyFrozenIds: string[] = [];
+    let questions: import("@getpaseo/protocol/agent-questions").AgentQuestion[];
+    try {
+      const prepared = await this.prepareQuestionMedia(agentId, mutation, newlyFrozenIds);
+      // Where the question was asked, so the owner's client can open the conversation there.
+      // A sequence number means something only within its epoch, so both are recorded.
+      const hasTimeline = this.timelineStore.has(agentId);
+      const askedSeq = hasTimeline
+        ? (this.timelineStore.getLatestSeq(agentId) ?? undefined)
+        : undefined;
+      const askedEpoch = hasTimeline ? this.timelineStore.getEpoch(agentId) : undefined;
+      questions = await this.requireRegistry().mutateQuestions(agentId, prepared, {
+        askedSeq,
+        askedEpoch,
+      });
+    } catch (error) {
+      await Promise.all(
+        newlyFrozenIds.map((id) => this.previews?.removeQuestionMedia(id).catch(() => undefined)),
+      );
+      throw error;
+    }
+    if (priorQuestion && mutation.operation === "update") {
+      const nextQuestion = questions.find((item) => item.id === mutation.id);
+      const keptIds = new Set(collectQuestionMediaIds(nextQuestion));
+      const retiredIds = collectQuestionMediaIds(priorQuestion).filter((id) => !keptIds.has(id));
+      await Promise.all(
+        retiredIds.map((id) => this.previews?.removeQuestionMedia(id).catch(() => undefined)),
+      );
+    }
     agent.questions = questions;
     this.emitState(agent, { persist: false });
     return structuredClone(questions);
   }
 
+  private async freezeOptionMediaItem(
+    item: import("@getpaseo/protocol/agent-questions").QuestionMediaItem,
+    priorItem: import("@getpaseo/protocol/agent-questions").QuestionMediaItem | undefined,
+    newlyFrozenIds: string[],
+  ): Promise<import("@getpaseo/protocol/agent-questions").QuestionMediaItem> {
+    if (item.path) {
+      if (!this.previews)
+        throw new QuestionError(
+          "unavailable",
+          "Question media storage is unavailable on this daemon.",
+        );
+      const saved = await this.previews.freezeQuestionMedia(item.path);
+      newlyFrozenIds.push(saved.id);
+      if (priorItem?.id && (priorItem.caption ?? "") === (item.caption ?? "")) {
+        const resolvedPrior = await this.previews.resolveQuestionMedia(priorItem.id);
+        if (resolvedPrior && resolvedPrior.sha256 === saved.sha256) {
+          // Byte-identical retry: remove the temporary copy and reuse the existing frozen ID.
+          await this.previews.removeQuestionMedia(saved.id).catch(() => undefined);
+          const pos = newlyFrozenIds.indexOf(saved.id);
+          if (pos !== -1) newlyFrozenIds.splice(pos, 1);
+          return priorItem;
+        }
+      }
+      return {
+        id: saved.id,
+        ...(item.caption ? { caption: item.caption } : {}),
+        mimeType: saved.mimeType,
+      };
+    }
+    if (item.id) {
+      return {
+        id: item.id,
+        ...(item.caption ? { caption: item.caption } : {}),
+        ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+      };
+    }
+    throw new QuestionError(
+      "invalid",
+      "Each option media item must provide either a local image path or an existing media id.",
+    );
+  }
+
   /**
    * Freeze any local image paths attached to question options into the private question-media
    * store before persisting the question, stripping local filesystem paths from snapshots.
+   * Every newly created media directory is recorded in `newlyFrozenIds` so any later failure
+   * rolls back cleanly with zero orphaned files on disk.
    */
   private async prepareQuestionMedia(
     agentId: string,
     mutation: import("@getpaseo/protocol/agent-questions").QuestionMutation,
+    newlyFrozenIds: string[],
   ): Promise<import("@getpaseo/protocol/agent-questions").QuestionMutation> {
     if (mutation.operation === "withdraw" || !mutation.input) return mutation;
     if (mutation.input.kind !== "choice" && mutation.input.kind !== "multi") return mutation;
     const hasMedia = mutation.input.options.some((option) => (option.media?.length ?? 0) > 0);
     if (!hasMedia) return mutation;
-    // On an idempotent retry of an existing ask, reuse the already-frozen media items rather
-    // than copying files a second time.
     const existing =
       mutation.operation === "ask"
         ? (await this.readQuestions(agentId)).find((item) => item.id === mutation.id)
@@ -7507,40 +7571,10 @@ export class AgentManager {
       mutation.input.options.map(async (option) => {
         if (!option.media?.length) return option;
         const prior = existingOptions?.get(option.id);
-        if (
-          prior &&
-          prior.length === option.media.length &&
-          prior.every((item, idx) => (item.caption ?? "") === (option.media![idx]?.caption ?? ""))
-        ) {
-          return { ...option, media: prior };
-        }
         const frozen = await Promise.all(
-          option.media.map(async (item) => {
-            if (item.path) {
-              if (!this.previews)
-                throw new QuestionError(
-                  "unavailable",
-                  "Question media storage is unavailable on this daemon.",
-                );
-              const saved = await this.previews.freezeQuestionMedia(item.path);
-              return {
-                id: saved.id,
-                ...(item.caption ? { caption: item.caption } : {}),
-                mimeType: saved.mimeType,
-              };
-            }
-            if (item.id) {
-              return {
-                id: item.id,
-                ...(item.caption ? { caption: item.caption } : {}),
-                ...(item.mimeType ? { mimeType: item.mimeType } : {}),
-              };
-            }
-            throw new QuestionError(
-              "invalid",
-              "Each option media item must provide either a local image path or an existing media id.",
-            );
-          }),
+          option.media.map((item, idx) =>
+            this.freezeOptionMediaItem(item, prior?.[idx], newlyFrozenIds),
+          ),
         );
         return { ...option, media: frozen };
       }),
@@ -11989,4 +12023,18 @@ function recordProviderHoldEnd(
   if (Date.parse(end) > now && (!until || end > until)) {
     limits.set(provider, end);
   }
+}
+
+function collectQuestionMediaIds(
+  question: import("@getpaseo/protocol/agent-questions").AgentQuestion | undefined,
+): string[] {
+  if (!question?.input || (question.input.kind !== "choice" && question.input.kind !== "multi"))
+    return [];
+  const ids: string[] = [];
+  for (const option of question.input.options) {
+    for (const item of option.media ?? []) {
+      if (item.id) ids.push(item.id);
+    }
+  }
+  return ids;
 }

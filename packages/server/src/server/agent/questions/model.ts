@@ -75,7 +75,7 @@ type AskedFields = Pick<
   | "recommendedOptionIds"
 >;
 
-/** Normalize option media for idempotent retry comparison (ignores server-generated media IDs/mimeTypes). */
+/** Normalize option media for idempotent retry comparison, preserving frozen media IDs. */
 function normalizeInputForCompare(input: QuestionInput | undefined): unknown {
   if (!input) return null;
   if (input.kind !== "choice" && input.kind !== "multi") return input;
@@ -85,7 +85,11 @@ function normalizeInputForCompare(input: QuestionInput | undefined): unknown {
       id: option.id,
       label: option.label,
       description: option.description ?? null,
-      media: option.media?.map((item) => ({ caption: item.caption ?? null })) ?? null,
+      media:
+        option.media?.map((item) => ({
+          id: item.id ?? null,
+          caption: item.caption ?? null,
+        })) ?? null,
     })),
   };
 }

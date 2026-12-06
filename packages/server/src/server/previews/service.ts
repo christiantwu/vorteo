@@ -149,12 +149,20 @@ export class PreviewsService {
     };
   }
 
-  freezeQuestionMedia(sourcePath: string): Promise<{ id: string; mimeType: string }> {
+  freezeQuestionMedia(
+    sourcePath: string,
+  ): Promise<{ id: string; mimeType: string; sha256: string }> {
     return this.options.store.freezeQuestionMedia(sourcePath);
   }
 
-  resolveQuestionMedia(mediaId: string): Promise<{ file: string; mimeType: string } | null> {
+  resolveQuestionMedia(
+    mediaId: string,
+  ): Promise<{ file: string; mimeType: string; sha256: string } | null> {
     return this.options.store.resolveQuestionMedia(mediaId);
+  }
+
+  removeQuestionMedia(mediaId: string): Promise<void> {
+    return this.options.store.removeQuestionMedia(mediaId);
   }
 
   async removeArtifact(input: RemoveArtifactInput, agentId: string): Promise<{ removed: number }> {
