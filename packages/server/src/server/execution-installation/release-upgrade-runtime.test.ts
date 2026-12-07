@@ -543,18 +543,30 @@ test("release integration accepts source batches that differ from the release on
     execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const git = (args: string[]) => run(["-C", source, ...args]);
   const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
-  // The repository's release layout: a root and one workspace manifest with an internal
-  // pin, and a lockfile with their entries and one external package.
+  // The repository's release layout: a private root that pins its workspace as "*", a
+  // public workspace that pins the other at the root version, and a lockfile declaring
+  // the same dependencies plus one external package.
   const manifests = (
     version: string,
     external: Record<string, string>,
-    options: { reorderedLock?: boolean } = {},
+    options: {
+      reorderedLock?: boolean;
+      internalPin?: string;
+      workspaceVersion?: string;
+      lockedPin?: string;
+    } = {},
   ) => {
-    const dependencies = { "@x/a": version, ...external };
-    const lockRoot = { name: "paseo", version, workspaces: ["packages/a"], dependencies };
+    const dependencies = { "@x/a": "*", ...external };
+    const internal = { "@x/a": options.internalPin ?? version };
+    const workspaceVersion = options.workspaceVersion ?? version;
     const packages = {
-      "": lockRoot,
-      "packages/a": { name: "@x/a", version },
+      "": { name: "paseo", version, workspaces: ["packages/a", "packages/b"], dependencies },
+      "packages/a": { name: "@x/a", version: workspaceVersion },
+      "packages/b": {
+        name: "@x/b",
+        version,
+        dependencies: { "@x/a": options.lockedPin ?? internal["@x/a"] },
+      },
       ...Object.fromEntries(
         Object.entries(external).map(([name, pin]) => [`node_modules/${name}`, { version: pin }]),
       ),
@@ -562,15 +574,16 @@ test("release integration accepts source batches that differ from the release on
     const lock = options.reorderedLock
       ? { version, lockfileVersion: 3, packages, name: "paseo", requires: true }
       : { name: "paseo", version, lockfileVersion: 3, requires: true, packages };
+    const rootManifest = {
+      name: "paseo",
+      version,
+      private: true,
+      workspaces: ["packages/a", "packages/b"],
+    };
     return {
-      "package.json": json({
-        name: "paseo",
-        version,
-        private: true,
-        workspaces: ["packages/a"],
-        dependencies,
-      }),
-      "packages/a/package.json": json({ name: "@x/a", version }),
+      "package.json": json({ ...rootManifest, dependencies }),
+      "packages/a/package.json": json({ name: "@x/a", version: workspaceVersion }),
+      "packages/b/package.json": json({ name: "@x/b", version, dependencies: internal }),
       "package-lock.json": json(lock),
     };
   };
@@ -653,6 +666,25 @@ test("release integration accepts source batches that differ from the release on
       installed: manifests("26.11.100", { ext: "26.11.100", b: "2.0.0" }, { reorderedLock: true }),
       release: manifests("26.12.700", { ext: "26.12.700", b: "2.0.0" }),
       path: "package.json",
+    },
+    {
+      name: "a custom internal range",
+      installed: manifests("26.11.100", { ext: "1.0.0", b: "2.0.0" }, { internalPin: "^26.0.0" }),
+      path: "packages/b/package.json",
+    },
+    {
+      name: "a workspace version that differs from the root",
+      installed: manifests(
+        "26.11.100",
+        { ext: "1.0.0", b: "2.0.0" },
+        { workspaceVersion: "9.9.9" },
+      ),
+      path: "packages/a/package.json",
+    },
+    {
+      name: "a lock declaration that differs from its manifest",
+      installed: manifests("26.11.100", { ext: "1.0.0", b: "2.0.0" }, { lockedPin: "^26.0.0" }),
+      path: "package-lock.json",
     },
     {
       name: "a manifest outside the workspaces",

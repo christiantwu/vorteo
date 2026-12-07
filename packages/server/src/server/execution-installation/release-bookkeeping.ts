@@ -72,22 +72,103 @@ interface Manifests {
   files: Map<string, JsonObject>;
 }
 
-/** Removes an entry's version and masks its internal pins; null for malformed sections. */
-function withoutInternalPins(entry: JsonObject, names: ReadonlySet<string>): JsonObject | null {
+/** A dependency section as sorted entries, or null when it is not a map of string pins. */
+function dependencySection(value: Json | undefined): [string, string][] | null {
+  if (value === undefined) return [];
+  if (!isObject(value)) return null;
+  const entries = Object.entries(value);
+  if (entries.some(([, pin]) => typeof pin !== "string")) return null;
+  return (entries as [string, string][]).sort(([left], [right]) => left.localeCompare(right));
+}
+
+/**
+ * Removes an entry's version and masks its internal pins, after checking them exactly as
+ * releaseMetadata does: the version equals the root version and every pin to another
+ * workspace package is the generated one, "*" for a private manifest and the root version
+ * otherwise. Anything else is not release-managed, so the layout is refused.
+ */
+function withoutInternalPins(
+  entry: JsonObject,
+  owner: string,
+  names: ReadonlySet<string>,
+  version: string,
+  pin: string,
+): JsonObject | null {
+  if (entry.version !== version) return null;
   const copy: JsonObject = { ...entry };
   delete copy.version;
   for (const section of SECTIONS) {
-    const value = copy[section];
-    if (value === undefined) continue;
-    if (!isObject(value) || Object.values(value).some((pin) => typeof pin !== "string"))
-      return null;
+    const entries = dependencySection(copy[section]);
+    if (!entries) return null;
+    if (copy[section] === undefined) continue;
     const kept: JsonObject = {};
-    for (const [name, pin] of Object.entries(value)) {
-      kept[name] = names.has(name) && name !== entry.name ? "<internal>" : pin;
+    for (const [name, value] of entries) {
+      const internal = names.has(name) && name !== owner;
+      if (internal && value !== pin) return null;
+      kept[name] = internal ? "<internal>" : value;
     }
     copy[section] = kept;
   }
   return copy;
+}
+
+/** The root version and workspace package names, or null when malformed. */
+function layoutIdentity(raw: ReadonlyMap<string, JsonObject>) {
+  const version = raw.get("package.json")?.version;
+  if (typeof version !== "string") return null;
+  const names = new Set<string>();
+  for (const manifest of raw.values()) {
+    if (typeof manifest.name !== "string") return null;
+    names.add(manifest.name);
+  }
+  return { version, names };
+}
+
+/** The generated internal pin for a manifest: "*" when private, else the root version. */
+function generatedPin(manifest: JsonObject, version: string) {
+  return manifest.private === true ? "*" : version;
+}
+
+/** Root and workspace manifests without release-managed fields, or null when malformed. */
+function strippedManifests(raw: ReadonlyMap<string, JsonObject>) {
+  const identity = layoutIdentity(raw);
+  if (!identity) return null;
+  const { version, names } = identity;
+  const files = new Map<string, JsonObject>();
+  for (const [file, manifest] of raw) {
+    const pin = generatedPin(manifest, version);
+    const stripped = withoutInternalPins(manifest, manifest.name as string, names, version, pin);
+    if (!stripped) return null;
+    files.set(file, stripped);
+  }
+  return files;
+}
+
+/** The lockfile without release-managed fields, or null unless it matches the manifests. */
+function strippedLock(lock: JsonObject | null, raw: ReadonlyMap<string, JsonObject>) {
+  const identity = layoutIdentity(raw);
+  if (!identity || !lock || lock.lockfileVersion !== 3 || !isObject(lock.packages)) return null;
+  const { version, names } = identity;
+  if (lock.version !== version) return null;
+  const packages: JsonObject = { ...lock.packages };
+  for (const [file, manifest] of raw) {
+    const key = file === "package.json" ? "" : file.slice(0, -"/package.json".length);
+    const entry = packages[key];
+    if (!isObject(entry)) return null;
+    // The lock declares exactly the manifest's dependencies, as releaseMetadata requires.
+    for (const section of SECTIONS) {
+      const declared = dependencySection(manifest[section]);
+      const locked = dependencySection(entry[section]);
+      if (!declared || !locked || JSON.stringify(declared) !== JSON.stringify(locked)) return null;
+    }
+    const pin = generatedPin(manifest, version);
+    const stripped = withoutInternalPins(entry, manifest.name as string, names, version, pin);
+    if (!stripped) return null;
+    packages[key] = stripped;
+  }
+  const result: JsonObject = { ...lock, packages };
+  delete result.version;
+  return result;
 }
 
 export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
@@ -119,31 +200,10 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
       if (!manifest) return null;
       raw.set(`${workspace}/package.json`, manifest);
     }
-    const names = new Set<string>();
-    for (const manifest of raw.values()) {
-      if (typeof manifest.name !== "string") return null;
-      names.add(manifest.name);
-    }
-    const files = new Map<string, JsonObject>();
-    for (const [file, manifest] of raw) {
-      const stripped = withoutInternalPins(manifest, names);
-      if (!stripped) return null;
-      files.set(file, stripped);
-    }
-    const lock = parseObject(await read(commit, LOCKFILE));
-    if (!lock || lock.lockfileVersion !== 3 || !isObject(lock.packages)) return null;
-    const packages: JsonObject = { ...lock.packages };
-    for (const file of raw.keys()) {
-      const key = file === "package.json" ? "" : file.slice(0, -"/package.json".length);
-      const entry = packages[key];
-      if (!isObject(entry)) return null;
-      const stripped = withoutInternalPins(entry, names);
-      if (!stripped) return null;
-      packages[key] = stripped;
-    }
-    const strippedLock: JsonObject = { ...lock, packages };
-    delete strippedLock.version;
-    files.set(LOCKFILE, strippedLock);
+    const files = strippedManifests(raw);
+    const lock = files && strippedLock(parseObject(await read(commit, LOCKFILE)), raw);
+    if (!files || !lock) return null;
+    files.set(LOCKFILE, lock);
     return { files };
   }
 
