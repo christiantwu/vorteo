@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.700 from main after pull request 850 and its change fragment, for the owner's M2 production install. It supersedes the untagged 26.12.601 and 26.12.602, whose full browser suites found the stream duplicate-key failure this release fixes. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-07): Reserve existing tail row IDs across `preserveReplacementHead`, `applyStreamEvent`, `applyCanonicalForwardUnit`, `applyAcceptedTimelinePage`, and the unauthoritative live overlay in `processAgentStreamEvent` so multi-segment assistant updates sharing a provider `messageId` never emit duplicate React keys or get silently dropped by `flushHeadToTail`.
+
 Release preparation review: assembled 26.12.602 from main after pull request 848 and its change fragment, for the owner's M2 production install. Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-06): Live tweak by Open Questions and Artifacts UI: Allow selecting text and preview URLs inside Open Questions cards, option descriptions, answered summaries, and approval details while keeping interactive buttons and checkboxes non-selectable.
