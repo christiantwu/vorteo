@@ -40,28 +40,41 @@ function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseObject(text: string | undefined): JsonObject | null {
+/**
+ * A manifest object, only in the canonical form the repository and npm write. Parsing
+ * would otherwise hide text-only edits such as duplicate keys, number spellings or
+ * indentation, so non-canonical text is refused rather than compared.
+ */
+function parseManifest(text: string | undefined): JsonObject | null {
   if (text === undefined) return null;
   try {
     const value: unknown = JSON.parse(text);
-    return isObject(value) ? value : null;
+    if (!isObject(value) || JSON.stringify(value, null, 2) !== text.trimEnd()) return null;
+    return value;
   } catch {
     return null;
   }
 }
 
-/** Changelog entries, split like reconcileReleaseNotes, plus the introduction. */
+/**
+ * Changelog entries with their own whitespace, split like reconcileReleaseNotes. The git
+ * reader trims the file end, so the last entry gets back the separator the others carry;
+ * only trailing whitespace at the very end of the file goes unchecked.
+ */
 function changelogEntries(text: string) {
   const start = text.search(/^## /m);
   if (start < 0) return null;
-  return {
-    intro: text.slice(0, start).trimEnd(),
-    entries: text
-      .slice(start)
-      .split(/(?=^## )/m)
-      .map((entry) => entry.trim())
-      .filter(Boolean),
-  };
+  const entries = `${text.slice(start).trimEnd()}\n\n`.split(/(?=^## )/m);
+  return { intro: text.slice(0, start), entries };
+}
+
+/** Whether `needle` lines occur as consecutive whole lines of `lines`. */
+function containsLines(lines: readonly string[], needle: readonly string[]) {
+  if (needle.length === 0) return false;
+  for (let start = 0; start + needle.length <= lines.length; start += 1) {
+    if (needle.every((line, offset) => lines[start + offset] === line)) return true;
+  }
+  return false;
 }
 
 /**
@@ -72,13 +85,16 @@ interface Manifests {
   files: Map<string, JsonObject>;
 }
 
-/** A dependency section as sorted entries, or null when it is not a map of string pins. */
+const byName = ([left]: [string, string], [right]: [string, string]) => left.localeCompare(right);
+
+/** A dependency section's entries in file order, or null unless it maps names to pins. */
 function dependencySection(value: Json | undefined): [string, string][] | null {
   if (value === undefined) return [];
   if (!isObject(value)) return null;
   const entries = Object.entries(value);
-  if (entries.some(([, pin]) => typeof pin !== "string")) return null;
-  return (entries as [string, string][]).sort(([left], [right]) => left.localeCompare(right));
+  // Assigning "__proto__" would set a prototype instead of a key; npm forbids the name.
+  if (entries.some(([name, pin]) => typeof pin !== "string" || name === "__proto__")) return null;
+  return entries as [string, string][];
 }
 
 /**
@@ -157,8 +173,9 @@ function strippedLock(lock: JsonObject | null, raw: ReadonlyMap<string, JsonObje
     if (!isObject(entry)) return null;
     // The lock declares exactly the manifest's dependencies, as releaseMetadata requires.
     for (const section of SECTIONS) {
-      const declared = dependencySection(manifest[section]);
-      const locked = dependencySection(entry[section]);
+      // Order is compared elsewhere; here only the declarations must agree.
+      const declared = dependencySection(manifest[section])?.sort(byName);
+      const locked = dependencySection(entry[section])?.sort(byName);
       if (!declared || !locked || JSON.stringify(declared) !== JSON.stringify(locked)) return null;
     }
     const pin = generatedPin(manifest, version);
@@ -186,7 +203,7 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
 
   /** Null when the commit's manifests are not the validated release layout. */
   async function loadManifests(commit: string): Promise<Manifests | null> {
-    const root = parseObject(await read(commit, "package.json"));
+    const root = parseManifest(await read(commit, "package.json"));
     const workspaces = root?.workspaces;
     if (
       !root ||
@@ -196,12 +213,12 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
       return null;
     const raw = new Map<string, JsonObject>([["package.json", root]]);
     for (const workspace of workspaces as string[]) {
-      const manifest = parseObject(await read(commit, `${workspace}/package.json`));
+      const manifest = parseManifest(await read(commit, `${workspace}/package.json`));
       if (!manifest) return null;
       raw.set(`${workspace}/package.json`, manifest);
     }
     const files = strippedManifests(raw);
-    const lock = files && strippedLock(parseObject(await read(commit, LOCKFILE)), raw);
+    const lock = files && strippedLock(parseManifest(await read(commit, LOCKFILE)), raw);
     if (!files || !lock) return null;
     files.set(LOCKFILE, lock);
     return { files };
@@ -223,6 +240,9 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
       if (!top) {
         const shared = (from: JsonObject, other: JsonObject) =>
           Object.keys(from).filter((key) => key in other);
+        // Order can matter below the top level, as in conditional exports.
+        if (JSON.stringify(shared(installed, target)) !== JSON.stringify(shared(target, installed)))
+          return false;
         if (
           JSON.stringify(shared(ancestor, installed)) !==
           JSON.stringify(shared(installed, ancestor))
@@ -254,13 +274,19 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
     return true;
   }
 
+  /**
+   * Consumed means the release deleted the fragment after folding it: every section's
+   * lines appear whole and consecutive in a changelog entry the installed side lacks,
+   * and its review is a whole inventory line the installed side lacks.
+   */
   async function fragmentConsumed(file: string, match: RegExpExecArray) {
-    // Consumed means the release deleted it after folding every section and its review.
     if ((await mode(release, file)) !== undefined) return false;
     const text = await read(base, file);
-    const changelog = await read(release, CHANGELOG);
+    const installed = changelogEntries((await read(base, CHANGELOG)) ?? "");
+    const target = changelogEntries((await read(release, CHANGELOG)) ?? "");
+    const inventoryBefore = await read(base, INVENTORY);
     const inventory = await read(release, INVENTORY);
-    if (text === undefined || changelog === undefined || inventory === undefined) return false;
+    if (!text || !installed || !target || inventoryBefore === undefined || !inventory) return false;
     const parts = text.split(REVIEW_HEADING);
     if (parts.length !== 2) return false;
     const [notes, review] = parts.map((part) => part.trim()) as [string, string];
@@ -269,9 +295,15 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
       .map((body) => body.trim())
       .filter(Boolean);
     if (bodies.length === 0 || !review) return false;
+    const known = new Set(installed.entries);
+    const added = target.entries
+      .filter((entry) => !known.has(entry))
+      .flatMap((entry) => entry.split("\n"));
+    const before = new Set(inventoryBefore.split("\n"));
+    const reviewLine = `Maintenance review (${match[1]}): ${review.replace(/\s*\n\s*/g, " ")}`;
     return (
-      bodies.every((body) => changelog.includes(body)) &&
-      inventory.includes(`Maintenance review (${match[1]}): ${review.replace(/\s*\n\s*/g, " ")}`)
+      bodies.every((body) => containsLines(added, body.split("\n"))) &&
+      inventory.split("\n").some((line) => line === reviewLine && !before.has(line))
     );
   }
 
@@ -280,7 +312,7 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
     const target = changelogEntries((await read(release, CHANGELOG)) ?? "");
     if (!installed || !target || installed.intro !== target.intro) return false;
     const kept = new Set(target.entries);
-    return installed.entries.every((entry) => kept.has(entry) || BATCH_ENTRY.test(entry));
+    return installed.entries.every((entry) => kept.has(entry) || BATCH_ENTRY.test(entry.trimEnd()));
   }
 
   async function bookkept(file: string) {

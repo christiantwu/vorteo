@@ -687,6 +687,48 @@ test("release integration accepts source batches that differ from the release on
       path: "package-lock.json",
     },
     {
+      // Parsing would hide this; only canonical manifests are compared.
+      name: "a text-only manifest edit",
+      installed: {
+        "packages/a/package.json": JSON.stringify({ name: "@x/a", version: "26.11.100" }) + "\n",
+      },
+      path: "packages/a/package.json",
+    },
+    {
+      // Node reads export conditions in order, so the release's order would drop one.
+      name: "a nested key order the release changes",
+      installed: {
+        "packages/a/package.json": json({
+          name: "@x/a",
+          version: "26.11.100",
+          exports: { ".": { require: "./r.js", default: "./d.js" } },
+        }),
+      },
+      release: {
+        "packages/a/package.json": json({
+          name: "@x/a",
+          version: "26.12.700",
+          exports: { ".": { default: "./d.js", require: "./r.js" } },
+        }),
+      },
+      path: "packages/a/package.json",
+    },
+    {
+      // "- Fix" is only a substring of the release's "- Fix x".
+      name: "a fragment matched only by a substring",
+      installed: {
+        "changes/2026-12-03-fix.md": "### Fixes\n\n- Fix\n\n## Maintenance review\n\nReviewed x.\n",
+      },
+      path: "changes/2026-12-03-fix.md",
+    },
+    {
+      name: "a whitespace-only changelog edit",
+      installed: {
+        "VORTEO_CHANGELOG.md": batch["VORTEO_CHANGELOG.md"].replace("\n\n- Old", "\n\n\n- Old"),
+      },
+      path: "VORTEO_CHANGELOG.md",
+    },
+    {
       name: "a manifest outside the workspaces",
       installed: { "fixtures/demo/package.json": json({ name: "demo", version: "2.0.0" }) },
       path: "fixtures/demo/package.json",
