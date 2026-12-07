@@ -37,7 +37,7 @@ export function createPreviewTools(
       name: "publish_artifact",
       title: "Publish an artifact or live preview for the owner",
       description:
-        "Publish standalone work for the owner to inspect and rate in the Artifacts card (slide deck, web page, image, PDF) or register an active Tailscale live preview URL (kind: url with title, description, and optional thumbnailPath image). Do NOT use Artifacts for visual A/B decisions — attach preview images directly to update_questions choices instead. Reuse lineage for new versions of the same artifact. Publishing grants no ship, deploy, or send authority.",
+        "Publish standalone work for the owner to inspect and rate in the Artifacts card (slide deck, web page, image, PDF) or register an active Tailscale live preview URL (kind: url with a vivid, memorable Title Case title—never a raw lowercase slug—plus description and optional thumbnailPath image). Do NOT use Artifacts for visual A/B decisions — attach preview images directly to update_questions choices instead. Reuse lineage for new versions of the same artifact. Publishing grants no ship, deploy, or send authority.",
       inputSchema: PublishPreviewSchema,
       handler: publishHandler,
     },
