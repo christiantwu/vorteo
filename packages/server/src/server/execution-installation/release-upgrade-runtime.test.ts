@@ -722,6 +722,14 @@ test("release integration accepts source batches that differ from the release on
       path: "changes/2026-12-03-fix.md",
     },
     {
+      // The release files "- Fix x" under Fixes, not the installed fragment's Security.
+      name: "a fragment filed under another category",
+      installed: {
+        "changes/2026-12-03-fix-x.md": fragment.replace("### Fixes", "### Security"),
+      },
+      path: "changes/2026-12-03-fix-x.md",
+    },
+    {
       name: "a whitespace-only changelog edit",
       installed: {
         "VORTEO_CHANGELOG.md": batch["VORTEO_CHANGELOG.md"].replace("\n\n- Old", "\n\n\n- Old"),

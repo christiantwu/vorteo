@@ -68,11 +68,39 @@ function changelogEntries(text: string) {
   return { intro: text.slice(0, start), entries };
 }
 
-/** Whether `needle` lines occur as consecutive whole lines of `lines`. */
-function containsLines(lines: readonly string[], needle: readonly string[]) {
-  if (needle.length === 0) return false;
+const CATEGORY = /^### (.+?)\s*$/;
+
+/** A fragment's changelog sections, parsed like scripts/lib/change-fragments.mjs. */
+function fragmentSections(notes: string) {
+  const sections: { heading: string | null; lines: string[] }[] = [];
+  let current: { heading: string | null; lines: string[] } = { heading: null, lines: [] };
+  for (const line of notes.split(/\r?\n/)) {
+    const heading = CATEGORY.exec(line);
+    if (heading) {
+      sections.push(current);
+      current = { heading: heading[1]!, lines: [] };
+    } else current.lines.push(line);
+  }
+  sections.push(current);
+  return sections
+    .map(({ heading, lines }) => ({ heading, body: lines.join("\n").trim() }))
+    .filter((section) => section.body);
+}
+
+/**
+ * Whether the body occurs as consecutive whole lines of the entry under the same category:
+ * the nearest preceding `###` heading, or none for uncategorized bullets, which release
+ * preparation folds first.
+ */
+function filedUnder(entry: string, heading: string | null, body: string) {
+  const lines = entry.split("\n");
+  const needle = body.split("\n");
+  let category: string | null = null;
   for (let start = 0; start + needle.length <= lines.length; start += 1) {
-    if (needle.every((line, offset) => lines[start + offset] === line)) return true;
+    const match = CATEGORY.exec(lines[start]!);
+    if (match) category = match[1]!;
+    if (category === heading && needle.every((line, offset) => lines[start + offset] === line))
+      return true;
   }
   return false;
 }
@@ -290,20 +318,16 @@ export function createReleaseBookkeeping(input: ReleaseBookkeepingInput) {
     const parts = text.split(REVIEW_HEADING);
     if (parts.length !== 2) return false;
     const [notes, review] = parts.map((part) => part.trim()) as [string, string];
-    const bodies = notes
-      .split(/^### .+$/m)
-      .map((body) => body.trim())
-      .filter(Boolean);
-    if (bodies.length === 0 || !review) return false;
+    const sections = fragmentSections(notes);
+    if (sections.length === 0 || !review) return false;
     const known = new Set(installed.entries);
-    const added = target.entries
-      .filter((entry) => !known.has(entry))
-      .flatMap((entry) => entry.split("\n"));
+    const added = target.entries.filter((entry) => !known.has(entry));
     const before = new Set(inventoryBefore.split("\n"));
     const reviewLine = `Maintenance review (${match[1]}): ${review.replace(/\s*\n\s*/g, " ")}`;
     return (
-      bodies.every((body) => containsLines(added, body.split("\n"))) &&
-      inventory.split("\n").some((line) => line === reviewLine && !before.has(line))
+      sections.every(({ heading, body }) =>
+        added.some((entry) => filedUnder(entry, heading, body)),
+      ) && inventory.split("\n").some((line) => line === reviewLine && !before.has(line))
     );
   }
 
