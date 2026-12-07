@@ -149,6 +149,8 @@ import {
   AgentQuestionSchema,
   QuestionAnswerRequestSchema,
   QuestionAnswerResponseSchema,
+  QuestionWithdrawRequestSchema,
+  QuestionWithdrawResponseSchema,
 } from "./agent-questions.js";
 import {
   PreviewsActionRequestSchema,
@@ -4199,6 +4201,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ChecklistGetRequestSchema,
   ChecklistMutateRequestSchema,
   QuestionAnswerRequestSchema,
+  QuestionWithdrawRequestSchema,
   PreviewsListRequestSchema,
   PreviewsActionRequestSchema,
   AgentGoalGetRequestSchema,
@@ -4781,6 +4784,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentQuestionInputs: z.boolean().optional(),
         // COMPAT(agentQuestionMedia): added December 2026; option media thumbnails and gallery routes.
         agentQuestionMedia: z.boolean().optional(),
+        // COMPAT(agentQuestionDismiss): added December 2026; gate owner delete-without-answering RPC.
+        agentQuestionDismiss: z.boolean().optional(),
         // COMPAT(agentCreatedBy): added November 2026; agent snapshots carry createdByAgentId.
         agentCreatedBy: z.boolean().optional(),
         // COMPAT(previews): added November 2026; gate the Artifacts gallery until the daemon floor includes it.
@@ -8478,6 +8483,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ChecklistGetResponseSchema,
   ChecklistMutateResponseSchema,
   QuestionAnswerResponseSchema,
+  QuestionWithdrawResponseSchema,
   PreviewsListResponseSchema,
   PreviewsActionResponseSchema,
   PreviewsChangedSchema,

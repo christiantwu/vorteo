@@ -366,7 +366,7 @@ export function createPreviewsRouter(
         return;
       }
       const file =
-        version.kind === "image" && version.entry
+        (version.kind === "image" || version.kind === "url") && version.entry
           ? resolveSnapshotPath(previews.store.filesDir(version.id), version.entry)
           : previews.store.thumbnailPath(version.id);
       if (!file) {
@@ -385,7 +385,7 @@ export function createPreviewsRouter(
     "/snap/:versionId/*",
     route(async (req, res) => {
       const version = await previews.store.getVersion(req.params.versionId);
-      if (!version?.entry) {
+      if (!version?.entry || version.kind === "url") {
         res.status(404).type("text/plain").send("This preview no longer exists.");
         return;
       }

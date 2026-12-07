@@ -364,3 +364,61 @@ test("a sibling media failure rolls back all newly frozen media with zero orphan
   ).rejects.toThrow();
   expect(await listQuestionMediaDirs()).toEqual([]);
 });
+
+test("dismissQuestion withdraws an open question without answering and removes its frozen media only", async () => {
+  const imgQ1 = path.join(root, "q1.png");
+  const imgQ2 = path.join(root, "q2.png");
+  await writeFile(imgQ1, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x71, 0x01]));
+  await writeFile(imgQ2, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x71, 0x02]));
+
+  const q1Id = randomUUID();
+  const q2Id = randomUUID();
+  const afterQ1 = await manager.mutateQuestions(agentId, {
+    operation: "ask",
+    id: q1Id,
+    question: "Delete me?",
+    why: "Testing owner delete.",
+    recommendedDefault: "Yes",
+    recommendedOptionIds: ["a"],
+    input: {
+      kind: "choice",
+      options: [
+        { id: "a", label: "Yes", media: [{ path: imgQ1 }] },
+        { id: "b", label: "No" },
+      ],
+    },
+  });
+  const afterQ2 = await manager.mutateQuestions(agentId, {
+    operation: "ask",
+    id: q2Id,
+    question: "Keep me?",
+    why: "Sibling question.",
+    recommendedDefault: "Yes",
+    recommendedOptionIds: ["a"],
+    input: {
+      kind: "choice",
+      options: [
+        { id: "a", label: "Yes", media: [{ path: imgQ2 }] },
+        { id: "b", label: "No" },
+      ],
+    },
+  });
+  const q1MediaId = firstOptionMediaId(afterQ1, q1Id);
+  const q2MediaId = firstOptionMediaId(afterQ2, q2Id);
+  expect(q1MediaId).toBeTruthy();
+  expect(q2MediaId).toBeTruthy();
+
+  const visibleAfterDismiss = await manager.dismissQuestion(agentId, q1Id);
+  expect(visibleAfterDismiss.map((item) => item.id)).toEqual([q2Id]);
+  expect(await previews.resolveQuestionMedia(q1MediaId!)).toBeNull();
+  expect(await previews.resolveQuestionMedia(q2MediaId!)).not.toBeNull();
+  expect(await listQuestionMediaDirs()).toEqual([q2MediaId!]);
+
+  // Persisted record marks q1 withdrawn without an answer, and retrying dismiss is idempotent.
+  const persisted = await manager.readQuestions(agentId);
+  const withdrawn = persisted.find((item) => item.id === q1Id);
+  expect(withdrawn?.status).toBe("withdrawn");
+  expect(withdrawn?.answer).toBeUndefined();
+  const retryVisible = await manager.dismissQuestion(agentId, q1Id);
+  expect(retryVisible.map((item) => item.id)).toEqual([q2Id]);
+});

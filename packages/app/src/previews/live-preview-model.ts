@@ -15,9 +15,12 @@ export interface LivePreviewRowItem {
   projectLabel?: string | null;
   workspaceTitle?: string | null;
   hostLabel?: string | null;
-  /** Registered live-url artifact version (if present) for dismissing stale entries. */
+  /** Registered live-url artifact version (if present) for deleting/unpinning entries. */
   artifactVersionId?: string;
   artifactLineage?: string;
+  artifactAgentId?: string;
+  /** True when the agent registered a preview image thumbnail for this live preview. */
+  hasThumbnail?: boolean;
 }
 
 export interface HostPreviewEntry {
@@ -205,6 +208,8 @@ function buildManagedScriptRow({
       : {}),
     artifactVersionId: meta?.id,
     artifactLineage: meta?.lineage,
+    artifactAgentId: meta?.agentId,
+    hasThumbnail: Boolean(meta?.hasThumbnail),
   };
 }
 
@@ -241,6 +246,8 @@ function buildStandaloneUrlRow({
       : {}),
     artifactVersionId: version.id,
     artifactLineage: version.lineage,
+    artifactAgentId: version.agentId,
+    hasThumbnail: Boolean(version.hasThumbnail),
   };
 }
 

@@ -127,6 +127,13 @@ export const PublishPreviewSchema = z
       .max(2000)
       .optional()
       .describe("Required when kind is url: the https preview link the owner can open."),
+    thumbnailPath: z
+      .string()
+      .max(4000)
+      .optional()
+      .describe(
+        "Optional absolute path to a preview image file (PNG, JPEG, WebP, GIF, AVIF, or SVG) shown as a compact thumbnail tile on kind: url live preview rows.",
+      ),
     note: z
       .string()
       .max(2000)

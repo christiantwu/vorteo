@@ -4583,6 +4583,26 @@ export class DaemonClient {
     return result.questions;
   }
 
+  async dismissAgentQuestion(
+    agentId: string,
+    questionId: string,
+  ): Promise<import("@getpaseo/protocol/agent-questions").AgentQuestion[]> {
+    const features = this.lastServerInfoMessage?.features;
+    // COMPAT(agentQuestionDismiss): added December 2026; older daemons do not accept withdraw RPC.
+    if (features?.agentQuestionDismiss !== true)
+      throw new Error("Update the daemon before deleting open questions.");
+    const result =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.questions.withdraw.response">({
+        message: {
+          type: "agent.questions.withdraw.request",
+          agentId,
+          questionId,
+        },
+      });
+    if (result.error || !result.questions) throw new Error(result.error ?? "Delete unconfirmed");
+    return result.questions;
+  }
+
   private assertChecklistSupport(): void {
     if (this.lastServerInfoMessage?.features?.agentChecklistMutations !== true) {
       throw new Error("Update the daemon before editing thread checklists.");

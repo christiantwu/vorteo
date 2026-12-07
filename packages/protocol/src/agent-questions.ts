@@ -211,3 +211,20 @@ export const QuestionAnswerResponseSchema = z.object({
     error: z.string().nullable(),
   }),
 });
+
+// COMPAT(agentQuestionDismiss): added December 2026; sent only when daemon advertises agentQuestionDismiss.
+export const QuestionWithdrawRequestSchema = z.object({
+  type: z.literal("agent.questions.withdraw.request"),
+  agentId: z.string(),
+  requestId: z.string(),
+  questionId: z.string().uuid(),
+});
+export const QuestionWithdrawResponseSchema = z.object({
+  type: z.literal("agent.questions.withdraw.response"),
+  payload: z.object({
+    agentId: z.string(),
+    requestId: z.string(),
+    questions: z.array(AgentQuestionSchema).nullable(),
+    error: z.string().nullable(),
+  }),
+});

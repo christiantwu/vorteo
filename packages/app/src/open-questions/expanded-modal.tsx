@@ -13,9 +13,16 @@ import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { SidebarSurfaceContext } from "@/styles/surface-backdrop";
 import type { Theme } from "@/styles/theme";
 import type { TodoEntry } from "@/types/stream";
-import { AnsweredQuestions, OpenQuestion, useQuestionAnswer, type AnswerInput } from "./card";
+import {
+  AnsweredQuestions,
+  OpenQuestion,
+  useQuestionAnswer,
+  useQuestionDismiss,
+  type AnswerInput,
+} from "./card";
 import { collectQuestionGallerySlides } from "./media-gallery";
 
 const MODAL_ICON = <TaskCardIcon kind="question" />;
@@ -37,6 +44,13 @@ export interface ExpandedQuestionEntry {
     canAnswer: boolean;
     pending: boolean;
     onAnswer: (input: AnswerInput) => void;
+  };
+  /** Optional shared delete controller (used in single-thread mode). */
+  dismissState?: {
+    supported: boolean;
+    canDismiss: boolean;
+    pending: boolean;
+    onDismiss: (questionId: string) => Promise<unknown>;
   };
   onShowTasks?: () => void;
   /** Rendered above the question body inside the decision card (e.g. thread origin + Open). */
@@ -241,11 +255,20 @@ function ModalQuestionCard({
   onLayoutCard: (key: string, y: number) => void;
 }) {
   const localAnswer = useQuestionAnswer(entry.serverId, entry.agentId, entry.readOnly);
+  const localDismiss = useQuestionDismiss(entry.serverId, entry.agentId, entry.readOnly);
   const canAnswer = entry.answerState ? entry.answerState.canAnswer : localAnswer.canAnswer;
   const pending = entry.answerState
     ? entry.answerState.pending
     : localAnswer.pendingId === entry.question.id;
   const onAnswer = entry.answerState ? entry.answerState.onAnswer : localAnswer.answer;
+  const dismissSupported = entry.dismissState
+    ? entry.dismissState.supported
+    : localDismiss.supported;
+  const canDismiss = entry.dismissState ? entry.dismissState.canDismiss : localDismiss.canDismiss;
+  const dismissing = entry.dismissState
+    ? entry.dismissState.pending
+    : localDismiss.pendingId === entry.question.id;
+  const onDismiss = entry.dismissState ? entry.dismissState.onDismiss : localDismiss.dismiss;
   const kind = questionKind(entry.question.input);
   const mediaCount = useMemo(() => questionMediaCount(entry.question), [entry.question]);
   const handleLayout = useCallback(
@@ -286,19 +309,24 @@ function ModalQuestionCard({
           </View>
         ) : null}
       </View>
-      <OpenQuestion
-        serverId={entry.serverId}
-        question={entry.question}
-        tasks={entry.tasks}
-        first
-        canAnswer={canAnswer}
-        pending={pending}
-        onAnswer={onAnswer}
-        onShowTasks={entry.onShowTasks}
-        context={entry.context}
-        highlighted={false}
-        testIDPrefix="modal-open-question"
-      />
+      <SidebarSurfaceContext.Provider value={false}>
+        <OpenQuestion
+          serverId={entry.serverId}
+          question={entry.question}
+          tasks={entry.tasks}
+          first
+          canAnswer={canAnswer}
+          pending={pending}
+          onAnswer={onAnswer}
+          canDismiss={canDismiss}
+          dismissing={dismissing}
+          onDismiss={dismissSupported && !entry.readOnly ? onDismiss : undefined}
+          onShowTasks={entry.onShowTasks}
+          context={entry.context}
+          highlighted={false}
+          testIDPrefix="modal-open-question"
+        />
+      </SidebarSurfaceContext.Provider>
     </View>
   );
 }

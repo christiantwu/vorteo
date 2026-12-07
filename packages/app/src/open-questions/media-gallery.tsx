@@ -4,30 +4,26 @@ import {
   type QuestionMediaItem,
   type QuestionOption,
 } from "@getpaseo/protocol/agent-questions";
-import {
-  Check,
-  ChevronLeft,
-  ChevronRight,
-  Grid2X2,
-  Image as ImageIcon,
-  X,
-} from "lucide-react-native";
+import { Check, ChevronLeft, ChevronRight, Grid2X2, Image as ImageIcon } from "lucide-react-native";
 import { useCallback, useMemo, useState } from "react";
 import { Image, Text, View, type GestureResponderEvent } from "react-native";
-import { SafeAreaProvider } from "react-native-safe-area-context";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { TaskCardIcon } from "@/agent-stream/task-card-icon";
+import { AdaptiveModalSheet, FULL_SHEET_SNAP_POINTS } from "@/components/adaptive-modal-sheet";
 import { Button } from "@/components/ui/button";
-import { Modal } from "@/components/ui/modal";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
+import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
 import { useGlobalOverlayLayer } from "@/lib/overlay-root";
+import { hoverStyle } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
+import { useVortonTouch } from "@/vorton-touch";
 
+const MODAL_ICON = <TaskCardIcon kind="question" />;
 const ThemedImageIcon = withUnistyles(ImageIcon);
 const ThemedChevronLeft = withUnistyles(ChevronLeft);
 const ThemedChevronRight = withUnistyles(ChevronRight);
-const ThemedClose = withUnistyles(X);
 const ThemedGrid = withUnistyles(Grid2X2);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const fgIcon = (theme: Theme) => ({ color: theme.colors.foreground });
@@ -312,28 +308,20 @@ function GalleryStage({
   );
 }
 
-const GALLERY_KEYS = ["Escape", "ArrowLeft", "ArrowRight"] as const;
+const GALLERY_NAV_KEYS = ["ArrowLeft", "ArrowRight"] as const;
 
-function useGalleryOverlay({
+function useGalleryArrowNav({
   canNavigate,
   onPrev,
   onNext,
-  onClose,
 }: {
   canNavigate: boolean;
   onPrev: () => void;
   onNext: () => void;
-  onClose: () => void;
 }) {
   const modalLayer = useGlobalOverlayLayer("modal", true);
   const handleKeyDown = useCallback(
     (event: KeyboardInputEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-        return true;
-      }
       if (event.key === "ArrowLeft" && canNavigate) {
         event.preventDefault();
         event.stopPropagation();
@@ -348,14 +336,51 @@ function useGalleryOverlay({
       }
       return false;
     },
-    [canNavigate, onClose, onNext, onPrev],
+    [canNavigate, onNext, onPrev],
   );
   return useOverlayRegistration({
-    keys: GALLERY_KEYS,
-    active: true,
+    keys: GALLERY_NAV_KEYS,
+    active: canNavigate,
     layer: modalLayer,
     onKeyDown: handleKeyDown,
   });
+}
+
+function GalleryGridToggleButton({
+  showAllGrid,
+  onToggle,
+}: {
+  showAllGrid: boolean;
+  onToggle: () => void;
+}) {
+  const isTouch = useVortonTouch();
+  const buttonStyle = useMemo(
+    () => [
+      styles.iconButton,
+      isTouch ? styles.iconButtonTouch : styles.iconButtonDesktop,
+      showAllGrid && styles.iconButtonActive,
+    ],
+    [isTouch, showAllGrid],
+  );
+  const label = showAllGrid ? "Single image view" : "View all tiles";
+  return (
+    <Tooltip enabledOnDesktop enabledOnMobile={false}>
+      <TooltipTrigger asChild>
+        <PressHighlight
+          onPress={onToggle}
+          style={buttonStyle}
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          testID="question-gallery-grid-toggle"
+        >
+          <ThemedGrid size={17} uniProps={fgIcon} />
+        </PressHighlight>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" offset={6}>
+        <TooltipText label={label} />
+      </TooltipContent>
+    </Tooltip>
+  );
 }
 
 function GalleryFooter({
@@ -493,11 +518,10 @@ export function QuestionMediaGalleryModal({
     setShowAllGrid(false);
   }, []);
 
-  const setOverlayScope = useGalleryOverlay({
+  const setArrowScope = useGalleryArrowNav({
     canNavigate,
     onPrev: goPrev,
     onNext: goNext,
-    onClose,
   });
 
   const isMulti = question.input?.kind === "multi";
@@ -524,90 +548,86 @@ export function QuestionMediaGalleryModal({
     pending,
   ]);
 
+  const headerSubtitle = current
+    ? `${current.optionLabel}${current.caption ? ` · ${current.caption}` : ""} (${safeIndex + 1} / ${slides.length})`
+    : "";
+
+  const header = useMemo(
+    () => ({
+      leading: MODAL_ICON,
+      title: question.question,
+      subtitle: (
+        <Text style={styles.headerMeta} numberOfLines={1}>
+          {headerSubtitle}
+        </Text>
+      ),
+      actions:
+        slides.length > 1 ? (
+          <GalleryGridToggleButton showAllGrid={showAllGrid} onToggle={toggleGrid} />
+        ) : undefined,
+    }),
+    [headerSubtitle, question.question, showAllGrid, slides.length, toggleGrid],
+  );
+
   if (!current) return null;
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
-      <SafeAreaProvider>
-        <View ref={setOverlayScope} style={styles.backdrop} testID="question-media-gallery">
-          <View style={styles.header}>
-            <View style={styles.headerText}>
-              <Text style={styles.headerQuestion} numberOfLines={1}>
-                {question.question}
-              </Text>
-              <Text style={styles.headerMeta} numberOfLines={1}>
-                {`${current.optionLabel}${current.caption ? ` · ${current.caption}` : ""} (${safeIndex + 1} / ${slides.length})`}
-              </Text>
-            </View>
-            <View style={styles.headerActions}>
-              {slides.length > 1 ? (
-                <PressHighlight
-                  onPress={toggleGrid}
-                  style={[styles.iconButton, showAllGrid && styles.iconButtonActive]}
-                  accessibilityRole="button"
-                  accessibilityLabel={showAllGrid ? "Single image view" : "View all tiles"}
-                  testID="question-gallery-grid-toggle"
-                >
-                  <ThemedGrid size={18} uniProps={fgIcon} />
-                </PressHighlight>
-              ) : null}
-              <PressHighlight
-                onPress={onClose}
-                style={styles.iconButton}
-                accessibilityRole="button"
-                accessibilityLabel="Close gallery"
-                testID="question-gallery-close"
-              >
-                <ThemedClose size={20} uniProps={fgIcon} />
-              </PressHighlight>
-            </View>
-          </View>
-
-          {showAllGrid ? (
-            <ScrollView
-              style={styles.gridScroll}
-              contentContainerStyle={styles.gridContent}
-              testID="question-gallery-grid"
-            >
-              {slides.map((slide, idx) => (
-                <GalleryGridTile
-                  key={slide.key}
-                  slide={slide}
-                  idx={idx}
-                  active={idx === safeIndex}
-                  httpBase={httpBase}
-                  onChooseSlide={chooseSlide}
-                />
-              ))}
-            </ScrollView>
-          ) : (
-            <GalleryStage
-              current={current}
-              httpBase={httpBase}
-              canNavigate={canNavigate}
-              onPrev={goPrev}
-              onNext={goNext}
-            />
-          )}
-
-          <GalleryFooter
+    <AdaptiveModalSheet
+      visible
+      onClose={onClose}
+      header={header}
+      snapPoints={FULL_SHEET_SNAP_POINTS}
+      desktopMaxWidth={1240}
+      desktopHeight="92%"
+      scrollable={false}
+      contentStyle={styles.sheetContentFlush}
+      testID="question-media-gallery"
+    >
+      <View ref={setArrowScope} style={styles.root}>
+        {showAllGrid ? (
+          <ScrollView
+            style={styles.gridScroll}
+            contentContainerStyle={styles.gridContent}
+            testID="question-gallery-grid"
+          >
+            {slides.map((slide, idx) => (
+              <GalleryGridTile
+                key={slide.key}
+                slide={slide}
+                idx={idx}
+                active={idx === safeIndex}
+                httpBase={httpBase}
+                onChooseSlide={chooseSlide}
+              />
+            ))}
+          </ScrollView>
+        ) : (
+          <GalleryStage
             current={current}
-            slides={slides}
-            safeIndex={safeIndex}
-            showAllGrid={showAllGrid}
             httpBase={httpBase}
-            isOpen={isOpen}
-            isMulti={isMulti}
-            isCurrentSelected={isCurrentSelected}
-            canAnswer={canAnswer}
-            pending={pending}
-            hasAction={Boolean(onSelectOption || onToggleMultiOption)}
-            onPrimaryAction={handlePrimaryAction}
-            onChooseSlide={chooseSlide}
+            canNavigate={canNavigate}
+            onPrev={goPrev}
+            onNext={goNext}
           />
-        </View>
-      </SafeAreaProvider>
-    </Modal>
+        )}
+
+        <GalleryFooter
+          current={current}
+          slides={slides}
+          safeIndex={safeIndex}
+          showAllGrid={showAllGrid}
+          httpBase={httpBase}
+          isOpen={isOpen}
+          isMulti={isMulti}
+          isCurrentSelected={isCurrentSelected}
+          canAnswer={canAnswer}
+          pending={pending}
+          hasAction={Boolean(onSelectOption || onToggleMultiOption)}
+          onPrimaryAction={handlePrimaryAction}
+          onChooseSlide={chooseSlide}
+        />
+      </View>
+    </AdaptiveModalSheet>
   );
 }
 
@@ -644,37 +664,27 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: 10,
     fontWeight: theme.fontWeight.semibold,
   },
-  backdrop: {
+  sheetContentFlush: {
+    padding: 0,
+    gap: 0,
     flex: 1,
-    backgroundColor: "rgba(10, 10, 12, 0.94)",
-    justifyContent: "space-between",
+    minHeight: 0,
   },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
+  root: {
+    flex: 1,
+    minHeight: 0,
     justifyContent: "space-between",
-    gap: theme.spacing[3],
-    paddingHorizontal: theme.spacing[4],
-    paddingVertical: theme.spacing[3],
-    borderBottomWidth: 1,
-    borderBottomColor: theme.colors.divider,
     backgroundColor: theme.colors.surface0,
   },
-  headerText: { flex: 1, minWidth: 0, gap: 2 },
-  headerQuestion: {
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
-    fontWeight: theme.fontWeight.semibold,
-  },
   headerMeta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
-  headerActions: { flexDirection: "row", alignItems: "center", gap: theme.spacing[1] },
   iconButton: {
-    width: 44,
-    height: 44,
     borderRadius: theme.borderRadius.md,
     alignItems: "center",
     justifyContent: "center",
+    ...hoverStyle({ backgroundColor: theme.colors.surface2 }),
   },
+  iconButtonDesktop: { width: 32, height: 32 },
+  iconButtonTouch: { width: 44, height: 44 },
   iconButtonActive: {
     backgroundColor: theme.colors.surface2,
   },
@@ -684,8 +694,9 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[2],
+    paddingHorizontal: theme.spacing[4],
+    paddingVertical: theme.spacing[3],
+    backgroundColor: theme.colors.background,
     position: "relative",
   },
   stageImageWrap: {

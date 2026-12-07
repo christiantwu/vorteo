@@ -17,6 +17,7 @@ import {
   answerMessageId,
   answeredQuestionId,
   QuestionError,
+  snapshotQuestions,
 } from "./questions/model.js";
 import { editThreadGoal, type ThreadGoalEdit } from "./agent-goal.js";
 import {
@@ -7465,7 +7466,7 @@ export class AgentManager {
   ): Promise<import("@getpaseo/protocol/agent-questions").AgentQuestion[]> {
     const agent = this.requireAgent(agentId);
     const priorQuestion =
-      mutation.operation === "update"
+      mutation.operation === "update" || mutation.operation === "withdraw"
         ? (await this.readQuestions(agentId)).find((item) => item.id === mutation.id)
         : undefined;
     const newlyFrozenIds: string[] = [];
@@ -7496,10 +7497,27 @@ export class AgentManager {
       await Promise.all(
         retiredIds.map((id) => this.previews?.removeQuestionMedia(id).catch(() => undefined)),
       );
+    } else if (priorQuestion && mutation.operation === "withdraw") {
+      const removedIds = collectQuestionMediaIds(priorQuestion);
+      await Promise.all(
+        removedIds.map((id) => this.previews?.removeQuestionMedia(id).catch(() => undefined)),
+      );
     }
     agent.questions = questions;
     this.emitState(agent, { persist: false });
     return structuredClone(questions);
+  }
+
+  /** Removes an open question without answering it or sending any message to the thread. */
+  async dismissQuestion(
+    agentId: string,
+    questionId: string,
+  ): Promise<import("@getpaseo/protocol/agent-questions").AgentQuestion[]> {
+    const questions = await this.mutateQuestions(agentId, {
+      operation: "withdraw",
+      id: questionId,
+    });
+    return structuredClone(snapshotQuestions(questions) ?? []);
   }
 
   private async reuseIfByteIdentical(

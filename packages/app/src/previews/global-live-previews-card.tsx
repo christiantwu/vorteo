@@ -1,13 +1,14 @@
 import type { PreviewVersion } from "@getpaseo/protocol/previews";
-import { useMemo } from "react";
+import { useCallback, useMemo } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
-import { taskCardStyles } from "@/agent-stream/task-card-styles";
 import { GlobalCard } from "@/components/sidebar/global-card-shell";
 import { useHosts } from "@/runtime/host-runtime";
+import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import { useSessionStore } from "@/stores/session-store";
+import { navigateToAgent } from "@/utils/navigate-to-agent";
 import {
   collectGlobalLivePreviews,
   type HostPreviewEntry,
@@ -37,9 +38,20 @@ function selectPreviewHostSources(state: SessionState): HostPreviewSources {
  * the owner can inspect, open, shut down (to free system resources), or restart any preview
  * with a single click from one place.
  */
-export function GlobalLivePreviewsCard() {
+export function GlobalLivePreviewsCard({ onBeforeNavigate }: { onBeforeNavigate?: () => void }) {
   const sources = useSessionStore(useShallow(selectPreviewHostSources));
   const hosts = useHosts();
+  const handleOpenWorkspace = useCallback(
+    (item: LivePreviewRowItem) => {
+      onBeforeNavigate?.();
+      if (item.workspaceId) {
+        navigateToWorkspace({ serverId: item.serverId, workspaceId: item.workspaceId });
+      } else if (item.artifactAgentId) {
+        navigateToAgent({ serverId: item.serverId, agentId: item.artifactAgentId });
+      }
+    },
+    [onBeforeNavigate],
+  );
 
   const hostEntries = useMemo(() => {
     const list: HostPreviewEntry[] = [];
@@ -96,12 +108,15 @@ export function GlobalLivePreviewsCard() {
       countLabel={`${runningCount} active of ${items.length} live ${items.length === 1 ? "preview" : "previews"} across all workspaces`}
       testID="global-live-previews-card"
     >
-      <View style={[styles.list, taskCardStyles.proseInset]}>
+      <View style={styles.list}>
         {items.map((item) => (
           <LivePreviewRow
             key={item.key}
             item={item}
             compactContext
+            onOpenWorkspace={
+              item.workspaceId || item.artifactAgentId ? handleOpenWorkspace : undefined
+            }
             testIDPrefix="global-live-preview"
           />
         ))}
@@ -112,7 +127,8 @@ export function GlobalLivePreviewsCard() {
 
 const styles = StyleSheet.create((theme) => ({
   list: {
-    gap: theme.spacing[2],
-    paddingVertical: theme.spacing[2],
+    gap: 2,
+    paddingHorizontal: theme.spacing[1.5],
+    paddingBottom: theme.spacing[1.5],
   },
 }));
