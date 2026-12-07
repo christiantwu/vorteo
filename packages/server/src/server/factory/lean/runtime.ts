@@ -1022,6 +1022,12 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     const input = await adapter.readIssueGateInputs(number, head);
     return input?.configCommit === placement?.configCommit ? input : null;
   });
+  async function expectedReviewerProviderType(): Promise<string> {
+    const fromPolicy = (await hostReviewPolicy())?.providerType;
+    if (fromPolicy) return fromPolicy;
+    return options.runner.requiredProviderTypes?.reviewer ?? "claude";
+  }
+
   const recipeGates = options.primaryGates
     ? createPrimaryGateRuntime({
         ...options.primaryGates,
@@ -1034,12 +1040,17 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
         readInputs: readAuthorizedGateInputs,
         async approvedClaudeHead(number, head) {
           requireIssue(number);
-          const approval = await exactApproval(await ledger(), head);
+          const [approval, expectedProviderType] = await Promise.all([
+            exactApproval(await ledger(), head),
+            expectedReviewerProviderType(),
+          ]);
           const launch = approval.reviewAccountSelection ?? approval.foreignReview?.launch;
           if (
             approval.verdict?.approved !== true ||
             approval.verdict.source !== "local-runner" ||
-            approval.reviewer?.providerType !== "claude" ||
+            !approval.reviewer?.providerType ||
+            approval.reviewer.providerType !== expectedProviderType ||
+            approval.reviewer.agentId === approval.lead?.agentId ||
             launch?.reviewerAgentId !== approval.reviewer.agentId
           )
             return null;
@@ -1147,7 +1158,13 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     const saved = (await ledger()).runtimeSecurityReviews?.[issue];
     if (!subject || saved?.key !== subject.key) return false;
     if (!(await securityAccountAllowed(saved.binding))) return false;
-    return isSecurityReviewApproved(saved.evidence, { issue, ...subject, binding: saved.binding });
+    const expectedProviderType = await expectedReviewerProviderType();
+    return isSecurityReviewApproved(saved.evidence, {
+      issue,
+      ...subject,
+      binding: saved.binding,
+      expectedProviderType,
+    });
   }
 
   async function securityAccountAllowed(binding: SecurityReviewBinding): Promise<boolean> {
@@ -1188,12 +1205,13 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
       ].join("\n"),
     });
     if (!binding) return;
+    const expectedProviderType = await expectedReviewerProviderType();
     const valid =
       binding.purpose === "security-review" &&
       binding.issue === issue &&
       binding.headSha === subject.headSha &&
       binding.runner.role === "reviewer" &&
-      binding.runner.providerType === "claude" &&
+      binding.runner.providerType === expectedProviderType &&
       binding.runner.serverId === null &&
       binding.runner.agentId !== subject.builder.agentId &&
       binding.runner.agentId !== subject.primaryReviewer.agentId;
@@ -1215,12 +1233,14 @@ export function createLeanRuntime(options: LeanRuntimeOptions, shared?: LeanOper
     if (!(await primaryAuthority())) return;
     const result = await port.result(saved.binding);
     if (result.kind === "waiting") return;
+    const expectedProviderType = await expectedReviewerProviderType();
     const evidence =
       result.kind === "finished"
         ? readSecurityReviewEvidence({
             ...subject,
             issue,
             binding: saved.binding,
+            expectedProviderType,
             reply: result.reply,
             reviewedAt: now().toISOString(),
           })

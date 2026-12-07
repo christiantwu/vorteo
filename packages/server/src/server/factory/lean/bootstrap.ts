@@ -200,6 +200,7 @@ export interface LeanBootstrapDependencies {
   /** Supplied only from complete verified Host topology. An empty list means Host-only. */
   verifiedGuestRoots?: readonly string[];
   gateDocker?: Parameters<typeof createLeanGateBootstrap>[0]["docker"];
+  gateHostBoundary?: Parameters<typeof createLeanGateBootstrap>[0]["hostBoundary"];
   nativeHeavySlot?: Awaited<ReturnType<typeof loadNativeHeavySlot>>;
   authorizeNativeGate?(protectedPaths?: readonly string[]): Promise<boolean>;
   authorizeArtifactDirectory?(path: string): Promise<boolean>;
@@ -857,6 +858,12 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         if (roles(currentConfig)?.primary !== here && !secondaryBuilderEnabled()) {
           return "This Host can claim issues. Builder dispatch requires an authenticated private plan channel to the primary Host.";
         }
+        const gateRefusal = issueGateBoundaryRefusal(
+          currentConfig,
+          roles(currentConfig)?.primary === here,
+          deps,
+        );
+        if (gateRefusal) return gateRefusal;
       }
       return null;
     }
@@ -869,6 +876,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
     }
     const scratchProvider = await scratchForPrimary();
     const reviewerType = configuredReviewerType(deps.factoryAccounts, config);
+    const acceptanceType = configuredAcceptanceType(deps.factoryAccounts, config);
     const accountPolicy = localAccountPolicy(deps, projectId, scratchProvider, usage, reviewerType);
     let currentConfig: Config | null = config;
     function roles(latest: Config | null) {
@@ -1266,7 +1274,11 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
         }
         return createAuthorizedAgent(input);
       },
-      allowHostCodexDiffOnly: scratchProvider !== null,
+      allowHostCodexDiffOnly: allowsHostCodexDiffOnly(
+        scratchProvider,
+        reviewerType,
+        acceptanceType,
+      ),
       async hostReviewEvidence(issue, headSha) {
         const pool = evidence || scratchReviewEvidence;
         if (!pool) return null;
@@ -1288,7 +1300,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
       allowSameAccountReview: async () =>
         (await refreshAuthority())?.review?.allowSameAccount === true,
       requiredProviderTypes: {
-        "foreman-op": scratchProvider ? "codex" : "claude",
+        "foreman-op": scratchProvider ? "codex" : acceptanceType,
         reviewer: scratchProvider ? "codex" : reviewerType,
       },
     };
@@ -1485,6 +1497,7 @@ export function createLeanBootstrap(deps: LeanBootstrapDependencies) {
             here,
             primary: initialPrimary,
             docker: deps.gateDocker,
+            hostBoundary: deps.gateHostBoundary,
             holdsPrimary: holdsPrimaryEvidence,
           })
         : evidence;
@@ -2452,6 +2465,38 @@ async function boundInitialization<T>(action: Promise<T>): Promise<T> {
 function configuredReviewerType(accounts: FactoryAccounts, config: Config | null): string {
   const provider = config?.providers?.reviewer ?? "claude";
   return accounts.providerType({ provider }) ?? provider;
+}
+
+function configuredAcceptanceType(accounts: FactoryAccounts, config: Config | null): string {
+  const provider = config?.providers?.acceptance ?? "claude";
+  return accounts.providerType({ provider }) ?? provider;
+}
+
+function allowsHostCodexDiffOnly(
+  scratchProvider: string | null,
+  reviewerType: string,
+  acceptanceType: string,
+): boolean {
+  return (
+    scratchProvider !== null ||
+    (process.platform === "darwin" && (reviewerType === "codex" || acceptanceType === "codex"))
+  );
+}
+
+function issueGateBoundaryRefusal(
+  config: Config | null,
+  isPrimaryHost: boolean,
+  deps: Pick<LeanBootstrapDependencies, "gateDocker" | "gateHostBoundary">,
+): string | null {
+  if (!isPrimaryHost) return null;
+  const gates = config?.issueGates ?? [];
+  if (gates.some((gate) => gate.where === "host") && !deps.gateHostBoundary) {
+    return 'Configured issueGates declare where: "host", which has no verified credential-free Host executor on this primary. Switch issueGates to where: "container" (backed by factory-gate-executor.json) or provision a trusted Host gate boundary.';
+  }
+  if (gates.some((gate) => gate.where === "container") && !deps.gateDocker) {
+    return 'Configured issueGates declare where: "container", but factory-gate-executor.json is not provisioned and verified on this primary.';
+  }
+  return null;
 }
 
 async function verifiedScratchProvider(
