@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.602 from main after pull request 848 and its change fragment, for the owner's M2 production install. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-06): Live tweak by Open Questions and Artifacts UI: Allow selecting text and preview URLs inside Open Questions cards, option descriptions, answered summaries, and approval details while keeping interactive buttons and checkboxes non-selectable.
+
 Release preparation review: assembled 26.12.601 from main after pull request 846 and its change fragment. It supersedes the untagged 26.12.600, whose full browser suite found the turn-collapse regression this release fixes. Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-06): Fixes a regression in turn collapse (`packages/app/src/agent-stream/turn-collapse/model.ts`) where pre-tool commentary paragraphs remained uncollapsed between the turn summary and final reply. README overview and onboarding are unchanged.
