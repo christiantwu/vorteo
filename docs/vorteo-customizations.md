@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.601 from main after pull request 846 and its change fragment. It supersedes the untagged 26.12.600, whose full browser suite found the turn-collapse regression this release fixes. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-06): Fixes a regression in turn collapse (`packages/app/src/agent-stream/turn-collapse/model.ts`) where pre-tool commentary paragraphs remained uncollapsed between the turn summary and final reply. README overview and onboarding are unchanged.
+
 Release preparation review: assembled 26.12.600 from main after pull requests 841 through 844 and their 59 change fragments. Preparation changes no product behavior, README overview or onboarding. Public notes cover the release since stable 26.11.2800 and beta 26.12.200.
 
 Maintenance review (2026-12-06): Live tweak by ce9e32f3-429e-43ee-adcb-77f8cc8c00d2: Add the read-only Scout forensics role and charter, enforce non-blocking factory-floor foreman discipline in the Lean Lead charter, add owner-only factory.lean.reprioritize queue ordering, and upgrade Lean overview to the shared kanban Floor Board with machine badges, clickable runner chips, and unified open project questions.
