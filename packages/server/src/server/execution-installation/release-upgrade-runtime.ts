@@ -58,6 +58,7 @@ import {
   type ReleaseUpdatePorts,
 } from "./release-updates.js";
 import { RestartRequestError, type InstallationRestarts } from "./restarts.js";
+import { createReleaseBookkeeping } from "./release-bookkeeping.js";
 import { managedServices, runCommand, type CommandRunner } from "./service-control.js";
 import {
   createInstallationSnapshots,
@@ -1469,37 +1470,6 @@ export function createReleaseUpgradeRuntime(input: {
   };
 }
 
-/** Release notes that release preparation folds into the changelog and then deletes. */
-const RELEASE_NOTE_PATH = /^(?:VORTEO_CHANGELOG\.md|changes\/[^/]+\.md)$/;
-/** Manifests whose version fields every commit and release preparation rewrite. */
-const RELEASE_MANIFEST_PATH = /^(?:[^/]+\/)*package(?:-lock)?\.json$/;
-
-/** The root version of a manifest or lockfile. */
-function manifestVersion(document: unknown): string | undefined {
-  return typeof document === "object" &&
-    document !== null &&
-    "version" in document &&
-    typeof document.version === "string"
-    ? document.version
-    : undefined;
-}
-
-/** Sort keys and mask release versions, so only substantive content compares. */
-function manifestSubstance(document: unknown, versions: ReadonlySet<string>): string {
-  const normalize = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(normalize);
-    if (typeof value === "object" && value !== null)
-      return Object.fromEntries(
-        Object.entries(value)
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([key, item]) => [key, normalize(item)]),
-      );
-    // Workspace versions and internal pins all equal a root version.
-    return typeof value === "string" && versions.has(value) ? "<release version>" : value;
-  };
-  return JSON.stringify(normalize(document));
-}
-
 /** Return the release tree only when a synthetic integration commit is needed. */
 async function releaseContainedTree(
   repository: string,
@@ -1546,33 +1516,18 @@ async function releaseContainedTree(
   const missing = await changed(theirs, tree);
   const read = async (commit: string, file: string) => {
     try {
-      return JSON.parse(await git([...args, "cat-file", "blob", `${commit}:${file}`])) as unknown;
+      return await git([...args, "cat-file", "blob", `${commit}:${file}`]);
     } catch {
       return undefined;
     }
   };
-  async function bookkeeping(file: string) {
-    if (RELEASE_NOTE_PATH.test(file)) return true;
-    if (!RELEASE_MANIFEST_PATH.test(file)) return false;
-    // A manifest is bookkeeping only when both resolutions already equal the release
-    // apart from versions and key order, so the release's copy drops no installed
-    // dependency change. Comparing results, not one merge base, stays correct when
-    // there are several merge bases.
-    const documents = await Promise.all(
-      [base, ours, theirs, tree].map((revision) => read(revision, file)),
-    );
-    if (documents.some((document) => document === undefined)) return false;
-    const versions = new Set(
-      documents.map(manifestVersion).filter((version) => version !== undefined),
-    );
-    const [, ...results] = documents.map((document) => manifestSubstance(document, versions));
-    return results.every((result) => result === results[0]);
-  }
-  const substantive = async (files: string[]) => {
-    const kept: string[] = [];
-    for (const file of files) if (!(await bookkeeping(file))) kept.push(file);
-    return kept;
-  };
+  const mode = async (commit: string, file: string) =>
+    (await git([...args, "ls-tree", commit, "--", file])).split(/\s/)[0] || undefined;
+  const mergeBases = (await git([...args, "merge-base", "--all", base, release]))
+    .split("\n")
+    .filter(Boolean);
+  const substantive = (files: string[]) =>
+    createReleaseBookkeeping({ files, base, release, mergeBases, read, mode }).unpreserved();
   const conflicts = await substantive(conflicted);
   if (conflicts.length > 0)
     throw new Error(

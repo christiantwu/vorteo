@@ -536,31 +536,50 @@ for (const extra of [false, true]) {
   });
 }
 
-test("release integration accepts rebased source batches that differ only in release bookkeeping", async () => {
+test("release integration accepts source batches that differ from the release only in proven bookkeeping", async () => {
   const source = path.join(root, "bookkeeping");
-  mkdirSync(path.join(source, "changes"), { recursive: true });
-  const at = ["-C", source];
-  const git = (args: string[]) =>
-    execFileSync("git", [...at, ...args], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  const lock = (version: string, dependencies: string[], reordered = false) => {
+  mkdirSync(source, { recursive: true });
+  const run = (args: string[]) =>
+    execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const git = (args: string[]) => run(["-C", source, ...args]);
+  const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+  // The repository's release layout: a root and one workspace manifest with an internal
+  // pin, and a lockfile with their entries and one external package.
+  const manifests = (
+    version: string,
+    external: Record<string, string>,
+    options: { reorderedLock?: boolean } = {},
+  ) => {
+    const dependencies = { "@x/a": version, ...external };
+    const lockRoot = { name: "paseo", version, workspaces: ["packages/a"], dependencies };
     const packages = {
-      "": { version, dependencies: Object.fromEntries(dependencies.map((name) => [name, "1"])) },
+      "": lockRoot,
+      "packages/a": { name: "@x/a", version },
+      ...Object.fromEntries(
+        Object.entries(external).map(([name, pin]) => [`node_modules/${name}`, { version: pin }]),
+      ),
     };
-    return (
-      JSON.stringify(
-        reordered
-          ? { version, lockfileVersion: 3, packages, name: "paseo" }
-          : { name: "paseo", version, lockfileVersion: 3, packages },
-        null,
-        2,
-      ) + "\n"
-    );
+    const lock = options.reorderedLock
+      ? { version, lockfileVersion: 3, packages, name: "paseo", requires: true }
+      : { name: "paseo", version, lockfileVersion: 3, requires: true, packages };
+    return {
+      "package.json": json({
+        name: "paseo",
+        version,
+        private: true,
+        workspaces: ["packages/a"],
+        dependencies,
+      }),
+      "packages/a/package.json": json({ name: "@x/a", version }),
+      "package-lock.json": json(lock),
+    };
   };
-  const commit = (message: string, files: Record<string, string>) => {
-    for (const [file, content] of Object.entries(files)) touch(path.join(source, file), content);
+  const commit = (message: string, files: Record<string, string | null>) => {
+    for (const [file, content] of Object.entries(files)) {
+      const target = path.join(source, file);
+      if (content === null) rmSync(target);
+      else touch(target, content);
+    }
     git(["add", "-A"]);
     git(["commit", "-qm", message]);
     return git(["rev-parse", "HEAD"]);
@@ -568,35 +587,42 @@ test("release integration accepts rebased source batches that differ only in rel
   git(["init", "-q"]);
   git(["config", "user.name", "Test"]);
   git(["config", "user.email", "test@example.com"]);
-  const code = "export const x = 1;\n";
-  const fixed = "export const x = 2;\n";
+  const history = "## 26.11.100 - 2026-11-01\n\n- Old\n";
+  const fragment = "### Fixes\n\n- Fix x\n\n## Maintenance review\n\nReviewed x.\n";
   const initial = commit("initial", {
-    "VORTEO_CHANGELOG.md": "# Changes\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
-    "package-lock.json": lock("26.11.100", ["a"]),
-    "app.ts": code,
+    ...manifests("26.11.100", { ext: "1.0.0" }),
+    "VORTEO_CHANGELOG.md": `# Changes\n\n${history}`,
+    "docs/vorteo-customizations.md": "# Inventory\n\nBody\n",
+    "fixtures/demo/package.json": json({ name: "demo", version: "1.0.0" }),
+    "app.ts": "export const x = 1;\n",
   });
-  // The Host installs a combined batch: the fix, a new dependency, its note and a
-  // reordered lockfile.
-  const installed = commit("Combine reviewed source contributions", {
-    "VORTEO_CHANGELOG.md":
-      "# Changes\n\n## Unreleased - 2026-12-03\n\n- Fix x\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
-    "changes/fix-x.md": "Fix x\n",
-    "package-lock.json": lock("26.11.100", ["a", "b"], true),
-    "app.ts": fixed,
-  });
-  // Main receives the same fix as a rebased pull request, then release preparation
-  // folds the note into a dated entry and bumps every version.
+  // The Host installs a combined batch: a fix with its fragment, a new dependency, the
+  // coordinator's own changelog entry and a lockfile with reordered top-level keys.
+  const batch = {
+    ...manifests("26.11.100", { ext: "1.0.0", b: "2.0.0" }, { reorderedLock: true }),
+    "VORTEO_CHANGELOG.md": `# Changes\n\n## Unreleased - 2026-12-03\n\n### Maintenance\n\n- Combine 1 source contributions; retain their release notes below\n\n${history}`,
+    "changes/2026-12-03-fix-x.md": fragment,
+    "app.ts": "export const x = 2;\n",
+  };
+  const installed = commit("Combine reviewed source contributions", batch);
+  // Main receives the same work as a pull request, then release preparation folds the
+  // fragment into the changelog and inventory and bumps every version.
   git(["checkout", "-q", "--detach", initial]);
-  const release = commit("Prepare release 26.12.700", {
-    "VORTEO_CHANGELOG.md":
-      "# Changes\n\n## 26.12.700 - 2026-12-07\n\n- Fix x\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
-    "package-lock.json": lock("26.12.700", ["a", "b"]),
-    "app.ts": fixed,
+  commit("Pull request", {
+    ...batch,
+    ...manifests("26.11.100", { ext: "1.0.0", b: "2.0.0" }),
+    "VORTEO_CHANGELOG.md": `# Changes\n\n${history}`,
   });
-  const integrate = (base: string) =>
-    releaseIntegrationCommit(source, base, release, async (args) =>
-      execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(),
-    );
+  const prepared = {
+    ...manifests("26.12.700", { ext: "1.0.0", b: "2.0.0" }),
+    "VORTEO_CHANGELOG.md": `# Changes\n\n## 26.12.700 - 2026-12-07\n\n### Fixes\n\n- Fix x\n\n${history}`,
+    "docs/vorteo-customizations.md":
+      "# Inventory\n\nMaintenance review (2026-12-03): Reviewed x.\n\nBody\n",
+    "changes/2026-12-03-fix-x.md": null,
+  };
+  const release = commit("Prepare release 26.12.700", prepared);
+  const integrate = (base: string, target = release) =>
+    releaseIntegrationCommit(source, base, target, async (args) => run(args));
   const staged = await integrate(installed);
   expect(git(["rev-parse", `${staged}^{tree}`])).toBe(git(["rev-parse", `${release}^{tree}`]));
   expect(git(["rev-parse", `${staged}^1`, `${staged}^2`]).split("\n")).toEqual([
@@ -604,14 +630,56 @@ test("release integration accepts rebased source batches that differ only in rel
     release,
   ]);
 
-  // A conflicting installed code change is still real work the release would drop.
-  git(["checkout", "-q", "--detach", installed]);
-  const diverged = commit("Local hotfix", { "app.ts": "export const x = 3;\n" });
-  await expect(integrate(diverged)).rejects.toThrow("the histories conflict in app.ts");
-  // So is an installed dependency the release lacks, though only versions conflict.
-  git(["checkout", "-q", "--detach", installed]);
-  const dependency = commit("Local dependency", {
-    "package-lock.json": lock("26.11.100", ["a", "b", "c"], true),
-  });
-  await expect(integrate(dependency)).rejects.toThrow("package-lock.json");
+  // Each installed change the release would drop is refused, naming the path.
+  const refusals: {
+    name: string;
+    installed: Record<string, string>;
+    release?: Record<string, string>;
+    path: string;
+  }[] = [
+    { name: "conflicting code", installed: { "app.ts": "export const x = 3;\n" }, path: "app.ts" },
+    {
+      name: "a dependency the release lacks",
+      installed: manifests(
+        "26.11.100",
+        { ext: "1.0.0", b: "2.0.0", c: "3.0.0" },
+        { reorderedLock: true },
+      ),
+      path: "package-lock.json",
+    },
+    {
+      // Version masking once equated these two external pins.
+      name: "an external pin equal to a version",
+      installed: manifests("26.11.100", { ext: "26.11.100", b: "2.0.0" }, { reorderedLock: true }),
+      release: manifests("26.12.700", { ext: "26.12.700", b: "2.0.0" }),
+      path: "package.json",
+    },
+    {
+      name: "a manifest outside the workspaces",
+      installed: { "fixtures/demo/package.json": json({ name: "demo", version: "2.0.0" }) },
+      path: "fixtures/demo/package.json",
+    },
+    {
+      name: "an unconsumed fragment",
+      installed: { "changes/2026-12-04-other.md": "- Other\n\n## Maintenance review\n\nOther.\n" },
+      path: "changes/2026-12-04-other.md",
+    },
+    {
+      name: "a changelog entry the release lacks",
+      installed: {
+        "VORTEO_CHANGELOG.md": `${batch["VORTEO_CHANGELOG.md"].replace("## Unreleased", "## Unreleased - 2026-12-04\n\n- Hand note\n\n## Unreleased")}`,
+      },
+      path: "VORTEO_CHANGELOG.md",
+    },
+  ];
+  for (const refusal of refusals) {
+    git(["checkout", "-q", "--detach", installed]);
+    const diverged = commit(refusal.name, refusal.installed);
+    let target = release;
+    if (refusal.release) {
+      git(["checkout", "-q", "--detach", release]);
+      target = commit(`${refusal.name} in the release`, refusal.release);
+    }
+    await expect(integrate(diverged, target), refusal.name).rejects.toThrow(refusal.path);
+  }
 });
