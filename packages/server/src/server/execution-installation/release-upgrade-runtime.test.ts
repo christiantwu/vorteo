@@ -535,3 +535,70 @@ for (const extra of [false, true]) {
     ).toMatch(/^[a-f0-9]{40}$/);
   });
 }
+
+test("release integration accepts rebased source batches that differ only in release bookkeeping", async () => {
+  const source = path.join(root, "bookkeeping");
+  mkdirSync(path.join(source, "changes"), { recursive: true });
+  const at = ["-C", source];
+  const git = (args: string[]) =>
+    execFileSync("git", [...at, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  const lock = (version: string, reordered = false) =>
+    JSON.stringify(
+      reordered
+        ? { version, lockfileVersion: 3, packages: { "": { version } }, name: "paseo" }
+        : { name: "paseo", version, lockfileVersion: 3, packages: { "": { version } } },
+      null,
+      2,
+    ) + "\n";
+  const commit = (message: string, files: Record<string, string>) => {
+    for (const [file, content] of Object.entries(files)) touch(path.join(source, file), content);
+    git(["add", "-A"]);
+    git(["commit", "-qm", message]);
+    return git(["rev-parse", "HEAD"]);
+  };
+  git(["init", "-q"]);
+  git(["config", "user.name", "Test"]);
+  git(["config", "user.email", "test@example.com"]);
+  const code = "export const x = 1;\n";
+  const fixed = "export const x = 2;\n";
+  const initial = commit("initial", {
+    "VORTEO_CHANGELOG.md": "# Changes\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
+    "package-lock.json": lock("26.11.100"),
+    "app.ts": code,
+  });
+  // The Host installs a combined batch: the fix, its note and a reordered lockfile.
+  const installed = commit("Combine reviewed source contributions", {
+    "VORTEO_CHANGELOG.md":
+      "# Changes\n\n## Unreleased - 2026-12-03\n\n- Fix x\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
+    "changes/fix-x.md": "Fix x\n",
+    "package-lock.json": lock("26.11.100", true),
+    "app.ts": fixed,
+  });
+  // Main receives the same fix as a rebased pull request, then release preparation
+  // folds the note into a dated entry and bumps every version.
+  git(["checkout", "-q", "--detach", initial]);
+  const release = commit("Prepare release 26.12.700", {
+    "VORTEO_CHANGELOG.md":
+      "# Changes\n\n## 26.12.700 - 2026-12-07\n\n- Fix x\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
+    "package-lock.json": lock("26.12.700"),
+    "app.ts": fixed,
+  });
+  const integrate = (base: string) =>
+    releaseIntegrationCommit(source, base, release, async (args) =>
+      execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(),
+    );
+  const staged = await integrate(installed);
+  expect(git(["rev-parse", `${staged}^{tree}`])).toBe(git(["rev-parse", `${release}^{tree}`]));
+  expect(git(["rev-parse", `${staged}^1`, `${staged}^2`]).split("\n")).toEqual([
+    installed,
+    release,
+  ]);
+
+  // A conflicting installed code change is still real work the release would drop.
+  git(["checkout", "-q", "--detach", installed]);
+  const diverged = commit("Local hotfix", { "app.ts": "export const x = 3;\n" });
+  await expect(integrate(diverged)).rejects.toThrow("the histories conflict in app.ts");
+});

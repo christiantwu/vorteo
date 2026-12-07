@@ -705,7 +705,8 @@ export function createReleaseUpgradeRuntime(input: {
   }
 
   async function git(args: string[], timeoutMs = 300_000) {
-    return (await run("git", args, { timeoutMs })).trim();
+    // Release checks read whole manifests; package-lock.json alone exceeds 1 MiB.
+    return (await run("git", args, { timeoutMs, maxBuffer: 64 * 1024 * 1024 })).trim();
   }
 
   /** Stage base..release as a bundle with the integration ref, exactly as Host agents upload. */
@@ -1468,6 +1469,31 @@ export function createReleaseUpgradeRuntime(input: {
   };
 }
 
+/** Release notes that release preparation folds into the changelog and then deletes. */
+const RELEASE_NOTE_PATH = /^(?:VORTEO_CHANGELOG\.md|changes\/[^/]+\.md)$/;
+/** Manifests whose version fields every commit and release preparation rewrite. */
+const RELEASE_MANIFEST_PATH = /^(?:[^/]+\/)*package(?:-lock)?\.json$/;
+
+/** Sort keys and mask the document's own version, so only substantive content compares. */
+function manifestSubstance(document: unknown): string {
+  const version =
+    typeof document === "object" && document !== null && "version" in document
+      ? document.version
+      : undefined;
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(normalize);
+    if (typeof value === "object" && value !== null)
+      return Object.fromEntries(
+        Object.entries(value)
+          .sort(([left], [right]) => left.localeCompare(right))
+          .map(([key, item]) => [key, normalize(item)]),
+      );
+    // Workspace versions and internal pins all equal the root version.
+    return typeof version === "string" && value === version ? "<release version>" : value;
+  };
+  return JSON.stringify(normalize(document));
+}
+
 /** Return the release tree only when a synthetic integration commit is needed. */
 async function releaseContainedTree(
   repository: string,
@@ -1484,17 +1510,68 @@ async function releaseContainedTree(
     // equals the release proves that installing it preserves all installed changes.
   }
   const tree = await git([...args, "rev-parse", `${release}^{tree}`]);
-  let merged: string;
   try {
-    merged = await git([...args, "merge-tree", "--write-tree", base, release]);
+    if ((await git([...args, "merge-tree", "--write-tree", base, release])) === tree) return tree;
   } catch {
+    // Conflicts are classified below.
+  }
+  // Tracked source batches reach main as rebased pull requests, so the installed side
+  // carries its own changelog entries, note fragments and manifest rewrites. Those
+  // conflict with, or are absent from, the release even when it holds every installed
+  // code change. Resolving each side's way exposes exactly the conflicting paths
+  // (ours differs from theirs) and the installed changes the release lacks (theirs
+  // differs from the release). Only release bookkeeping may appear in either set.
+  let ours: string;
+  let theirs: string;
+  try {
+    ours = await git([...args, "merge-tree", "--write-tree", "-X", "ours", base, release]);
+    theirs = await git([...args, "merge-tree", "--write-tree", "-X", "theirs", base, release]);
+  } catch {
+    // Structural conflicts, such as one side deleting a file the other edits.
     throw new Error(
       `Release ${release} lacks installed changes from ${base}: the histories conflict.`,
     );
   }
-  if (merged !== tree)
+  const changed = async (left: string, right: string) =>
+    (await git([...args, "diff-tree", "-r", "-z", "--name-only", "--no-renames", left, right]))
+      .split("\0")
+      .filter(Boolean);
+  const conflicted = await changed(ours, theirs);
+  const missing = await changed(theirs, tree);
+  const ancestor = await git([...args, "merge-base", base, release]);
+  const read = async (commit: string, file: string) => {
+    try {
+      return JSON.parse(await git([...args, "cat-file", "blob", `${commit}:${file}`])) as unknown;
+    } catch {
+      return undefined;
+    }
+  };
+  async function bookkeeping(file: string) {
+    if (RELEASE_NOTE_PATH.test(file)) return true;
+    if (!RELEASE_MANIFEST_PATH.test(file)) return false;
+    // A manifest is bookkeeping only when the installed side changed nothing but
+    // versions or key order; the release's copy then loses nothing.
+    const [before, after] = await Promise.all([read(ancestor, file), read(base, file)]);
+    return (
+      before !== undefined &&
+      after !== undefined &&
+      manifestSubstance(before) === manifestSubstance(after)
+    );
+  }
+  const substantive = async (files: string[]) => {
+    const kept: string[] = [];
+    for (const file of files) if (!(await bookkeeping(file))) kept.push(file);
+    return kept;
+  };
+  const conflicts = await substantive(conflicted);
+  if (conflicts.length > 0)
     throw new Error(
-      `Release ${release} lacks installed changes from ${base}: merging changes the release tree.`,
+      `Release ${release} lacks installed changes from ${base}: the histories conflict in ${conflicts.join(", ")}.`,
+    );
+  const lost = await substantive(missing);
+  if (lost.length > 0)
+    throw new Error(
+      `Release ${release} lacks installed changes from ${base}: merging changes the release tree in ${lost.join(", ")}.`,
     );
   return tree;
 }
