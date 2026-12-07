@@ -545,14 +545,20 @@ test("release integration accepts rebased source batches that differ only in rel
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-  const lock = (version: string, reordered = false) =>
-    JSON.stringify(
-      reordered
-        ? { version, lockfileVersion: 3, packages: { "": { version } }, name: "paseo" }
-        : { name: "paseo", version, lockfileVersion: 3, packages: { "": { version } } },
-      null,
-      2,
-    ) + "\n";
+  const lock = (version: string, dependencies: string[], reordered = false) => {
+    const packages = {
+      "": { version, dependencies: Object.fromEntries(dependencies.map((name) => [name, "1"])) },
+    };
+    return (
+      JSON.stringify(
+        reordered
+          ? { version, lockfileVersion: 3, packages, name: "paseo" }
+          : { name: "paseo", version, lockfileVersion: 3, packages },
+        null,
+        2,
+      ) + "\n"
+    );
+  };
   const commit = (message: string, files: Record<string, string>) => {
     for (const [file, content] of Object.entries(files)) touch(path.join(source, file), content);
     git(["add", "-A"]);
@@ -566,15 +572,16 @@ test("release integration accepts rebased source batches that differ only in rel
   const fixed = "export const x = 2;\n";
   const initial = commit("initial", {
     "VORTEO_CHANGELOG.md": "# Changes\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
-    "package-lock.json": lock("26.11.100"),
+    "package-lock.json": lock("26.11.100", ["a"]),
     "app.ts": code,
   });
-  // The Host installs a combined batch: the fix, its note and a reordered lockfile.
+  // The Host installs a combined batch: the fix, a new dependency, its note and a
+  // reordered lockfile.
   const installed = commit("Combine reviewed source contributions", {
     "VORTEO_CHANGELOG.md":
       "# Changes\n\n## Unreleased - 2026-12-03\n\n- Fix x\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
     "changes/fix-x.md": "Fix x\n",
-    "package-lock.json": lock("26.11.100", true),
+    "package-lock.json": lock("26.11.100", ["a", "b"], true),
     "app.ts": fixed,
   });
   // Main receives the same fix as a rebased pull request, then release preparation
@@ -583,7 +590,7 @@ test("release integration accepts rebased source batches that differ only in rel
   const release = commit("Prepare release 26.12.700", {
     "VORTEO_CHANGELOG.md":
       "# Changes\n\n## 26.12.700 - 2026-12-07\n\n- Fix x\n\n## 26.11.100 - 2026-11-01\n\n- Old\n",
-    "package-lock.json": lock("26.12.700"),
+    "package-lock.json": lock("26.12.700", ["a", "b"]),
     "app.ts": fixed,
   });
   const integrate = (base: string) =>
@@ -601,4 +608,10 @@ test("release integration accepts rebased source batches that differ only in rel
   git(["checkout", "-q", "--detach", installed]);
   const diverged = commit("Local hotfix", { "app.ts": "export const x = 3;\n" });
   await expect(integrate(diverged)).rejects.toThrow("the histories conflict in app.ts");
+  // So is an installed dependency the release lacks, though only versions conflict.
+  git(["checkout", "-q", "--detach", installed]);
+  const dependency = commit("Local dependency", {
+    "package-lock.json": lock("26.11.100", ["a", "b", "c"], true),
+  });
+  await expect(integrate(dependency)).rejects.toThrow("package-lock.json");
 });
