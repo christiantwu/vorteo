@@ -152,7 +152,8 @@ test("shared queue survives reload and synchronizes a second device", async ({ p
       await expect(save).toBeDisabled();
       await input.fill("Unsaved queue edit");
       await expect(save).toBeEnabled();
-      await expect(row.getByText("Draft saved on this device", { exact: true })).toBeVisible();
+      await expect(row.getByText("Draft saved on this device")).toHaveCount(0);
+      await expect(row.getByRole("alert")).toHaveCount(0);
       await row.getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(
         row.getByRole("button", { name: "Edit queued message", exact: true }),
