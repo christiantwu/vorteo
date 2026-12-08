@@ -432,7 +432,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   inlineCompact: { height: 340, maxHeight: "100%", flexShrink: 1, minHeight: 0, width: "100%" },
   touchControls: { flexShrink: 1, flexWrap: "nowrap" },
-  centerControls: { flex: 1, justifyContent: "center", marginHorizontal: 4 },
+  centerControls: { flex: 1, justifyContent: "flex-start", marginHorizontal: 0 },
   controls: {
     minWidth: 0,
     flexShrink: 1,
@@ -452,7 +452,7 @@ const styles = StyleSheet.create((theme) => ({
     height: 28,
     minHeight: 28,
     justifyContent: "center",
-    paddingHorizontal: theme.spacing[2],
+    paddingHorizontal: 0,
     borderWidth: 0,
     borderRadius: theme.borderRadius["2xl"],
   },

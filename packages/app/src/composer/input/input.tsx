@@ -2517,7 +2517,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
           </View>
 
           {/* Right: voice button, queue button (mobile/touch), contextual button (realtime/send/cancel) */}
-          <View style={[styles.rightButtonGroup, touch && styles.touchRightButtonGroup]}>
+          <View style={styles.rightButtonGroup}>
             {beforeVoiceContent}
             {voiceButton}
             {mobileQueueButton}
@@ -2540,7 +2540,6 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         mobileQueueButton,
         rightContent,
         sendButton,
-        touch,
       ],
     );
     const voiceOverlay = useMemo(
@@ -2809,6 +2808,7 @@ const styles = StyleSheet.create((theme: Theme) => ({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: theme.spacing[1.5],
     marginHorizontal: -6,
   },
   leftButtonGroup: {
@@ -2817,15 +2817,12 @@ const styles = StyleSheet.create((theme: Theme) => ({
     flexGrow: 1,
     flexDirection: "row",
     alignItems: "center",
-    gap: theme.spacing[0],
+    gap: theme.spacing[1.5],
   },
   rightButtonGroup: {
     flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
-    gap: theme.spacing[1],
-  },
-  touchRightButtonGroup: {
     gap: theme.spacing[1.5],
   },
   attachButton: {
@@ -2858,7 +2855,6 @@ const styles = StyleSheet.create((theme: Theme) => ({
     backgroundColor: theme.colors.accent,
     alignItems: "center",
     justifyContent: "center",
-    marginLeft: theme.spacing[1],
   },
   sendButtonNewline: {
     backgroundColor: theme.colors.surface3,
