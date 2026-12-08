@@ -1,5 +1,10 @@
 import { useCallback, useState } from "react";
-import { SettingsCard, SettingsSection, SettingsSelect } from "@/components/settings";
+import {
+  SettingsCard,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from "@/components/settings";
 import { useAppSettings } from "@/hooks/use-settings";
 import type { WorkspaceDefaults } from "@/hooks/use-settings/storage";
 import { useHosts } from "@/runtime/host-runtime";
@@ -70,6 +75,21 @@ export function WorkspaceDefaultsSection() {
     (value: string) => void save({ account: value || null }),
     [save],
   );
+  const changeSuggestRelated = useCallback(
+    async (value: boolean) => {
+      setPending(true);
+      setProblem(null);
+      try {
+        await updateSettings(() => ({ suggestRelatedWorkspaces: value }));
+      } catch (error) {
+        if (isConnectionError(error)) reportActionError(error);
+        else setProblem(toErrorMessage(error));
+      } finally {
+        setPending(false);
+      }
+    },
+    [reportActionError, updateSettings],
+  );
   return (
     <SettingsSection
       title="New workspace"
@@ -90,6 +110,14 @@ export function WorkspaceDefaultsSection() {
           options={[{ value: "", label: "Automatic" }, ...accounts]}
           onValueChange={changeAccount}
           disabled={pending}
+        />
+        <SettingsSwitch
+          label="Suggest an existing workspace"
+          hint="When a new chat looks like work you already started, offer that workspace before creating another one. Your draft is sent to the model chosen for title and summary generation."
+          value={settings.suggestRelatedWorkspaces}
+          onValueChange={changeSuggestRelated}
+          disabled={pending}
+          testID="settings-suggest-related-workspaces"
         />
         {accounts.map((account) => {
           const type = resolveProviderType(account.provider, providers);
