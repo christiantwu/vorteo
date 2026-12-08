@@ -21,7 +21,6 @@ import { CountBadge } from "@/components/ui/count-badge";
 import { usePanelStore } from "@/stores/panel-store";
 import { SUPPORTING_CARD_DEFAULTS } from "@/stores/panel-store/state";
 import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
-import { useSidebarListReach } from "./list-reach";
 import { computeGlobalCardBudget, type GlobalCardAllocation } from "./global-card-budget";
 
 /** Measured height of the containing left sidebar (null falls back to window height). */
@@ -44,6 +43,9 @@ interface GlobalCardLayout {
   /** Cards currently shown; a hidden card never closes a visible one. */
   shown: ReadonlySet<GlobalCardKind>;
   setShown: (kind: GlobalCardKind, shown: boolean) => void;
+  /** Expanded cards whose body currently overflows and scrolls. */
+  scrolling: ReadonlySet<GlobalCardKind>;
+  setScrolling: (kind: GlobalCardKind, scrolling: boolean) => void;
   /** Trailing non-collapsible update rows rendered inside the global section stack. */
   setTrailingContentShown: (shown: boolean) => void;
   /** Per-card allocated height ceiling and drag limit from the shared sidebar budget. */
@@ -56,6 +58,8 @@ export const GlobalCardLayoutContext = createContext<GlobalCardLayout>({
   maxBodyHeight: 240,
   shown: new Set(),
   setShown: () => {},
+  scrolling: new Set(),
+  setScrolling: () => {},
   setTrailingContentShown: () => {},
   allocations: {},
   reportDraggedHeight: () => {},
@@ -155,12 +159,21 @@ export function GlobalCard({
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
-  const { maxBodyHeight, shown, allocations, reportDraggedHeight, reportContentHeight } =
-    useContext(GlobalCardLayoutContext);
+  const {
+    maxBodyHeight,
+    shown,
+    scrolling,
+    setScrolling,
+    allocations,
+    reportDraggedHeight,
+    reportContentHeight,
+  } = useContext(GlobalCardLayoutContext);
   const sidebarHeight = useContext(SidebarHeightContext);
-  const listReaches = useSidebarListReach((state) => state.reaches);
-  // The first section's rule is the footer block's top edge, drawn only where the list meets it.
-  const leading = GLOBAL_CARD_KINDS.find((candidate) => shown.has(candidate)) === kind;
+  // Draw a top cut line only when the global section directly above this one is scrolling.
+  const shownOrdered = GLOBAL_CARD_KINDS.filter((candidate) => shown.has(candidate));
+  const position = shownOrdered.indexOf(kind);
+  const previousKind = position > 0 ? shownOrdered[position - 1] : undefined;
+  const showTopCutLine = previousKind !== undefined && scrolling.has(previousKind);
   const badge = useMemo(
     () => (
       <CountBadge
@@ -175,6 +188,7 @@ export function GlobalCard({
   const { height: windowHeight } = useWindowDimensions();
   const dragged = useDraggedCardHeight(testID);
   const [bodyHeight, setBodyHeight] = useState(0);
+  const [bodyContentHeight, setBodyContentHeight] = useState(0);
 
   useLayoutEffect(() => {
     reportDraggedHeight(kind, dragged.height);
@@ -184,6 +198,12 @@ export function GlobalCard({
   useLayoutEffect(() => {
     return () => reportContentHeight(kind, undefined);
   }, [kind, reportContentHeight]);
+
+  const bodyOverflows = expanded && bodyHeight > 0 && bodyContentHeight > bodyHeight + 1;
+  useLayoutEffect(() => {
+    setScrolling(kind, bodyOverflows);
+    return () => setScrolling(kind, false);
+  }, [bodyOverflows, kind, setScrolling]);
 
   const fallbackBudget = computeGlobalCardBudget({
     sidebarHeight: sidebarHeight ?? windowHeight,
@@ -206,13 +226,14 @@ export function GlobalCard({
   }, []);
   const onBodyContentSizeChange = useCallback(
     (_width: number, height: number) => {
+      setBodyContentHeight(height);
       if (height > 0) reportContentHeight(kind, Math.round(height));
     },
     [kind, reportContentHeight],
   );
   return (
     <View style={styles.sectionContainer} testID={`${testID}-section`}>
-      <SidebarSectionRule testID={`${testID}-rule`} lineHidden={leading && !listReaches}>
+      <SidebarSectionRule testID={`${testID}-rule`} lineHidden={!showTopCutLine}>
         {expanded ? (
           <DraggedCardHeightHandle
             card={dragged}
