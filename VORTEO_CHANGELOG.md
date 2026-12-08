@@ -2,6 +2,23 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.801 - 2026-12-08
+
+Release preparation for 26.12.801: 26.12.800 plus the sidebar update button and Live previews fixes, turn footer spacing, live thinking in the running turn ticker, and the queued-message drop overlay fix. 26.12.800 was not tagged.
+
+### Fixed
+
+- Clamped sidebar upgrade decision buttons to the sidebar width so multi-button update banners wrap cleanly instead of overflowing past the sidebar edge.
+- Lowered Live previews headings, titles, URLs, and icons to match the calm sidebar `foregroundExtraMuted` color.
+- Removed the middot separator in `AssistantTurnFooter` and matched `RunningTurnFooter`'s uniform 12px item spacing and 24px row height across Copy, Fork, elapsed duration, and absolute completion time.
+- Removed `TurnCopyButton`'s 44px layout box inflation inside `AssistantTurnFooter` (preserving touch tap area via `hitSlop`) and aligned `AssistantForkMenu`'s horizontal margins so desktop and touch devices render identically.
+- Reset `FileDropZone` drag state in window capture-phase `drop` and `dragend` listeners (and clamp `dragCounter` at zero on `dragleave`) so dropping media into a nested drop boundary such as the queued message editor (`QueueEditMediaInput`) clears the "Drop files here" overlay immediately instead of leaving it permanently visible.
+
+### Added
+
+- Surface live agent thinking inside the running turn news ticker (`RunningCommandTicker`) alongside running commands, stripping inline Markdown and smoothly streaming appended tokens or sliding trailing thought windows without delete-retype flicker.
+- Skip empty or redacted thought items so the ticker falls back to the latest command instead of going blank.
+
 ## 26.12.800 - 2026-12-08
 
 Release preparation for 26.12.800: 26.12.703 plus the turn footer test fixes. 26.12.703 was not tagged.
