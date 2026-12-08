@@ -320,6 +320,8 @@ Switches and segmented controls also sit in the trailing slot. A row that both n
 
 Selected state on rows in a desktop list+detail uses `surfaceSidebarHover` as the background (`packages/app/src/screens/projects-screen.tsx`). Selected state on rows in the sidebar list uses `surface2` (`packages/app/src/components/agent-list.tsx:563-571`).
 
+Every sidebar bottom (`LeftSidebar` desktop/mobile, `SettingsSidebar` desktop/mobile, and any future sidebar) must render the single canonical `<SidebarBottomFooter>` (`packages/app/src/components/sidebar/sidebar-bottom-footer.tsx`), which owns shared `spacingInset` bottom/horizontal padding, `SidebarInsetContext`, scroll-cut-line-only rules, status rows, and the identity/quota footer so sidebar bottoms cannot diverge.
+
 ---
 
 ## 13. Status pills and badges
@@ -360,6 +362,7 @@ Every icon or compact status badge rendered on a sidebar row (leading status mar
 - Bespoke status pills. `<StatusBadge>` is the pill primitive.
 - Raw `Modal` for a focused task. `<AdaptiveModalSheet>` is the modal primitive.
 - Importing `ActivityIndicator` directly. `<LoadingSpinner>` is the loading primitive.
+- Assembling `SidebarFooterBlock`, `SidebarStatusRows`, and `SidebarIdentityFooter` separately instead of rendering `<SidebarBottomFooter>`.
 - Sidebar row icons omitted from the row's hover card / tooltip, or substituting a different icon (such as a generic `Server` icon instead of `ExecutionEnvironmentIcon`'s monitor-with-key for Host full account access).
 
 ---
