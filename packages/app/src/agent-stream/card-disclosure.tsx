@@ -12,6 +12,7 @@ import { hoverStyle } from "@/styles/hover";
 import {
   TASK_CARD_ICON_CENTER,
   TASK_CARD_TOUCH_ICON_CENTER,
+  TaskCardHeaderHoverContext,
   taskCardStyles,
 } from "./task-card-styles";
 
@@ -180,6 +181,7 @@ export function CardDisclosure({
 }) {
   const touch = useVortonTouch();
   const tile = useContext(CardTileContext);
+  const parentOwnsHover = useContext(TaskCardHeaderHoverContext);
   const [width, setWidth] = useState(Infinity);
   const [metadataWidth, setMetadataWidth] = useState(0);
   const measure = useCallback((event: LayoutChangeEvent) => {
@@ -207,7 +209,13 @@ export function CardDisclosure({
     <View style={styles.hoverTarget} onLayout={measure}>
       <CardDisclosureHint enabled={!expanded} label={label}>
         <Pressable
-          style={triggerStyle({ sidebarRow, hoverless, touch, compactTile, stacked })}
+          style={triggerStyle({
+            sidebarRow,
+            hoverless: hoverless || parentOwnsHover,
+            touch,
+            compactTile,
+            stacked,
+          })}
           accessibilityRole="button"
           accessibilityLabel={label}
           aria-expanded={expanded}
