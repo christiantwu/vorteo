@@ -92,6 +92,49 @@ function triggerStyle({
   ];
 }
 
+function renderCountBadge(count: ReactNode, countLayout: { compact: boolean; narrow: boolean }) {
+  return count ? (
+    <CompactCountBadgeContext value={countLayout}>{count}</CompactCountBadgeContext>
+  ) : null;
+}
+
+function CardDisclosureTrailingMetadata({
+  trailing,
+  count,
+  countLayout,
+  compactTile,
+  stacked,
+  hideMetadata,
+  testID,
+  onLayout,
+}: {
+  trailing: ReactNode;
+  count: ReactNode;
+  countLayout: { compact: boolean; narrow: boolean };
+  compactTile: boolean;
+  stacked: boolean;
+  hideMetadata: boolean;
+  testID: string;
+  onLayout: (event: LayoutChangeEvent) => void;
+}) {
+  if (!count && !trailing) return null;
+  return (
+    <View
+      onLayout={onLayout}
+      style={[
+        styles.metadata,
+        compactTile && styles.compactMetadata,
+        stacked && styles.stackedMetadata,
+        hideMetadata && styles.collapsed,
+      ]}
+      testID={`${testID}-metadata`}
+    >
+      {renderTrailing(trailing, compactTile)}
+      {renderCountBadge(count, countLayout)}
+    </View>
+  );
+}
+
 /** Counts stay at the trailing edge inside the complete heading hover target, highlighted by CSS hover. */
 export function CardDisclosure({
   title,
@@ -99,6 +142,7 @@ export function CardDisclosure({
   expanded,
   onPress,
   count,
+  countPlacement = "trailing",
   testID,
   icon,
   trailing,
@@ -111,6 +155,8 @@ export function CardDisclosure({
   expanded: boolean;
   onPress: () => void;
   count?: ReactNode;
+  /** Places the count badge at the trailing edge (default) or immediately left of the chevron. */
+  countPlacement?: "trailing" | "beforeArrow";
   testID: string;
   icon: ReactNode;
   trailing?: ReactNode;
@@ -143,6 +189,8 @@ export function CardDisclosure({
   );
   const label = status ? `${title} (${status})` : title;
   const indicator = compactTile ? compactIndicator : null;
+  const beforeArrowCount = !indicator && countPlacement === "beforeArrow" ? count : null;
+  const trailingCount = !indicator && countPlacement !== "beforeArrow" ? count : null;
   const accessibilityState = useMemo(() => ({ expanded }), [expanded]);
   return (
     <View style={styles.hoverTarget} onLayout={measure}>
@@ -176,24 +224,26 @@ export function CardDisclosure({
               </Text>
             ) : null}
           </TruncatedText>
+          {beforeArrowCount ? (
+            <View style={compact && styles.collapsed}>
+              {renderCountBadge(beforeArrowCount, countLayout)}
+            </View>
+          ) : null}
           <View testID={`${testID}-arrow`} style={[styles.arrow, compact && styles.collapsed]}>
             {expanded ? <Down size={16} /> : <Right size={16} />}
           </View>
-          {!indicator && (count || trailing) ? (
-            <View
+          {indicator ? null : (
+            <CardDisclosureTrailingMetadata
+              trailing={trailing}
+              count={trailingCount}
+              countLayout={countLayout}
+              compactTile={compactTile}
+              stacked={stacked}
+              hideMetadata={hideMetadata}
+              testID={testID}
               onLayout={measureMetadata}
-              style={[
-                styles.metadata,
-                compactTile && styles.compactMetadata,
-                stacked && styles.stackedMetadata,
-                hideMetadata && styles.collapsed,
-              ]}
-              testID={`${testID}-metadata`}
-            >
-              {renderTrailing(trailing, compactTile)}
-              <CompactCountBadgeContext value={countLayout}>{count}</CompactCountBadgeContext>
-            </View>
-          ) : null}
+            />
+          )}
         </Pressable>
       </CardDisclosureHint>
     </View>
