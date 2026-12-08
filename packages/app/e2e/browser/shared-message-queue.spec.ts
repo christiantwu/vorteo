@@ -145,7 +145,9 @@ test("shared queue survives reload and synchronizes a second device", async ({ p
       await expect(input).toHaveValue("Keep this through reload", { timeout: 30_000 });
       await expect(row.getByRole("button", { name: "Send queued message now" })).toHaveCount(0);
       await expect(row.getByRole("button", { name: "Queued message actions" })).toHaveCount(0);
-      await expect(row).toContainText("queued-photo.png");
+      await expect(
+        row.getByRole("button", { name: "Open image queued-photo.png", exact: true }),
+      ).toBeVisible();
       const save = row.getByRole("button", { name: "Save", exact: true });
       await expect(save).toBeDisabled();
       await input.fill("Unsaved queue edit");

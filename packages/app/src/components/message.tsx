@@ -496,6 +496,11 @@ export const UserMessage = memo(function UserMessage({
             agentId={agentId}
             messageId={queueMessageId}
             presentation={queue}
+            style={
+              hasText || hasImages || hasAttachments
+                ? userMessageStylesheet.imagePreviewSpacing
+                : undefined
+            }
           />
           <MessagePreview>
             {hasImages ? (
