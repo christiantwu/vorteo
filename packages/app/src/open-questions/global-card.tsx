@@ -226,6 +226,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
           question,
           tasks: thread.tasks,
           readOnly: false,
+          forgeContext: thread.forgeContext,
           onShowTasks: showTasks,
           context: (
             <ModalQuestionContext
@@ -376,6 +377,7 @@ function ThreadQuestionGroup({
           dismissing={dismissingId === question.id}
           onDismiss={dismissSupported ? dismiss : undefined}
           onShowTasks={showTasks}
+          forgeContext={thread.forgeContext}
           threadTitle={thread.threadTitle}
           origin={index === 0 ? origin : ""}
           onOpen={openQuestion}
