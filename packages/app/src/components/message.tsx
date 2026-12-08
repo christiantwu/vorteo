@@ -581,6 +581,7 @@ const assistantTurnFooterStylesheet = StyleSheet.create((theme) => ({
   container: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     gap: theme.spacing[2],
   },
   copyButton: {
@@ -590,44 +591,25 @@ const assistantTurnFooterStylesheet = StyleSheet.create((theme) => ({
     marginTop: 0,
     marginLeft: -theme.spacing[1],
   },
-  labelWrapper: {
-    position: "relative",
+  timingGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: theme.spacing[1.5],
   },
-  labelSizer: {
-    color: theme.colors.foregroundMuted,
-    fontSize: STREAM_METADATA_FONT_SIZE,
-    opacity: 0,
-  },
-  labelOverlay: {
-    position: "absolute",
-    top: 0,
-    left: 0,
+  label: {
     color: theme.colors.foregroundMuted,
     fontSize: STREAM_METADATA_FONT_SIZE,
   },
-  // Web swaps duration for timestamp with CSS hover on the label, so both stay mounted.
-  labelHoverGroup: hoverGroup("turn-footer-label"),
-  labelHideOnHover: groupHoverStyle("turn-footer-label", { opacity: 0 }),
-  labelShowOnHover: {
-    opacity: 0,
-    ...groupHoverStyle("turn-footer-label", { opacity: 1 }),
+  separator: {
+    color: theme.colors.foregroundExtraMuted,
+    fontSize: STREAM_METADATA_FONT_SIZE,
   },
 }));
-const TURN_FOOTER_PRIMARY_WEB_STYLE = [
-  assistantTurnFooterStylesheet.labelOverlay,
-  assistantTurnFooterStylesheet.labelHideOnHover,
-];
-const TURN_FOOTER_TIMESTAMP_WEB_STYLE = [
-  assistantTurnFooterStylesheet.labelOverlay,
-  assistantTurnFooterStylesheet.labelShowOnHover,
-];
-
-const TIMESTAMP_REVEAL_MS = 3000;
 
 /**
- * Footer rendered next to the copy button at the end of an assistant turn.
- * Shows the turn duration and swaps to the end timestamp when both are known.
- * A turn without a visible start shows its end timestamp directly.
+ * Footer rendered at the end of an assistant turn between message responses.
+ * Shows the turn duration and end timestamp simultaneously whenever available.
  */
 export const AssistantTurnFooter = memo(function AssistantTurnFooter({
   getContent,
@@ -636,17 +618,6 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
   onFork,
 }: AssistantTurnFooterProps) {
   const { t } = useTranslation();
-  const [pressedReveal, setPressedReveal] = useState(false);
-  const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (revealTimerRef.current) {
-        clearTimeout(revealTimerRef.current);
-        revealTimerRef.current = null;
-      }
-    };
-  }, []);
 
   const durationLabel = useMemo(
     () =>
@@ -658,23 +629,7 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
     [completedAt],
   );
 
-  const primaryLabel = durationLabel || timestampLabel;
-  const canSwap = Boolean(durationLabel && timestampLabel);
-  // Web swaps on CSS hover (see `labelHoverGroup`); native swaps on a timed press.
-  const swapOnHover = isWeb && canSwap;
-  const showTimestamp = canSwap && !isWeb && pressedReveal;
-
-  const handlePress = useCallback(() => {
-    if (isWeb || !canSwap) return;
-    if (revealTimerRef.current) {
-      clearTimeout(revealTimerRef.current);
-    }
-    setPressedReveal((prev) => !prev);
-    revealTimerRef.current = setTimeout(() => {
-      setPressedReveal(false);
-      revealTimerRef.current = null;
-    }, TIMESTAMP_REVEAL_MS);
-  }, [canSwap]);
+  const hasTiming = Boolean(durationLabel || timestampLabel);
   const handleFork = useCallback(
     (target: AssistantForkTarget) => {
       return onFork?.(target);
@@ -692,33 +647,33 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
         />
       ) : null}
       {canFork ? <AssistantForkMenu onFork={handleFork} /> : null}
-      {primaryLabel ? (
-        <Pressable
-          onPress={handlePress}
-          style={swapOnHover ? assistantTurnFooterStylesheet.labelHoverGroup : undefined}
-          accessibilityRole={canSwap ? "button" : undefined}
-          accessibilityLabel={canSwap ? `${durationLabel}, ended ${timestampLabel}` : primaryLabel}
+      {hasTiming ? (
+        <View
+          style={assistantTurnFooterStylesheet.timingGroup}
+          testID="assistant-turn-footer-timing"
         >
-          <View style={assistantTurnFooterStylesheet.labelWrapper}>
-            {/* Sizer reserves space for whichever label is longer so the
-                container width is stable across hover transitions. */}
-            <Text style={assistantTurnFooterStylesheet.labelSizer} aria-hidden>
-              {primaryLabel.length >= timestampLabel.length ? primaryLabel : timestampLabel}
+          {durationLabel ? (
+            <Text
+              style={assistantTurnFooterStylesheet.label}
+              testID="assistant-turn-footer-duration"
+            >
+              {durationLabel}
             </Text>
-            {swapOnHover ? (
-              <>
-                <Text style={TURN_FOOTER_PRIMARY_WEB_STYLE}>{primaryLabel}</Text>
-                <Text style={TURN_FOOTER_TIMESTAMP_WEB_STYLE} aria-hidden>
-                  {timestampLabel}
-                </Text>
-              </>
-            ) : (
-              <Text style={assistantTurnFooterStylesheet.labelOverlay}>
-                {showTimestamp ? timestampLabel : primaryLabel}
-              </Text>
-            )}
-          </View>
-        </Pressable>
+          ) : null}
+          {durationLabel && timestampLabel ? (
+            <Text style={assistantTurnFooterStylesheet.separator} aria-hidden>
+              ·
+            </Text>
+          ) : null}
+          {timestampLabel ? (
+            <Text
+              style={assistantTurnFooterStylesheet.label}
+              testID="assistant-turn-footer-timestamp"
+            >
+              {timestampLabel}
+            </Text>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
