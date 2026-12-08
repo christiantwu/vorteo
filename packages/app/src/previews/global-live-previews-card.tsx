@@ -54,7 +54,7 @@ import {
   useGlobalLivePreviews,
 } from "./use-previews";
 
-const HEADING_ICON = <TaskCardIcon kind="livePreviews" />;
+const HEADING_ICON = <TaskCardIcon kind="livePreviews" size={14} />;
 const ThemedBrushCleaning = withUnistyles(BrushCleaning);
 const ThemedListFilter = withUnistyles(ListFilter);
 const ThemedTrash = withUnistyles(Trash2);
@@ -727,11 +727,11 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 0,
   },
   headerActionButtonActive: {
-    backgroundColor: theme.colors.surfaceSidebarHover,
+    backgroundColor: theme.colors.surface2,
   },
   headerActionButtonHoverable: hoverStyle(
     {
-      backgroundColor: theme.colors.surfaceSidebarHover,
+      backgroundColor: theme.colors.surface2,
       color: theme.colors.foreground,
     },
     { color: theme.colors.foregroundMuted },

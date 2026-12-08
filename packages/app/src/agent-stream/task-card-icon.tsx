@@ -38,24 +38,32 @@ const icons = {
   systemAttention: withUnistyles(TriangleAlert),
 };
 
-/** Decorative heading marks share the task progress chart's footprint. */
-export function TaskCardIcon({ kind }: { kind: keyof typeof icons }) {
+/** Decorative heading marks share the task progress chart's footprint, or the 14px sidebar slot. */
+export function TaskCardIcon({ kind, size = 18 }: { kind: keyof typeof icons; size?: number }) {
   const Icon = icons[kind];
   return (
     <View
-      style={styles.frame}
+      style={size <= 14 ? styles.sidebarFrame : styles.frame}
       testID={`task-card-icon-${kind}`}
       aria-hidden
       importantForAccessibility="no-hide-descendants"
     >
-      <Icon size={18} uniProps={palette} />
+      <Icon size={size} uniProps={palette} />
     </View>
   );
 }
 
-const styles = StyleSheet.create(() => ({
+const styles = StyleSheet.create((theme) => ({
   frame: {
     width: 20,
+    height: 20,
+    flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  // Matches SidebarLeadingSlot (Dashboard, Folders, Pinned, Factory) in the left sidebar.
+  sidebarFrame: {
+    width: theme.iconSize.md,
     height: 20,
     flexShrink: 0,
     alignItems: "center",

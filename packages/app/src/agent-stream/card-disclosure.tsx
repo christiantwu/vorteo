@@ -69,11 +69,13 @@ function disclosureLayout(
 
 function triggerStyle({
   sidebarRow,
+  hoverless,
   touch,
   compactTile,
   stacked,
 }: {
   sidebarRow?: boolean;
+  hoverless?: boolean;
   touch: boolean;
   compactTile: boolean;
   stacked: boolean;
@@ -82,7 +84,7 @@ function triggerStyle({
     taskCardStyles.accordionTrigger,
     styles.trigger,
     sidebarRow && !touch && styles.sidebarRowTrigger,
-    styles.hoverable,
+    !hoverless && styles.hoverable,
     touch && taskCardStyles.touchAccordionTrigger,
     touch && styles.touchTrigger,
     compactTile && styles.compactTrigger,
@@ -102,6 +104,7 @@ export function CardDisclosure({
   trailing,
   compactIndicator,
   sidebarRow,
+  hoverless,
 }: {
   title: string;
   status?: string;
@@ -115,6 +118,8 @@ export function CardDisclosure({
   compactIndicator?: ReactNode;
   /** Uses sidebar row hover margins and height inside a 44px footer accordion band. */
   sidebarRow?: boolean;
+  /** Suppresses the trigger's own hover fill when a full-width parent row owns the hover pill. */
+  hoverless?: boolean;
 }) {
   const touch = useVortonTouch();
   const tile = useContext(CardTileContext);
@@ -143,7 +148,7 @@ export function CardDisclosure({
     <View style={styles.hoverTarget} onLayout={measure}>
       <CardDisclosureHint enabled={!expanded} label={label}>
         <Pressable
-          style={triggerStyle({ sidebarRow, touch, compactTile, stacked })}
+          style={triggerStyle({ sidebarRow, hoverless, touch, compactTile, stacked })}
           accessibilityRole="button"
           accessibilityLabel={label}
           aria-expanded={expanded}
