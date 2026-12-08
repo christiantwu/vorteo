@@ -1,5 +1,15 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.801 from main after pull requests 873 through 876 and their 4 change fragments, for the owner's production release installed on VortLab. It supersedes the untagged 26.12.800. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-08): Pure UI layout and styling fix; no maintenance or migration changes required.
+
+Maintenance review (2026-12-08): Pure UI spacing and layout fix; no maintenance or migration changes required.
+
+Maintenance review (2026-12-08): Pure client UI enhancement; no maintenance, protocol, or migration changes required.
+
+Maintenance review (2026-12-08): Pure client drag-and-drop event handling fix; no maintenance, protocol, or migration changes required.
+
 Release preparation review: assembled 26.12.800 from main after pull request 870 and its change fragment, for the owner's production release installed on VortLab. It supersedes the untagged 26.12.703, whose full suite found the turn footer test failures 870 fixes. Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-08): Test-only fixes; no runtime or migration changes required.
