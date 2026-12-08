@@ -2,6 +2,182 @@ import { createPortal } from "react-dom";
 import { useEffect, useRef } from "react";
 import { Shield, Zap } from "lucide-react-native";
 
+const MARKER_POSITION_STORAGE_KEY = "vorteo.live-dev-marker.position";
+const DRAG_THRESHOLD_PX = 6;
+const MARKER_EDGE_MARGIN = 8;
+
+interface MarkerPosition {
+  x: number;
+  y: number;
+}
+
+function clampMarkerPosition(
+  position: MarkerPosition,
+  markerWidth: number,
+  markerHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): MarkerPosition {
+  const maxX = Math.max(MARKER_EDGE_MARGIN, viewportWidth - markerWidth - MARKER_EDGE_MARGIN);
+  const maxY = Math.max(MARKER_EDGE_MARGIN, viewportHeight - markerHeight - MARKER_EDGE_MARGIN);
+  return {
+    x: Math.min(Math.max(position.x, MARKER_EDGE_MARGIN), maxX),
+    y: Math.min(Math.max(position.y, MARKER_EDGE_MARGIN), maxY),
+  };
+}
+
+function readStoredMarkerPosition(): MarkerPosition | null {
+  try {
+    const raw = window.localStorage.getItem(MARKER_POSITION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<MarkerPosition>;
+    if (typeof parsed.x !== "number" || typeof parsed.y !== "number") return null;
+    if (!Number.isFinite(parsed.x) || !Number.isFinite(parsed.y)) return null;
+    return { x: parsed.x, y: parsed.y };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredMarkerPosition(position: MarkerPosition): void {
+  try {
+    window.localStorage.setItem(MARKER_POSITION_STORAGE_KEY, JSON.stringify(position));
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+function applyMarkerPosition(marker: HTMLDetailsElement, position: MarkerPosition): MarkerPosition {
+  const summary = marker.querySelector("summary");
+  const rect = (summary ?? marker).getBoundingClientRect();
+  const width = rect.width || 36;
+  const height = rect.height || 36;
+  const clamped = clampMarkerPosition(
+    position,
+    width,
+    height,
+    window.innerWidth,
+    window.innerHeight,
+  );
+  marker.style.left = `${clamped.x}px`;
+  marker.style.top = `${clamped.y}px`;
+  marker.style.right = "auto";
+  marker.style.bottom = "auto";
+
+  const panel = marker.querySelector<HTMLElement>(".vldm-panel, [data-live-dev-panel]");
+  if (panel) {
+    const openRight = clamped.x + width / 2 < window.innerWidth / 2;
+    const openBelow = clamped.y < 220;
+    panel.style.left = openRight ? "0px" : "auto";
+    panel.style.right = openRight ? "auto" : "0px";
+    panel.style.top = openBelow ? `${height + 10}px` : "auto";
+    panel.style.bottom = openBelow ? "auto" : `${height + 10}px`;
+  }
+  return clamped;
+}
+
+/**
+ * Makes a Live dev floating marker draggable via mouse or touch while preserving tap-to-open.
+ * Restores and clamps the saved viewport position across reloads and resizes.
+ */
+export function attachDraggableMarker(marker: HTMLDetailsElement): () => void {
+  const summary = marker.querySelector("summary");
+  if (!summary) return () => {};
+
+  summary.style.touchAction = "none";
+  summary.style.userSelect = "none";
+  summary.style.cursor = "grab";
+
+  let currentPosition = readStoredMarkerPosition();
+  if (currentPosition) {
+    currentPosition = applyMarkerPosition(marker, currentPosition);
+  }
+
+  let drag: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null = null;
+  let suppressClick = false;
+
+  const onPointerDown = (event: PointerEvent) => {
+    if (event.button !== 0 && event.pointerType === "mouse") return;
+    const rect = marker.getBoundingClientRect();
+    drag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: rect.left,
+      originY: rect.top,
+      moved: false,
+    };
+  };
+
+  const onPointerMove = (event: PointerEvent) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      drag.moved = true;
+      suppressClick = true;
+      if (marker.open) marker.open = false;
+      summary.style.cursor = "grabbing";
+      try {
+        summary.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic events in tests may not have an active browser pointer capture.
+      }
+    }
+    event.preventDefault();
+    currentPosition = applyMarkerPosition(marker, {
+      x: drag.originX + dx,
+      y: drag.originY + dy,
+    });
+  };
+
+  const finishDrag = (event: PointerEvent) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const wasMoved = drag.moved;
+    drag = null;
+    summary.style.cursor = "grab";
+    if (wasMoved && currentPosition) {
+      writeStoredMarkerPosition(currentPosition);
+    }
+  };
+
+  const onClick = (event: MouseEvent) => {
+    if (!suppressClick) return;
+    suppressClick = false;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const onResize = () => {
+    if (!currentPosition) return;
+    currentPosition = applyMarkerPosition(marker, currentPosition);
+  };
+
+  summary.addEventListener("pointerdown", onPointerDown);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", finishDrag);
+  window.addEventListener("pointercancel", finishDrag);
+  summary.addEventListener("click", onClick);
+  window.addEventListener("resize", onResize);
+
+  return () => {
+    summary.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", finishDrag);
+    window.removeEventListener("pointercancel", finishDrag);
+    summary.removeEventListener("click", onClick);
+    window.removeEventListener("resize", onResize);
+  };
+}
+
 const styles = {
   marker: {
     position: "fixed",
@@ -124,6 +300,14 @@ export function LabPageStatus({ ready }: { ready: boolean }) {
       document.removeEventListener("keydown", dismiss);
     };
   }, []);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const marker =
+      (document.getElementById("vorteo-live-dev-marker") as HTMLDetailsElement | null) ??
+      ref.current;
+    if (!marker) return;
+    return attachDraggableMarker(marker);
+  }, []);
   if (typeof document === "undefined" || document.getElementById("vorteo-live-dev-marker"))
     return null;
   const source = documentSource();
@@ -142,7 +326,7 @@ export function LabPageStatus({ ready }: { ready: boolean }) {
           color={source === "live" ? "var(--vorteo-status-success,#8fbf8a)" : "currentColor"}
         />
       </summary>
-      <div style={styles.panel}>
+      <div data-live-dev-panel="" style={styles.panel}>
         <strong>{title}</strong>
         <p>{labPageDescription()}</p>
         {local ? (

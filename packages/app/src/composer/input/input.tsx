@@ -2253,10 +2253,17 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       () => [
         styles.textInput,
         mode.isMonospace && styles.textInputMonospace,
+        mobileComposer.enabled && !isFullscreen && styles.mobileTextInput,
         isFullscreen ? styles.fullscreenTextInput : composerHeightStyle,
         showFullscreenButton && !isFullscreen && styles.fullscreenTriggerInset,
       ],
-      [composerHeightStyle, mode.isMonospace, isFullscreen, showFullscreenButton],
+      [
+        composerHeightStyle,
+        mode.isMonospace,
+        mobileComposer.enabled,
+        isFullscreen,
+        showFullscreenButton,
+      ],
     );
     // Static content has no textarea to mirror, so it grows with its own text
     // instead of the measured input height.
@@ -2284,8 +2291,12 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       [buttonDisabled, isNewlineAction, highlightQueue, submitLabel, touch],
     );
     const overlayContainerStyle = useMemo(
-      () => [styles.overlayContainer, { opacity: surfacePresentation.overlay.opacity }],
-      [surfacePresentation.overlay.opacity],
+      () => [
+        styles.overlayContainer,
+        mobileComposer.enabled && styles.mobileOverlayContainer,
+        { opacity: surfacePresentation.overlay.opacity },
+      ],
+      [mobileComposer.enabled, surfacePresentation.overlay.opacity],
     );
 
     const renderAttachButtonIcon = useCallback(
@@ -2648,7 +2659,7 @@ const styles = StyleSheet.create((theme: Theme) => ({
     flexShrink: 1,
     position: "relative",
   },
-  recordingContainer: { height: 162, flexShrink: 0, overflow: "hidden" },
+  recordingContainer: { flexShrink: 0, overflow: "hidden" },
   // Phone recording paints through the composer margins and bottom safe area.
   mobileRecordingContainer: { overflow: "visible" },
   fullscreenContainer: {
@@ -2703,8 +2714,12 @@ const styles = StyleSheet.create((theme: Theme) => ({
     backgroundColor: "transparent",
     borderColor: "transparent",
     borderRadius: 0,
-    paddingTop: theme.spacing[1],
-    gap: theme.spacing[2],
+    paddingTop: 10,
+    gap: theme.spacing[1],
+  },
+  // Aligns the placeholder's left edge with the visual left edge of the 44px touch attach "+" icon.
+  mobileTextInput: {
+    paddingLeft: 10,
   },
   // Reserve room for the top-right fullscreen button only once a draft hits max mobile lines.
   fullscreenTriggerInset: { paddingRight: 52 },
@@ -2888,6 +2903,11 @@ const styles = StyleSheet.create((theme: Theme) => ({
     height: "100%",
     right: 0,
     bottom: 0,
+  },
+  mobileOverlayContainer: {
+    top: undefined,
+    height: undefined,
+    justifyContent: "flex-end",
   },
 })) as unknown as Record<string, object>;
 

@@ -20,12 +20,14 @@ import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { ComboboxTrigger } from "@/components/ui/combobox-trigger";
 import { Combobox, type ComboboxDesktopPlacement } from "@/components/ui/combobox";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { useProviderIcon } from "@/components/provider-icons";
+import { AgentProfileGlyph } from "./internal/agent-profile-glyph";
+import { resolveAgentProfileIconKey } from "./internal/profile-appearance";
 import { usePresetData } from "./use-preset-data";
 import type { AgentProfilePicker } from "./internal/use-agent-profile-picker";
 import { useAgentProfiles } from "./internal/use-agent-profiles";
 import { NEW_WORKSPACE_CARD_HEIGHT, useIsCompactFormFactor } from "@/constants/layout";
 import { useVortonTouch } from "@/vorton-touch";
-import { RemainingRing } from "@/provider-usage/remaining-ring";
 import { useCompactProfileName } from "./use-compact-profile-name";
 import { canonicalProfileId } from "@getpaseo/protocol/provider-preferences";
 import { useDaemonConfig } from "@/hooks/use-daemon-config";
@@ -39,28 +41,47 @@ const PendingSpinner = withUnistyles(LoadingSpinner, (theme) => ({
 }));
 const EMPTY_OPTIONS: { id: string; label: string }[] = [];
 
+function resolveSelectedProviderId(input: {
+  currentProvider?: string;
+  selectedProvider?: string;
+  definitions: AgentProfile[] | null;
+  selectedProfileId?: string;
+}): string | undefined {
+  if (input.currentProvider) return input.currentProvider;
+  if (input.selectedProvider) return input.selectedProvider;
+  return input.definitions?.find((row) => row.id === input.selectedProfileId)?.provider;
+}
+
+function resolveSelectedProfileIcon(input: {
+  selectedIcon?: string;
+  definitions: AgentProfile[] | null;
+  selectedProfileId?: string;
+}): string | null {
+  const raw =
+    input.selectedIcon ||
+    input.definitions?.find((row) => row.id === input.selectedProfileId)?.icon;
+  return resolveAgentProfileIconKey(raw);
+}
+
 function PresetStatusIcon({
   waiting,
   showWarning,
-  showRing,
-  remaining,
-  stale,
+  profileIcon,
+  providerId,
+  serverId,
 }: {
   waiting: boolean;
   showWarning: boolean;
-  showRing: boolean;
-  remaining: number | null;
-  stale: boolean;
+  profileIcon?: string | null;
+  providerId?: string;
+  serverId: string | null;
 }) {
+  const ProviderIcon = useProviderIcon(providerId ?? "", serverId);
   if (waiting) return <PendingSpinner size="small" style={styles.pendingRing} />;
   if (showWarning) return <AccountDisconnectedIcon />;
-  if (showRing)
-    return (
-      <View style={styles.ring}>
-        <RemainingRing remaining={remaining} stale={stale} />
-      </View>
-    );
-  return null;
+  if (profileIcon) return <AgentProfileGlyph icon={profileIcon} color="none" size={16} />;
+  if (!providerId) return null;
+  return <ProviderIcon size={16} color={styles.providerIcon.color} />;
 }
 
 interface PresetControlsProps {
@@ -250,6 +271,17 @@ export function PresetControls({
     if (!active) setOpen(false);
   }, [active, setOpen]);
   const selected = profiles.rows.find((row) => row.id === selectedProfileId);
+  const selectedProviderId = resolveSelectedProviderId({
+    currentProvider,
+    selectedProvider: selected?.provider,
+    definitions,
+    selectedProfileId,
+  });
+  const selectedProfileIcon = resolveSelectedProfileIcon({
+    selectedIcon: selected?.icon,
+    definitions,
+    selectedProfileId,
+  });
   const compactName = useCompactProfileName(controlsRef, isCompact);
   const reasoning = selectedReasoning({
     definition: definitions?.find((row) => row.id === selectedProfileId),
@@ -258,20 +290,19 @@ export function PresetControls({
     currentModel,
     currentThinkingOptionId,
   });
-  const { triggerLabel, showWarning, showRing, remaining, statusLabel, accessibilityLabel } =
-    selectedPresetPresentation({
-      compactName,
-      selectedProfileId,
-      selectedProfileName,
-      currentProvider,
-      selected,
-      definitions,
-      entries,
-      view,
-      now,
-      resetCounts,
-      reasoningLabel: reasoning?.label,
-    });
+  const { triggerLabel, showWarning, accessibilityLabel } = selectedPresetPresentation({
+    compactName,
+    selectedProfileId,
+    selectedProfileName,
+    currentProvider,
+    selected,
+    definitions,
+    entries,
+    view,
+    now,
+    resetCounts,
+    reasoningLabel: reasoning?.label,
+  });
   const fit = usePickerFit(desktopPlacement, anchorRef, setOpen);
   const show = fit.show;
   const select = useCallback(
@@ -323,9 +354,9 @@ export function PresetControls({
           <PresetStatusIcon
             waiting={Boolean(profiles.isApplying)}
             showWarning={showWarning}
-            showRing={showRing}
-            remaining={remaining}
-            stale={Boolean(statusLabel)}
+            profileIcon={selectedProfileIcon}
+            providerId={selectedProviderId}
+            serverId={serverId}
           />
           <PresetEnvironmentBadge serverId={serverId} compact={isCompact} width={width} />
           <Text style={styles.toolbarText} numberOfLines={1}>
@@ -400,7 +431,7 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.normal,
   },
   toolbarTrigger: {
-    gap: theme.spacing[2],
+    gap: theme.spacing[1.5],
     height: 28,
     minHeight: 28,
     justifyContent: "center",
@@ -408,6 +439,6 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 0,
     borderRadius: theme.borderRadius["2xl"],
   },
-  pendingRing: { width: 28, height: 28, marginRight: theme.spacing[1] },
-  ring: { marginRight: theme.spacing[1] },
+  pendingRing: { width: 16, height: 16 },
+  providerIcon: { color: theme.colors.foregroundMuted },
 }));
