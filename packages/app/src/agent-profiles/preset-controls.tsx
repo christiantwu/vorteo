@@ -1,16 +1,7 @@
-import { ExecutionEnvironmentIcon } from "@/execution-installation/environment-icon";
-import { StreamColumnWidthContext } from "@/agent-stream/columns/layout";
 import { EnvironmentPresetMenu } from "./environment-preset-menu";
 import { AccountDisconnectedIcon } from "@/provider-usage/reconnect-control";
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
+import { RemainingRing } from "@/provider-usage/remaining-ring";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { AgentProfile } from "@getpaseo/protocol/messages";
 import type { ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
 import { Text, View } from "react-native";
@@ -63,25 +54,64 @@ function resolveSelectedProfileIcon(input: {
   return resolveAgentProfileIconKey(raw);
 }
 
+function PresetProviderGlyph({
+  profileIcon,
+  providerId,
+  serverId,
+  size,
+}: {
+  profileIcon?: string | null;
+  providerId?: string;
+  serverId: string | null;
+  size: number;
+}) {
+  const ProviderIcon = useProviderIcon(providerId ?? "", serverId);
+  if (profileIcon) return <AgentProfileGlyph icon={profileIcon} color="none" size={size} />;
+  if (!providerId) return null;
+  return <ProviderIcon size={size} color={styles.providerIcon.color} />;
+}
+
 function PresetStatusIcon({
   waiting,
   showWarning,
+  showRing,
+  remaining,
+  stale,
   profileIcon,
   providerId,
   serverId,
 }: {
   waiting: boolean;
   showWarning: boolean;
+  showRing: boolean;
+  remaining: number | null;
+  stale: boolean;
   profileIcon?: string | null;
   providerId?: string;
   serverId: string | null;
 }) {
-  const ProviderIcon = useProviderIcon(providerId ?? "", serverId);
   if (waiting) return <PendingSpinner size="small" style={styles.pendingRing} />;
   if (showWarning) return <AccountDisconnectedIcon />;
-  if (profileIcon) return <AgentProfileGlyph icon={profileIcon} color="none" size={16} />;
-  if (!providerId) return null;
-  return <ProviderIcon size={16} color={styles.providerIcon.color} />;
+  if (showRing) {
+    return (
+      <RemainingRing remaining={remaining} stale={stale}>
+        <PresetProviderGlyph
+          profileIcon={profileIcon}
+          providerId={providerId}
+          serverId={serverId}
+          size={13}
+        />
+      </RemainingRing>
+    );
+  }
+  return (
+    <PresetProviderGlyph
+      profileIcon={profileIcon}
+      providerId={providerId}
+      serverId={serverId}
+      size={16}
+    />
+  );
 }
 
 interface PresetControlsProps {
@@ -174,22 +204,6 @@ function usePickerFit(
     placement: fitted?.placement ?? ("bottom-start" as const),
     height: fitted?.height ?? PICKER_HEIGHT,
   };
-}
-
-const ENVIRONMENT_ICON_MIN_WIDTH = 680;
-
-function PresetEnvironmentBadge({
-  serverId,
-  compact,
-  width,
-}: {
-  serverId: string | null;
-  compact: boolean;
-  width: number;
-}) {
-  const columnWidth = useContext(StreamColumnWidthContext);
-  if (compact || (columnWidth ?? width) < ENVIRONMENT_ICON_MIN_WIDTH) return null;
-  return <ExecutionEnvironmentIcon serverId={serverId} />;
 }
 
 export function PresetControls({
@@ -290,19 +304,20 @@ export function PresetControls({
     currentModel,
     currentThinkingOptionId,
   });
-  const { triggerLabel, showWarning, accessibilityLabel } = selectedPresetPresentation({
-    compactName,
-    selectedProfileId,
-    selectedProfileName,
-    currentProvider,
-    selected,
-    definitions,
-    entries,
-    view,
-    now,
-    resetCounts,
-    reasoningLabel: reasoning?.label,
-  });
+  const { triggerLabel, showWarning, showRing, remaining, statusLabel, accessibilityLabel } =
+    selectedPresetPresentation({
+      compactName,
+      selectedProfileId,
+      selectedProfileName,
+      currentProvider,
+      selected,
+      definitions,
+      entries,
+      view,
+      now,
+      resetCounts,
+      reasoningLabel: reasoning?.label,
+    });
   const fit = usePickerFit(desktopPlacement, anchorRef, setOpen);
   const show = fit.show;
   const select = useCallback(
@@ -354,11 +369,13 @@ export function PresetControls({
           <PresetStatusIcon
             waiting={Boolean(profiles.isApplying)}
             showWarning={showWarning}
+            showRing={showRing}
+            remaining={remaining}
+            stale={Boolean(statusLabel)}
             profileIcon={selectedProfileIcon}
             providerId={selectedProviderId}
             serverId={serverId}
           />
-          <PresetEnvironmentBadge serverId={serverId} compact={isCompact} width={width} />
           <Text style={styles.toolbarText} numberOfLines={1}>
             {triggerLabel}
           </Text>
@@ -426,8 +443,8 @@ const styles = StyleSheet.create((theme) => ({
   },
   trigger: { minWidth: 0, maxWidth: 360, flexShrink: 1 },
   toolbarText: {
-    color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.base,
+    color: theme.colors.foregroundExtraMuted,
+    fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.normal,
   },
   toolbarTrigger: {
@@ -439,6 +456,6 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 0,
     borderRadius: theme.borderRadius["2xl"],
   },
-  pendingRing: { width: 16, height: 16 },
+  pendingRing: { width: 28, height: 28 },
   providerIcon: { color: theme.colors.foregroundMuted },
 }));
