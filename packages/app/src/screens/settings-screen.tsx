@@ -15,6 +15,7 @@ import { useAddHost } from "@/hosts/add-host";
 import { FilesSection } from "@/screens/settings/files-section";
 import { SidebarStatusRows } from "@/components/sidebar/status-rows";
 import { SidebarFooterBlock } from "@/components/sidebar/footer-rules";
+import { useScrollOverflow } from "@/components/sidebar/list-reach";
 import { SidebarIdentityFooter } from "@/components/sidebar-identity-footer";
 import { InstallationNameSection } from "@/screens/settings/general/installation-name-section";
 import { HelpSection } from "@/screens/settings/general/help-section";
@@ -751,6 +752,7 @@ function SettingsSidebar({
   layout,
 }: SettingsSidebarProps) {
   const { checkNow } = useVortonUpdate();
+  const sidebarScrollOverflow = useScrollOverflow();
   // The version footer checks for updates and shows the result where update
   // status lives, in Maintenance.
   const openUpdates = useCallback(() => {
@@ -878,11 +880,13 @@ function SettingsSidebar({
           <ScrollView
             style={sidebarStyles.scrollBody}
             showsVerticalScrollIndicator={false}
+            onLayout={sidebarScrollOverflow.onLayout}
+            onContentSizeChange={sidebarScrollOverflow.onContentSizeChange}
             testID="settings-sidebar-scroll-body"
           >
             {sidebarBody}
           </ScrollView>
-          <SidebarFooterBlock>
+          <SidebarFooterBlock topScrollRule={sidebarScrollOverflow.overflows}>
             <SidebarStatusRows />
             <SidebarIdentityFooter
               onOpenUpdates={openUpdates}
@@ -1480,7 +1484,7 @@ export default function SettingsScreen({
           ) : (
             detailPage
           )}
-          <SidebarFooterBlock>
+          <SidebarFooterBlock topScrollRule={false}>
             <SidebarStatusRows surface="phone-settings" />
           </SidebarFooterBlock>
         </View>

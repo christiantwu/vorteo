@@ -3440,7 +3440,7 @@ function SystemAttentionNoticeBody({
 }
 
 const styles = StyleSheet.create((theme) => ({
-  systemNoticeText: { fontSize: theme.fontSize.sm, color: theme.colors.foreground },
+  systemNoticeText: { fontSize: theme.fontSize.sm, color: theme.colors.foregroundMuted },
   reviewControl: (touch: boolean) => ({
     minHeight: touch ? CONTROL_HEIGHTS.md.xs : CONTROL_HEIGHTS.md.md,
   }),

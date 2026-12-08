@@ -153,7 +153,12 @@ export function CardDisclosure({
           {indicator ?? icon}
           <TruncatedText
             tooltipLabel={expanded ? label : ""}
-            style={[taskCardStyles.heading, styles.title, compact && styles.collapsed]}
+            style={[
+              taskCardStyles.heading,
+              sidebarRow && styles.sidebarRowTitle,
+              styles.title,
+              compact && styles.collapsed,
+            ]}
             numberOfLines={1}
             testID={`${testID}-title`}
           >
@@ -218,6 +223,10 @@ const styles = StyleSheet.create((theme) => ({
     height: 36,
     paddingLeft: theme.spacing[2],
     paddingRight: theme.spacing[2],
+  },
+  sidebarRowTitle: {
+    color: theme.colors.foregroundMuted,
+    fontWeight: theme.fontWeight.normal,
   },
   touchTrigger: { paddingLeft: TASK_CARD_TOUCH_ICON_CENTER - 10 },
   metadata: {

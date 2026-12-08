@@ -725,15 +725,17 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
-    _web: { color: theme.colors.foregroundMuted },
   },
   headerActionButtonActive: {
     backgroundColor: theme.colors.surfaceSidebarHover,
   },
-  headerActionButtonHoverable: hoverStyle({
-    backgroundColor: theme.colors.surfaceSidebarHover,
-    color: theme.colors.foreground,
-  }),
+  headerActionButtonHoverable: hoverStyle(
+    {
+      backgroundColor: theme.colors.surfaceSidebarHover,
+      color: theme.colors.foreground,
+    },
+    { color: theme.colors.foregroundMuted },
+  ),
   emptyFilterRow: {
     flexDirection: "row",
     alignItems: "center",

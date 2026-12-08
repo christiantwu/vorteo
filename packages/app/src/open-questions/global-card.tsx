@@ -476,10 +476,12 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
-    _web: { color: theme.colors.foregroundMuted },
   },
-  expandActionButtonHoverable: hoverStyle({
-    backgroundColor: theme.colors.surfaceSidebarHover,
-    color: theme.colors.foreground,
-  }),
+  expandActionButtonHoverable: hoverStyle(
+    {
+      backgroundColor: theme.colors.surfaceSidebarHover,
+      color: theme.colors.foreground,
+    },
+    { color: theme.colors.foregroundMuted },
+  ),
 }));
