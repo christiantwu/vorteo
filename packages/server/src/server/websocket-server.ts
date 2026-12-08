@@ -39,6 +39,8 @@ import { randomUUID } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { AgentManager, AgentMetricsSnapshot } from "./agent/agent-manager.js";
 import { isQuotaAdmissionRefusal } from "./agent/agent-manager.js";
+import { TranscriptTextIndex } from "./agent/transcript-search/transcript-text-index.js";
+import { createTranscriptFileResolver } from "./agent/transcript-search/transcript-file-resolver.js";
 import { isRestartHoldError } from "./agent/restart-hold.js";
 import type { AgentStorage } from "./agent/agent-storage.js";
 import type { DownloadTokenStore } from "./file-download/token-store.js";
@@ -629,6 +631,8 @@ export class VoiceAssistantWebSocketServer {
   private readonly daemonVersion: string;
   private readonly daemonRuntimeConfig: DaemonRuntimeConfig | undefined;
   private readonly agentManager: AgentManager;
+  /** Shared across sessions: one copy of a session's message text serves every connected client. */
+  private readonly transcriptTextIndex: TranscriptTextIndex;
   private readonly messageQueue: MessageQueueService;
   private readonly queueAttachments: QueueAttachmentStore;
   private unsubscribeQueueEvents: (() => void) | null = null;
@@ -794,6 +798,15 @@ export class VoiceAssistantWebSocketServer {
     this.pluginRuntime = pluginRuntime;
     this.orchestrationSkills = orchestrationSkills;
     this.agentManager = agentManager;
+    this.transcriptTextIndex = new TranscriptTextIndex({
+      resolve: createTranscriptFileResolver({
+        providerFamily: (provider) => this.agentManager.providerFamily(provider),
+        providerConfiguredEnv: (provider) => this.agentManager.providerConfiguredEnv(provider),
+      }),
+      onError: (err, context) => {
+        this.logger.debug({ err, ...context }, "Failed to read a session transcript for search");
+      },
+    });
     this.queueAttachments = new QueueAttachmentStore(paseoHome);
     this.messageQueue = new MessageQueueService(
       new MessageQueueStore(join(paseoHome, "message-queues")),
@@ -1898,6 +1911,7 @@ export class VoiceAssistantWebSocketServer {
         return total;
       },
       sourceId: options.sourceId,
+      transcriptTextIndex: this.transcriptTextIndex,
       browserToolsBroker: this.browserToolsBroker,
       clientId: options.clientId,
       clientType: options.clientType,
@@ -2414,6 +2428,8 @@ export class VoiceAssistantWebSocketServer {
         agentTimelinePromptIndexAfterSeq: true,
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: true,
+        // COMPAT(agentHistoryMessageSearch): added in v26.12, remove gate after 2027-06-08.
+        agentHistoryMessageSearch: true,
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: true,
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97

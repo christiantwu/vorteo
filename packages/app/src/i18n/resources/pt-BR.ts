@@ -297,6 +297,8 @@ export const ptBR: TranslationResources = {
     empty: "Nenhuma sessão ainda",
     noMatches: "Nenhuma sessão corresponde",
     tooManyMatches: "Muitos resultados — refine a busca",
+    messageSearchPartial_one: "Não foi possível buscar no texto de 1 sessão",
+    messageSearchPartial_other: "Não foi possível buscar no texto de {{count}} sessões",
     hostLoadFailed: "{{host}}: Não foi possível carregar o histórico",
     searchPlaceholder: "Buscar no histórico",
     actions: {
@@ -306,6 +308,10 @@ export const ptBR: TranslationResources = {
   },
   agentList: {
     fallbackTitle: "Nova sessão",
+    messageMatch: {
+      user: "Você:",
+      assistant: "Resposta:",
+    },
     dateSections: {
       recent: "Recentes",
       today: "Hoje",

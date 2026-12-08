@@ -298,6 +298,8 @@ export const fr: TranslationResources = {
     empty: "Aucune session pour l’instant",
     noMatches: "Aucune session correspondante",
     tooManyMatches: "Trop de résultats — affinez la recherche",
+    messageSearchPartial_one: "Le texte d'1 session n'a pas pu être recherché",
+    messageSearchPartial_other: "Le texte de {{count}} sessions n'a pas pu être recherché",
     hostLoadFailed: "{{host}} : impossible de charger l’historique",
     searchPlaceholder: "Rechercher dans l’historique",
     actions: {
@@ -307,6 +309,10 @@ export const fr: TranslationResources = {
   },
   agentList: {
     fallbackTitle: "Nouvelle session",
+    messageMatch: {
+      user: "Vous :",
+      assistant: "Réponse :",
+    },
     dateSections: {
       recent: "Récents",
       today: "Aujourd’hui",
