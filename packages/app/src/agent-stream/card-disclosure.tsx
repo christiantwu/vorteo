@@ -2,6 +2,7 @@ import { Tooltip, TooltipTrigger, TooltipContent, TooltipText } from "@/componen
 import { CardTileContext } from "./card-grid";
 import { CompactCountBadgeContext } from "@/components/ui/count-badge";
 import { TruncatedText } from "@/components/ui/truncated-text";
+import { SidebarSurfaceContext } from "@/styles/surface-backdrop";
 import { useCallback, useMemo, useState, useContext, useEffect, type ReactNode } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import { ChevronDown, ChevronRight } from "lucide-react-native";
@@ -193,6 +194,62 @@ export function CardDisclosure({
     </View>
   );
 }
+/**
+ * Non-expanding sidebar footer section row that matches `GlobalCard` / `CardDisclosure`
+ * (`Live previews`, `Open questions`) in leading icon size and alignment, left-aligned muted
+ * title, right-aligned count badge, row height, and hover highlight, without an accordion toggle.
+ */
+export function SidebarSectionButton({
+  title,
+  icon,
+  count,
+  accessibilityLabel,
+  accessibilityHint,
+  onPress,
+  testID,
+}: {
+  title: string;
+  icon: ReactNode;
+  count?: ReactNode;
+  accessibilityLabel: string;
+  accessibilityHint?: string;
+  onPress: () => void;
+  testID: string;
+}) {
+  const touch = useVortonTouch();
+  return (
+    <SidebarSurfaceContext.Provider value>
+      <View style={[taskCardStyles.header, touch && taskCardStyles.touchHeader]}>
+        <View style={styles.hoverTarget}>
+          <Pressable
+            style={triggerStyle({ sidebarRow: true, touch, compactTile: false, stacked: false })}
+            accessibilityRole="button"
+            accessibilityLabel={accessibilityLabel}
+            accessibilityHint={accessibilityHint}
+            onPress={onPress}
+            testID={testID}
+          >
+            {icon}
+            <TruncatedText
+              tooltipLabel={title}
+              style={[taskCardStyles.heading, styles.sidebarRowTitle, styles.title]}
+              numberOfLines={1}
+              testID={`${testID}-title`}
+            >
+              {title}
+            </TruncatedText>
+            {count ? (
+              <View style={styles.metadata} testID={`${testID}-metadata`}>
+                {count}
+              </View>
+            ) : null}
+          </Pressable>
+        </View>
+      </View>
+    </SidebarSurfaceContext.Provider>
+  );
+}
+
 /** Keep local drafts and row state mounted while the card is folded. */
 export function CollapsibleCardBody({
   expanded,

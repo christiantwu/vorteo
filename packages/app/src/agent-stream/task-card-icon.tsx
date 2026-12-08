@@ -12,6 +12,7 @@ import {
   ChartPie,
   Globe,
   Images,
+  TriangleAlert,
 } from "lucide-react-native";
 import { View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -34,6 +35,7 @@ const icons = {
   context: withUnistyles(ChartPie),
   previews: withUnistyles(Images),
   livePreviews: withUnistyles(Globe),
+  systemAttention: withUnistyles(TriangleAlert),
 };
 
 /** Decorative heading marks share the task progress chart's footprint. */
