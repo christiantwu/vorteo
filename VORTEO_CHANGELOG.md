@@ -2,6 +2,15 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.800 - 2026-12-08
+
+Release preparation for 26.12.800: 26.12.703 plus the turn footer test fixes. 26.12.703 was not tagged.
+
+### Fixed
+
+- Updated the three Playwright turn-footer count assertions in `agent-message-submission.spec.ts` and `turn-collapse.spec.ts` from `getByRole("button", { name: /^Worked for/ })` to `getByText(/^Worked for/)` after PR #866 removed the tap-to-swap button role on `AssistantTurnFooter`.
+- Scoped the rejected-submission alert assertion in `agent-message-submission.spec.ts` to `composer-input-area` so the dev console error alert banner does not cause a strict-mode collision.
+
 ## 26.12.703 - 2026-12-07
 
 Release preparation for 26.12.703: 26.12.702 plus the turn footer and Live previews header updates and the test fixes. 26.12.702 was not tagged.
