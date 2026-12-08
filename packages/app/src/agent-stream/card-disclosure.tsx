@@ -17,6 +17,17 @@ import {
 
 const Down = withUnistyles(ChevronDown, (theme) => ({ color: theme.colors.foregroundMuted }));
 const Right = withUnistyles(ChevronRight, (theme) => ({ color: theme.colors.foregroundMuted }));
+const DownCalm = withUnistyles(ChevronDown, (theme) => ({
+  color: theme.colors.foregroundExtraMuted,
+}));
+const RightCalm = withUnistyles(ChevronRight, (theme) => ({
+  color: theme.colors.foregroundExtraMuted,
+}));
+
+function renderDisclosureArrow(expanded: boolean, sidebarRow?: boolean) {
+  if (expanded) return sidebarRow ? <DownCalm size={16} /> : <Down size={16} />;
+  return sidebarRow ? <RightCalm size={16} /> : <Right size={16} />;
+}
 
 function renderTrailing(trailing: ReactNode, compact: boolean) {
   return compact ? null : trailing;
@@ -230,7 +241,7 @@ export function CardDisclosure({
             </View>
           ) : null}
           <View testID={`${testID}-arrow`} style={[styles.arrow, compact && styles.collapsed]}>
-            {expanded ? <Down size={16} /> : <Right size={16} />}
+            {renderDisclosureArrow(expanded, sidebarRow)}
           </View>
           {indicator ? null : (
             <CardDisclosureTrailingMetadata
@@ -337,7 +348,7 @@ const styles = StyleSheet.create((theme) => ({
     paddingRight: theme.spacing[2],
   },
   sidebarRowTitle: {
-    color: theme.colors.foregroundMuted,
+    color: theme.colors.foregroundExtraMuted,
     fontWeight: theme.fontWeight.normal,
   },
   touchTrigger: { paddingLeft: TASK_CARD_TOUCH_ICON_CENTER - 10 },
