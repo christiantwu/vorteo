@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.800 from main after pull request 870 and its change fragment, for the owner's production release installed on VortLab. It supersedes the untagged 26.12.703, whose full suite found the turn footer test failures 870 fixes. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-08): Test-only fixes; no runtime or migration changes required.
+
 Release preparation review: assembled 26.12.703 from main after pull requests 866 through 868 and their 3 change fragments, for the owner's production release installed on VortLab. It supersedes the untagged 26.12.702, whose full suite found the test regressions 868 fixes. Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-07): No maintenance or migration work required; pure UI display update in AssistantTurnFooter.
