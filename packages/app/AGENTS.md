@@ -27,6 +27,7 @@ The app runs on iOS, Android, browser web and Electron. Default to cross-platfor
 - Visual hover highlights and hover reveals use browser-owned CSS through `styles/hover.ts`, never React hover state, which stays stuck when layout moves an element from under a resting cursor. Keep JS hover for behavior CSS cannot express. Essential controls must remain visible on native and compact layouts, such as `isHovered || isNative || isCompact`. The hover guide's pointer pattern is for web; do not rely on it on native.
 - Sidebar hover fills use `theme.colors.surfaceSidebarHover` (never `interactionHighlight` or `surface2`); multi-line sidebar rows need at least `theme.spacing[2]` top and bottom padding after `useSidebarRowDensity()`.
 - Every sidebar bottom must render the canonical `<SidebarBottomFooter>` (`packages/app/src/components/sidebar/sidebar-bottom-footer.tsx`); never assemble footer primitives or customize bottom padding/rules per screen (see [design §12](../../docs/design.md#12-list-rows)).
+- Explain every sidebar row icon in its hover card/tooltip with that exact icon, suppress duplicate nested icon bubbles inside an active row hover card, and use `ExecutionEnvironmentIcon` (`Monitor` + `KeyRound` for Host full account access; `Box` for Dev container); see [design §13](../../docs/design.md#13-status-pills-and-badges).
 
 ## Vorteo behavior and delivery
 
