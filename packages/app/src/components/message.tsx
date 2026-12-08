@@ -579,37 +579,33 @@ interface AssistantTurnFooterProps {
 
 const assistantTurnFooterStylesheet = StyleSheet.create((theme) => ({
   container: {
+    minHeight: 24,
     flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
-    gap: theme.spacing[2],
+    gap: theme.spacing[3],
   },
   copyButton: {
     alignSelf: "center",
+    minWidth: 0,
+    minHeight: 0,
     padding: theme.spacing[1],
     paddingTop: theme.spacing[1],
     marginTop: 0,
-    marginLeft: -theme.spacing[1],
-  },
-  timingGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexWrap: "wrap",
-    gap: theme.spacing[1.5],
+    marginHorizontal: -theme.spacing[1],
   },
   label: {
     color: theme.colors.foregroundMuted,
     fontSize: STREAM_METADATA_FONT_SIZE,
-  },
-  separator: {
-    color: theme.colors.foregroundExtraMuted,
-    fontSize: STREAM_METADATA_FONT_SIZE,
+    lineHeight: 24,
+    fontVariant: ["tabular-nums"],
   },
 }));
 
 /**
  * Footer rendered at the end of an assistant turn between message responses.
- * Shows the turn duration and end timestamp simultaneously whenever available.
+ * Uses the same uniform row height and item spacing as the running activity bar across
+ * desktop and touch devices, showing the turn duration and completion time side by side.
  */
 export const AssistantTurnFooter = memo(function AssistantTurnFooter({
   getContent,
@@ -629,7 +625,6 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
     [completedAt],
   );
 
-  const hasTiming = Boolean(durationLabel || timestampLabel);
   const handleFork = useCallback(
     (target: AssistantForkTarget) => {
       return onFork?.(target);
@@ -647,33 +642,15 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
         />
       ) : null}
       {canFork ? <AssistantForkMenu onFork={handleFork} /> : null}
-      {hasTiming ? (
-        <View
-          style={assistantTurnFooterStylesheet.timingGroup}
-          testID="assistant-turn-footer-timing"
-        >
-          {durationLabel ? (
-            <Text
-              style={assistantTurnFooterStylesheet.label}
-              testID="assistant-turn-footer-duration"
-            >
-              {durationLabel}
-            </Text>
-          ) : null}
-          {durationLabel && timestampLabel ? (
-            <Text style={assistantTurnFooterStylesheet.separator} aria-hidden>
-              ·
-            </Text>
-          ) : null}
-          {timestampLabel ? (
-            <Text
-              style={assistantTurnFooterStylesheet.label}
-              testID="assistant-turn-footer-timestamp"
-            >
-              {timestampLabel}
-            </Text>
-          ) : null}
-        </View>
+      {durationLabel ? (
+        <Text style={assistantTurnFooterStylesheet.label} testID="assistant-turn-footer-duration">
+          {durationLabel}
+        </Text>
+      ) : null}
+      {timestampLabel ? (
+        <Text style={assistantTurnFooterStylesheet.label} testID="assistant-turn-footer-timestamp">
+          {timestampLabel}
+        </Text>
       ) : null}
     </View>
   );
@@ -856,6 +833,7 @@ export const TurnCopyButton = memo(function TurnCopyButton({
   return (
     <Pressable
       onPress={handleCopy}
+      hitSlop={10}
       style={pressableStyle}
       accessibilityRole="button"
       accessibilityLabel={
