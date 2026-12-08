@@ -257,7 +257,7 @@ export function GlobalCard({
       </SidebarSectionRule>
       <SidebarSurfaceContext.Provider value>
         <TaskCard scrollBody={false} flushBody flushFrame testID={testID} style={styles.section}>
-          <TaskCardHeader>
+          <TaskCardHeader hoverless>
             <View
               style={[
                 styles.headerRow,
