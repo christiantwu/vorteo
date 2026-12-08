@@ -279,8 +279,8 @@ export function GlobalCard({
               />
               {showActions ? (
                 <View style={styles.headerTrailing}>
-                  {actions}
                   {countBeforeArrow ? null : badge}
+                  {actions}
                 </View>
               ) : null}
             </View>
@@ -363,7 +363,7 @@ const styles = StyleSheet.create((theme) => ({
     height: 44,
   },
   headerRowHoverable: hoverStyle({ backgroundColor: theme.colors.surfaceSidebarHover }),
-  // Keeps header actions to the left of the count badge, aligned with CardDisclosure's right rail.
+  // Places the count badge to the left of right-hand header controls, matching Tasks and Queue cards.
   headerTrailing: {
     flexDirection: "row",
     alignItems: "center",

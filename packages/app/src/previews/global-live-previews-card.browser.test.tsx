@@ -236,20 +236,20 @@ describe("GlobalLivePreviewsCard batch cleanup menu", () => {
       .element(page.getByTestId("global-live-previews-card-count"))
       .toHaveTextContent("4");
 
-    // Count badge sits immediately left of the accordion arrow; filter and cleanup sit to the right while expanded.
+    // Count badge sits on the right, immediately to the left of the filter and cleanup controls while expanded.
     const countEl = page.getByTestId("global-live-previews-card-count").element();
     const arrowEl = page.getByTestId("global-live-previews-card-toggle-arrow").element();
     const filterEl = page.getByTestId("global-live-previews-filter-trigger").element();
     const cleanupEl = page.getByTestId("global-live-previews-cleanup-trigger").element();
-    expect(countEl.compareDocumentPosition(arrowEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
-    expect(arrowEl.compareDocumentPosition(filterEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+    expect(arrowEl.compareDocumentPosition(countEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(countEl.compareDocumentPosition(filterEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
       0,
     );
     expect(filterEl.compareDocumentPosition(cleanupEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
       0,
     );
 
-    // Collapsing hides the filter and cleanup controls while keeping the count left of the arrow.
+    // Collapsing hides the filter and cleanup controls while keeping the count on the right.
     const toggle = page.getByTestId("global-live-previews-card-toggle");
     await toggle.click();
     await expect.element(page.getByTestId("global-live-previews-card-count")).toBeVisible();
