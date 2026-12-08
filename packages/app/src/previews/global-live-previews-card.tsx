@@ -678,7 +678,6 @@ export function GlobalLivePreviewsCard({ onBeforeNavigate }: { onBeforeNavigate?
       icon={HEADING_ICON}
       count={visibleItems.length}
       countLabel={`${runningCount} active of ${items.length} live ${items.length === 1 ? "preview" : "previews"} across all workspaces`}
-      countPlacement="beforeArrow"
       actions={headerActions}
       actionsOnlyWhenExpanded
       testID="global-live-previews-card"
