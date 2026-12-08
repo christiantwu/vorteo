@@ -37,7 +37,7 @@ import {
 } from "./global-model";
 import { InstallationUpdateItem, useInstallationUpdate } from "./installation-update";
 
-const HEADING_ICON = <TaskCardIcon kind="question" />;
+const HEADING_ICON = <TaskCardIcon kind="question" size={14} />;
 const ThemedMaximize = withUnistyles(Maximize2);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
@@ -481,7 +481,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   expandActionButtonHoverable: hoverStyle(
     {
-      backgroundColor: theme.colors.surfaceSidebarHover,
+      backgroundColor: theme.colors.surface2,
       color: theme.colors.foreground,
     },
     { color: theme.colors.foregroundMuted },

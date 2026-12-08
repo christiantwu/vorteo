@@ -3377,7 +3377,7 @@ export function useRestartsAwaitingApproval(): number {
   return state.unlocked ? state.pendingJobs.length : (state.restartSummary?.requested ?? 0);
 }
 
-const SYSTEM_ATTENTION_ICON = <TaskCardIcon kind="systemAttention" />;
+const SYSTEM_ATTENTION_ICON = <TaskCardIcon kind="systemAttention" size={14} />;
 
 export function InstallationRestartBanner({
   placement = "sidebar",

@@ -20,6 +20,8 @@ import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
 import { CountBadge } from "@/components/ui/count-badge";
 import { usePanelStore } from "@/stores/panel-store";
 import { SUPPORTING_CARD_DEFAULTS } from "@/stores/panel-store/state";
+import { hoverStyle } from "@/styles/hover";
+import { useVortonTouch } from "@/vorton-touch";
 import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
 import { computeGlobalCardBudget, type GlobalCardAllocation } from "./global-card-budget";
 
@@ -159,6 +161,7 @@ export function GlobalCard({
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
+  const touch = useVortonTouch();
   const {
     maxBodyHeight,
     shown,
@@ -247,21 +250,31 @@ export function GlobalCard({
       <SidebarSurfaceContext.Provider value>
         <TaskCard scrollBody={false} flushBody flushFrame testID={testID} style={styles.section}>
           <TaskCardHeader>
-            <CardDisclosure
-              icon={icon}
-              title={title}
-              expanded={expanded}
-              onPress={toggle}
-              sidebarRow
-              count={actions ? undefined : badge}
-              testID={`${testID}-toggle`}
-            />
-            {actions ? (
-              <View style={styles.headerTrailing}>
-                {actions}
-                {badge}
-              </View>
-            ) : null}
+            <View
+              style={[
+                styles.headerRow,
+                touch ? styles.headerRowTouch : styles.headerRowDesktop,
+                styles.headerRowHoverable,
+              ]}
+              testID={`${testID}-header-row`}
+            >
+              <CardDisclosure
+                icon={icon}
+                title={title}
+                expanded={expanded}
+                onPress={toggle}
+                sidebarRow
+                hoverless
+                count={actions ? undefined : badge}
+                testID={`${testID}-toggle`}
+              />
+              {actions ? (
+                <View style={styles.headerTrailing}>
+                  {actions}
+                  {badge}
+                </View>
+              ) : null}
+            </View>
           </TaskCardHeader>
           <SidebarDisclosureBody expanded={expanded}>
             <SectionBody
@@ -326,6 +339,21 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 0,
     borderRadius: 0,
   },
+  // Full-width row highlight encompasses the disclosure trigger, trailing action icons, and count badge.
+  headerRow: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    borderRadius: theme.borderRadius.lg,
+  },
+  headerRowDesktop: {
+    height: 36,
+  },
+  headerRowTouch: {
+    height: 44,
+  },
+  headerRowHoverable: hoverStyle({ backgroundColor: theme.colors.surfaceSidebarHover }),
   // Keeps header actions to the left of the count badge, aligned with CardDisclosure's right rail.
   headerTrailing: {
     flexDirection: "row",
