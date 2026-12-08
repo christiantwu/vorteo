@@ -11,6 +11,7 @@ import {
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { isWeb } from "@/constants/platform";
 import { hoverStyle } from "@/styles/hover";
 
 export const ProfileLoadingSpinner = withUnistyles(LoadingSpinner, (theme) => ({
@@ -176,7 +177,10 @@ export const profileTileStyles = StyleSheet.create((theme) => ({
     minWidth: 0,
   },
   passThrough: { pointerEvents: "none" },
-  boxNone: { pointerEvents: "box-none" },
+  // CSS has no `box-none`; on web `none` lets tile clicks pass through to the sibling
+  // PressHighlight while interactive descendants (like AccountUsageDetails' reset wrapper) opt back
+  // in with `pointerEvents: "auto"`.
+  boxNone: isWeb ? { pointerEvents: "none" } : { pointerEvents: "box-none" },
   disabled: { opacity: 0.55 },
   singleLine: { height: 36, paddingVertical: 0 },
   touchRow: { height: 44 },
