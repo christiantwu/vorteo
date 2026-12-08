@@ -236,16 +236,31 @@ describe("GlobalLivePreviewsCard batch cleanup menu", () => {
       .element(page.getByTestId("global-live-previews-card-count"))
       .toHaveTextContent("4");
 
-    // Header actions sit before the far-right count badge in document order.
+    // Count badge sits immediately left of the accordion arrow; filter and cleanup sit to the right while expanded.
+    const countEl = page.getByTestId("global-live-previews-card-count").element();
+    const arrowEl = page.getByTestId("global-live-previews-card-toggle-arrow").element();
     const filterEl = page.getByTestId("global-live-previews-filter-trigger").element();
     const cleanupEl = page.getByTestId("global-live-previews-cleanup-trigger").element();
-    const countEl = page.getByTestId("global-live-previews-card-count").element();
+    expect(countEl.compareDocumentPosition(arrowEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(arrowEl.compareDocumentPosition(filterEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+      0,
+    );
     expect(filterEl.compareDocumentPosition(cleanupEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
       0,
     );
-    expect(cleanupEl.compareDocumentPosition(countEl) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
-      0,
-    );
+
+    // Collapsing hides the filter and cleanup controls while keeping the count left of the arrow.
+    const toggle = page.getByTestId("global-live-previews-card-toggle");
+    await toggle.click();
+    await expect.element(page.getByTestId("global-live-previews-card-count")).toBeVisible();
+    expect(
+      document.querySelector('[data-testid="global-live-previews-filter-trigger"]'),
+    ).toBeNull();
+    expect(
+      document.querySelector('[data-testid="global-live-previews-cleanup-trigger"]'),
+    ).toBeNull();
+    await toggle.click();
+    await expect.element(page.getByTestId("global-live-previews-filter-trigger")).toBeVisible();
 
     const trigger = page.getByTestId("global-live-previews-cleanup-trigger");
     await expect.element(trigger).toBeVisible();
