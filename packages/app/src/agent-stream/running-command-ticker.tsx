@@ -58,7 +58,9 @@ export const RunningCommandTicker = memo(function RunningCommandTicker({
     <View
       style={styles.container}
       testID="turn-working-command-ticker"
-      accessibilityLabel={state.targetText || undefined}
+      aria-hidden
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
     >
       <Text
         style={[state.displayedKind === "thought" ? styles.thoughtText : styles.text, textStyle]}
