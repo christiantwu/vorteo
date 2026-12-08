@@ -216,6 +216,7 @@ vi.mock("lucide-react-native", () => ({
   MessagesSquare: () => null,
   ShieldCheck: () => null,
   Target: () => null,
+  TriangleAlert: () => null,
   Users: () => null,
   Image: () => <span data-testid="media-icon" />,
   Paperclip: () => <span data-testid="file-icon" />,
