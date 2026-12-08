@@ -106,6 +106,7 @@ import {
   computeCanStartDictation,
   resolveAlternateSendAction,
   resolveComposerSurfacePresentation,
+  shouldKeepDraftVisibleDuringOverlay,
   resolveComposerSurfaceText,
   resolveMessageInputEnterAction,
   resolveRetainedSelection,
@@ -1762,7 +1763,16 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     );
     const showRealtimeOverlay = isRealtimeVoiceForCurrentAgent;
     const showOverlay = showDictationOverlay || showRealtimeOverlay;
-    const surfacePresentation = resolveComposerSurfacePresentation(showOverlay);
+    const keepDraftVisible = shouldKeepDraftVisibleDuringOverlay({
+      mobileComposerEnabled: mobileComposer.enabled,
+      showDictationOverlay,
+      isFullscreen,
+      hasLiveText,
+      attachmentCount: attachments.length,
+    });
+    const surfacePresentation = resolveComposerSurfacePresentation(showOverlay, {
+      keepDraftVisible,
+    });
 
     useEffect(() => {
       if (dictationStatus !== "idle") {
@@ -2249,16 +2259,22 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     // `.css-textinput-*` class and loses on source order — so a themed
     // `fontFamily` here is silently dropped while every other property lands.
     // An inline style outranks both classes. See docs/unistyles.md.
+    const dictationDraftClearanceStyle = resolveDictationDraftClearanceStyle(
+      keepDraftVisible,
+      dictationStatus,
+    );
     const textInputStyle = useMemo(
       () => [
         styles.textInput,
         mode.isMonospace && styles.textInputMonospace,
         mobileComposer.enabled && !isFullscreen && styles.mobileTextInput,
+        dictationDraftClearanceStyle,
         isFullscreen ? styles.fullscreenTextInput : composerHeightStyle,
         showFullscreenButton && !isFullscreen && styles.fullscreenTriggerInset,
       ],
       [
         composerHeightStyle,
+        dictationDraftClearanceStyle,
         mode.isMonospace,
         mobileComposer.enabled,
         isFullscreen,
@@ -2499,9 +2515,19 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         resetSubmitModifier,
       ],
     );
+    const toolbarStyle = useMemo(
+      () => [
+        styles.buttonRow,
+        {
+          opacity: surfacePresentation.toolbar.opacity,
+          pointerEvents: surfacePresentation.toolbar.pointerEvents,
+        },
+      ],
+      [surfacePresentation.toolbar.opacity, surfacePresentation.toolbar.pointerEvents],
+    );
     const toolbar = useMemo(
       () => (
-        <View style={styles.buttonRow}>
+        <View style={toolbarStyle}>
           {/* Toolbar left: attachment button + agent controls */}
           <View style={styles.leftButtonGroup}>
             <AttachmentDropdown
@@ -2527,6 +2553,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         </View>
       ),
       [
+        toolbarStyle,
         mode.showAttachments,
         isConnected,
         disabled,
@@ -2721,6 +2748,13 @@ const styles = StyleSheet.create((theme: Theme) => ({
   mobileTextInput: {
     paddingLeft: 10,
   },
+  // Clears the mobile dictation banner's top overhang and fade when existing draft text stays visible.
+  mobileDictationDraftClearance: {
+    marginBottom: theme.spacing[4],
+  },
+  mobileDictationFailedDraftClearance: {
+    marginBottom: theme.spacing[12],
+  },
   // Reserve room for the top-right fullscreen button only once a draft hits max mobile lines.
   fullscreenTriggerInset: { paddingRight: 52 },
   mobileQueueAction: {
@@ -2910,6 +2944,13 @@ const styles = StyleSheet.create((theme: Theme) => ({
     justifyContent: "flex-end",
   },
 })) as unknown as Record<string, object>;
+
+function resolveDictationDraftClearanceStyle(keepDraftVisible: boolean, dictationStatus: string) {
+  if (!keepDraftVisible) return undefined;
+  return dictationStatus === "failed"
+    ? styles.mobileDictationFailedDraftClearance
+    : styles.mobileDictationDraftClearance;
+}
 
 const ThemedPlus = withUnistyles(Plus);
 const ThemedMic = withUnistyles(Mic);
