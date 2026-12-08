@@ -64,7 +64,7 @@ vi.mock("@/agent-stream/columns/layout", async () => {
 });
 
 vi.mock("@/execution-installation/environment-icon", () => ({
-  ExecutionEnvironmentIcon: () => null,
+  ExecutionEnvironmentIcon: () => <span data-testid="execution-environment-icon" />,
 }));
 
 vi.mock("@/provider-usage/reconnect-control", () => ({
@@ -73,7 +73,7 @@ vi.mock("@/provider-usage/reconnect-control", () => ({
 
 vi.mock("@/constants/layout", () => ({
   NEW_WORKSPACE_CARD_HEIGHT: 360,
-  useIsCompactFormFactor: () => true,
+  useIsCompactFormFactor: () => false,
 }));
 
 vi.mock("@/components/ui/combobox", () => ({
@@ -137,7 +137,7 @@ afterEach(() => {
 });
 
 describe("PresetControls trigger", () => {
-  it("renders clean profile text and provider icon without the circled percent donut chart", () => {
+  it("renders the quota donut with the provider icon inside instead of percent text and omits the Host/Dev icon", () => {
     act(() => {
       root.render(
         <PresetControls
@@ -155,7 +155,11 @@ describe("PresetControls trigger", () => {
     expect(trigger).not.toBeNull();
     expect(trigger?.textContent).toContain("Antigravity N");
     expect(trigger?.textContent).not.toContain("52%");
-    const icon = trigger?.querySelector('[data-testid="preset-provider-icon"]');
+
+    const ring = trigger?.querySelector('[data-testid="preset-remaining-ring"]');
+    expect(ring).not.toBeNull();
+    const icon = ring?.querySelector('[data-testid="preset-provider-icon"]');
     expect(icon?.getAttribute("data-provider")).toBe("antigravity");
+    expect(trigger?.querySelector('[data-testid="execution-environment-icon"]')).toBeNull();
   });
 });
