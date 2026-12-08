@@ -2,6 +2,20 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.703 - 2026-12-07
+
+Release preparation for 26.12.703: 26.12.702 plus the turn footer and Live previews header updates and the test fixes. 26.12.702 was not tagged.
+
+### Changed
+
+- Show assistant turn work duration and absolute completion timestamp simultaneously at the end of each response instead of swapping on hover.
+- Moved the Live previews count badge immediately left of the accordion arrow and restricted the filter and cleanup header buttons to the expanded state.
+
+### Fixed
+
+- Added missing `ActionFooterLeading` and `TriangleAlert` mock exports in `factory-project-actions.test.tsx` and `attachment-summary.test.tsx`.
+- Updated `expectNoCollapsedVisibleComposer` to allow the 28px single-line mobile composer textarea height introduced in PR #856, updated two `composer-whitespace.spec.ts` assertions (alert scoping and 8-line fullscreen trigger draft), and widened the pre-acknowledgement delay in `agent-message-rewind.spec.ts` from 2000ms to 5000ms to prevent CI hover races.
+
 ## 26.12.702 - 2026-12-07
 
 Release preparation for 26.12.702: sidebar, Live previews, Open questions links, mobile composer and running command ticker updates, plus the release upgrade fixes prepared as 26.12.701.

@@ -1,5 +1,13 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.703 from main after pull requests 866 through 868 and their 3 change fragments, for the owner's production release installed on VortLab. It supersedes the untagged 26.12.702, whose full suite found the test regressions 868 fixes. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-07): No maintenance or migration work required; pure UI display update in AssistantTurnFooter.
+
+Maintenance review (2026-12-07): No maintenance or migration work required; pure UI layout update in Live previews and CardDisclosure.
+
+Maintenance review (2026-12-07): Test-only fixes; no runtime or migration changes required.
+
 Release preparation review: assembled 26.12.702 from main after pull requests 852 through 864 and their 15 change fragments, for the owner's production release installed on VortLab. It includes the untagged 26.12.701 preparation. Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-07): Added `shouldReserveColumnFade` in `packages/app/src/agent-stream/bottom-overlay-inset.ts` so `COLUMN_FADE_HEIGHT` tail clearance is only reserved when `columns.split && isNative && !inlineCardsHost` (matching `<ColumnFade />` in `columns/layout.tsx`, since web uses a dynamic CSS scroll mask that shrinks to `0 px` at bottom scroll), and updated desktop `WebStreamViewport` bottom padding to `FLOATING_PANEL_INSET * 2`.
