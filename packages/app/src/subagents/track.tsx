@@ -477,80 +477,85 @@ export function SubagentsTrackRow({
         />
       );
       return (
-        <>
+        <Tooltip
+          open={detailsOpen}
+          onOpenChange={changeDetailsOpen}
+          delayDuration={250}
+          enabledOnDesktop
+          enabledOnMobile
+        >
           {/* The status icon and title reveal everything the row no longer prints. */}
-          <Tooltip
-            open={detailsOpen}
-            onOpenChange={changeDetailsOpen}
-            delayDuration={250}
-            enabledOnDesktop
-            enabledOnMobile
-          >
-            <TooltipTrigger asChild>
-              <View
-                style={[styles.rowMain, inline && styles.rowMainInline]}
-                testID={`subagents-track-details-${row.id}`}
+          <TooltipTrigger asChild>
+            <View
+              style={[styles.rowMain, inline && styles.rowMainInline]}
+              testID={`subagents-track-details-${row.id}`}
+            >
+              {inline ? (
+                <TaskCardRowIcon testID={`subagents-track-icon-${row.id}`}>{icon}</TaskCardRowIcon>
+              ) : (
+                icon
+              )}
+              <Text
+                style={[styles.rowLabel, inline && taskCardStyles.rowText]}
+                numberOfLines={1}
+                testID={`subagents-track-label-${row.id}`}
               >
-                {inline ? (
-                  <TaskCardRowIcon testID={`subagents-track-icon-${row.id}`}>
-                    {icon}
-                  </TaskCardRowIcon>
-                ) : (
-                  icon
-                )}
+                {displayLabel}
+              </Text>
+              {remoteHostLabel ? (
                 <Text
-                  style={[styles.rowLabel, inline && taskCardStyles.rowText]}
+                  style={styles.rowTrailing}
                   numberOfLines={1}
-                  testID={`subagents-track-label-${row.id}`}
+                  testID={`subagents-track-host-${row.id}`}
                 >
-                  {displayLabel}
+                  {remoteHostLabel}
                 </Text>
-                {remoteHostLabel ? (
-                  <Text
-                    style={styles.rowTrailing}
-                    numberOfLines={1}
-                    testID={`subagents-track-host-${row.id}`}
-                  >
-                    {remoteHostLabel}
-                  </Text>
-                ) : null}
-              </View>
-            </TooltipTrigger>
-            <TooltipContent maxWidth={440} testID={`subagents-track-tooltip-${row.id}`}>
-              <TooltipText label={displayLabel} description={detailsText || undefined} />
-            </TooltipContent>
-          </Tooltip>
-          {canArchive ? (
-            <SubagentRowActions
-              compact={isCompact}
-              inline={inline}
-              rowId={row.id}
-              displayLabel={displayLabel}
-              revealOnHover={!actionsAlwaysVisible}
-              onDetachPress={canDetach ? handleDetachPress : undefined}
-              onArchivePress={handleArchivePress}
-              providerNative={row.kind === "provider"}
-            />
-          ) : null}
-        </>
+              ) : null}
+            </View>
+          </TooltipTrigger>
+          <TooltipContent maxWidth={440} testID={`subagents-track-tooltip-${row.id}`}>
+            <TooltipText label={displayLabel} description={detailsText || undefined} />
+          </TooltipContent>
+        </Tooltip>
       );
     },
     [
       inline,
-      actionsAlwaysVisible,
       changeDetailsOpen,
       detailsOpen,
       detailsText,
       displayLabel,
-      handleArchivePress,
-      handleDetachPress,
-      canArchive,
-      canDetach,
       presentation,
       remoteHostLabel,
       row.id,
-      row.kind,
+    ],
+  );
+
+  const trailingActions = useMemo(
+    () =>
+      canArchive ? (
+        <SubagentRowActions
+          compact={isCompact}
+          inline={inline}
+          rowId={row.id}
+          displayLabel={displayLabel}
+          revealOnHover={!actionsAlwaysVisible}
+          onDetachPress={canDetach ? handleDetachPress : undefined}
+          onArchivePress={handleArchivePress}
+          providerNative={row.kind === "provider"}
+        />
+      ) : undefined,
+    [
+      actionsAlwaysVisible,
+      canArchive,
+      canDetach,
+      displayLabel,
+      handleArchivePress,
+      handleDetachPress,
+      inline,
       isCompact,
+      row.id,
+      row.kind,
     ],
   );
 
@@ -564,6 +569,7 @@ export function SubagentsTrackRow({
       testID={`subagents-track-row-${row.id}`}
       opensPage={sheetTabId ?? undefined}
       onPress={handlePress}
+      trailing={trailingActions}
     >
       {renderRow}
     </ComposerTrackRow>
