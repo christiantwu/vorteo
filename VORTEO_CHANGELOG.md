@@ -2,6 +2,14 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.900 - 2026-12-09
+
+Release preparation for 26.12.900: 26.12.803 plus the New Workspace environment selector fix. 26.12.803 was not tagged.
+
+### Fixed
+
+- Move the 1px selection border onto `ProfileSelectorTile`'s sibling `PressHighlight` button so button-level selection checks (`expectNewWorkspaceHost`) distinguish selected and unselected environment tiles accurately, and update `new-workspace-entry.spec.ts` to match the separated tile container and button DOM structure introduced in PR #884.
+
 ## 26.12.803 - 2026-12-08
 
 Release preparation for 26.12.803: the all-in-one production release with everything since stable 26.12.700, including the release upgrade fixes from #852 and #897. 26.12.800 through 26.12.802 were not tagged.
