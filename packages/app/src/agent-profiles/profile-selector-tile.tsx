@@ -60,6 +60,7 @@ export function ProfileSelectorTile({
     ({ pressed }: PressableStateCallbackType) => [
       NativeStyleSheet.absoluteFill,
       profileTileStyles.pressOverlay,
+      selected && profileTileStyles.selectedBorder,
       !disabled &&
         pressed &&
         (selected ? profileTileStyles.selectedInteraction : profileTileStyles.interaction),
@@ -160,12 +161,13 @@ export const profileTileStyles = StyleSheet.create((theme) => ({
     paddingRight: theme.spacing[1.5],
     paddingVertical: theme.spacing[3],
     borderRadius: theme.borderRadius.xl,
-    borderWidth: 1,
-    borderColor: "transparent",
   },
   pressOverlay: {
     borderRadius: theme.borderRadius.xl,
+    borderWidth: 1,
+    borderColor: "transparent",
   },
+  selectedBorder: { borderColor: theme.colors.accent },
   leadingSlot: {
     width: 16,
     alignItems: "center",
@@ -185,7 +187,7 @@ export const profileTileStyles = StyleSheet.create((theme) => ({
   singleLine: { height: 36, paddingVertical: 0 },
   touchRow: { height: 44 },
   inlineTitle: { flex: 2 },
-  selected: { borderColor: theme.colors.accent, backgroundColor: theme.colors.accentSubtle },
+  selected: { backgroundColor: theme.colors.accentSubtle },
   interaction: { backgroundColor: theme.colors.surface3 },
   selectedInteraction: { backgroundColor: theme.colors.accentSubtleHovered },
   // Browser-owned hover with the same fills as press, so the highlight never sticks.
