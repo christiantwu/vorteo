@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/expo-two-way-audio",
-  "version": "26.12.803",
+  "version": "26.12.900",
   "description": "Native module for two way audio streaming",
   "keywords": [
     "ExpoTwoWayAudio",

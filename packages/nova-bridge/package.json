@@ -1,6 +1,6 @@
 {
   "name": "@getpaseo/nova-bridge",
-  "version": "26.12.803",
+  "version": "26.12.900",
   "private": true,
   "type": "module",
   "scripts": {

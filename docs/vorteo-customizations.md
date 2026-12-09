@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.900 from main after pull request 900 and its change fragment, the owner's all-in-one production release to be installed on VortLab. It supersedes the untagged 26.12.803, whose full suite found the New Workspace environment selector failure 900 fixes. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-09): - Scope: `packages/app/src/agent-profiles/profile-selector-tile.tsx`, `packages/app/src/agent-profiles/profile-selector-tile.browser.test.tsx`, and `packages/app/e2e/browser/new-workspace-entry.spec.ts`. - Verification: `profile-selector-tile.test.tsx` (1/1), cold-cache Chromium `profile-selector-tile.browser.test.tsx` (1/1), and full Playwright `e2e/browser/new-workspace-entry.spec.ts --project=browser` (6 passed, 0 failed, 1 fixme skipped).
+
 Release preparation review: assembled 26.12.803 from main after pull requests 886, 887, 890, 891 and 895 through 898 and their 8 change fragments, for the owner's all-in-one production release installed on VortLab. It carries everything prepared as the untagged 26.12.802, plus the release upgrade fixes from 852 and 897 (which supersedes 872). Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-08): - Scoped to `packages/app/src/composer/input/input.tsx`, `packages/app/src/composer/index.tsx`, and `packages/app/src/agent-profiles/preset-controls.tsx`; no protocol, state, or behavior changes.
