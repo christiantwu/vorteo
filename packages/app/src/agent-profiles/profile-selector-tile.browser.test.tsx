@@ -84,5 +84,28 @@ describe("ProfileSelectorTile browser hit testing", () => {
     });
     expect(onReset).toHaveBeenCalledTimes(1);
     expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Selection border sits on the tile's accessible button so selection checks distinguish states.
+    const tileButton = container.querySelector('[aria-label="E2E mock"]') as HTMLElement | null;
+    expect(tileButton).not.toBeNull();
+    expect(getComputedStyle(tileButton!).borderTopColor).toBe("rgba(0, 0, 0, 0)");
+
+    act(() => {
+      root.render(
+        <View style={styles.host}>
+          <ProfileSelectorTile
+            label="E2E mock"
+            singleLine
+            selected
+            subtitle={subtitle}
+            onPress={onSelect}
+            testID="preset-row-e2e-mock"
+          />
+        </View>,
+      );
+    });
+    const selectedButton = container.querySelector('[aria-label="E2E mock"]') as HTMLElement | null;
+    expect(selectedButton).not.toBeNull();
+    expect(getComputedStyle(selectedButton!).borderTopColor).not.toBe("rgba(0, 0, 0, 0)");
   });
 });
