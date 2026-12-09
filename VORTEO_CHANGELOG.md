@@ -2,6 +2,31 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.803 - 2026-12-08
+
+Release preparation for 26.12.803: the all-in-one production release with everything since stable 26.12.700, including the release upgrade fixes from #852 and #897. 26.12.800 through 26.12.802 were not tagged.
+
+### Fixed
+
+- Make horizontal gaps between all composer bottom-row controls uniform (`spacing[1.5]`) and remove the extra centering and horizontal padding on the profile selector trigger that created excess space to the right of the Add Media button.
+- Render trailing row actions in `ComposerTrackRow` as siblings outside the row `Pressable` so inline `SubagentsTrackRow` items no longer nest `<button>` inside `<button>`.
+- Remove duplicate `send-to-factory` and `make-foreman` menu entries from `buildWorkspaceTabMenuEntries` so agent tab menus no longer log duplicate React key errors.
+
+### Fixes
+
+- Release updates on a Host installed through source updates no longer stop before the safety snapshot with "the histories conflict". The coordinator now fetches the installed commit from its source-update repository before checking and staging the release, and reports Git's own error if it cannot.
+
+### Changed
+
+- Polish the edit queued message surface with composer-matched padding, auto-sizing input height, clickable thumbnails for newly added images, a bottom-left `+` Add images button matching the composer, and no local "Draft saved on this device" footer text or extra spacing above Cancel and Save.
+- Keep existing composer text and attachments visible above the active mobile dictation banner instead of hiding the message area into a blank gap, while still hiding the bottom toolbar behind the banner.
+- Anchor the draggable Live Dev button to its nearest viewport corner so resizing the window preserves its corner position, while migrating previously saved top-left positions.
+- Show sent image attachments in message history as clickable 48×48 thumbnails that open the full-size image lightbox, instead of plain filenames.
+
+### Live tweaks
+
+- Keep non-role standing and scheduled workspaces visible in the project Standing section for Lean Factory projects instead of folding them into Factory where leanTiles omits them.
+
 ## 26.12.802 - 2026-12-08
 
 Release preparation for 26.12.802: 26.12.801 plus the profile selector, Live Dev button, dictation, card hover, pinned turn work, tool-call scrolling, terminal reconnect and profile tile click fixes. 26.12.801 was not tagged.
