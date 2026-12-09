@@ -6,40 +6,138 @@ const MARKER_POSITION_STORAGE_KEY = "vorteo.live-dev-marker.position";
 const DRAG_THRESHOLD_PX = 6;
 const MARKER_EDGE_MARGIN = 8;
 
-interface MarkerPosition {
+type HorizontalAnchor = "left" | "right";
+type VerticalAnchor = "top" | "bottom";
+
+interface CornerMarkerPosition {
+  anchorX: HorizontalAnchor;
+  offsetX: number;
+  anchorY: VerticalAnchor;
+  offsetY: number;
+}
+
+interface LegacyMarkerPosition {
   x: number;
   y: number;
 }
 
-function clampMarkerPosition(
-  position: MarkerPosition,
+function readMarkerDimensions(marker: HTMLDetailsElement): { width: number; height: number } {
+  const summary = marker.querySelector("summary");
+  const rect = (summary ?? marker).getBoundingClientRect();
+  return {
+    width: rect.width || 36,
+    height: rect.height || 36,
+  };
+}
+
+function clampCornerPosition(
+  position: CornerMarkerPosition,
   markerWidth: number,
   markerHeight: number,
   viewportWidth: number,
   viewportHeight: number,
-): MarkerPosition {
-  const maxX = Math.max(MARKER_EDGE_MARGIN, viewportWidth - markerWidth - MARKER_EDGE_MARGIN);
-  const maxY = Math.max(MARKER_EDGE_MARGIN, viewportHeight - markerHeight - MARKER_EDGE_MARGIN);
+): CornerMarkerPosition {
+  const maxOffsetX = Math.max(MARKER_EDGE_MARGIN, viewportWidth - markerWidth - MARKER_EDGE_MARGIN);
+  const maxOffsetY = Math.max(
+    MARKER_EDGE_MARGIN,
+    viewportHeight - markerHeight - MARKER_EDGE_MARGIN,
+  );
   return {
-    x: Math.min(Math.max(position.x, MARKER_EDGE_MARGIN), maxX),
-    y: Math.min(Math.max(position.y, MARKER_EDGE_MARGIN), maxY),
+    anchorX: position.anchorX,
+    offsetX: Math.min(Math.max(position.offsetX, MARKER_EDGE_MARGIN), maxOffsetX),
+    anchorY: position.anchorY,
+    offsetY: Math.min(Math.max(position.offsetY, MARKER_EDGE_MARGIN), maxOffsetY),
   };
 }
 
-function readStoredMarkerPosition(): MarkerPosition | null {
+function markerPositionFromCoords(
+  left: number,
+  top: number,
+  markerWidth: number,
+  markerHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): CornerMarkerPosition {
+  const maxLeft = Math.max(MARKER_EDGE_MARGIN, viewportWidth - markerWidth - MARKER_EDGE_MARGIN);
+  const maxTop = Math.max(MARKER_EDGE_MARGIN, viewportHeight - markerHeight - MARKER_EDGE_MARGIN);
+  const clampedLeft = Math.min(Math.max(left, MARKER_EDGE_MARGIN), maxLeft);
+  const clampedTop = Math.min(Math.max(top, MARKER_EDGE_MARGIN), maxTop);
+  const anchorX: HorizontalAnchor =
+    clampedLeft + markerWidth / 2 >= viewportWidth / 2 ? "right" : "left";
+  const anchorY: VerticalAnchor =
+    clampedTop + markerHeight / 2 >= viewportHeight / 2 ? "bottom" : "top";
+  const offsetX = anchorX === "left" ? clampedLeft : viewportWidth - (clampedLeft + markerWidth);
+  const offsetY = anchorY === "top" ? clampedTop : viewportHeight - (clampedTop + markerHeight);
+  return clampCornerPosition(
+    { anchorX, offsetX, anchorY, offsetY },
+    markerWidth,
+    markerHeight,
+    viewportWidth,
+    viewportHeight,
+  );
+}
+
+function isHorizontalAnchor(value: unknown): value is HorizontalAnchor {
+  return value === "left" || value === "right";
+}
+
+function isVerticalAnchor(value: unknown): value is VerticalAnchor {
+  return value === "top" || value === "bottom";
+}
+
+function parseStoredMarkerPosition(
+  parsed: Partial<CornerMarkerPosition & LegacyMarkerPosition>,
+  markerWidth: number,
+  markerHeight: number,
+): CornerMarkerPosition | null {
+  if (
+    isHorizontalAnchor(parsed.anchorX) &&
+    isVerticalAnchor(parsed.anchorY) &&
+    typeof parsed.offsetX === "number" &&
+    typeof parsed.offsetY === "number" &&
+    Number.isFinite(parsed.offsetX) &&
+    Number.isFinite(parsed.offsetY)
+  ) {
+    return {
+      anchorX: parsed.anchorX,
+      offsetX: parsed.offsetX,
+      anchorY: parsed.anchorY,
+      offsetY: parsed.offsetY,
+    };
+  }
+  if (
+    typeof parsed.x === "number" &&
+    typeof parsed.y === "number" &&
+    Number.isFinite(parsed.x) &&
+    Number.isFinite(parsed.y)
+  ) {
+    return markerPositionFromCoords(
+      parsed.x,
+      parsed.y,
+      markerWidth,
+      markerHeight,
+      window.innerWidth,
+      window.innerHeight,
+    );
+  }
+  return null;
+}
+
+function readStoredMarkerPosition(
+  markerWidth: number,
+  markerHeight: number,
+): CornerMarkerPosition | null {
   try {
     const raw = window.localStorage.getItem(MARKER_POSITION_STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<MarkerPosition>;
-    if (typeof parsed.x !== "number" || typeof parsed.y !== "number") return null;
-    if (!Number.isFinite(parsed.x) || !Number.isFinite(parsed.y)) return null;
-    return { x: parsed.x, y: parsed.y };
+    const parsed = JSON.parse(raw) as Partial<CornerMarkerPosition & LegacyMarkerPosition>;
+    return parseStoredMarkerPosition(parsed, markerWidth, markerHeight);
   } catch {
     return null;
   }
 }
 
-function writeStoredMarkerPosition(position: MarkerPosition): void {
+function writeStoredMarkerPosition(position: CornerMarkerPosition): void {
   try {
     window.localStorage.setItem(MARKER_POSITION_STORAGE_KEY, JSON.stringify(position));
   } catch {
@@ -47,27 +145,31 @@ function writeStoredMarkerPosition(position: MarkerPosition): void {
   }
 }
 
-function applyMarkerPosition(marker: HTMLDetailsElement, position: MarkerPosition): MarkerPosition {
-  const summary = marker.querySelector("summary");
-  const rect = (summary ?? marker).getBoundingClientRect();
-  const width = rect.width || 36;
-  const height = rect.height || 36;
-  const clamped = clampMarkerPosition(
+function applyMarkerPosition(
+  marker: HTMLDetailsElement,
+  position: CornerMarkerPosition,
+): CornerMarkerPosition {
+  const { width, height } = readMarkerDimensions(marker);
+  const clamped = clampCornerPosition(
     position,
     width,
     height,
     window.innerWidth,
     window.innerHeight,
   );
-  marker.style.left = `${clamped.x}px`;
-  marker.style.top = `${clamped.y}px`;
-  marker.style.right = "auto";
-  marker.style.bottom = "auto";
+  marker.style.left = clamped.anchorX === "left" ? `${clamped.offsetX}px` : "auto";
+  marker.style.right = clamped.anchorX === "right" ? `${clamped.offsetX}px` : "auto";
+  marker.style.top = clamped.anchorY === "top" ? `${clamped.offsetY}px` : "auto";
+  marker.style.bottom = clamped.anchorY === "bottom" ? `${clamped.offsetY}px` : "auto";
 
+  const left =
+    clamped.anchorX === "left" ? clamped.offsetX : window.innerWidth - clamped.offsetX - width;
+  const top =
+    clamped.anchorY === "top" ? clamped.offsetY : window.innerHeight - clamped.offsetY - height;
   const panel = marker.querySelector<HTMLElement>(".vldm-panel, [data-live-dev-panel]");
   if (panel) {
-    const openRight = clamped.x + width / 2 < window.innerWidth / 2;
-    const openBelow = clamped.y < 220;
+    const openRight = left + width / 2 < window.innerWidth / 2;
+    const openBelow = top < 220;
     panel.style.left = openRight ? "0px" : "auto";
     panel.style.right = openRight ? "auto" : "0px";
     panel.style.top = openBelow ? `${height + 10}px` : "auto";
@@ -78,7 +180,7 @@ function applyMarkerPosition(marker: HTMLDetailsElement, position: MarkerPositio
 
 /**
  * Makes a Live dev floating marker draggable via mouse or touch while preserving tap-to-open.
- * Restores and clamps the saved viewport position across reloads and resizes.
+ * Anchors the saved position to the nearest viewport corner across reloads and resizes.
  */
 export function attachDraggableMarker(marker: HTMLDetailsElement): () => void {
   const summary = marker.querySelector("summary");
@@ -88,9 +190,10 @@ export function attachDraggableMarker(marker: HTMLDetailsElement): () => void {
   summary.style.userSelect = "none";
   summary.style.cursor = "grab";
 
-  let currentPosition = readStoredMarkerPosition();
+  const initialDimensions = readMarkerDimensions(marker);
+  let currentPosition = readStoredMarkerPosition(initialDimensions.width, initialDimensions.height);
   if (currentPosition) {
-    currentPosition = applyMarkerPosition(marker, currentPosition);
+    applyMarkerPosition(marker, currentPosition);
   }
 
   let drag: {
@@ -133,10 +236,16 @@ export function attachDraggableMarker(marker: HTMLDetailsElement): () => void {
       }
     }
     event.preventDefault();
-    currentPosition = applyMarkerPosition(marker, {
-      x: drag.originX + dx,
-      y: drag.originY + dy,
-    });
+    const { width, height } = readMarkerDimensions(marker);
+    const nextPosition = markerPositionFromCoords(
+      drag.originX + dx,
+      drag.originY + dy,
+      width,
+      height,
+      window.innerWidth,
+      window.innerHeight,
+    );
+    currentPosition = applyMarkerPosition(marker, nextPosition);
   };
 
   const finishDrag = (event: PointerEvent) => {
@@ -158,7 +267,7 @@ export function attachDraggableMarker(marker: HTMLDetailsElement): () => void {
 
   const onResize = () => {
     if (!currentPosition) return;
-    currentPosition = applyMarkerPosition(marker, currentPosition);
+    applyMarkerPosition(marker, currentPosition);
   };
 
   summary.addEventListener("pointerdown", onPointerDown);
