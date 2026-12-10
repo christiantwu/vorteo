@@ -3511,7 +3511,10 @@ export function createInstallationServer(
     res.json({
       ...requireUpdates().agentStatus(),
       ...(releaseRuntime
-        ? { coordinatorFollow: releaseRuntime.coordinatorFollow.agentStatus() }
+        ? {
+            current: releaseRuntime.upgradeStatus().current,
+            coordinatorFollow: releaseRuntime.coordinatorFollow.agentStatus(),
+          }
         : {}),
       coordinatorSettings: coordinatorSettings.status(),
     });
