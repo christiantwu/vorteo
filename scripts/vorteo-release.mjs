@@ -214,8 +214,95 @@ function foldIntoNotes(root, version, date, fragments) {
   for (const fragment of fragments) rmSync(path.join(root, fragment.file));
 }
 
+function checkBetaHead(root, remote, branch, head, version) {
+  const headVersion = JSON.parse(git(root, ["show", `${head}:package.json`])).version;
+  if (isVersion(headVersion) && compareVersions(headVersion, version) > 0) {
+    throw new ReleaseRefusal(
+      `${headVersion} at ${head.slice(0, 9)} on ${remote}/${branch} superseded ${version}.`,
+    );
+  }
+}
+
+function receiptJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    throw new ReleaseRefusal("Cannot read acceptance receipt JSON.");
+  }
+}
+
+function validTime(value) {
+  if (typeof value !== "string") return false;
+  const match =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(
+      value,
+    );
+  return (
+    match &&
+    Number.isFinite(Date.parse(value)) &&
+    new Date(match[1]).toISOString().startsWith(match[1])
+  );
+}
+
+function binding({ root, commit, channel }) {
+  assertChannel(channel);
+  const sha = git(root, ["rev-parse", "--verify", `${commit}^{commit}`]);
+  const releaseVersion = JSON.parse(git(root, ["show", `${sha}:package.json`])).version;
+  if (!isVersion(releaseVersion))
+    throw new ReleaseRefusal("Receipt needs a calendar release version.");
+  return {
+    version: 1,
+    channel,
+    releaseVersion,
+    commit: sha,
+    tree: git(root, ["rev-parse", `${sha}^{tree}`]),
+  };
+}
+
+export function verifyAcceptanceReceipt(plan, input) {
+  const receipt = typeof input === "string" ? receiptJson(input) : input;
+  const expected = binding(plan);
+  function requireField(ok, name) {
+    if (!ok) throw new ReleaseRefusal(`Invalid acceptance receipt field: ${name}.`);
+  }
+  for (const [key, value] of Object.entries(expected)) requireField(receipt?.[key] === value, key);
+  const { preparedBy, acceptedBy, evidence } = receipt;
+  const filled = (value) => typeof value === "string" && value.trim().length > 0;
+  for (const key of ["installation", "repository", "branch"])
+    requireField(filled(preparedBy?.[key]), `preparedBy.${key}`);
+  requireField(
+    preparedBy.pr === undefined || (Number.isSafeInteger(preparedBy.pr) && preparedBy.pr > 0),
+    "preparedBy.pr",
+  );
+  requireField(filled(acceptedBy?.installation), "acceptedBy.installation");
+  requireField(acceptedBy.reviewedCommit === expected.commit, "acceptedBy.reviewedCommit");
+  requireField(validTime(acceptedBy.acceptedAt), "acceptedBy.acceptedAt");
+  const effective = acceptedBy.effectiveCommit;
+  requireField(
+    typeof effective === "string" && /^[a-f0-9]{40}$/.test(effective),
+    "acceptedBy.effectiveCommit",
+  );
+  requireField(Array.isArray(evidence) && evidence.length > 0, "evidence");
+  for (const item of evidence)
+    requireField(
+      filled(item?.kind) && filled(item.summary) && (item.ref === undefined || filled(item.ref)),
+      "evidence",
+    );
+  if (git(plan.root, ["cat-file", "-t", effective], { allowFailure: true }) === "commit") {
+    requireField(
+      git(plan.root, ["rev-parse", `${effective}^{tree}`]) === expected.tree,
+      "acceptedBy.effectiveCommit tree",
+    );
+  }
+  return receipt;
+}
+
+export function createAcceptanceReceipt(plan, { preparedBy, acceptedBy, evidence }) {
+  return verifyAcceptanceReceipt(plan, { ...binding(plan), preparedBy, acceptedBy, evidence });
+}
+
 /** Checks a tag request against the release branch and existing tags without changing anything. */
-export function prepareTag({ cwd, channel, commit, remote = "origin", branch }) {
+export function prepareTag({ cwd, channel, commit, remote = "origin", branch, acceptanceReceipt }) {
   assertChannel(channel);
   // A GitHub merge commit shares its head's version, so the commit is always explicit:
   // the one the installation actually installed.
@@ -272,7 +359,21 @@ export function prepareTag({ cwd, channel, commit, remote = "origin", branch }) 
     }
   }
   const previous = newest?.version ?? null;
-  return { root, remote, channel, commit: sha, version, name, previous };
+  if (channel === "beta") checkBetaHead(root, remote, releaseBranch, branchHead, version);
+  const plan = {
+    root,
+    remote,
+    branch: releaseBranch,
+    channel,
+    commit: sha,
+    tree: git(root, ["rev-parse", `${sha}^{tree}`]),
+    version,
+    name,
+    previous,
+  };
+  if (acceptanceReceipt !== undefined)
+    plan.acceptanceReceipt = verifyAcceptanceReceipt(plan, acceptanceReceipt);
+  return plan;
 }
 
 /**
@@ -283,6 +384,18 @@ export function prepareTag({ cwd, channel, commit, remote = "origin", branch }) 
 export function createTag(plan, env = process.env, { date } = {}) {
   const gitleaks = findGitleaks(env);
   if (!gitleaks) throw new ReleaseRefusal("Gitleaks is needed for the pre-push secret scan.");
+  if (plan.acceptanceReceipt !== undefined) verifyAcceptanceReceipt(plan, plan.acceptanceReceipt);
+  if (plan.channel === "beta") {
+    const branch = plan.branch ?? RELEASE_BRANCHES.beta;
+    git(plan.root, ["fetch", "--no-tags", "--quiet", plan.remote, branch]);
+    checkBetaHead(
+      plan.root,
+      plan.remote,
+      branch,
+      git(plan.root, ["rev-parse", "FETCH_HEAD"]),
+      plan.version,
+    );
+  }
   const label = `Vorteo ${plan.version} (${plan.channel})`;
   git(plan.root, ["tag", "--annotate", "--message", label, plan.name, plan.commit]);
   try {
@@ -456,7 +569,18 @@ function main() {
   const [command, ...rest] = process.argv.slice(2);
   const args = parseArgs(rest, {
     flags: ["release", "dry-run"],
-    options: ["channel", "installed", "commit", "remote", "branch", "repo", "date", "notes-file"],
+    options: [
+      "channel",
+      "installed",
+      "commit",
+      "remote",
+      "branch",
+      "repo",
+      "date",
+      "notes-file",
+      "acceptance-receipt",
+      "metadata",
+    ],
   });
   const remote = args.remote ?? "origin";
   const root = repositoryRoot(process.cwd());
@@ -488,6 +612,16 @@ function main() {
     );
     return;
   }
+  if (command === "receipt") {
+    if (!args.commit || Boolean(args.metadata) === Boolean(args["acceptance-receipt"]))
+      throw new ReleaseRefusal("Supply --commit and one of --metadata or --acceptance-receipt.");
+    const plan = { root, commit: args.commit, channel: args.channel };
+    const receipt = args.metadata
+      ? createAcceptanceReceipt(plan, receiptJson(args.metadata))
+      : verifyAcceptanceReceipt(plan, args["acceptance-receipt"]);
+    console.log(JSON.stringify(receipt, null, 2));
+    return;
+  }
   if (command !== "tag") {
     throw new ReleaseRefusal("Usage: vorteo-release.mjs prepare|list|latest|tag …");
   }
@@ -503,6 +637,7 @@ function main() {
     commit: args.commit,
     remote,
     branch: args.branch,
+    acceptanceReceipt: args["acceptance-receipt"],
   });
   console.log(`${plan.name} -> ${plan.commit} (${plan.version})`);
   if (args["dry-run"]) {

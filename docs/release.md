@@ -925,3 +925,16 @@ Every entry covers `previous stable release → release source`: first beta, lat
 - [ ] EAS Android `submit_android` succeeds, putting the build on its Play Store track
 - [ ] The [reconcile PR](#reconcile-main) brought the shipped changelog entries and version into `main`
 - [ ] The release heartbeat was created after the tag push and deleted only after every item above passed
+
+### Cross-installation release acceptance
+
+Beta tagging checks the fetched release branch’s package version during preparation and fetches again immediately before creating the tag. A higher version supersedes the candidate. Later commits with the same version still permit tagging the prepared commit. Stable promotion can proceed after a newer preparation when the existing beta tag identifies the exact candidate.
+
+Keep metadata and receipts outside Git. In the metadata JSON, supply `preparedBy` with nonempty strings for `installation`, `repository` and `branch` and an optional positive integer `pr`. Supply `acceptedBy` with the accepting `installation`, full `effectiveCommit` and `reviewedCommit` hashes and an ISO datetime with timezone in `acceptedAt`. The reviewed commit identifies the public preparation. When the effective commit exists locally its tree must match. Include at least one entry in `evidence` with nonempty strings for `kind`, `summary` and optional `ref`.
+
+Create the receipt on the accepting installation. The command fills in schema `version` 1, `channel`, `releaseVersion`, `commit` and `tree`. Verify it on the tagging installation and pass the same path to the authorized tag command with `--acceptance-receipt`.
+
+```sh
+node scripts/vorteo-release.mjs receipt --channel beta --commit "$sha" --metadata "$metadata" > "$receipt"
+node scripts/vorteo-release.mjs receipt --channel beta --commit "$sha" --acceptance-receipt "$receipt"
+```

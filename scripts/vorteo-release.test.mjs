@@ -27,6 +27,9 @@ import {
   startsOnTag,
 } from "./lib/workflow-triggers.mjs";
 import {
+  createAcceptanceReceipt,
+  verifyAcceptanceReceipt,
+  ReleaseRefusal,
   RELEASE_BRANCHES,
   createTag,
   createRelease,
@@ -598,4 +601,69 @@ test("existing duplicate pages require asset reconciliation before any mutation"
   );
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], "api");
+});
+
+test("beta rechecks newer preparations before creating any tag", () => {
+  const { root, origin, clone } = fixture();
+  const commit = versionCommit(clone, "26.10.3000");
+  const args = { cwd: clone, channel: "beta", commit };
+  const plan = prepareTag(args);
+  const newer = versionCommit(clone, "26.10.3001");
+  for (const attempt of [() => prepareTag(args), () => createTag(plan, gitleaksEnv(root))]) {
+    assert.throws(attempt, new RegExp(`26.10.3001.*${newer.slice(0, 9)}.*origin/main.*superseded`));
+  }
+  for (const repo of [clone, origin]) assert.equal(run(repo, "tag", "--list", plan.name), "");
+});
+
+test("direct and synthetic acceptance bind to the prepared tree through promotion", () => {
+  const { root, clone } = fixture();
+  const commit = versionCommit(clone, "26.10.3000");
+  const unrelated = versionCommit(clone, "26.10.3000", { label: "Unreleased" });
+  for (const channel of ["beta", "stable"]) {
+    const args = { cwd: clone, channel, commit };
+    const plan = prepareTag(args);
+    const effectiveCommit =
+      channel === "beta"
+        ? commit
+        : run(clone, "commit-tree", plan.tree, "-p", commit, "-m", "integration");
+    const receipt = createAcceptanceReceipt(plan, {
+      preparedBy: { installation: "Builds", repository: "example/project", branch: "main", pr: 1 },
+      acceptedBy: {
+        installation: "Lab",
+        effectiveCommit,
+        reviewedCommit: commit,
+        acceptedAt: "2026-12-09T01:00:00Z",
+      },
+      evidence: [{ kind: "smoke", summary: "Upgrade completed" }],
+    });
+    for (const [field, value] of [
+      ["commit", unrelated],
+      ["tree", unrelated],
+      ["acceptedBy.reviewedCommit", unrelated],
+      ["channel", "nightly"],
+      ["releaseVersion", "26.10.3001"],
+      ["acceptedBy.installation", ""],
+      ["preparedBy.installation", ""],
+      ["evidence", []],
+      ["acceptedBy.effectiveCommit", unrelated],
+      ["acceptedBy.acceptedAt", "yesterday"],
+    ]) {
+      const invalid = structuredClone(receipt);
+      const keys = field.split(".");
+      (keys.length === 2 ? invalid[keys[0]] : invalid)[keys.at(-1)] = value;
+      assert.throws(() => verifyAcceptanceReceipt(plan, invalid), ReleaseRefusal);
+    }
+    const file = path.join(root, "receipt.json");
+    writeFileSync(file, "{");
+    assert.throws(() => prepareTag({ ...args, acceptanceReceipt: file }), ReleaseRefusal);
+    writeFileSync(file, JSON.stringify(receipt));
+    const verified = prepareTag({ ...args, acceptanceReceipt: file });
+    verified.acceptanceReceipt.tree = unrelated;
+    assert.throws(() => createTag(verified, gitleaksEnv(root)), ReleaseRefusal);
+    assert.equal(
+      createTag(prepareTag({ ...args, acceptanceReceipt: file }), gitleaksEnv(root)).commit,
+      commit,
+    );
+    if (channel === "beta") versionCommit(clone, "26.10.3001");
+  }
 });
