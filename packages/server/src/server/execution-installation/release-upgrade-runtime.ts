@@ -1345,22 +1345,15 @@ export function createReleaseUpgradeRuntime(input: {
     aheadOf: string | null;
     reviewedCommit?: string;
   } {
-    const release = upgrades
-      ?.list()
-      .find(
-        (item) =>
-          item.status === "succeeded" &&
-          (item.sourceCommit === commit || item.effectiveCommit === commit),
-      );
+    const installedBy = (item: UpgradeJob) =>
+      (item.sourceCommit === commit || item.effectiveCommit === commit) &&
+      (item.status === "succeeded" ||
+        item.steps.some((step) => step.name === "host" && step.status === "succeeded"));
+    const release = upgrades?.list().find(installedBy);
     if (release)
       return { release: release.release, reviewedCommit: release.sourceCommit, aheadOf: null };
-    const source = sourceUpgrades
-      ?.list()
-      .find(
-        (item) =>
-          item.status === "succeeded" &&
-          (item.sourceCommit === commit || item.effectiveCommit === commit),
-      );
+    // A rollback reselects a local commit without reviewing its public provenance.
+    const source = sourceUpgrades?.list().find((item) => !item.rollbackOf && installedBy(item));
     return {
       release: null,
       aheadOf: source?.lastRelease ?? null,
@@ -1380,7 +1373,7 @@ export function createReleaseUpgradeRuntime(input: {
       current: commit
         ? {
             sourceCommit: commit,
-            reviewedCommit: installed?.reviewedCommit,
+            ...(installed?.reviewedCommit ? { reviewedCommit: installed.reviewedCommit } : {}),
             lastRelease: installed?.release ?? installed?.aheadOf ?? null,
             ahead,
           }
@@ -1485,7 +1478,7 @@ export function createReleaseUpgradeRuntime(input: {
         current: commit
           ? {
               sourceCommit: commit,
-              reviewedCommit: installed?.reviewedCommit,
+              ...(installed?.reviewedCommit ? { reviewedCommit: installed.reviewedCommit } : {}),
               release: installed?.release ?? null,
               ...(installed?.aheadOf ? { aheadOf: installed.aheadOf } : {}),
             }

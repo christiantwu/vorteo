@@ -1038,6 +1038,83 @@ test.each(["direct", "tracked"])(
         }),
       ).rejects.toThrow("already runs");
       expect(resumed.sourceUpgrades!.rollbackOffer().available).toBe(layout === "direct");
+
+      const [record] = journal.upgrades;
+      record.status = "failed";
+      record.steps.find((step: { name: string }) => step.name === "dev").status = "failed";
+      touch(file, JSON.stringify(journal));
+      const failed = makeRuntime();
+      expect(failed.sourceUpgradeStatus().current).toMatchObject({
+        sourceCommit: running,
+        reviewedCommit: reviewed,
+        lastRelease: release,
+        ahead: true,
+      });
+      expect(failed.upgradeStatus().current).toMatchObject({
+        reviewedCommit: reviewed,
+        aheadOf: release,
+      });
+      await expect(
+        failed.sourceUpgrades!.request({
+          commit: reviewed,
+          reason: "repeat",
+          requestedBy: "Owner",
+        }),
+      ).rejects.toThrow("already runs");
+      expect(failed.sourceUpgrades!.rollbackOffer()).toMatchObject({
+        upgradeId: job.id,
+        commit: job.previousCommit,
+        available: layout === "direct",
+      });
+
+      if (layout === "direct") {
+        setDirect(initial);
+        const rollbackId = "00000000-0000-4000-8000-0000000000c1";
+        journal.upgrades.push({
+          ...record,
+          id: rollbackId,
+          status: "succeeded",
+          rollbackOf: job.id,
+          sourceCommit: initial,
+          previousCommit: reviewed,
+          private: { hostJobId: `installer-${rollbackId}` },
+          steps: record.steps.map((step: object) => ({ ...step, status: "succeeded" })),
+        });
+        touch(file, JSON.stringify(journal));
+        const restored = makeRuntime();
+        expect(restored.sourceUpgradeStatus().current).toEqual({
+          sourceCommit: initial,
+          lastRelease: null,
+          ahead: false,
+        });
+        expect(restored.upgradeStatus().current).toEqual({ sourceCommit: initial, release: null });
+
+        const priorId = "00000000-0000-4000-8000-0000000000c2";
+        journal.upgrades.unshift({
+          ...record,
+          id: priorId,
+          status: "succeeded",
+          sourceCommit: initial,
+          previousCommit: null,
+          lastRelease: "release-26.10.3000",
+          private: { hostJobId: `installer-${priorId}` },
+          steps: journal.upgrades[1].steps,
+        });
+        touch(file, JSON.stringify(journal));
+        const known = makeRuntime();
+        expect(known.sourceUpgradeStatus().current).toEqual({
+          sourceCommit: initial,
+          reviewedCommit: initial,
+          lastRelease: "release-26.10.3000",
+          ahead: true,
+        });
+        expect(known.upgradeStatus().current).toEqual({
+          sourceCommit: initial,
+          reviewedCommit: initial,
+          release: null,
+          aheadOf: "release-26.10.3000",
+        });
+      }
     } finally {
       checks.mockRestore();
     }
