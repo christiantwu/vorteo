@@ -637,6 +637,12 @@ test("direct and synthetic acceptance bind to the prepared tree through promotio
       evidence: [{ kind: "smoke", summary: "Upgrade completed" }],
     });
     for (const [field, value] of [
+      ["extra", 1],
+      ["preparedBy.extra", 1],
+      ["acceptedBy.extra", 1],
+      ["preparedBy.branch", "other"],
+      ["evidence", [{ ...receipt.evidence[0], extra: 1 }]],
+      ["acceptedBy.effectiveCommit", plan.tree],
       ["commit", unrelated],
       ["tree", unrelated],
       ["acceptedBy.reviewedCommit", unrelated],
@@ -666,4 +672,42 @@ test("direct and synthetic acceptance bind to the prepared tree through promotio
     );
     if (channel === "beta") versionCommit(clone, "26.10.3001");
   }
+});
+
+test("beta refuses an indeterminate remote release version", () => {
+  const { root, clone } = fixture();
+  const commit = versionCommit(clone, "26.10.3000");
+  const args = { cwd: clone, channel: "beta", commit };
+  const plan = prepareTag(args);
+  for (const manifest of ['{"version":"nightly"}', "{}", "{", null]) {
+    if (manifest === null) rmSync(path.join(clone, "package.json"));
+    else writeFileSync(path.join(clone, "package.json"), manifest);
+    run(clone, "commit", "-am", "Invalid branch manifest");
+    run(clone, "push", "origin", "HEAD:main");
+    assert.throws(() => prepareTag(args), ReleaseRefusal);
+    assert.throws(() => createTag(plan, gitleaksEnv(root)), ReleaseRefusal);
+  }
+});
+
+test("tagging checks effective commits acquired by its final fetch", () => {
+  const { root, origin, clone } = fixture();
+  const commit = versionCommit(clone, "26.10.3000");
+  const tagger = path.join(root, "tagger");
+  run(root, "clone", origin, tagger);
+  const effectiveCommit = versionCommit(clone, "26.10.3000", { push: false, label: "Unreleased" });
+  const args = { cwd: tagger, channel: "beta", commit };
+  const receipt = createAcceptanceReceipt(prepareTag(args), {
+    preparedBy: { installation: "Builds", repository: "example/project", branch: "main" },
+    acceptedBy: {
+      installation: "Lab",
+      reviewedCommit: commit,
+      effectiveCommit,
+      acceptedAt: "2026-12-09T01:00:00Z",
+    },
+    evidence: [{ kind: "smoke", summary: "Upgrade completed" }],
+  });
+  const plan = prepareTag({ ...args, acceptanceReceipt: receipt });
+  run(clone, "push", "origin", "HEAD:main");
+  assert.throws(() => createTag(plan, gitleaksEnv(root)), /effectiveCommit tree/);
+  for (const repo of [tagger, origin]) assert.equal(run(repo, "tag", "--list", plan.name), "");
 });

@@ -215,8 +215,17 @@ function foldIntoNotes(root, version, date, fragments) {
 }
 
 function checkBetaHead(root, remote, branch, head, version) {
-  const headVersion = JSON.parse(git(root, ["show", `${head}:package.json`])).version;
-  if (isVersion(headVersion) && compareVersions(headVersion, version) > 0) {
+  let headVersion;
+  try {
+    headVersion = JSON.parse(git(root, ["show", `${head}:package.json`]))?.version;
+  } catch {
+    throw new ReleaseRefusal(
+      `Cannot read package.json at ${head.slice(0, 9)} on ${remote}/${branch}.`,
+    );
+  }
+  if (!isVersion(headVersion))
+    throw new ReleaseRefusal(`No calendar version at ${head.slice(0, 9)} on ${remote}/${branch}.`);
+  if (compareVersions(headVersion, version) > 0) {
     throw new ReleaseRefusal(
       `${headVersion} at ${head.slice(0, 9)} on ${remote}/${branch} superseded ${version}.`,
     );
@@ -265,8 +274,21 @@ export function verifyAcceptanceReceipt(plan, input) {
   function requireField(ok, name) {
     if (!ok) throw new ReleaseRefusal(`Invalid acceptance receipt field: ${name}.`);
   }
+  function checkKeys(object, allowed, field) {
+    requireField(object && typeof object === "object" && !Array.isArray(object), field);
+    for (const key of Object.keys(object)) requireField(allowed.includes(key), `${field}.${key}`);
+  }
+  checkKeys(receipt, [...Object.keys(expected), "preparedBy", "acceptedBy", "evidence"], "receipt");
   for (const [key, value] of Object.entries(expected)) requireField(receipt?.[key] === value, key);
   const { preparedBy, acceptedBy, evidence } = receipt;
+  checkKeys(preparedBy, ["installation", "repository", "branch", "pr"], "preparedBy");
+  checkKeys(
+    acceptedBy,
+    ["installation", "effectiveCommit", "reviewedCommit", "acceptedAt"],
+    "acceptedBy",
+  );
+  if (plan.branch !== undefined)
+    requireField(preparedBy.branch === plan.branch, "preparedBy.branch");
   const filled = (value) => typeof value === "string" && value.trim().length > 0;
   for (const key of ["installation", "repository", "branch"])
     requireField(filled(preparedBy?.[key]), `preparedBy.${key}`);
@@ -283,12 +305,21 @@ export function verifyAcceptanceReceipt(plan, input) {
     "acceptedBy.effectiveCommit",
   );
   requireField(Array.isArray(evidence) && evidence.length > 0, "evidence");
-  for (const item of evidence)
+  for (const item of evidence) {
+    checkKeys(item, ["kind", "summary", "ref"], "evidence");
     requireField(
       filled(item?.kind) && filled(item.summary) && (item.ref === undefined || filled(item.ref)),
       "evidence",
     );
-  if (git(plan.root, ["cat-file", "-t", effective], { allowFailure: true }) === "commit") {
+  }
+  // Batch mode distinguishes a missing object from a failed Git command.
+  const type = execFileSync("git", ["cat-file", "--batch-check=%(objecttype)"], {
+    cwd: plan.root,
+    encoding: "utf8",
+    input: effective + "\n",
+  }).trim();
+  if (type !== `${effective} missing`) {
+    requireField(type === "commit", "acceptedBy.effectiveCommit object type");
     requireField(
       git(plan.root, ["rev-parse", `${effective}^{tree}`]) === expected.tree,
       "acceptedBy.effectiveCommit tree",
@@ -384,7 +415,6 @@ export function prepareTag({ cwd, channel, commit, remote = "origin", branch, ac
 export function createTag(plan, env = process.env, { date } = {}) {
   const gitleaks = findGitleaks(env);
   if (!gitleaks) throw new ReleaseRefusal("Gitleaks is needed for the pre-push secret scan.");
-  if (plan.acceptanceReceipt !== undefined) verifyAcceptanceReceipt(plan, plan.acceptanceReceipt);
   if (plan.channel === "beta") {
     const branch = plan.branch ?? RELEASE_BRANCHES.beta;
     git(plan.root, ["fetch", "--no-tags", "--quiet", plan.remote, branch]);
@@ -396,6 +426,11 @@ export function createTag(plan, env = process.env, { date } = {}) {
       plan.version,
     );
   }
+  if (plan.acceptanceReceipt !== undefined)
+    verifyAcceptanceReceipt(
+      { ...plan, branch: plan.branch ?? RELEASE_BRANCHES[plan.channel] },
+      plan.acceptanceReceipt,
+    );
   const label = `Vorteo ${plan.version} (${plan.channel})`;
   git(plan.root, ["tag", "--annotate", "--message", label, plan.name, plan.commit]);
   try {
