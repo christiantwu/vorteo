@@ -2,6 +2,14 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.901 - 2026-12-09
+
+Release preparation for 26.12.901: 26.12.900 plus answered open questions moving to the front of the message queue. 26.12.900 was not tagged.
+
+### Changed
+
+- Place answered open questions at the front of the pending message queue (after any in-flight/unresolved delivery, explicit `send_now` item, or earlier queued question answers, and ahead of ordinary queued follow-ups) so answers that cannot steer into an active turn run first as soon as the turn ends.
+
 ## 26.12.900 - 2026-12-09
 
 Release preparation for 26.12.900: 26.12.803 plus the New Workspace environment selector fix. 26.12.803 was not tagged.
