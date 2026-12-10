@@ -1138,6 +1138,9 @@ export function createInstallationServer(
       follow: () => releaseRuntime?.coordinatorFollow ?? null,
       settings: coordinatorSettings,
       installationChanges: () => queuedActions ?? null,
+      labUpdates: () => labRuntime.updates,
+      sourceUpgrades: () => releaseRuntime?.sourceUpgrades ?? null,
+      releaseUpgrades: () => releaseRuntime?.upgrades ?? null,
     },
   );
   function requireManagementHost(_req: Request, res: Response, next: NextFunction) {
@@ -1153,7 +1156,9 @@ export function createInstallationServer(
     "/api/installation/management/requests",
     authenticateUpdate,
     requireManagementHost,
-    (_req, res) => res.json(management.snapshot()),
+    (_req, res, next) => {
+      void management.snapshot().then((snapshot) => res.json(snapshot), next);
+    },
   );
   app.get(
     "/api/installation/management/receipts/:id",
@@ -1166,7 +1171,12 @@ export function createInstallationServer(
     authenticateUpdate,
     requireManagementHost,
     express.json({ limit: "16kb" }),
-    (req, res) => res.json(management.cancel(req.body)),
+    (req, res, next) => {
+      void management.cancel(req.body).then((receipt) => {
+        res.json(receipt);
+        return drainRestarts();
+      }, next);
+    },
   );
   async function updateCapability(target: RestartJob["target"]) {
     try {
