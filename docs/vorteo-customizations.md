@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review: assembled 26.12.901 from main after pull request 902 and its change fragment, the owner's all-in-one production release to be installed on VortLab. It supersedes the untagged 26.12.900, which passed its full suite before 902 was added at the owner's request. Preparation changes no product behavior, README overview or onboarding.
+
+Maintenance review (2026-12-09): - Scope: `packages/server/src/server/message-queue/store.ts`, `packages/server/src/server/message-queue/service.ts`, `packages/server/src/server/message-queue/store.test.ts`, and `packages/server/src/server/message-queue/service.test.ts`. - Protocol/wire compatibility: No protocol or persisted-record schema changes; `insertAtFront` is a server-internal option on `MessageQueueStore.mutate`, and existing `QueueOperation` receipts remain unchanged. - Verification: `packages/server` message-queue store, service, delivery, and agent-question tests plus full pre-commit hooks and secret scan.
+
 Release preparation review: assembled 26.12.900 from main after pull request 900 and its change fragment, the owner's all-in-one production release to be installed on VortLab. It supersedes the untagged 26.12.803, whose full suite found the New Workspace environment selector failure 900 fixes. Preparation changes no product behavior, README overview or onboarding.
 
 Maintenance review (2026-12-09): - Scope: `packages/app/src/agent-profiles/profile-selector-tile.tsx`, `packages/app/src/agent-profiles/profile-selector-tile.browser.test.tsx`, and `packages/app/e2e/browser/new-workspace-entry.spec.ts`. - Verification: `profile-selector-tile.test.tsx` (1/1), cold-cache Chromium `profile-selector-tile.browser.test.tsx` (1/1), and full Playwright `e2e/browser/new-workspace-entry.spec.ts --project=browser` (6 passed, 0 failed, 1 fixme skipped).
