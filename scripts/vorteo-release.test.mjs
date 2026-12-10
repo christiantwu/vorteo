@@ -663,6 +663,24 @@ test("direct and synthetic acceptance bind to the prepared tree through promotio
     writeFileSync(file, "{");
     assert.throws(() => prepareTag({ ...args, acceptanceReceipt: file }), ReleaseRefusal);
     writeFileSync(file, JSON.stringify(receipt));
+    const verifyCli = (...extra) =>
+      execFileSync(
+        process.execPath,
+        [
+          path.resolve("scripts/vorteo-release.mjs"),
+          "receipt",
+          "--channel",
+          channel,
+          "--commit",
+          commit,
+          "--acceptance-receipt",
+          file,
+          ...extra,
+        ],
+        { cwd: clone, encoding: "utf8", stdio: "pipe" },
+      );
+    assert.deepEqual(JSON.parse(verifyCli()), receipt);
+    assert.throws(() => verifyCli("--branch", "other"), /preparedBy\.branch/);
     const verified = prepareTag({ ...args, acceptanceReceipt: file });
     verified.acceptanceReceipt.tree = unrelated;
     assert.throws(() => createTag(verified, gitleaksEnv(root)), ReleaseRefusal);
@@ -679,7 +697,7 @@ test("beta refuses an indeterminate remote release version", () => {
   const commit = versionCommit(clone, "26.10.3000");
   const args = { cwd: clone, channel: "beta", commit };
   const plan = prepareTag(args);
-  for (const manifest of ['{"version":"nightly"}', "{}", "{", null]) {
+  for (const manifest of ['{"version":["26.10.3000"]}', '{"version":"nightly"}', "{}", "{", null]) {
     if (manifest === null) rmSync(path.join(clone, "package.json"));
     else writeFileSync(path.join(clone, "package.json"), manifest);
     run(clone, "commit", "-am", "Invalid branch manifest");

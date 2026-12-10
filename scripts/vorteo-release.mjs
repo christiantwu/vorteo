@@ -152,6 +152,8 @@ export function prepareVersion({ cwd, channel, remote = "origin", date, tags }) 
   assertChannel(channel);
   const root = repositoryRoot(cwd);
   const current = JSON.parse(git(root, ["show", "HEAD:package.json"])).version;
+  if (typeof current !== "string")
+    throw new ReleaseRefusal("The manifest version must be a string.");
   const known = (tags ?? remoteTags(root, remote)).map((tag) => tag.version);
   let version;
   try {
@@ -214,6 +216,10 @@ function foldIntoNotes(root, version, date, fragments) {
   for (const fragment of fragments) rmSync(path.join(root, fragment.file));
 }
 
+function isCalendarVersionString(value) {
+  return typeof value === "string" && isVersion(value);
+}
+
 function checkBetaHead(root, remote, branch, head, version) {
   let headVersion;
   try {
@@ -223,7 +229,7 @@ function checkBetaHead(root, remote, branch, head, version) {
       `Cannot read package.json at ${head.slice(0, 9)} on ${remote}/${branch}.`,
     );
   }
-  if (!isVersion(headVersion))
+  if (!isCalendarVersionString(headVersion))
     throw new ReleaseRefusal(`No calendar version at ${head.slice(0, 9)} on ${remote}/${branch}.`);
   if (compareVersions(headVersion, version) > 0) {
     throw new ReleaseRefusal(
@@ -257,7 +263,7 @@ function binding({ root, commit, channel }) {
   assertChannel(channel);
   const sha = git(root, ["rev-parse", "--verify", `${commit}^{commit}`]);
   const releaseVersion = JSON.parse(git(root, ["show", `${sha}:package.json`])).version;
-  if (!isVersion(releaseVersion))
+  if (!isCalendarVersionString(releaseVersion))
     throw new ReleaseRefusal("Receipt needs a calendar release version.");
   return {
     version: 1,
@@ -352,7 +358,7 @@ export function prepareTag({ cwd, channel, commit, remote = "origin", branch, ac
     );
   }
   const version = JSON.parse(git(root, ["show", `${sha}:package.json`])).version;
-  if (!isVersion(version)) {
+  if (!isCalendarVersionString(version)) {
     throw new ReleaseRefusal(
       `${version} is not a calendar version. Run vorteo-release.mjs prepare and commit it first.`,
     );
@@ -650,7 +656,12 @@ function main() {
   if (command === "receipt") {
     if (!args.commit || Boolean(args.metadata) === Boolean(args["acceptance-receipt"]))
       throw new ReleaseRefusal("Supply --commit and one of --metadata or --acceptance-receipt.");
-    const plan = { root, commit: args.commit, channel: args.channel };
+    const plan = {
+      root,
+      commit: args.commit,
+      channel: args.channel,
+      branch: args.branch ?? RELEASE_BRANCHES[args.channel],
+    };
     const receipt = args.metadata
       ? createAcceptanceReceipt(plan, receiptJson(args.metadata))
       : verifyAcceptanceReceipt(plan, args["acceptance-receipt"]);
