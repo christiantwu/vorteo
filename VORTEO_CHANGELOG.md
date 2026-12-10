@@ -2,6 +2,19 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.1000 - 2026-12-10
+
+Release preparation for 26.12.1000: 26.12.901 plus Host agent cancellation of stuck installs, the Lab build hang fix and cross-installation acceptance receipts for release tagging. 26.12.901 was not tagged.
+
+### Added
+
+- Support cancelling active `lab-update`, `source-upgrade`, and `release-upgrade` jobs through `InstallationManagement` (`management-status` / `management-cancel`) under existing full maintenance delegation with durable receipts, exact revision and digest matching, and cancellation-only authority.
+
+### Fixed
+
+- Prevent Lab self-update build steps (`runLogged`) from wedging indefinitely when a build process exits while an orphan descendant keeps `stdout` open or ignores `SIGTERM` on cancellation/timeout, by draining briefly after exit, signalling the full process group, and escalating to `SIGKILL`.
+- Beta tagging checks for newer preparations immediately before creating the tag and stops if the manifest lacks a calendar version string. Builds can bind another installation’s acceptance to the prepared commit, branch and tree after the final fetch. Standalone receipt verification also checks the selected release branch.
+
 ## 26.12.901 - 2026-12-09
 
 Release preparation for 26.12.901: 26.12.900 plus answered open questions moving to the front of the message queue. 26.12.900 was not tagged.
