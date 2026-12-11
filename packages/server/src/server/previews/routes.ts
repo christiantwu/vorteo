@@ -351,6 +351,8 @@ export function createPreviewsRouter(
         return;
       }
       if (resolved.identity) {
+        res.setHeader("X-Vorteo-Filename", encodeURIComponent(path.basename(resolved.file)));
+        res.setHeader("Access-Control-Expose-Headers", "X-Vorteo-Filename, Content-Range");
         res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
         await streamMedia(req, res, resolved.file, resolved.identity, resolved.mimeType).catch(() =>
           res.sendStatus(404),

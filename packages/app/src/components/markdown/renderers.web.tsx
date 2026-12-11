@@ -72,16 +72,14 @@ function WebLink({ link, anchorProps, children }: LinkRendererProps) {
   const mime = target && clipMime(target.path);
   if (mime && target && environment.serverId)
     return (
-      <>
-        {anchor}{" "}
-        <WorkspaceClip
-          key={target.path}
-          path={target.path}
-          root={environment.workspaceRoot}
-          serverId={environment.serverId}
-          mime={mime}
-        />
-      </>
+      <WorkspaceClip
+        key={target.path}
+        path={target.path}
+        root={environment.workspaceRoot}
+        serverId={environment.serverId}
+        mime={mime}
+        title={children}
+      />
     );
   return (
     <Tooltip delayDuration={400}>

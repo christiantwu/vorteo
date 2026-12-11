@@ -16,6 +16,7 @@ export function WorkspaceClip({
   root?: string;
   serverId: string;
   mime: string;
+  title?: import("react").ReactNode;
 }) {
   const base = usePreviewsHttpBase(serverId);
   const client = useSessionStore((state) => state.sessions[serverId]?.client);
