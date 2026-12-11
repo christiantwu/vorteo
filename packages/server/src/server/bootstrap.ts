@@ -165,6 +165,7 @@ import { createGitHubService, supportsGitHubChecklistWake } from "../services/gi
 import { createPaseoWorktree as createRegisteredPaseoWorktree } from "./paseo-worktree-service.js";
 import { createWorkspaceProvisioningService } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import { createPaseoWorktreeWorkflow } from "./worktree-session.js";
+import { streamMedia } from "./file-download/media.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { formatAttachmentContentDisposition } from "./file-download/content-disposition.js";
 import type { OpenAiSpeechProviderConfig } from "./speech/providers/openai/config.js";
@@ -1207,6 +1208,17 @@ export async function createPaseoDaemon(
       return;
     }
 
+    if (req.query.playback === "1") {
+      const clip = downloadTokenStore.playbackToken(token);
+      if (!clip?.identity) {
+        res.sendStatus(403);
+        return;
+      }
+      await streamMedia(req, res, clip.absolutePath, clip.identity, clip.mimeType).catch(() =>
+        res.sendStatus(404),
+      );
+      return;
+    }
     const entry = downloadTokenStore.consumeToken(token);
     if (!entry) {
       res.status(403).json({ error: "Invalid or expired token" });
