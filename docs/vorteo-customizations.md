@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Image galleries and audio and video players use the same preview header and download icon. Pointer hover and keyboard focus identify active controls without leaving a sticky highlight on touch.
+
+Maintenance review (2026-12-10): Live tweak by media-card-headers: Show the same download arrow and filename spacing on video and image previews, and highlight interactive controls when hovered.
+
 On the web, PWA and desktop clients, adjacent image links and Markdown image embeds form a carousel. Select a thumbnail or use the arrow controls to browse. An unavailable image retains its original link.
 
 Maintenance review (2026-12-10): Live tweak by inline-stills: Preview and expand linked images, compare adjacent stills with thumbnails, and save the selected original directly from the conversation.

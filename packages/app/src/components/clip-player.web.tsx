@@ -9,6 +9,7 @@ import {
   type ChangeEvent,
 } from "react";
 import { triggerBrowserDownload } from "@/stores/browser-download";
+import { MediaPreviewHeader } from "./media-preview-header.web";
 import "./clip-player.css";
 
 export interface ClipPlayerProps {
@@ -188,41 +189,20 @@ function ClipHeader({
     }
   }, [onDownload, uri, name, label]);
   return (
-    <span className="v-clip-header">
-      <span className="v-clip-names">
-        <span className="v-clip-heading">{title || label}</span>
-        {name && (title || name !== label) ? (
-          <span className="v-clip-filename" title={name}>
-            {name}
-          </span>
-        ) : null}
-      </span>
-      <button
-        type="button"
-        className="v-clip-download"
-        disabled={saving || (!uri && !onDownload)}
-        aria-label={"Download " + (name || label)}
-        onClick={save}
-      >
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          aria-hidden="true"
-        >
-          <path d="M12 3v11m-5-5 5 5 5-5M4 16v4h16v-4" />
-        </svg>
-        {saving ? "Saving…" : "Download"}
-      </button>
+    <MediaPreviewHeader
+      title={title || label}
+      fileName={title || name !== label ? name : undefined}
+      downloadName={name || label}
+      disabled={!uri && !onDownload}
+      saving={saving}
+      onDownload={save}
+    >
       {saveError && (
         <span role="status" className="v-clip-error">
           {saveError}
         </span>
       )}
-    </span>
+    </MediaPreviewHeader>
   );
 }
 
