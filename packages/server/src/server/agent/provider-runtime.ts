@@ -34,15 +34,21 @@ export function factoryAccountRouting(
     providerId: string,
     accountKey: string,
   ) => Promise<string | null>,
-): Pick<ProviderSnapshotManagerOptions, "resolveFactoryManagedCodexAccount"> {
+) {
+  const resolveAccount: NonNullable<
+    ProviderSnapshotManagerOptions["resolveFactoryManagedCodexAccount"]
+  > = async (providerId, builder) =>
+    installation?.environment === "host"
+      ? resolveFactoryCodexAccount(store, paseoHome, serverId, providerId, async (key) => {
+          const selected = builder && (await selectBuilderBinary?.(builder, providerId, key));
+          return selected ?? findDefaultCodexBinary();
+        })
+      : null;
   return {
-    resolveFactoryManagedCodexAccount: async (providerId, builder) =>
-      installation?.environment === "host"
-        ? resolveFactoryCodexAccount(store, paseoHome, serverId, providerId, async (key) => {
-            const selected = builder && (await selectBuilderBinary?.(builder, providerId, key));
-            return selected ?? findDefaultCodexBinary();
-          })
-        : null,
+    snapshotOptions: { resolveFactoryManagedCodexAccount: resolveAccount },
+    async managedBuilderAccount(provider: string) {
+      return (await resolveAccount(provider))?.accountKey ?? null;
+    },
   };
 }
 

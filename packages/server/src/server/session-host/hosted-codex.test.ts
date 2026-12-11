@@ -234,7 +234,7 @@ test("daemon provider runtime routes the installed account through the session h
             expect([id, key]).toEqual([providerId, definition.id]);
             return "/opt/factory/bin/codex";
           },
-        ),
+        ).snapshotOptions,
       },
     });
     cleanups.push(() => runtime.shutdown());

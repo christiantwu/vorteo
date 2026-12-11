@@ -340,7 +340,12 @@ export function createAcceptanceReceipt(plan, { preparedBy, acceptedBy, evidence
 
 // Earlier coordinators admit an upgrade only if its tree already contains the
 // effective installed commit. A tag must remain usable by those coordinators.
-function checkUpgradeSources(root, candidate, sources) {
+function checkUpgradeSources(root, candidate, upgradeFrom, tags) {
+  if (upgradeFrom === undefined) return;
+  const previousChannels = CHANNELS.map((channel) => tags.find((tag) => tag.channel === channel))
+    .filter(Boolean)
+    .map((tag) => tag.commit);
+  const sources = [...upgradeFrom.split(","), ...previousChannels];
   const tree = git(root, ["rev-parse", candidate + "^{tree}"]);
   for (const base of new Set(sources)) {
     if (
@@ -428,12 +433,7 @@ export function prepareTag({
       );
     }
   }
-  if (upgradeFrom !== undefined) {
-    const previousChannels = CHANNELS.map((name) => tags.find((tag) => tag.channel === name))
-      .filter(Boolean)
-      .map((tag) => tag.commit);
-    checkUpgradeSources(root, sha, [...upgradeFrom.split(","), ...previousChannels]);
-  }
+  checkUpgradeSources(root, sha, upgradeFrom, tags);
   const previous = newest?.version ?? null;
   if (channel === "beta") checkBetaHead(root, remote, releaseBranch, branchHead, version);
   const plan = {
