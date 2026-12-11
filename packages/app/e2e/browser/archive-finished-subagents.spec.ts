@@ -109,14 +109,12 @@ test.describe("Archive finished subagents", () => {
     const parentTab = page.getByTestId(`workspace-tab-agent_${agents.parent.id}`).first();
     await page.reload();
     await expect(parentTab).toBeVisible();
-    await page.getByTestId("workspace-header-menu-trigger").filter({ visible: true }).click();
+    await page.getByRole("button", { name: "More actions", exact: true }).click();
     page.once("dialog", (dialog) => dialog.accept());
     await page.getByText("Close inactive tabs", { exact: true }).click();
     await expect(parentTab).toHaveCount(0);
     await page.reload();
-    await expect(
-      page.getByTestId("workspace-header-menu-trigger").filter({ visible: true }),
-    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "More actions", exact: true })).toBeVisible();
     await expect(parentTab).toHaveCount(0);
     await expectManagedSubagentUnarchived(workspace, agents.parent.id);
   });

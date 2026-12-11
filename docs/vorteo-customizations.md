@@ -3492,7 +3492,7 @@ October 9, 2026: Integrated shared action footers with queue recovery containmen
 
 ## Projects, devices and interface
 
-Workspace discovery keeps agents, terminals and pull requests available without opening tabs for them. **Close inactive tabs** in the workspace menu closes eligible views across panes and leaves agent threads and terminal processes running. The Subagents card offers **Clear finished** for the full list, including rows beyond the first 24.
+Workspace discovery keeps agents, terminals and pull requests available without opening tabs for them. On desktop, **More actions** opens the workspace menu. **Close inactive tabs** closes eligible views across panes and leaves agent threads and terminal processes running. The Subagents card offers **Clear finished** for the full list, including rows beyond the first 24.
 
 Cleanup checks remote edits in the panel's own workspace and preserves chats while their drafts load or migrate. Archive confirmation covers the listed threads even when another thread finishes while the dialog is open.
 
