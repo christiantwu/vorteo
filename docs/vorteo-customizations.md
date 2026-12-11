@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+On the web, PWA and desktop clients, adjacent image links and Markdown image embeds form a carousel. Select a thumbnail or use the arrow controls to browse. An unavailable image retains its original link.
+
+Maintenance review (2026-12-10): Live tweak by inline-stills: Preview and expand linked images, compare adjacent stills with thumbnails, and save the selected original directly from the conversation.
+
 Inline audio and video cards display the original filename and let the viewer download the file without leaving the conversation. Question-media metadata exposes the filename to the browser.
 
 Maintenance review (2026-12-10): Live tweak by inline-players: Play and scrub audio waveforms, expand inline video and download original files without leaving the thread.

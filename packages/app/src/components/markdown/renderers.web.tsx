@@ -1,5 +1,5 @@
 import { Text } from "react-native";
-import { forwardRef, useMemo, type ComponentProps } from "react";
+import { forwardRef, useContext, useMemo, type ComponentProps } from "react";
 import type {
   CodeBlockRendererProps,
   LinkRendererProps,
@@ -15,6 +15,9 @@ import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import { CAN_HOVER } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
 import { MermaidFence } from "./fence/mermaid";
+import { MarkdownGalleryContext } from "./image-gallery-context";
+import { ImageGallery } from "./image-gallery.web";
+import { isImageFileLink } from "./image-galleries";
 import { markdownLinkSource } from "./source";
 
 const ThemedCodeBlock = withUnistyles(HighlightedCodeBlock);
@@ -46,7 +49,21 @@ function ensureLinkHoverRule() {
 }
 ensureLinkHoverRule();
 
-function WebLink({ link, anchorProps, children }: LinkRendererProps) {
+function WebLink(props: LinkRendererProps) {
+  const context = useContext(MarkdownGalleryContext);
+  const { link } = props;
+  const images = useMemo(() => {
+    if (!context) return;
+    const gallery = context.galleries.get(link.url);
+    if (gallery) return gallery;
+    if (link.sourceType === "text" && isImageFileLink(link.url))
+      return [{ source: link.url, caption: "", start: 0 }];
+  }, [context, link.url, link.sourceType]);
+  if (images && context) return <ImageGallery images={images} context={context} />;
+  return <StandardLink {...props} />;
+}
+
+function StandardLink({ link, anchorProps, children }: LinkRendererProps) {
   const forgeShorthand = useForgeShorthand();
   // A forge reference like `#12` carries its web URL so hover, copy and new-tab opens work.
   const forgeUrl = link.sourceType === "text" ? forgeShorthand?.resolve(link.url) : null;
