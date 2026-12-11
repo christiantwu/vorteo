@@ -19,7 +19,10 @@ export interface ArchiveFinishedOutcome {
   failures: Array<{ id: string; error: unknown }>;
 }
 
-export type ManagedSubagentSnapshot = Pick<Agent, "id" | "status" | "parentAgentId" | "archivedAt">;
+export type ManagedSubagentSnapshot = Pick<
+  Agent,
+  "id" | "status" | "turn" | "parentAgentId" | "archivedAt"
+>;
 
 export interface ArchiveFinishedSubagentsDeps {
   parentAgentId: string;
@@ -35,8 +38,14 @@ export interface ArchiveFinishedSubagents {
   archiveFinished(): Promise<ArchiveFinishedOutcome>;
 }
 
+export function hasFinishedTurn(agent: Pick<Agent, "status" | "turn">): boolean {
+  return (
+    agent.status !== "initializing" && agent.status !== "running" && agent.turn.phase === "idle"
+  );
+}
+
 export function isFinishedSubagent(row: SubagentRow): boolean {
-  if (row.kind === "paseo") return row.status === "idle" || row.status === "error";
+  if (row.kind === "paseo") return hasFinishedTurn(row);
   return row.status === "completed" || row.status === "failed" || row.status === "canceled";
 }
 
@@ -45,10 +54,7 @@ function canArchiveManagedSubagent(
   parentAgentId: string,
 ): boolean {
   return Boolean(
-    agent &&
-    !agent.archivedAt &&
-    agent.parentAgentId === parentAgentId &&
-    (agent.status === "idle" || agent.status === "error"),
+    agent && !agent.archivedAt && agent.parentAgentId === parentAgentId && hasFinishedTurn(agent),
   );
 }
 

@@ -47,6 +47,7 @@ function managed(
   return {
     id,
     status,
+    turn: paseo(id, status).turn,
     parentAgentId: "parent",
     archivedAt: null,
     ...overrides,
@@ -379,7 +380,7 @@ describe("createArchiveFinishedSubagents", () => {
       ["resumed", managed("resumed")],
       ["archived", managed("archived", "idle", { archivedAt: new Date() })],
       ["reparented", managed("reparented", "idle", { parentAgentId: "other-parent" })],
-      ["running", managed("running", "running")],
+      ["running", managed("running", "idle", { turn: paseo("running", "running").turn })],
       ["initializing", managed("initializing", "initializing")],
     ]);
     const archived: string[] = [];

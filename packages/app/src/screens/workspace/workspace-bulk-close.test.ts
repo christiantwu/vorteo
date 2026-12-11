@@ -5,6 +5,9 @@ import {
   closeBulkWorkspaceTabs,
 } from "@/screens/workspace/workspace-bulk-close";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
+import { closeInactiveTabs, inactiveTabs } from "./inactive-tabs";
+import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
+import { setPanelInstanceAttributes } from "@/panels/panel-instance-attributes";
 
 function makeAgentTab(id: string): WorkspaceTabDescriptor {
   return {
@@ -34,6 +37,36 @@ function makeFileTab(path: string): WorkspaceTabDescriptor {
 }
 
 describe("workspace bulk close helpers", () => {
+  it("rechecks unsaved work and undoes a layout-only batch", () => {
+    const workspace = { serverId: "test", workspaceId: "inactive", workspaceKey: "test:inactive" };
+    const store = useWorkspaceLayoutStore.getState();
+    const terminal = store.openTab({
+      workspaceKey: workspace.workspaceKey,
+      target: { kind: "terminal", terminalId: "keep-process" },
+      intent: "reveal",
+    });
+    const file = store.openTab({
+      workspaceKey: workspace.workspaceKey,
+      target: { kind: "file", path: "/edit" },
+      intent: "reveal",
+    })!;
+    const before = useWorkspaceLayoutStore.getState().layoutByWorkspace[workspace.workspaceKey];
+    const candidates = inactiveTabs(workspace);
+    expect(candidates.map((tab) => tab.tabId)).toContain(terminal);
+    setPanelInstanceAttributes({ ...workspace, tabId: file }, { modified: true });
+    try {
+      const undo = closeInactiveTabs(workspace, candidates);
+      const remaining = store.getWorkspaceTabs(workspace.workspaceKey).map((tab) => tab.tabId);
+      expect(remaining).toContain(file);
+      expect(remaining).not.toContain(terminal);
+      expect(undo?.()).toBe(true);
+      expect(useWorkspaceLayoutStore.getState().layoutByWorkspace[workspace.workspaceKey]).toBe(
+        before,
+      );
+    } finally {
+      setPanelInstanceAttributes({ ...workspace, tabId: file }, { modified: false });
+    }
+  });
   it("classifies agent, terminal, and passive tabs for shared bulk close handling", () => {
     const groups = classifyBulkClosableTabs([
       makeAgentTab("a1"),
