@@ -2,6 +2,14 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.1005 - 2026-12-10
+
+Image links now open as filename-labelled previews in the conversation. Put image links on consecutive lines to browse them together.
+
+### Images
+
+- Preview and expand linked images, compare adjacent stills with thumbnails, and save the selected original directly from the conversation.
+
 ## 26.12.1004 - 2026-12-10
 
 Preview video in the conversation, expand it for a closer look, and return to the thread while it keeps playing.
