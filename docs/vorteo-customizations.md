@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation review for 26.12.1002 covered the upgrade paths and the corrected browser startup, locked installation settings, provider routing and active conversation selector.
+
+Maintenance review (2026-12-10): Verified locked owner settings with an optional Dev environment. Refactored the upgrade preflight to pass repository lint while retaining the same installed-source and channel checks.
+
 Lab promotion can adopt an identical prepared release tree and retain its versioned changelog entry. Modified merges still require their own change record.
 
 Release preparation review for 26.12.1001 covered installed source continuity, delegated install cancellation, optional Dev participation, Factory recovery, inline media, the mobile composer and workspace sidebar actions.

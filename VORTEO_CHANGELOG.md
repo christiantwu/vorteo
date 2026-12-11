@@ -2,6 +2,15 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.1002 - 2026-12-10
+
+This release carries forward the upgrade repair, inline media, workspace sidebar and mobile composer changes prepared for the untagged 26.12.1001 candidate. It also fixes browser startup and keeps Factory account selection behind the provider interface.
+
+### Fixes
+
+- Keep Android toast access on Android so browser clients can load their settings and startup components.
+- Keep Factory account selection inside provider routing during server startup.
+
 ## 26.12.1001 - 2026-12-10
 
 This release reconciles the installed Lab source with production and adds inline audio and video playback, workspace sidebar actions, and a more compact mobile composer.
