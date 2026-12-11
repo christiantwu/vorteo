@@ -1337,6 +1337,8 @@ function extractErrorMessage(error: unknown): string | null {
   return null;
 }
 
+const TOOLBAR_OVERHANG = 6;
+const MESSAGE_INK_INSET = 5;
 const MOBILE_RAIL_INSET = 6;
 /** The surface's compact top and horizontal padding, which the text surface sits inside. */
 const MOBILE_SURFACE_PADDING_X = 12;
@@ -2231,6 +2233,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       () => [
         styles.inputWrapper,
         taskCardStyles.surface,
+        isWeb && !touch && !isFullscreen && styles.desktopInputSurface,
         touch && !mobileComposer.enabled && styles.touchInputSurface,
         mobileComposer.enabled && { paddingBottom: mobileComposer.bottomPadding },
         // The mobile surface is transparent, so a shadow would only draw a stray edge line.
@@ -2718,6 +2721,19 @@ const styles = StyleSheet.create((theme: Theme) => ({
         }
       : {}),
   },
+  // Match the first visible line to the send button's inset. Barlow's first ink
+  // sits five pixels below the top of the editor's line box.
+  desktopInputSurface: {
+    paddingTop: {
+      xs: theme.spacing[3] - TOOLBAR_OVERHANG - MESSAGE_INK_INSET,
+      md: theme.spacing[4] - TOOLBAR_OVERHANG - MESSAGE_INK_INSET,
+    },
+    paddingBottom: {
+      xs: theme.spacing[3] - TOOLBAR_OVERHANG,
+      md: theme.spacing[4] - TOOLBAR_OVERHANG,
+    },
+    gap: theme.spacing[2],
+  },
   // Lifts the composer off the chat it sits under on phones.
   inputWrapperCompact: {
     ...theme.shadow.sm,
@@ -2791,7 +2807,8 @@ const styles = StyleSheet.create((theme: Theme) => ({
   },
   focusHintText: {
     position: "absolute",
-    top: 0,
+    // The smaller shortcut glyphs start two pixels higher within their line.
+    top: 2,
     right: 0,
     fontSize: theme.fontSize.sm,
     color: theme.colors.foregroundMuted,
@@ -2840,7 +2857,7 @@ const styles = StyleSheet.create((theme: Theme) => ({
     alignItems: "center",
     justifyContent: "space-between",
     gap: theme.spacing[1.5],
-    marginHorizontal: -6,
+    marginHorizontal: -TOOLBAR_OVERHANG,
   },
   leftButtonGroup: {
     minWidth: 0,
