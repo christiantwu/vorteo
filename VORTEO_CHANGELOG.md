@@ -2,6 +2,50 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.1003 - 2026-12-10
+
+Play audio and video inline and close inactive workspace tabs while preserving drafts and modified files. This release also includes the Host upgrade repair and sidebar changes from the previous release candidates.
+
+### Fixes
+
+- Discovering threads, terminals and pull requests leaves the workspace tab strip alone. Close inactive tabs across panes from the workspace menu.
+- The Subagents card labels its batch cleanup action and shows long lists 24 rows at a time.
+- Workspace cleanup preserves modified remote panels and chats with drafts awaiting loading or migration. Batch archive checks the exact threads included in the confirmation.
+
+### Maintenance
+
+- The Chromium cleanup check now opens the desktop More actions menu.
+
+## 26.12.1002 - 2026-12-10
+
+This release carries forward the upgrade repair, inline media, workspace sidebar and mobile composer changes prepared for the untagged 26.12.1001 candidate. It also fixes browser startup and keeps Factory account selection behind the provider interface.
+
+### Fixes
+
+- Keep Android toast access on Android so browser clients can load their settings and startup components.
+- Keep Factory account selection inside provider routing during server startup.
+
+## 26.12.1001 - 2026-12-10
+
+This release reconciles the installed Lab source with production and adds inline audio and video playback, workspace sidebar actions, and a more compact mobile composer.
+
+### Fixes
+
+- Lab can promote the exact prepared release tree with its existing release notes. A merge that adds other changes still requires its own notes.
+
+- Check upgrade compatibility with installed Host commits and the previous release channels before publishing a release.
+
+### Improvements
+
+- Include the installed Lab source history in the release so existing Hosts can update without losing their changes.
+- Bring the Lab's optional Dev environment controls, Factory Builder recovery and project overview updates into the production source.
+
+### Live tweaks
+
+- Double-clicking a workspace title opens Rename in either sidebar grouping. Clicking a nested menu keeps its own action.
+- Audition workspace clips and question options in place, keep a one-line empty composer, and fit the Android standalone shell to the available window.
+- The plus button on a project folder opens New workspace and places the created workspace in that folder.
+
 ## 26.12.1000 - 2026-12-10
 
 Release preparation for 26.12.1000: 26.12.901 plus Host agent cancellation of stuck installs, the Lab build hang fix and cross-installation acceptance receipts for release tagging. 26.12.901 was not tagged.
