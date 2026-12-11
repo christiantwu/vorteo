@@ -69,7 +69,7 @@
   min-width: 22px;
   border-radius: 4px;
 }
-.v-clip-track:focus-within,
+.v-clip-track:has(input:focus-visible),
 .v-clip button:focus-visible {
   outline: 2px solid var(--clip-accent);
   outline-offset: 1px;
@@ -120,8 +120,10 @@
   max-height: 44vh;
   object-fit: contain;
   border-radius: 6px;
-  margin-top: 8px;
   background: black;
+}
+.v-clip-header + :is(video, .v-image-stage) {
+  margin-block-start: 8px;
 }
 .v-clip-expanded {
   width: 100%;
@@ -189,5 +191,27 @@
 @media (pointer: coarse) {
   .v-clip .v-clip-download {
     min-height: 44px;
+  }
+}
+
+/* Keep touch controls visible at rest. Only a hover-capable pointer adds a highlight. */
+@media (hover: hover) {
+  .v-clip button:enabled:is(.v-clip-download, .v-clip-expand, .v-image-nav > button):hover,
+  .v-clip .v-clip-track:has(input:enabled:hover) {
+    background-color: color-mix(in srgb, var(--clip-accent) 18%, transparent);
+    border-radius: 6px;
+  }
+  .v-clip .v-clip-download:enabled:hover {
+    text-decoration: underline;
+  }
+  .v-clip .v-clip-play:enabled:hover {
+    background: radial-gradient(
+      circle closest-side,
+      color-mix(in srgb, var(--clip-accent) 38%, transparent) 80%,
+      transparent 83%
+    );
+  }
+  .v-clip video {
+    cursor: pointer;
   }
 }

@@ -63,3 +63,13 @@
 .v-image-caption {
   font-size: 0.8em;
 }
+
+@media (hover: hover) {
+  .v-image-expand:enabled:hover .v-image-zoom {
+    color: var(--clip-accent);
+    background: #191919;
+  }
+  .v-image-thumbs button:enabled:hover {
+    box-shadow: 0 0 0 2px var(--clip-ink);
+  }
+}

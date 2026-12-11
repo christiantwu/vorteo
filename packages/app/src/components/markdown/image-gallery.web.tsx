@@ -13,6 +13,7 @@ import { triggerBrowserDownload } from "@/stores/browser-download";
 import { resolveMarkdownPreviewImageSource } from "./image-source";
 import type { MarkdownGalleryContext } from "./image-gallery-context";
 import { isImageFileLink, type GalleryImage } from "./image-galleries";
+import { MediaPreviewHeader } from "../media-preview-header.web";
 import "../clip-player.css";
 import "./image-gallery.css";
 
@@ -235,27 +236,14 @@ export function ImageGallery({ images, context }: { images: GalleryImage[]; cont
       aria-label={images.length > 1 ? "Image gallery" : "Image preview"}
       onKeyDown={keyDown}
     >
-      <span className="v-clip-header">
-        <span className="v-clip-names" aria-live="polite">
-          <span className="v-clip-heading" title={caption}>
-            {caption}
-          </span>
-          {caption !== fileName && (
-            <span className="v-clip-filename" title={fileName}>
-              {fileName}
-            </span>
-          )}
-        </span>
-        <button
-          type="button"
-          className="v-clip-download"
-          aria-label={"Download " + fileName}
-          disabled={!ready || saving}
-          onClick={save}
-        >
-          {saving ? "Saving…" : "Download"}
-        </button>
-      </span>
+      <MediaPreviewHeader
+        title={caption}
+        fileName={caption !== fileName ? fileName : undefined}
+        downloadName={fileName}
+        disabled={!ready}
+        saving={saving}
+        onDownload={save}
+      />
       <GalleryStage
         uri={uri}
         fileName={fileName}
