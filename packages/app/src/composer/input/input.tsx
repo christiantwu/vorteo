@@ -1339,6 +1339,7 @@ function extractErrorMessage(error: unknown): string | null {
 
 const TOOLBAR_OVERHANG = 6;
 const MESSAGE_INK_INSET = 5;
+const DESKTOP_TEXT_OFFSET = 3;
 const MOBILE_RAIL_INSET = 6;
 /** The surface's compact top and horizontal padding, which the text surface sits inside. */
 const MOBILE_SURFACE_PADDING_X = 12;
@@ -2721,18 +2722,18 @@ const styles = StyleSheet.create((theme: Theme) => ({
         }
       : {}),
   },
-  // Match the first visible line to the send button's inset. Barlow's first ink
-  // sits five pixels below the top of the editor's line box.
+  // The text sits three pixels farther inside the frame than the send button.
+  // Take that space from the toolbar gap to preserve the frame height.
   desktopInputSurface: {
     paddingTop: {
-      xs: theme.spacing[3] - TOOLBAR_OVERHANG - MESSAGE_INK_INSET,
-      md: theme.spacing[4] - TOOLBAR_OVERHANG - MESSAGE_INK_INSET,
+      xs: theme.spacing[3] - TOOLBAR_OVERHANG - MESSAGE_INK_INSET + DESKTOP_TEXT_OFFSET,
+      md: theme.spacing[4] - TOOLBAR_OVERHANG - MESSAGE_INK_INSET + DESKTOP_TEXT_OFFSET,
     },
     paddingBottom: {
       xs: theme.spacing[3] - TOOLBAR_OVERHANG,
       md: theme.spacing[4] - TOOLBAR_OVERHANG,
     },
-    gap: theme.spacing[2],
+    gap: theme.spacing[2] - DESKTOP_TEXT_OFFSET,
   },
   // Lifts the composer off the chat it sits under on phones.
   inputWrapperCompact: {
