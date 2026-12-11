@@ -13,7 +13,7 @@
 //   latest --channel beta|stable [--installed <version>]
 //          Newest tag an installation on that channel should offer, or null. Beta also
 //          offers stable. Legacy 0.11.0-beta.3.vorteo.<n> versions are older than any tag.
-//   tag    --channel beta|stable --commit <ref> [--release --notes-file <path>] [--dry-run]
+//   tag    --channel beta|stable --commit <ref> --upgrade-from <installed-shas> [--release --notes-file <path>] [--dry-run]
 //          Tags a prepared commit on the channel's release branch. Stable needs a beta tag
 //          on the same commit. Tags are permanent: never move, delete or reuse one.
 //
@@ -338,8 +338,46 @@ export function createAcceptanceReceipt(plan, { preparedBy, acceptedBy, evidence
   return verifyAcceptanceReceipt(plan, { ...binding(plan), preparedBy, acceptedBy, evidence });
 }
 
+// Earlier coordinators admit an upgrade only if its tree already contains the
+// effective installed commit. A tag must remain usable by those coordinators.
+function checkUpgradeSources(root, candidate, upgradeFrom, tags) {
+  if (upgradeFrom === undefined) return;
+  const previousChannels = CHANNELS.map((channel) => tags.find((tag) => tag.channel === channel))
+    .filter(Boolean)
+    .map((tag) => tag.commit);
+  const sources = [...upgradeFrom.split(","), ...previousChannels];
+  const tree = git(root, ["rev-parse", candidate + "^{tree}"]);
+  for (const base of new Set(sources)) {
+    if (
+      !/^[a-f0-9]{40}$/.test(base) ||
+      git(root, ["cat-file", "-t", base], { allowFailure: true }) !== "commit"
+    ) {
+      throw new ReleaseRefusal(
+        "Supply a locally available installed commit SHA for each upgrade source.",
+      );
+    }
+    if (isAncestor(root, base, candidate)) continue;
+    const merged = git(root, ["merge-tree", "--write-tree", base, candidate], {
+      allowFailure: true,
+    });
+    if (merged !== tree) {
+      throw new ReleaseRefusal(
+        `Release cannot preserve installed source ${base}. Integrate its changes before tagging.`,
+      );
+    }
+  }
+}
+
 /** Checks a tag request against the release branch and existing tags without changing anything. */
-export function prepareTag({ cwd, channel, commit, remote = "origin", branch, acceptanceReceipt }) {
+export function prepareTag({
+  cwd,
+  channel,
+  commit,
+  remote = "origin",
+  branch,
+  acceptanceReceipt,
+  upgradeFrom,
+}) {
   assertChannel(channel);
   // A GitHub merge commit shares its head's version, so the commit is always explicit:
   // the one the installation actually installed.
@@ -395,6 +433,7 @@ export function prepareTag({ cwd, channel, commit, remote = "origin", branch, ac
       );
     }
   }
+  checkUpgradeSources(root, sha, upgradeFrom, tags);
   const previous = newest?.version ?? null;
   if (channel === "beta") checkBetaHead(root, remote, releaseBranch, branchHead, version);
   const plan = {
@@ -613,6 +652,7 @@ function main() {
     options: [
       "channel",
       "installed",
+      "upgrade-from",
       "commit",
       "remote",
       "branch",
@@ -671,6 +711,10 @@ function main() {
   if (command !== "tag") {
     throw new ReleaseRefusal("Usage: vorteo-release.mjs prepare|list|latest|tag …");
   }
+  if (!args["upgrade-from"])
+    throw new ReleaseRefusal(
+      "Tagging requires --upgrade-from with the effective source commits recorded before installation.",
+    );
   let notes;
   if (args.release) {
     if (!args["notes-file"])
@@ -684,6 +728,7 @@ function main() {
     remote,
     branch: args.branch,
     acceptanceReceipt: args["acceptance-receipt"],
+    upgradeFrom: args["upgrade-from"],
   });
   console.log(`${plan.name} -> ${plan.commit} (${plan.version})`);
   if (args["dry-run"]) {

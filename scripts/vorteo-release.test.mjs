@@ -169,7 +169,21 @@ test("prepare picks the next build; tags go only on prepared commits, never repe
     () => prepareTag({ cwd: clone, channel: "stable", commit: "HEAD" }),
     /needs release-26\.10\.3000-beta/,
   );
-  const beta = prepareTag({ cwd: clone, channel: "beta", commit: "HEAD" });
+  run(clone, "switch", "--quiet", "--detach", legacy);
+  const divergent = versionCommit(clone, "26.10.2900", { push: false });
+  run(clone, "switch", "--quiet", "main");
+  assert.throws(
+    () =>
+      prepareTag({
+        cwd: clone,
+        channel: "beta",
+        commit: first,
+        upgradeFrom: legacy + "," + divergent,
+      }),
+    /cannot preserve installed source/,
+  );
+  assert.equal(run(clone, "tag", "--list"), "");
+  const beta = prepareTag({ cwd: clone, channel: "beta", commit: first, upgradeFrom: legacy });
   assert.equal(beta.name, "release-26.10.3000-beta");
   assert.equal(beta.previous, null);
   assert.equal(createTag(beta, env).commit, first);
