@@ -1,5 +1,9 @@
 # Vorteo customizations beyond Paseo
 
+Inline audio and video cards display the original filename and let the viewer download the file without leaving the conversation. Question-media metadata exposes the filename to the browser.
+
+Maintenance review (2026-12-10): Live tweak by inline-players: Play and scrub audio waveforms, expand inline video and download original files without leaving the thread.
+
 Release preparation for 26.12.1003 combined inline media playback and the Host upgrade repair with workspace tab and subagent cleanup from main.
 
 Maintenance review (2026-12-10): Reviewed workspace layout reconciliation, tab cleanup and finished subagent eligibility. The README overview and onboarding are unchanged.

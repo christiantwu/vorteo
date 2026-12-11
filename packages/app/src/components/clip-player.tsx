@@ -33,6 +33,7 @@ export function ClipPlayer({ uri, mime, label }: ClipPlayerProps) {
       onShouldStartLoadWithRequest={navigationAllowed}
       javaScriptEnabled={false}
       allowFileAccess={false}
+      allowsFullscreenVideo
       allowsInlineMediaPlayback
       style={tag === "video" ? videoStyle : audioStyle}
     />

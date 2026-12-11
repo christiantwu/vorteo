@@ -2,6 +2,14 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.1004 - 2026-12-10
+
+Preview video in the conversation, expand it for a closer look, and return to the thread while it keeps playing.
+
+### Media playback
+
+- Play and scrub audio waveforms, expand inline video and download original files without leaving the thread.
+
 ## 26.12.1003 - 2026-12-10
 
 Play audio and video inline and close inactive workspace tabs while preserving drafts and modified files. This release also includes the Host upgrade repair and sidebar changes from the previous release candidates.

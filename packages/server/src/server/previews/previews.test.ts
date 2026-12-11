@@ -369,6 +369,8 @@ test("question media freezes privately outside the artifacts gallery and serves 
   await writeFile(clip, Buffer.from("abcdef"));
   const media = await store.freezeQuestionMedia(clip);
   const url = baseUrl + "/api/previews/question-media/" + media.id;
+  const metadata = await fetch(url, { method: "HEAD" });
+  expect(metadata.headers.get("X-Vorteo-Filename")).toBe("sample.mp3");
   const range = await fetch(url, { headers: { Range: "bytes=2-4" } });
   expect(range.status).toBe(206);
   expect(await range.text()).toBe("cde");
