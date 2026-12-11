@@ -16,7 +16,8 @@ interface WorkspaceReference {
 }
 
 function canClose(workspace: WorkspaceReference, { target, tabId }: WorkspaceTab): boolean {
-  if (getPanelInstanceAttributes({ ...workspace, tabId }).modified) return false;
+  if (getPanelInstanceAttributes({ ...(target.environment ?? workspace), tabId }).modified)
+    return false;
   if (target.kind === "draft" || target.kind === "new_tab") return false;
   const serverId = target.environment?.serverId ?? workspace.serverId;
   if (target.kind === "provider_subagent") {
@@ -28,10 +29,18 @@ function canClose(workspace: WorkspaceReference, { target, tabId }: WorkspaceTab
   return canCloseAgentTab(serverId, target.agentId);
 }
 
+export function mustPreserveAgentDraft(serverId: string, agentId: string): boolean {
+  if (!useDraftStore.persist.hasHydrated()) return true;
+  const state = useDraftStore.getState();
+  const key = buildDraftStoreKey({ serverId, agentId });
+  if (state.drafts[key]?.lifecycle !== "active") return false;
+  const input = state.getDraftInput(key);
+  return !input || Boolean(input.text || input.attachments.length);
+}
+
 function canCloseAgentTab(serverId: string, agentId: string): boolean {
   const session = useSessionStore.getState().sessions[serverId];
   const agent = session?.agents.get(agentId);
-  const draft = useDraftStore.getState().getDraftInput(buildDraftStoreKey({ serverId, agentId }));
   return Boolean(
     session?.hasHydratedAgents &&
     session.client?.isConnected &&
@@ -39,8 +48,7 @@ function canCloseAgentTab(serverId: string, agentId: string): boolean {
     hasFinishedTurn(agent) &&
     agent.attentionReason !== "permission" &&
     !agent.pendingPermissions.length &&
-    !draft?.text &&
-    !draft?.attachments.length,
+    !mustPreserveAgentDraft(serverId, agentId),
   );
 }
 

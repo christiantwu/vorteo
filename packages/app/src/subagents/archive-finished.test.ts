@@ -65,6 +65,19 @@ function deferred<T>() {
 }
 
 describe("createArchiveFinishedSubagents", () => {
+  it("does not substitute another environment's newly finished child after confirmation", async () => {
+    const a = paseo("a"),
+      b = paseo("b");
+    const archive = createArchiveFinishedSubagents([a, b], {
+      parentAgentId: "parent",
+      getManagedSubagent: (address) => managed(address.agentId),
+      archiveManagedSubagent: async () => {},
+      dismissProviderSubagents: () => {},
+    });
+    const confirmed = [a.address, b.address];
+    archive.setRows([a, { ...b, address: { ...b.address, serverId: "another-host" } }]);
+    expect((await archive.archiveFinished(confirmed)).archivedPaseoIds).toEqual(["a"]);
+  });
   it("dismisses provider rows before sequential managed archives and reports combined progress", async () => {
     const first = deferred<void>();
     const second = deferred<void>();

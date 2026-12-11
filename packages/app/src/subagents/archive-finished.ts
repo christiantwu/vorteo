@@ -35,7 +35,7 @@ export interface ArchiveFinishedSubagents {
   getState(): ArchiveFinishedState;
   setRows(rows: readonly SubagentRow[]): void;
   subscribe(listener: () => void): () => void;
-  archiveFinished(): Promise<ArchiveFinishedOutcome>;
+  archiveFinished(confirmed?: readonly AgentAddress[]): Promise<ArchiveFinishedOutcome>;
 }
 
 export function hasFinishedTurn(agent: Pick<Agent, "status" | "turn">): boolean {
@@ -125,12 +125,15 @@ export function createArchiveFinishedSubagents(
     }
   };
 
-  const archiveFinished = () => {
-    if (state.status.kind === "archiving" || eligibleRows.length === 0) {
+  const archiveFinished = (confirmed?: readonly AgentAddress[]) => {
+    const addresses = confirmed && new Set(confirmed.map(managedRowIdentity));
+    const snapshot = addresses
+      ? eligibleRows.filter((row) => addresses.has(rowIdentity(row)))
+      : eligibleRows;
+    if (state.status.kind === "archiving" || snapshot.length === 0) {
       return Promise.resolve(emptyOutcome());
     }
 
-    const snapshot = eligibleRows;
     const totalCount = snapshot.length;
     setState({
       eligibleCount: eligibleRows.length,

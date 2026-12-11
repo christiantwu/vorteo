@@ -89,7 +89,7 @@ export interface SubagentsTrackProps {
    */
   sheetTabFor?: (row: SubagentRow) => SheetTab | null;
   onArchiveSubagent: (address: AgentAddress) => void;
-  onArchiveFinished?: () => void;
+  onArchiveFinished?: (addresses: readonly AgentAddress[]) => void;
   archiveFinishedStatus?: ArchiveFinishedStatus;
   onDetachSubagent?: (address: AgentAddress) => void;
 }
@@ -193,17 +193,20 @@ function SubagentsGroup({
   const finishedCount = countFinishedSubagents(rows);
   const clearFinished = useCallback(async () => {
     if (kind === "paseo") {
+      const addresses = rows.flatMap((row) =>
+        row.kind === "paseo" && isFinishedSubagent(row) ? [{ ...row.address }] : [],
+      );
       if (
-        finishedCount > 1 &&
+        addresses.length > 1 &&
         !(await confirmDialog({
-          title: `Archive ${finishedCount} finished subagents?`,
+          title: `Archive ${addresses.length} finished subagents?`,
           message: "This archives the finished threads belonging to this parent.",
           confirmLabel: "Archive finished",
           cancelLabel: t("common.actions.cancel"),
         }))
       )
         return;
-      onArchiveFinished?.();
+      onArchiveFinished?.(addresses);
       return;
     }
     const idsByParent = new Map<string, string[]>();
@@ -217,7 +220,7 @@ function SubagentsGroup({
     for (const [parentId, ids] of idsByParent) {
       useProviderSubagentStore.getState().hideFromTrack(serverId, parentId, ids);
     }
-  }, [finishedCount, kind, onArchiveFinished, rows, serverId, t]);
+  }, [kind, onArchiveFinished, rows, serverId, t]);
   const title = kind === "paseo" ? t("subagents.workersTitle") : t("subagents.providerTitle");
   const countBadge = useMemo(
     () => <CountBadge label={String(rows.length)} accessibilityLabel={title} />,
