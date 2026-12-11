@@ -1,5 +1,13 @@
 # Vorteo customizations beyond Paseo
 
+Release preparation for 26.12.1003 combined inline media playback and the Host upgrade repair with workspace tab and subagent cleanup from main.
+
+Maintenance review (2026-12-10): Reviewed workspace layout reconciliation, tab cleanup and finished subagent eligibility. The README overview and onboarding are unchanged.
+
+Maintenance review (2026-12-10): Verified that clearing 25 finished children reaches beyond the first page, preserves system children and leaves the parent available after its tab closes.
+
+Maintenance review (2026-12-10): Reviewed remote panel identity, persisted draft hydration and managed subagent selection during archive confirmation.
+
 Release preparation review for 26.12.1002 covered the upgrade paths and the corrected browser startup, locked installation settings, provider routing and active conversation selector.
 
 Maintenance review (2026-12-10): Verified locked owner settings with an optional Dev environment. Refactored the upgrade preflight to pass repository lint while retaining the same installed-source and channel checks.

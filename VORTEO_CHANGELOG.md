@@ -2,6 +2,20 @@
 
 The initial baseline is cumulative; older entries do not cover every maintenance commit. Historical version labels are preserved. Paseo release history remains in the [upstream changelog](CHANGELOG.md); the [customizations inventory](docs/vorteo-customizations.md) describes current fork capabilities and limitations.
 
+## 26.12.1003 - 2026-12-10
+
+Play audio and video inline and close inactive workspace tabs while preserving drafts and modified files. This release also includes the Host upgrade repair and sidebar changes from the previous release candidates.
+
+### Fixes
+
+- Discovering threads, terminals and pull requests leaves the workspace tab strip alone. Close inactive tabs across panes from the workspace menu.
+- The Subagents card labels its batch cleanup action and shows long lists 24 rows at a time.
+- Workspace cleanup preserves modified remote panels and chats with drafts awaiting loading or migration. Batch archive checks the exact threads included in the confirmation.
+
+### Maintenance
+
+- The Chromium cleanup check now opens the desktop More actions menu.
+
 ## 26.12.1002 - 2026-12-10
 
 This release carries forward the upgrade repair, inline media, workspace sidebar and mobile composer changes prepared for the untagged 26.12.1001 candidate. It also fixes browser startup and keeps Factory account selection behind the provider interface.
