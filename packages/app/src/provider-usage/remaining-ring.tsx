@@ -4,7 +4,7 @@ import Svg, { Circle } from "react-native-svg";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { Theme } from "@/styles/theme";
 
-const circumference = 2 * Math.PI * 12;
+const circumference = 2 * Math.PI * 10;
 function Ring({
   remaining,
   stale,
@@ -27,20 +27,20 @@ function Ring({
       importantForAccessibility="no-hide-descendants"
     >
       <View style={[styles.svg, stale && children ? styles.staleSvg : null]} pointerEvents="none">
-        <Svg width={28} height={28} viewBox="0 0 28 28">
-          <Circle cx={14} cy={14} r={12} fill="none" stroke={gray} strokeWidth={2.5} />
+        <Svg width={22} height={22} viewBox="0 0 22 22">
+          <Circle cx={11} cy={11} r={10} fill="none" stroke={gray} strokeWidth={2} />
           {remaining !== null && remaining > 0 ? (
             <Circle
-              cx={14}
-              cy={14}
-              r={12}
+              cx={11}
+              cy={11}
+              r={10}
               fill="none"
               stroke={accent}
-              strokeWidth={2.5}
+              strokeWidth={2}
               strokeDasharray={`${(circumference * remaining) / 100} ${circumference * (1 - remaining / 100)}`}
               // A transform string, not rotation/origin: react-native-svg's web layer turns
               // origin into a transform-origin DOM attribute, which React rejects.
-              transform="rotate(-90 14 14)"
+              transform="rotate(-90 11 11)"
             />
           ) : null}
         </Svg>
@@ -78,8 +78,8 @@ export function RemainingRing({
   );
 }
 const styles = StyleSheet.create((theme) => ({
-  ring: { width: 28, height: 28, alignItems: "center", justifyContent: "center", flexShrink: 0 },
-  svg: { position: "absolute", top: 0, left: 0, width: 28, height: 28 },
+  ring: { width: 22, height: 22, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  svg: { position: "absolute", top: 0, left: 0, width: 22, height: 22 },
   staleSvg: { opacity: 0.55 },
   centerIcon: { alignItems: "center", justifyContent: "center" },
   value: { color: theme.colors.foregroundMuted, fontSize: 8, fontWeight: "500" },

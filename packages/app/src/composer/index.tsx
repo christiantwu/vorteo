@@ -1650,6 +1650,19 @@ function ComposerContentImpl({
         queueMessage: ({ message: queuedText, attachments: queuedAttachments }) => {
           return queueMessage(queuedText, queuedAttachments);
         },
+        queueHeldMessage:
+          supportsMessageQueue && !isParentManagedSubmit
+            ? async ({ message, attachments: heldAttachments }) => {
+                await commitComposerQueue({
+                  serverId,
+                  agentId,
+                  cwd,
+                  text: message,
+                  attachments: heldAttachments,
+                });
+                clearSentAttachments(heldAttachments);
+              }
+            : undefined,
         submitMessage: async ({ message: submitText, attachments: submitAttachments }) => {
           if (submitBehavior !== "preserve-and-lock") {
             beginSubmit(submitAttachments);
@@ -1688,6 +1701,9 @@ function ComposerContentImpl({
       beginSubmit,
       clearDraft,
       completeSubmit,
+      clearSentAttachments,
+      cwd,
+      supportsMessageQueue,
       hasExternalContent,
       isAgentRunning,
       queueMessage,

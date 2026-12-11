@@ -98,7 +98,7 @@ function PresetStatusIcon({
           profileIcon={profileIcon}
           providerId={providerId}
           serverId={serverId}
-          size={13}
+          size={11}
         />
       </RemainingRing>
     );
@@ -445,6 +445,6 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: 0,
     borderRadius: theme.borderRadius["2xl"],
   },
-  pendingRing: { width: 28, height: 28 },
+  pendingRing: { width: 22, height: 22 },
   providerIcon: { color: theme.colors.foregroundMuted },
 }));
