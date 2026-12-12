@@ -2656,6 +2656,10 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         />
         <ComposerInputPresentation
           fullscreen={isFullscreen}
+          // One extra pixel per 40px of height above 720px, up to one line of visible space.
+          extraTextSpacing={
+            touch ? 0 : Math.round(Math.max(0, Math.min(7, (windowHeight - 720) / 40)))
+          }
           surface={
             <>
               {unsentRecordings.composerNotice}
