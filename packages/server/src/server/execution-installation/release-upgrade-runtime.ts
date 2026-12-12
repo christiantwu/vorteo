@@ -831,6 +831,11 @@ export function createReleaseUpgradeRuntime(input: {
   }
 
   /** The fetch step of a source upgrade: the commit must still be on main. */
+  async function verifyPreservation(source: string, installed: string, commit: string) {
+    await provideInstalledCommit(source, installed, config.sourceUpdates?.sourceRepository, git);
+    await releaseContainedTree(source, installed, commit, git);
+  }
+
   async function fetchSource(source: string, upgrade: UpgradeJob): Promise<void> {
     if (!isSourceUpgrade(upgrade)) throw new Error("Not a source upgrade");
     if (upgrade.rollbackOf) {
@@ -844,13 +849,8 @@ export function createReleaseUpgradeRuntime(input: {
       throw new Error(
         `Commit ${upgrade.sourceCommit} is no longer on main. Nothing was restarted. Request the source upgrade again.`,
       );
-    if (
-      upgrade.previousCommit &&
-      !(await contains(source, upgrade.sourceCommit, upgrade.previousCommit))
-    )
-      throw new Error(
-        `Commit ${upgrade.sourceCommit} does not contain the Host commit it was reviewed against.`,
-      );
+    if (upgrade.previousCommit)
+      await verifyPreservation(source, upgrade.previousCommit, upgrade.sourceCommit);
   }
 
   /** Why the Host release built for `commit` cannot be selected again without a build, or null. */
@@ -896,6 +896,7 @@ export function createReleaseUpgradeRuntime(input: {
   }
 
   const ports: UpgradePorts = {
+    effectiveCommit: (id) => upgradeJob(id)?.update?.sourceCommit ?? null,
     now: () => new Date(),
     conflict: () => {
       // `coordinatorFollow` and `sourceUpgrades` are created below from these ports; they exist
@@ -1214,6 +1215,7 @@ export function createReleaseUpgradeRuntime(input: {
       if (coordinatorFollow.dispatching()) return "Wait for the coordinator update to finish.";
       return input.conflict?.() ?? null;
     },
+    installedReviewedCommit: (commit) => installedRelease(commit).reviewedCommit ?? null,
     async inspectSource(commit, installed) {
       const source = config.deployment?.sourceDirectory;
       if (!source) throw new RestartRequestError("The source directory is unknown");
@@ -1225,10 +1227,20 @@ export function createReleaseUpgradeRuntime(input: {
         );
       }
       const onMain = await contains(source, SOURCE_MAIN_REF, commit);
-      const containsInstalled = onMain && (await contains(source, commit, installed));
+      let containsInstalled = false;
+      let preservationRefusal: string | null = null;
+      if (onMain) {
+        try {
+          await verifyPreservation(source, installed, commit);
+          containsInstalled = true;
+        } catch (error) {
+          preservationRefusal = error instanceof Error ? error.message : String(error);
+        }
+      }
       return {
         onMain,
         containsInstalled,
+        preservationRefusal,
         checks:
           onMain && containsInstalled
             ? await requiredChecks(source, commit)
@@ -1334,31 +1346,31 @@ export function createReleaseUpgradeRuntime(input: {
   }
 
   /** The release the installed Host commit came from, or the one a source upgrade is ahead of. */
-  function installedRelease(commit: string): { release: string | null; aheadOf: string | null } {
-    const release = upgrades
-      ?.list()
-      .find(
-        (item) =>
-          item.status === "succeeded" &&
-          (item.sourceCommit === commit || upgradeJob(item.id)?.update?.sourceCommit === commit),
-      )?.release;
-    if (release) return { release, aheadOf: null };
-    const source = sourceUpgrades
-      ?.list()
-      .find((item) => item.status === "succeeded" && item.sourceCommit === commit);
-    return { release: null, aheadOf: source ? source.lastRelease : null };
+  function installedRelease(commit: string): {
+    release: string | null;
+    aheadOf: string | null;
+    reviewedCommit?: string;
+  } {
+    const installedBy = (item: UpgradeJob) =>
+      (item.sourceCommit === commit || item.effectiveCommit === commit) &&
+      (item.status === "succeeded" ||
+        item.steps.some((step) => step.name === "host" && step.status === "succeeded"));
+    const release = upgrades?.list().find(installedBy);
+    if (release)
+      return { release: release.release, reviewedCommit: release.sourceCommit, aheadOf: null };
+    // A rollback reselects a local commit without reviewing its public provenance.
+    const source = sourceUpgrades?.list().find((item) => !item.rollbackOf && installedBy(item));
+    return {
+      release: null,
+      aheadOf: source?.lastRelease ?? null,
+      reviewedCommit: source?.sourceCommit,
+    };
   }
 
   function sourceUpgradeStatus(): SourceUpgradeStatus {
     const commit = currentCommit();
     const installed = commit ? installedRelease(commit) : null;
-    const ahead = Boolean(
-      commit &&
-      !installed?.release &&
-      sourceUpgrades
-        ?.list()
-        .some((item) => item.status === "succeeded" && item.sourceCommit === commit),
-    );
+    const ahead = Boolean(installed?.reviewedCommit && !installed.release);
     return {
       available: sourceUpgrades !== null,
       detail:
@@ -1367,6 +1379,7 @@ export function createReleaseUpgradeRuntime(input: {
       current: commit
         ? {
             sourceCommit: commit,
+            ...(installed?.reviewedCommit ? { reviewedCommit: installed.reviewedCommit } : {}),
             lastRelease: installed?.release ?? installed?.aheadOf ?? null,
             ahead,
           }
@@ -1471,6 +1484,7 @@ export function createReleaseUpgradeRuntime(input: {
         current: commit
           ? {
               sourceCommit: commit,
+              ...(installed?.reviewedCommit ? { reviewedCommit: installed.reviewedCommit } : {}),
               release: installed?.release ?? null,
               ...(installed?.aheadOf ? { aheadOf: installed.aheadOf } : {}),
             }
