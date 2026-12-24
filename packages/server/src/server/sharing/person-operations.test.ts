@@ -7,6 +7,7 @@ import {
   personInboundTargets,
   personOperationRule,
   requiredPersonCapability,
+  satisfiesPersonConstraints,
 } from "./person-operations.js";
 
 type InboundOperation = SessionInboundMessage["type"];
@@ -30,10 +31,7 @@ describe("person operations", () => {
       "agent.timeline.set_subscription.request",
       "fetch_agent_request",
       "fetch_agent_timeline_request",
-      "fetch_agents_request",
-      "fetch_workspaces_request",
       "ping",
-      "session.events.set_subscription.request",
       "subscription.release.request",
     ]);
   });
@@ -118,5 +116,30 @@ describe("person operations", () => {
       capability: "thread.stop",
       heldFor: "sandbox",
     });
+    // Listings run installation-wide and their answers are not built for a person yet.
+    expect(personInboundTargets({ type: "fetch_agents_request", requestId: "r1" })).toBeNull();
+  });
+
+  it("marks every timeline read as passive only and refuses a history retry", () => {
+    const passiveOnly = [...PERSON_ALLOWED_OPERATIONS].filter((operation) => {
+      const rule = personOperationRule(operation);
+      return rule.access === "at_place" && rule.passiveTimelineOnly;
+    });
+    expect(passiveOnly.sort()).toEqual([
+      "agent.timeline.list_prompts.request",
+      "agent.timeline.search.request",
+      "fetch_agent_timeline_request",
+    ]);
+    const fetch = { type: "fetch_agent_timeline_request", requestId: "r1", agentId: "agent-1" };
+    expect(satisfiesPersonConstraints({ ...fetch, type: "fetch_agent_timeline_request" })).toBe(
+      true,
+    );
+    expect(
+      satisfiesPersonConstraints({
+        ...fetch,
+        type: "fetch_agent_timeline_request",
+        retryHistory: true,
+      }),
+    ).toBe(false);
   });
 });

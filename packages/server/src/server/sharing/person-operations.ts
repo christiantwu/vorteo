@@ -20,16 +20,24 @@ type OutboundOperation = SessionOutboundMessage["type"];
  * - `later`: a capability could cover it, but nobody has reviewed its handler for people.
  * - `path_addressed`: it names a Host path, and a person never addresses the filesystem.
  * - `installation_wide`: it reads or changes state shared by the whole installation.
+ * - `unclassified`: a type this build's table does not know, for example from a newer client.
  */
-export type PersonRefusalReason = "owner_only" | "later" | "path_addressed" | "installation_wide";
+export type PersonRefusalReason =
+  | "owner_only"
+  | "later"
+  | "path_addressed"
+  | "installation_wide"
+  | "unclassified";
 
 /**
  * What still has to ship before a classified operation can be enabled.
  * - `sandbox`: sending and stopping wait for isolated execution (owner direction of 2026-12-24).
  * - `workspace_id`: the request names a `cwd` today. It needs a workspace ID field so
  *   the daemon, not the person, chooses the root.
+ * - `person_projection`: the handler lists or watches the whole installation and its
+ *   answer is `projected`, so today it would do that work and deliver nothing.
  */
-export type PersonOperationHold = "sandbox" | "workspace_id";
+export type PersonOperationHold = "sandbox" | "workspace_id" | "person_projection";
 
 /**
  * How an allowed operation names what it acts on.
@@ -56,6 +64,14 @@ export interface PlacedOperation {
   target: PersonTargetField;
   /** Null when a person session may send it today. */
   heldFor: PersonOperationHold | null;
+  /**
+   * True for timeline reads. Their handlers resume a stored thread through its provider,
+   * as the Host account, when the provider has no passive history reader or the saved
+   * transcript is unreadable. For a person the handler must answer from a live, saved
+   * or retained timeline only and refuse instead of loading the thread. The guard
+   * cannot enforce this; it reports the requirement with every allowed decision.
+   */
+  passiveTimelineOnly: boolean;
 }
 
 export type PersonOperationRule = RefusedOperation | PlaceFreeOperation | PlacedOperation;
@@ -64,39 +80,68 @@ const OWNER_ONLY: RefusedOperation = { access: "refused", reason: "owner_only" }
 const LATER: RefusedOperation = { access: "refused", reason: "later" };
 const PATH_ADDRESSED: RefusedOperation = { access: "refused", reason: "path_addressed" };
 const INSTALLATION_WIDE: RefusedOperation = { access: "refused", reason: "installation_wide" };
+const UNCLASSIFIED: RefusedOperation = { access: "refused", reason: "unclassified" };
 const PLACE_FREE: PlaceFreeOperation = { access: "place_free" };
 
 function atAgent(
   capability: ShareCapability,
   heldFor: PersonOperationHold | null = null,
 ): PlacedOperation {
-  return { access: "at_place", capability, target: "agent", heldFor };
+  return { access: "at_place", capability, target: "agent", heldFor, passiveTimelineOnly: false };
+}
+
+function atAgentTimeline(capability: ShareCapability): PlacedOperation {
+  return {
+    access: "at_place",
+    capability,
+    target: "agent",
+    heldFor: null,
+    passiveTimelineOnly: true,
+  };
 }
 
 function atAgents(capability: ShareCapability): PlacedOperation {
-  return { access: "at_place", capability, target: "agents", heldFor: null };
+  return {
+    access: "at_place",
+    capability,
+    target: "agents",
+    heldFor: null,
+    passiveTimelineOnly: false,
+  };
 }
 
 function atWorkspace(capability: ShareCapability, heldFor: PersonOperationHold): PlacedOperation {
-  return { access: "at_place", capability, target: "workspace", heldFor };
+  return {
+    access: "at_place",
+    capability,
+    target: "workspace",
+    heldFor,
+    passiveTimelineOnly: false,
+  };
 }
 
-function filtered(capability: ShareCapability): PlacedOperation {
-  return { access: "at_place", capability, target: "filtered", heldFor: null };
+function filtered(capability: ShareCapability, heldFor: PersonOperationHold): PlacedOperation {
+  return {
+    access: "at_place",
+    capability,
+    target: "filtered",
+    heldFor,
+    passiveTimelineOnly: false,
+  };
 }
 
 const INBOUND_RULES: Readonly<Record<InboundOperation, PersonOperationRule>> = {
   // Sendable today, and classified but held. Each handler was read before it was listed.
   "subscription.release.request": PLACE_FREE,
-  "session.events.set_subscription.request": filtered("thread.read"),
-  fetch_agents_request: filtered("thread.read"),
-  fetch_workspaces_request: filtered("place.read"),
+  "session.events.set_subscription.request": filtered("thread.read", "person_projection"),
+  fetch_agents_request: filtered("thread.read", "person_projection"),
+  fetch_workspaces_request: filtered("place.read", "person_projection"),
   fetch_agent_request: atAgent("thread.read"),
   send_agent_message_request: atAgent("thread.send", "sandbox"),
   cancel_agent_request: atAgent("thread.stop", "sandbox"),
-  fetch_agent_timeline_request: atAgent("thread.read"),
-  "agent.timeline.search.request": atAgent("thread.read"),
-  "agent.timeline.list_prompts.request": atAgent("thread.read"),
+  fetch_agent_timeline_request: atAgentTimeline("thread.read"),
+  "agent.timeline.search.request": atAgentTimeline("thread.read"),
+  "agent.timeline.list_prompts.request": atAgentTimeline("thread.read"),
   "agent.timeline.set_subscription.request": atAgents("thread.read"),
   "agent.checklist.get.request": atAgent("thread.read"),
   file_explorer_request: atWorkspace("files.read", "workspace_id"),
@@ -412,8 +457,14 @@ const INBOUND_RULES: Readonly<Record<InboundOperation, PersonOperationRule>> = {
   "loop/stop": INSTALLATION_WIDE,
 };
 
-export function personOperationRule(operation: InboundOperation): PersonOperationRule {
-  return INBOUND_RULES[operation];
+/**
+ * The rule for an inbound type. It takes any string because the type arrives from the
+ * wire: a type the table does not hold as its own key is refused, including names
+ * such as `constructor` that every object inherits.
+ */
+export function personOperationRule(operation: string): PersonOperationRule {
+  if (!Object.hasOwn(INBOUND_RULES, operation)) return UNCLASSIFIED;
+  return INBOUND_RULES[operation as InboundOperation];
 }
 
 function isSendableToday(rule: PersonOperationRule): boolean {
@@ -435,8 +486,8 @@ function listSendableOperations(): string[] {
 export const PERSON_ALLOWED_OPERATIONS: ReadonlySet<string> = new Set(listSendableOperations());
 
 /** The capability an operation needs at its place; null when it is refused, held or place-free. */
-export function requiredPersonCapability(operation: InboundOperation): ShareCapability | null {
-  const rule = INBOUND_RULES[operation];
+export function requiredPersonCapability(operation: string): ShareCapability | null {
+  const rule = personOperationRule(operation);
   return rule.access === "at_place" && rule.heldFor === null ? rule.capability : null;
 }
 
@@ -459,7 +510,7 @@ export type PersonInboundTargets =
  * An empty agent list is null too: "every agent passes" would otherwise be true of nothing.
  */
 export function personInboundTargets(message: SessionInboundMessage): PersonInboundTargets | null {
-  const rule = INBOUND_RULES[message.type];
+  const rule = personOperationRule(message.type);
   if (rule.access === "refused") return null;
   if (rule.access === "place_free") return { kind: "none" };
   if (rule.heldFor !== null) return null;
@@ -497,6 +548,7 @@ type EventsSubscription = Extract<
   SessionInboundMessage,
   { type: "session.events.set_subscription.request" }
 >;
+type TimelineFetch = Extract<SessionInboundMessage, { type: "fetch_agent_timeline_request" }>;
 type DirectoryRequest = Extract<
   SessionInboundMessage,
   { type: "fetch_agents_request" | "fetch_workspaces_request" }
@@ -559,9 +611,20 @@ export function isPlainDirectoryRequest(message: DirectoryRequest): boolean {
   return message.sync === undefined && message.filter?.includeInternal !== true;
 }
 
+/**
+ * `retryHistory` asks the daemon to load the thread's history through its provider
+ * again after a failed read. That starts provider work as the Host account, which a
+ * person reading a timeline must never cause.
+ */
+export function isPassiveTimelineFetch(message: TimelineFetch): boolean {
+  return message.retryHistory !== true;
+}
+
 /** Applies the message-level constraint for the operation; true when it has none. */
 export function satisfiesPersonConstraints(message: SessionInboundMessage): boolean {
   switch (message.type) {
+    case "fetch_agent_timeline_request":
+      return isPassiveTimelineFetch(message);
     case "send_agent_message_request":
       return isPlainPersonMessage(message);
     case "cancel_agent_request":
@@ -621,7 +684,6 @@ const OUTBOUND_RULES: Readonly<Record<OutboundOperation, PersonOutboundRule>> = 
   pong: REPLY,
   rpc_error: REPLY,
   "subscription.release.response": REPLY,
-  "session.events.set_subscription.response": REPLY,
   fetch_agent_response: READABLE_SNAPSHOT,
   fetch_agent_timeline_response: READABLE_SNAPSHOT,
   "agent.timeline.search.response": READABLE,
@@ -630,7 +692,6 @@ const OUTBOUND_RULES: Readonly<Record<OutboundOperation, PersonOutboundRule>> = 
   "agent.timeline.set_subscription.response": READABLE,
   "agent.timeline.replacement": READABLE,
   agent_stream: READABLE,
-  agent_attention_required: READABLE,
   fetch_agents_response: projected("mixed_list"),
   fetch_workspaces_response: projected("mixed_list"),
   agent_update: projected("removal"),
@@ -639,6 +700,9 @@ const OUTBOUND_RULES: Readonly<Record<OutboundOperation, PersonOutboundRule>> = 
 
   // Everything else, including the answers to held operations: a file answer names
   // a `cwd`, not a workspace, so it cannot be checked until the wire carries a workspace ID.
+  // The attention subscription is held, so its answer and its event are too.
+  "session.events.set_subscription.response": NEVER,
+  agent_attention_required: NEVER,
   "hosts.list.response": NEVER,
   "hosts.changed": NEVER,
   "hosts.add.response": NEVER,
@@ -965,8 +1029,10 @@ const OUTBOUND_RULES: Readonly<Record<OutboundOperation, PersonOutboundRule>> = 
   "daemon.update.response": NEVER,
 };
 
-export function personOutboundRule(operation: OutboundOperation): PersonOutboundRule {
-  return OUTBOUND_RULES[operation];
+/** The rule for an outbound type; a type the table does not hold is never delivered. */
+export function personOutboundRule(operation: string): PersonOutboundRule {
+  if (!Object.hasOwn(OUTBOUND_RULES, operation)) return NEVER;
+  return OUTBOUND_RULES[operation as OutboundOperation];
 }
 
 /** The places an outbound message names. Each one must be readable before delivery. */
@@ -990,7 +1056,6 @@ function readableTargets(message: SessionOutboundMessage): PersonOutboundTargets
     case "agent.checklist.get.response":
     case "agent.timeline.replacement":
     case "agent_stream":
-    case "agent_attention_required":
       return agents(message.payload.agentId);
     case "agent.timeline.set_subscription.response":
       return agents(...message.payload.agentIds);
@@ -1007,7 +1072,7 @@ function readableTargets(message: SessionOutboundMessage): PersonOutboundTargets
 export function personOutboundTargets(
   message: SessionOutboundMessage,
 ): PersonOutboundTargets | null {
-  const rule = OUTBOUND_RULES[message.type];
+  const rule = personOutboundRule(message.type);
   if (rule.delivery === "reply") return agents();
   if (rule.delivery === "readable") return readableTargets(message);
   return null;

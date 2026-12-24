@@ -14,6 +14,7 @@ import type { Person, ShareInvite } from "@getpaseo/protocol/sharing";
 import {
   SharingStore,
   type IssuingAuthority,
+  type NewGrant,
   type NewInvite,
   type SignInIdentity,
 } from "./sharing-store.js";
@@ -149,10 +150,97 @@ const HOSTILE_INPUTS: HostileInput[] = [
   {
     name: "invisible characters are stripped from a name, and an empty name becomes the email",
     run: async (sharing) => {
-      const ada = await admit(sharing, signIn({ displayName: "\u202EAda\u0000\u200B" }));
+      const ada = await admit(
+        sharing,
+        signIn({ displayName: "\u202EA\u2028d\u2029a\u0000\u200B" }),
+      );
       expect(ada.displayName).toBe("Ada");
+      // 121 UTF-16 units: the cut must drop the whole last emoji, not half of it.
+      const long = signIn({ displayName: `a${"\u{1F600}".repeat(60)}` });
+      expect((await sharing.recordSignIn(long))?.displayName).toBe(`a${"\u{1F600}".repeat(59)}`);
       const blank = signIn({ displayName: "\u200B\u0000 \u202E" });
       expect((await sharing.recordSignIn(blank))?.displayName).toBe(blank.email);
+    },
+  },
+  {
+    name: "an issuer that only resembles a known one is refused, not normalized",
+    run: async (sharing) => {
+      const { token } = await sharing.createInvite(inviteInput({ maxUses: 5 }), OWNER);
+      for (const issuer of [
+        "http://accounts.google.com",
+        "https://accounts.google.com.",
+        "https://xn--ccounts-8nf.google.com",
+        "https://\u0430ccounts.google.com",
+      ])
+        await expect(sharing.redeemInvite(token, signIn({ issuer }))).rejects.toMatchObject({
+          code: "invalid_input",
+        });
+      expect((await sharing.snapshot()).snapshot.persons).toEqual([]);
+    },
+  },
+  {
+    name: "repeating a grant replaces it, and one sharer's grants are capped",
+    run: async (sharing) => {
+      const ada = await admit(sharing);
+      const asAda: IssuingAuthority = { principalId: `person:${ada.id}`, canIssue: () => true };
+      const grantAt = (threadId: string, capabilities: NewGrant["capabilities"]) =>
+        sharing.addGrant(
+          {
+            subject: { kind: "person", id: ada.id },
+            place: { kind: "thread", id: threadId },
+            capabilities,
+            preset: null,
+            expiresAt: null,
+          },
+          asAda,
+        );
+      const first = await grantAt("thread-0", ["place.read", "thread.read"]);
+      for (let repeat = 0; repeat < 3; repeat += 1)
+        await expect(grantAt("thread-0", ["place.read"])).resolves.toMatchObject({
+          id: first.id,
+          capabilities: ["place.read"],
+        });
+      const issuedByAda = async () =>
+        (await sharing.snapshot()).snapshot.grants.filter(
+          (grant) => grant.issuerPrincipalId === asAda.principalId,
+        ).length;
+      expect(await issuedByAda()).toBe(1);
+
+      for (let thread = 1; thread < 100; thread += 1)
+        await grantAt(`thread-${thread}`, ["place.read"]);
+      await expect(grantAt("thread-100", ["place.read"])).rejects.toMatchObject({
+        code: "limit_reached",
+      });
+      expect(await issuedByAda()).toBe(100);
+    },
+  },
+  {
+    name: "a write refuses when another writer changed the file underneath it",
+    run: async (sharing, dir) => {
+      const ada = await admit(sharing);
+      const file = join(dir, "sharing", "sharing.json");
+      // The check runs inside the transaction, so this lands exactly mid-write.
+      const otherWriter = `${readFileSync(file, "utf8")}\n`;
+      const interrupted: IssuingAuthority = {
+        principalId: "owner",
+        canIssue: () => {
+          writeFileSync(file, otherWriter);
+          return true;
+        },
+      };
+      await expect(
+        sharing.addGrant(
+          {
+            subject: { kind: "person", id: ada.id },
+            place: { kind: "root" },
+            capabilities: ["place.read"],
+            preset: null,
+            expiresAt: null,
+          },
+          interrupted,
+        ),
+      ).rejects.toMatchObject({ code: "concurrent_write" });
+      expect(readFileSync(file, "utf8")).toBe(otherWriter);
     },
   },
   {

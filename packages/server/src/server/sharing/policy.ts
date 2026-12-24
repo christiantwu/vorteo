@@ -68,8 +68,26 @@ export interface MovePreviewInput extends SharingPolicyInput {
   move: ShareMove;
 }
 
+/** One grant that directly gives a person a capability: who vouches for it, and where. */
+export interface Voucher {
+  /** "owner" or `person:<id>`. */
+  issuerPrincipalId: string;
+  place: PlaceRef;
+}
+
+/**
+ * Execution capabilities a person holds before and after a move, but on different
+ * people's say-so. Nothing they can do changes today; what changes is whom the owner
+ * would have to trust with the Host before the capability works.
+ */
+export interface ShareVouchingChange {
+  personId: string;
+  place: PlaceRef;
+  capabilities: ShareCapability[];
+}
+
 export type MovePreview =
-  | { status: "ok"; changes: ShareAccessChange[] }
+  | { status: "ok"; changes: ShareAccessChange[]; vouchingChanges: ShareVouchingChange[] }
   | { status: "refused"; reason: "cycle" | "place_not_found" };
 
 const OWNER_PRINCIPAL_ID = "owner";
@@ -222,6 +240,45 @@ export class SharingPolicy {
   latentCapabilities({ personId, place }: PlaceQuery): ShareCapability[] {
     const chain = this.ancestry(place);
     return chain ? capabilitiesOf(this.authorityMask(this.everyone, personId, chain, 0)) : [];
+  }
+
+  /**
+   * The grants that directly give the person this capability at the place, before
+   * execution stripping. Empty when they do not hold it. A person's grant counts only
+   * while its issuer holds `place.share` and the capability at the grant's place.
+   */
+  vouchers({ personId, place, capability }: CapabilityQuery): Voucher[] {
+    const chain = this.ancestry(place);
+    const bit = maskOf([capability]);
+    if (!chain || (this.authorityMask(this.everyone, personId, chain, 0) & bit) === 0) return [];
+    const vouchers: Voucher[] = [];
+    for (let at = 0; at < chain.length; at += 1) {
+      const key = placeKey(chain[at]);
+      const vouching = (this.grantsByPlace.get(key) ?? []).filter(
+        (grant) =>
+          this.members(grant.subject).includes(personId) && this.issuerBacks(grant, bit, chain, at),
+      );
+      for (const { issuerPrincipalId, place: grantPlace } of vouching) {
+        vouchers.push({ issuerPrincipalId, place: grantPlace });
+      }
+      if (this.privateKeys.has(key)) break;
+    }
+    return vouchers;
+  }
+
+  /** Whether a grant placed on `chain[at]` carries the capability with its issuer's authority behind it. */
+  private issuerBacks(
+    grant: ShareGrant,
+    bit: number,
+    chain: readonly PlaceRef[],
+    at: number,
+  ): boolean {
+    if ((maskOf(grant.capabilities) & bit) === 0) return false;
+    if (grant.issuerPrincipalId === OWNER_PRINCIPAL_ID) return true;
+    const issuerId = personIdOfPrincipal(grant.issuerPrincipalId);
+    if (issuerId === null) return false;
+    const authority = this.authorityMask(this.everyone, issuerId, chain, at);
+    return (authority & SHARE_BIT) !== 0 && (authority & bit) !== 0;
   }
 
   /**
@@ -456,6 +513,10 @@ export class SharingPolicy {
  * execution is honored, including authority to issue). So the owner sees everyone
  * whose authority changes, even where an unset workspace hides it today. Where the
  * two views disagree about a capability, what the person can do now wins.
+ *
+ * `vouchingChanges` lists execution capabilities that stay held while the people
+ * vouching for them change, anywhere along the chain of issuers. Neither view moves
+ * then, yet the move decides whom the owner must trust before the capability works.
  */
 export function previewMove(input: MovePreviewInput): MovePreview {
   const { move, snapshot } = input;
@@ -476,6 +537,8 @@ export function previewMove(input: MovePreviewInput): MovePreview {
   const after = new SharingPolicy({ ...input, snapshot: applyMove(input) });
 
   const changes: ShareAccessChange[] = [];
+  const vouchingChanges: ShareVouchingChange[] = [];
+  const views: MoveViews = { before, after, settled: new Set() };
   for (const place of knownPlaces(snapshot, move.moved)) {
     const isBelowMoved = [before, after].some((policy) =>
       policy.ancestry(place)?.some((ancestor) => placeKey(ancestor) === movedKey),
@@ -504,9 +567,63 @@ export function previewMove(input: MovePreviewInput): MovePreview {
       if (gained.length > 0 || lost.length > 0) {
         changes.push({ personId: person.id, place, gained, lost });
       }
+      const revouched = EXECUTION_IN_ORDER.filter(
+        (capability) =>
+          !gained.includes(capability) &&
+          !lost.includes(capability) &&
+          isVouchingChanged(views, { ...query, capability }),
+      );
+      if (revouched.length > 0) {
+        vouchingChanges.push({ personId: person.id, place, capabilities: revouched });
+      }
     }
   }
-  return { status: "ok", changes };
+  return { status: "ok", changes, vouchingChanges };
+}
+
+const EXECUTION_IN_ORDER = SHARE_CAPABILITIES.filter((capability) =>
+  EXECUTION_CAPABILITIES.includes(capability),
+);
+
+interface MoveViews {
+  before: SharingPolicy;
+  after: SharingPolicy;
+  /** Holdings already found to rest on the same vouchers all the way up. */
+  settled: Set<string>;
+}
+
+/**
+ * Whether the move changes who vouches for a holding, directly or anywhere behind
+ * it. Under any future choice of trusted people, a person can use an execution
+ * capability exactly when some chain of vouchers back to an owner grant consists of
+ * trusted people. If every holding reachable through vouchers keeps the same direct
+ * vouchers, those chains are the same and no such choice can tell before from after.
+ * It errs toward reporting: a voucher that was redundant still counts as a change.
+ */
+function isVouchingChanged(views: MoveViews, holding: CapabilityQuery): boolean {
+  const visited = new Set<string>();
+  const pending = [holding];
+  for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
+    const key = [current.capability, current.personId, placeKey(current.place)].join("\n");
+    if (views.settled.has(key) || visited.has(key)) continue;
+    visited.add(key);
+    const vouchers = views.after.vouchers(current);
+    if (voucherKeys(vouchers) !== voucherKeys(views.before.vouchers(current))) return true;
+    for (const voucher of vouchers) {
+      const issuerId = personIdOfPrincipal(voucher.issuerPrincipalId);
+      if (issuerId !== null) pending.push({ ...current, personId: issuerId, place: voucher.place });
+    }
+  }
+  // A clean walk visited everything these holdings rest on, so all of them are settled.
+  for (const key of visited) views.settled.add(key);
+  return false;
+}
+
+function voucherKeys(vouchers: readonly Voucher[]): string {
+  const keys = vouchers.map(
+    (voucher) => `${voucher.issuerPrincipalId}\n${placeKey(voucher.place)}`,
+  );
+  return [...new Set(keys)].sort().join("\n\n");
 }
 
 interface CapabilityDelta {

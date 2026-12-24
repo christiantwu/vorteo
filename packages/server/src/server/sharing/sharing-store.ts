@@ -49,7 +49,12 @@ const TOKEN_LENGTH_LIMIT = 128;
 const INVITE_LIFETIME_LIMIT_MS = 90 * 24 * 60 * 60 * 1000;
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
 // Control and format characters: NUL, bidirectional overrides, zero-width marks.
-const INVISIBLE_CHARACTERS = /[\p{Cc}\p{Cf}]/gu;
+// Line and paragraph separators are included: they break a name across lines.
+const INVISIBLE_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const HIGH_SURROGATE_AT_END = /[\uD800-\uDBFF]$/;
+// Fixed ceilings on growth. A sharer can otherwise add grants without bound.
+const GRANTS_PER_PLACE_LIMIT = 200;
+const GRANTS_PER_SHARER_LIMIT = 100;
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 const StoredInviteSchema = ShareInviteSchema.extend({
@@ -98,7 +103,11 @@ export type SharingStoreErrorCode =
   | "person_disabled"
   | "space_cycle"
   | "space_archived"
-  | "invite_refused";
+  | "invite_refused"
+  /** A fixed ceiling on grants at one place, or issued by one sharer, is reached. */
+  | "limit_reached"
+  /** The store file changed under a write in progress; nothing was written. */
+  | "concurrent_write";
 
 export class SharingStoreError extends Error {
   constructor(
@@ -210,6 +219,7 @@ export type SharingAuditAction =
   | "private.set"
   | "private.clear"
   | "grant.add"
+  | "grant.replace"
   | "grant.set_capabilities"
   | "grant.remove"
   | "grant.remove_subject"
@@ -563,12 +573,43 @@ export class SharingStore {
     });
   }
 
+  /**
+   * Grants a subject capabilities at a place. One issuer holds at most one grant per
+   * subject and place: issuing again replaces that grant's capabilities, preset and
+   * expiry, so repeating a call cannot grow the store. Replacing, not merging, keeps
+   * the stored list exactly the one `canIssue` approved now; a union would carry
+   * capabilities approved under an earlier check and an expiry that no longer fits.
+   */
   addGrant(input: NewGrant, authority: IssuingAuthority): Promise<ShareGrant> {
     return this.write((draft, now) => {
       const subject = requireKnownSubject(draft, input.subject);
       const place = requireKnownPlace(draft, input.place);
       const capabilities = normalizeCapabilities(input.capabilities);
       requireIssuer(draft, authority, { place, capabilities, joinsGroupId: null });
+      const expiresAt = input.expiresAt === null ? null : futureTimestamp(input.expiresAt, now);
+      const ids = { subject: subjectKey(subject), place: placeKey(place) };
+      const existing = draft.grants.find(
+        (grant) =>
+          grant.issuerPrincipalId === authority.principalId &&
+          placeKey(grant.place) === ids.place &&
+          subjectKey(grant.subject) === ids.subject,
+      );
+      if (existing) {
+        const before = JSON.stringify(existing);
+        existing.capabilities = capabilities;
+        existing.preset = input.preset;
+        existing.expiresAt = expiresAt;
+        if (JSON.stringify(existing) === before) return { result: existing, audit: null };
+        return {
+          result: existing,
+          audit: {
+            actorPrincipalId: authority.principalId,
+            action: "grant.replace",
+            ids: { grantId: existing.id, ...ids },
+          },
+        };
+      }
+      requireGrantRoom(draft, place, authority.principalId);
       const grant: ShareGrant = {
         id: newId("sgr_"),
         subject,
@@ -577,7 +618,7 @@ export class SharingStore {
         preset: input.preset,
         issuerPrincipalId: authority.principalId,
         createdAt: now,
-        expiresAt: input.expiresAt === null ? null : futureTimestamp(input.expiresAt, now),
+        expiresAt,
       };
       draft.grants.push(grant);
       return {
@@ -585,7 +626,7 @@ export class SharingStore {
         audit: {
           actorPrincipalId: authority.principalId,
           action: "grant.add",
-          ids: { grantId: grant.id, subject: subjectKey(subject), place: placeKey(place) },
+          ids: { grantId: grant.id, ...ids },
         },
       };
     });
@@ -774,7 +815,7 @@ export class SharingStore {
 
   private read<T>(whenUnreadable: T, operation: (state: SharingState) => T): Promise<T> {
     return this.enqueue(async () => {
-      const state = await this.load();
+      const { state } = await this.load();
       return state ? operation(state) : whenUnreadable;
     });
   }
@@ -783,10 +824,16 @@ export class SharingStore {
    * Runs one change against a private copy of the state. A throw leaves the stored
    * state untouched. The audit line is written before the state, so a change is
    * never persisted without its record.
+   *
+   * The daemon's process lock on its home directory is what guarantees a single
+   * writer. As a second line, a write refuses with `concurrent_write` when the file
+   * changed since this transaction read it, so another writer is reported and not
+   * silently overwritten. A change landing in the instant between that check and the
+   * rename is still lost; closing that gap needs the process lock, not this store.
    */
   private write<T>(operation: (draft: SharingState, now: string) => Written<T>): Promise<T> {
     return this.enqueue(async () => {
-      const state = await this.load();
+      const { state, stamp } = await this.load();
       if (!state)
         throw new SharingStoreError(
           "store_unreadable",
@@ -799,6 +846,11 @@ export class SharingStore {
       // Never write a file this store could not read back.
       const next = StoreFileSchema.safeParse(draft);
       if (!next.success) throw new SharingStoreError("invalid_input", describeIssues(next.error));
+      if (!isSameStamp(await readStamp(this.filePath), stamp))
+        throw new SharingStoreError(
+          "concurrent_write",
+          "Another writer changed the sharing store during this change; nothing was written",
+        );
       await this.appendAudit({ at: now, ...audit });
       await writePrivateFileAtomic(this.filePath, `${JSON.stringify(next.data, null, 2)}\n`);
       this.loaded = { stamp: await readStamp(this.filePath), state: next.data };
@@ -813,19 +865,20 @@ export class SharingStore {
   }
 
   /**
-   * The current state, or null when the file exists but cannot be read or trusted.
+   * The current state, null when the file exists but cannot be read or trusted, with
+   * the identity of the file it came from.
    *
    * Every transaction starts here, and re-reads the file whenever its modification
    * time, size or inode differs from what this instance last read or wrote, so a
    * write never starts from stale state. One daemon owns this directory; the check is
    * a safety net against a second instance or a hand edit, not a multi-writer protocol.
    */
-  private async load(): Promise<SharingState | null> {
+  private async load(): Promise<LoadedFile> {
     const stamp = await readStamp(this.filePath);
-    if (this.loaded && isSameStamp(this.loaded.stamp, stamp)) return this.loaded.state;
+    if (this.loaded && isSameStamp(this.loaded.stamp, stamp)) return this.loaded;
     const state = stamp === null ? emptyState() : await readState(this.filePath);
     this.loaded = { stamp, state };
-    return state;
+    return this.loaded;
   }
 
   private async appendAudit(entry: SharingAuditEntry): Promise<void> {
@@ -900,6 +953,11 @@ function hasCanonicalIdentities(state: SharingState): boolean {
  * One spelling per issuer: `https://` when no scheme is given, lowercase scheme and
  * host, no trailing slash. Without this, `accounts.google.com` and
  * `https://accounts.google.com` would be two people.
+ *
+ * Anything that could pass for a known issuer without being it is refused, never
+ * normalized: another scheme, a host with a trailing dot, and a host with a non-ASCII
+ * or punycode label. The token verifier pins the exact issuer; this is the store's
+ * own floor under that.
  */
 function canonicalIssuer(issuer: string): string {
   const trimmed = issuer.trim();
@@ -911,6 +969,12 @@ function canonicalIssuer(issuer: string): string {
   }
   if (url.username || url.password || url.search || url.hash)
     throw new SharingStoreError("invalid_input", "The sign-in issuer is not a plain URL");
+  // The parser turns a non-ASCII host into punycode, so both arrive here as `xn--`.
+  // A trailing dot leaves an empty last label.
+  const labels = url.hostname.split(".");
+  const hasPlainHost = labels.every((label) => label !== "" && !label.startsWith("xn--"));
+  if (url.protocol !== "https:" || !hasPlainHost || !PRINTABLE_ASCII.test(trimmed))
+    throw new SharingStoreError("invalid_input", "The sign-in issuer is not an accepted host");
   return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
 }
 
@@ -1013,7 +1077,9 @@ function parseSignIn(signIn: SignInIdentity): SignInIdentity {
 }
 
 function cleanDisplayName(value: string): string {
-  return value.replace(INVISIBLE_CHARACTERS, "").trim().slice(0, NAME_LIMIT).trim();
+  const cut = value.replace(INVISIBLE_CHARACTERS, "").trim().slice(0, NAME_LIMIT);
+  // The limit counts UTF-16 units, so the cut can land inside a surrogate pair.
+  return cut.replace(HIGH_SURROGATE_AT_END, "").trim();
 }
 
 function httpsUrlOrNull(value: string | null): string | null {
@@ -1131,6 +1197,24 @@ function requireIssuer(
 ): void {
   if (authority.canIssue({ ...request, snapshot: toSnapshot(state) })) return;
   throw new SharingStoreError("not_authorized", "You cannot share those capabilities here");
+}
+
+/** Refuses a new grant row once the place, or a sharer other than the owner, holds its limit. */
+function requireGrantRoom(state: SharingState, place: PlaceRef, issuerPrincipalId: string): void {
+  const key = placeKey(place);
+  const atPlace = state.grants.filter((grant) => placeKey(grant.place) === key).length;
+  if (atPlace >= GRANTS_PER_PLACE_LIMIT)
+    throw new SharingStoreError(
+      "limit_reached",
+      `A place holds at most ${GRANTS_PER_PLACE_LIMIT} grants`,
+    );
+  if (issuerPrincipalId === OWNER_PRINCIPAL_ID) return;
+  const issued = state.grants.filter((grant) => grant.issuerPrincipalId === issuerPrincipalId);
+  if (issued.length >= GRANTS_PER_SHARER_LIMIT)
+    throw new SharingStoreError(
+      "limit_reached",
+      `One person can issue at most ${GRANTS_PER_SHARER_LIMIT} grants`,
+    );
 }
 
 /** People who can be trusted with the Host account: at least one, each known and enabled. */

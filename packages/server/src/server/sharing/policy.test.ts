@@ -503,10 +503,12 @@ describe("sharing policy", () => {
 
     expect(previewMove({ ...input, move: { moved: LOOSE, toSpaceId: idOf(TEAM) } })).toEqual({
       status: "ok",
+      vouchingChanges: [],
       changes: [{ personId: ANA, place: LOOSE, gained: [...VIEWER], lost: [] }],
     });
     expect(previewMove({ ...input, move: { moved: OPEN, toSpaceId: null } })).toEqual({
       status: "ok",
+      vouchingChanges: [],
       changes: [
         { personId: ANA, place: OPEN, gained: [], lost: [...VIEWER] },
         { personId: ANA, place: thread("t-open"), gained: [], lost: [...VIEWER] },
@@ -516,6 +518,7 @@ describe("sharing policy", () => {
     const hidden = world({ grants: [{ to: ANA, at: TEAM, caps: latent }] });
     expect(previewMove({ ...hidden, move: { moved: LOOSE, toSpaceId: idOf(TEAM) } })).toEqual({
       status: "ok",
+      vouchingChanges: [],
       changes: [{ personId: ANA, place: LOOSE, gained: latent, lost: [] }],
     });
     // Ana keeps `terminal.use` on paper, but only through Ben, whom the workspace does
@@ -529,7 +532,30 @@ describe("sharing policy", () => {
     });
     expect(previewMove({ ...trustPath, move: { moved: SUB, toSpaceId: null } })).toEqual({
       status: "ok",
+      // At the space nothing is usable either way, but her terminal now rests on Ben alone.
+      vouchingChanges: [{ personId: ANA, place: SUB, capabilities: ["terminal.use"] }],
       changes: [{ personId: ANA, place: TRUSTED, gained: [], lost: ["terminal.use"] }],
+    });
+    // Ben holds `terminal.use` before and after, and can use it in neither case, so no
+    // capability changes. But it stops resting on Ana and starts resting on Dee, which
+    // decides whether trusting Ben with the Host later hands him a terminal.
+    const sharer: ShareCapability[] = ["place.read", "terminal.use", "place.share"];
+    const revouched = world({
+      grants: [
+        { to: ANA, at: TEAM, caps: sharer },
+        { to: BEN, at: TEAM, caps: ["place.read", "terminal.use"], by: ANA },
+        { to: DEE, at: SUB, caps: sharer },
+        { to: BEN, at: SUB, caps: ["place.read", "terminal.use"], by: DEE },
+      ],
+      alsoPrivate: [SUB],
+    });
+    expect(previewMove({ ...revouched, move: { moved: OPEN, toSpaceId: idOf(SUB) } })).toEqual({
+      status: "ok",
+      changes: [
+        { personId: ANA, place: OPEN, gained: [], lost: sharer },
+        { personId: DEE, place: OPEN, gained: sharer, lost: [] },
+      ],
+      vouchingChanges: [{ personId: BEN, place: OPEN, capabilities: ["terminal.use"] }],
     });
     expect(previewMove({ ...input, move: { moved: TEAM, toSpaceId: idOf(SUB) } })).toEqual({
       status: "refused",
