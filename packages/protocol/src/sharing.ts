@@ -16,6 +16,8 @@ export const GroupIdSchema = z.string().regex(/^grp_[0-9a-f]{16}$/);
 export const SpaceIdSchema = z.string().regex(/^spc_[0-9a-f]{16}$/);
 export const ShareGrantIdSchema = z.string().regex(/^sgr_[0-9a-f]{16}$/);
 export const ShareInviteIdSchema = z.string().regex(ID);
+/** An id owned by another registry (workspace, agent, thing). Bounded so it cannot bloat the store. */
+const ExternalIdSchema = z.string().min(1).max(128);
 
 /** Session principal ID of a signed-in person. Namespaced like `service:<id>`. */
 export function personSessionPrincipalId(personId: string): string {
@@ -115,9 +117,9 @@ export const SHARE_ROLE_PRESET_CAPABILITIES: Readonly<
 export const PlaceRefSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("root") }),
   z.object({ kind: z.literal("space"), id: SpaceIdSchema }),
-  z.object({ kind: z.literal("workspace"), id: z.string().min(1) }),
-  z.object({ kind: z.literal("thread"), id: z.string().min(1) }),
-  z.object({ kind: z.literal("thing"), id: z.string().min(1) }),
+  z.object({ kind: z.literal("workspace"), id: ExternalIdSchema }),
+  z.object({ kind: z.literal("thread"), id: ExternalIdSchema }),
+  z.object({ kind: z.literal("thing"), id: ExternalIdSchema }),
 ]);
 export type PlaceRef = z.infer<typeof PlaceRefSchema>;
 
@@ -144,10 +146,10 @@ export type ShareSpace = z.infer<typeof ShareSpaceSchema>;
  */
 export const ShareExecutionIsolationSchema = z.discriminatedUnion("mode", [
   z.object({ mode: z.literal("unset") }),
-  z.object({ mode: z.literal("sandboxed"), targetId: z.string().min(1) }),
+  z.object({ mode: z.literal("sandboxed"), targetId: ExternalIdSchema }),
   z.object({
     mode: z.literal("trusted_host"),
-    personIds: z.array(PersonIdSchema).min(1),
+    personIds: z.array(PersonIdSchema).min(1).max(100),
     acceptedAt: z.string(),
     acceptedBy: z.string().min(1),
   }),
@@ -156,7 +158,7 @@ export type ShareExecutionIsolation = z.infer<typeof ShareExecutionIsolationSche
 
 /** Sharing settings of one workspace, keyed by its opaque workspace ID. */
 export const ShareWorkspacePlacementSchema = z.object({
-  workspaceId: z.string().min(1),
+  workspaceId: ExternalIdSchema,
   /** Null leaves the workspace at the root, outside every space. */
   spaceId: SpaceIdSchema.nullable(),
   execution: ShareExecutionIsolationSchema,
@@ -242,7 +244,7 @@ export const ShareInviteSchema = z.object({
   preset: ShareRolePresetSchema.nullable(),
   groupId: GroupIdSchema.nullable(),
   /** When set, only these lowercase verified emails may redeem. */
-  emailAllowlist: z.array(z.string().min(3).max(320)).nullable(),
+  emailAllowlist: z.array(z.string().min(3).max(320)).max(100).nullable(),
   issuerPrincipalId: z.string().min(1),
   createdAt: z.string(),
   expiresAt: z.string(),

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { appendFile, readFile } from "node:fs/promises";
+import { appendFile, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import {
@@ -44,6 +44,13 @@ const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 const OWNER_PRINCIPAL_ID = "owner";
 const NAME_LIMIT = 120;
 const AVATAR_URL_LIMIT = 2048;
+// A real token is 65 characters; anything far longer is refused before it is split.
+const TOKEN_LENGTH_LIMIT = 128;
+const INVITE_LIFETIME_LIMIT_MS = 90 * 24 * 60 * 60 * 1000;
+const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+// Control and format characters: NUL, bidirectional overrides, zero-width marks.
+const INVISIBLE_CHARACTERS = /[\p{Cc}\p{Cf}]/gu;
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 const StoredInviteSchema = ShareInviteSchema.extend({
   // SHA-256 of the secret. Secrets are 256 random bits, so a slow hash adds nothing.
@@ -76,7 +83,10 @@ const SignInIdentitySchema = z.object({
 type StoredInvite = z.infer<typeof StoredInviteSchema>;
 type SharingState = z.infer<typeof StoreFileSchema>;
 
-/** What the gateway verified about one sign-in. `emailVerified` false is always refused. */
+/**
+ * One sign-in as the daemon verified it. `emailVerified` false is always refused.
+ * The store canonicalizes the issuer and cleans the display name and avatar itself.
+ */
 export type SignInIdentity = z.infer<typeof SignInIdentitySchema>;
 
 export type SharingStoreErrorCode =
@@ -228,6 +238,19 @@ interface PersonUpsert {
   change: "created" | "updated" | "none";
 }
 
+/** Identity of the store file as last read or written; null when the file is missing. */
+interface FileStamp {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+}
+
+interface LoadedFile {
+  stamp: FileStamp | null;
+  /** Null when the file exists but cannot be read or trusted. */
+  state: SharingState | null;
+}
+
 /**
  * Daemon-owned sharing state: people, groups, spaces, workspace placements, private
  * marks, grants and invitations (docs/sharing.md). Every public method is one
@@ -241,10 +264,10 @@ export class SharingStore {
   private readonly directory: string;
   private readonly filePath: string;
   private readonly auditPath: string;
-  private state: SharingState | null = null;
-  // Set when the store file exists but cannot be parsed. Reads then admit nobody and
-  // writes throw, so the file and its grant and revocation history stay intact.
-  private unreadable = false;
+  // What this instance last read or wrote. An unreadable file loads as a null state:
+  // reads then admit nobody and writes throw, so the file and its grant and
+  // revocation history stay intact.
+  private loaded: LoadedFile | null = null;
   // Loads and writes run one at a time so concurrent changes never drop each other.
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -265,23 +288,28 @@ export class SharingStore {
   /** Looks a person up by sign-in identity. An email never identifies a person. */
   findPerson(key: PersonKey): Promise<Person | null> {
     return this.read(null, (state) => {
-      const person = findByIdentity(state.persons, key);
+      const issuer = canonicalIssuer(key.issuer);
+      const person = findByIdentity(state.persons, { issuer, subject: key.subject });
       return person ? structuredClone(person) : null;
     });
   }
 
   /**
-   * Creates the person on their first verified sign-in and refreshes display name,
-   * avatar and email on later ones. Refuses an unverified email and a disabled person.
+   * Refreshes a known person's display name, avatar and email on sign-in. Resolves to
+   * null for an identity no invitation admitted, and writes nothing for it: only
+   * `redeemInvite` creates a person, so strangers cannot grow the store. Refuses an
+   * unverified email and a disabled person.
    */
-  recordSignIn(signIn: SignInIdentity): Promise<Person> {
-    return this.write((draft, now) => {
+  recordSignIn(signIn: SignInIdentity): Promise<Person | null> {
+    return this.write<Person | null>((draft) => {
       const identity = parseSignIn(signIn);
       if (!identity.emailVerified)
         throw new SharingStoreError("unverified_email", "This sign-in has no verified email");
-      if (findByIdentity(draft.persons, identity)?.disabledAt)
+      const existing = findByIdentity(draft.persons, identity);
+      if (!existing) return { result: null, audit: null };
+      if (existing.disabledAt)
         throw new SharingStoreError("person_disabled", "This person is disabled");
-      return personWritten(upsertPerson(draft, identity, now));
+      return personWritten(refreshPerson(existing, identity));
     });
   }
 
@@ -564,8 +592,10 @@ export class SharingStore {
   }
 
   /**
-   * Replaces a grant's capabilities. The acting principal becomes the grant's issuer,
-   * so the new list lives and dies with the authority that was checked for it.
+   * Replaces a grant's capabilities. Only the owner or the grant's issuer may: another
+   * sharer could otherwise shrink or take over a grant that is not theirs. The acting
+   * principal becomes the issuer, so the new list lives and dies with the authority
+   * that was checked for it.
    */
   setGrantCapabilities(
     grantId: string,
@@ -574,6 +604,12 @@ export class SharingStore {
   ): Promise<ShareGrant> {
     return this.write((draft) => {
       const grant = requireGrant(draft, grantId);
+      const isOwner = authority.principalId === OWNER_PRINCIPAL_ID;
+      if (!isOwner && authority.principalId !== grant.issuerPrincipalId)
+        throw new SharingStoreError(
+          "not_authorized",
+          "Only the owner or the grant's issuer can change it",
+        );
       const capabilities = normalizeCapabilities(input.capabilities);
       requireIssuer(draft, authority, { place: grant.place, capabilities, joinsGroupId: null });
       grant.capabilities = capabilities;
@@ -615,14 +651,23 @@ export class SharingStore {
     });
   }
 
+  /**
+   * Owner only for now. An invitation admits a new person, and one that joins a group
+   * inherits every grant the group holds anywhere, which a check at one place cannot
+   * cover.
+   */
   createInvite(input: NewInvite, authority: IssuingAuthority): Promise<IssuedInvite> {
     return this.write((draft, now) => {
+      requireOwner(authority.principalId);
       const place = requireKnownPlace(draft, input.place);
       const capabilities = normalizeCapabilities(input.capabilities);
       if (input.groupId !== null) requireGroup(draft, input.groupId);
-      // Joining a group inherits every grant the group holds anywhere, which a check
-      // at one place cannot cover, so only the owner invites people into a group.
-      if (input.groupId !== null) requireOwner(authority.principalId);
+      const maxUses = ShareInviteSchema.shape.maxUses.safeParse(input.maxUses);
+      if (!maxUses.success)
+        throw new SharingStoreError("invalid_input", describeIssues(maxUses.error));
+      const expiresAt = futureTimestamp(input.expiresAt, now);
+      if (Date.parse(expiresAt) - Date.parse(now) > INVITE_LIFETIME_LIMIT_MS)
+        throw new SharingStoreError("invalid_input", "An invitation lasts at most 90 days");
       requireIssuer(draft, authority, { place, capabilities, joinsGroupId: input.groupId });
       const secret = randomBytes(32).toString("base64url");
       const invite: StoredInvite = {
@@ -634,8 +679,8 @@ export class SharingStore {
         emailAllowlist: normalizeAllowlist(input.emailAllowlist),
         issuerPrincipalId: authority.principalId,
         createdAt: now,
-        expiresAt: futureTimestamp(input.expiresAt, now),
-        maxUses: input.maxUses,
+        expiresAt,
+        maxUses: maxUses.data,
         uses: 0,
         revokedAt: null,
         secretHash: hashSecret(secret),
@@ -686,7 +731,7 @@ export class SharingStore {
       const existing = findByIdentity(draft.persons, identity);
       if (existing?.disabledAt) throw inviteRefused();
       if (existing && invite.redeemedPersonIds.includes(existing.id)) {
-        const refreshed = upsertPerson(draft, identity, now);
+        const refreshed = refreshPerson(existing, identity);
         return {
           result: { person: refreshed.person, invite: toPublicInvite(invite), grant: null },
           audit: personWritten(refreshed).audit,
@@ -694,7 +739,9 @@ export class SharingStore {
       }
       if (invite.uses >= invite.maxUses) throw inviteRefused();
 
-      const { person } = upsertPerson(draft, identity, now);
+      const { person } = existing
+        ? refreshPerson(existing, identity)
+        : createPerson(draft, identity, now);
       const grant: ShareGrant = {
         id: newId("sgr_"),
         subject: { kind: "person", id: person.id },
@@ -754,7 +801,7 @@ export class SharingStore {
       if (!next.success) throw new SharingStoreError("invalid_input", describeIssues(next.error));
       await this.appendAudit({ at: now, ...audit });
       await writePrivateFileAtomic(this.filePath, `${JSON.stringify(next.data, null, 2)}\n`);
-      this.state = next.data;
+      this.loaded = { stamp: await readStamp(this.filePath), state: next.data };
       return result;
     });
   }
@@ -765,25 +812,20 @@ export class SharingStore {
     return next;
   }
 
-  /** Resolves to null when the file exists but is unparseable or of another version. */
+  /**
+   * The current state, or null when the file exists but cannot be read or trusted.
+   *
+   * Every transaction starts here, and re-reads the file whenever its modification
+   * time, size or inode differs from what this instance last read or wrote, so a
+   * write never starts from stale state. One daemon owns this directory; the check is
+   * a safety net against a second instance or a hand edit, not a multi-writer protocol.
+   */
   private async load(): Promise<SharingState | null> {
-    if (this.unreadable) return null;
-    if (this.state) return this.state;
-    let raw: string;
-    try {
-      raw = await readFile(this.filePath, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      this.state = emptyState();
-      return this.state;
-    }
-    const parsed = StoreFileSchema.safeParse(safeJson(raw));
-    if (!parsed.success) {
-      this.unreadable = true;
-      return null;
-    }
-    this.state = parsed.data;
-    return this.state;
+    const stamp = await readStamp(this.filePath);
+    if (this.loaded && isSameStamp(this.loaded.stamp, stamp)) return this.loaded.state;
+    const state = stamp === null ? emptyState() : await readState(this.filePath);
+    this.loaded = { stamp, state };
+    return state;
   }
 
   private async appendAudit(entry: SharingAuditEntry): Promise<void> {
@@ -791,6 +833,85 @@ export class SharingStore {
     await appendFile(this.auditPath, `${JSON.stringify(entry)}\n`, { mode: PRIVATE_FILE_MODE });
     await ensurePrivateFileAsync(this.auditPath);
   }
+}
+
+/** Null for a missing file. Any other failure reads as a stamp no cached read can match. */
+async function readStamp(filePath: string): Promise<FileStamp | null> {
+  try {
+    const { mtimeMs, size, ino } = await stat(filePath);
+    return { mtimeMs, size, ino };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return { mtimeMs: Number.NaN, size: -1, ino: -1 };
+  }
+}
+
+function isSameStamp(a: FileStamp | null, b: FileStamp | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.mtimeMs === b.mtimeMs && a.size === b.size && a.ino === b.ino;
+}
+
+/**
+ * Reads an existing store file. A permission or other read error, unparseable JSON,
+ * another version, or identities that collide once canonical all make it unreadable.
+ */
+async function readState(filePath: string): Promise<SharingState | null> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch {
+    // Whatever stopped the read, a store that cannot be read admits nobody.
+    return null;
+  }
+  const parsed = StoreFileSchema.safeParse(safeJson(raw));
+  if (!parsed.success) return null;
+  return hasCanonicalIdentities(parsed.data) ? parsed.data : null;
+}
+
+/**
+ * Rewrites every stored issuer to its canonical form, so two spellings of one issuer
+ * cannot coexist. False when an issuer is not canonicalizable or when the rewrite
+ * would make two people share one identity: merging people is never done silently.
+ */
+function hasCanonicalIdentities(state: SharingState): boolean {
+  const ownerOfIdentity = new Map<string, string>();
+  for (const person of state.persons) {
+    const kept: Person["identities"] = [];
+    for (const identity of person.identities) {
+      let issuer: string;
+      try {
+        issuer = canonicalIssuer(identity.issuer);
+      } catch {
+        return false;
+      }
+      const key = JSON.stringify([issuer, identity.subject]);
+      const owner = ownerOfIdentity.get(key);
+      if (owner !== undefined && owner !== person.id) return false;
+      if (owner === person.id) continue;
+      ownerOfIdentity.set(key, person.id);
+      kept.push({ ...identity, issuer });
+    }
+    person.identities = kept;
+  }
+  return true;
+}
+
+/**
+ * One spelling per issuer: `https://` when no scheme is given, lowercase scheme and
+ * host, no trailing slash. Without this, `accounts.google.com` and
+ * `https://accounts.google.com` would be two people.
+ */
+function canonicalIssuer(issuer: string): string {
+  const trimmed = issuer.trim();
+  let url: URL;
+  try {
+    url = new URL(URL_SCHEME.test(trimmed) ? trimmed : `https://${trimmed}`);
+  } catch {
+    throw new SharingStoreError("invalid_input", "The sign-in issuer is not a valid URL");
+  }
+  if (url.username || url.password || url.search || url.hash)
+    throw new SharingStoreError("invalid_input", "The sign-in issuer is not a plain URL");
+  return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
 }
 
 function emptyState(): SharingState {
@@ -839,6 +960,8 @@ function inviteRefused(): SharingStoreError {
  * an unknown ID, in constant time, so timing does not reveal which IDs exist.
  */
 function matchInvite(invites: StoredInvite[], token: string): StoredInvite | null {
+  // The token comes off the wire, so its type is checked here and not trusted.
+  if (typeof token !== "string" || token.length > TOKEN_LENGTH_LIMIT) return null;
   const [prefix, id, secret, ...rest] = token.split(".");
   if (prefix !== TOKEN_PREFIX || rest.length > 0) return null;
   if (!id || !INVITE_ID_PATTERN.test(id) || !secret || !SECRET_PATTERN.test(secret)) return null;
@@ -853,14 +976,49 @@ function isRedeemableBy(invite: StoredInvite, identity: SignInIdentity, now: str
   const isLive = invite.revokedAt === null && Date.parse(invite.expiresAt) > Date.parse(now);
   if (!isLive || !identity.emailVerified) return false;
   if (invite.emailAllowlist === null) return true;
-  const email = identity.email.trim().toLowerCase();
-  return invite.emailAllowlist.some((allowed) => allowed.toLowerCase() === email);
+  const email = asciiLowercaseEmail(identity.email);
+  if (email === null) return false;
+  return invite.emailAllowlist.some((allowed) => asciiLowercaseEmail(allowed) === email);
 }
 
+/**
+ * Lowercase form used only to compare against an allowlist; null for an address with
+ * a non-ASCII character. Unicode lowercasing folds lookalikes into ASCII, such as the
+ * Kelvin sign into `k`, so such an address must never match an ASCII entry.
+ */
+function asciiLowercaseEmail(email: string): string | null {
+  const trimmed = email.trim();
+  return PRINTABLE_ASCII.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+/**
+ * Validates a sign-in and returns it in stored form: canonical issuer, a display name
+ * without invisible characters, and an avatar only when it is an `https:` URL.
+ */
 function parseSignIn(signIn: SignInIdentity): SignInIdentity {
   const parsed = SignInIdentitySchema.safeParse(signIn);
   if (!parsed.success) throw new SharingStoreError("invalid_input", describeIssues(parsed.error));
-  return parsed.data;
+  // Google's `name` claim is optional, so a blank name falls back to the email address
+  // rather than locking the account out.
+  const displayName =
+    cleanDisplayName(parsed.data.displayName) || cleanDisplayName(parsed.data.email);
+  if (!displayName)
+    throw new SharingStoreError("invalid_input", "The sign-in has no usable display name");
+  return {
+    ...parsed.data,
+    issuer: canonicalIssuer(parsed.data.issuer),
+    displayName,
+    avatarUrl: httpsUrlOrNull(parsed.data.avatarUrl),
+  };
+}
+
+function cleanDisplayName(value: string): string {
+  return value.replace(INVISIBLE_CHARACTERS, "").trim().slice(0, NAME_LIMIT).trim();
+}
+
+function httpsUrlOrNull(value: string | null): string | null {
+  if (value === null || value.length > AVATAR_URL_LIMIT || !URL.canParse(value)) return null;
+  return new URL(value).protocol === "https:" ? value : null;
 }
 
 function findByIdentity(persons: Person[], key: PersonKey): Person | undefined {
@@ -871,37 +1029,35 @@ function findByIdentity(persons: Person[], key: PersonKey): Person | undefined {
   );
 }
 
-/** Finds the person by `(issuer, subject)` or creates them; the caller has checked the email is verified. */
-function upsertPerson(draft: SharingState, signIn: SignInIdentity, now: string): PersonUpsert {
-  const displayName = (signIn.displayName.trim() || signIn.email).slice(0, NAME_LIMIT);
-  const isUsableAvatar = signIn.avatarUrl !== null && signIn.avatarUrl.length <= AVATAR_URL_LIMIT;
-  const avatarUrl = isUsableAvatar ? signIn.avatarUrl : null;
-  const existing = findByIdentity(draft.persons, signIn);
-  if (!existing) {
-    const person: Person = {
-      id: newId("per_"),
-      displayName,
-      avatarUrl,
-      identities: [
-        {
-          provider: signIn.provider,
-          issuer: signIn.issuer,
-          subject: signIn.subject,
-          email: signIn.email,
-          emailVerified: true,
-          linkedAt: now,
-        },
-      ],
-      createdAt: now,
-      disabledAt: null,
-      signInsEndedAt: null,
-    };
-    draft.persons.push(person);
-    return { person, change: "created" };
-  }
+/** Adds a person for a parsed sign-in whose email the caller has checked is verified. */
+function createPerson(draft: SharingState, signIn: SignInIdentity, now: string): PersonUpsert {
+  const person: Person = {
+    id: newId("per_"),
+    displayName: signIn.displayName,
+    avatarUrl: signIn.avatarUrl,
+    identities: [
+      {
+        provider: signIn.provider,
+        issuer: signIn.issuer,
+        subject: signIn.subject,
+        email: signIn.email,
+        emailVerified: true,
+        linkedAt: now,
+      },
+    ],
+    createdAt: now,
+    disabledAt: null,
+    signInsEndedAt: null,
+  };
+  draft.persons.push(person);
+  return { person, change: "created" };
+}
+
+/** Updates a known person from a parsed sign-in whose email the caller has checked is verified. */
+function refreshPerson(existing: Person, signIn: SignInIdentity): PersonUpsert {
   const before = JSON.stringify(existing);
-  existing.displayName = displayName;
-  existing.avatarUrl = avatarUrl;
+  existing.displayName = signIn.displayName;
+  existing.avatarUrl = signIn.avatarUrl;
   for (const identity of existing.identities) {
     if (identity.issuer !== signIn.issuer || identity.subject !== signIn.subject) continue;
     identity.email = signIn.email;
@@ -1062,9 +1218,13 @@ function normalizeCapabilities(capabilities: readonly ShareCapability[]): ShareC
 
 function normalizeAllowlist(emails: readonly string[] | null): string[] | null {
   if (emails === null) return null;
-  const unique = [...new Set(emails.map((email) => email.trim().toLowerCase()))];
-  if (unique.length === 0)
-    throw new SharingStoreError("invalid_input", "An email allowlist needs at least one address");
+  const lowercased = emails.map(asciiLowercaseEmail);
+  const unique = [...new Set(lowercased.filter((email) => email !== null))];
+  if (unique.length === 0 || lowercased.includes(null))
+    throw new SharingStoreError(
+      "invalid_input",
+      "An email allowlist needs at least one address, and only ASCII addresses",
+    );
   return unique;
 }
 

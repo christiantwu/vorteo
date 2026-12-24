@@ -33,7 +33,7 @@ root
 
 ## People and groups
 
-A person is keyed by sign-in identity `(issuer, subject)`. Email is display data and the way to address an invitation; it never identifies a person. A group is a named list of people. The owner is not a person record: the owner principal holds every capability everywhere and is never evaluated by this engine.
+A person exists only once they redeem an invitation; signing in with an uninvited account creates nothing. A person is keyed by sign-in identity `(issuer, subject)`, with the issuer stored in one canonical spelling. Email is display data and the way to address an invitation; it never identifies a person. A group is a named list of people. The owner is not a person record: the owner principal holds every capability everywhere and is never evaluated by this engine.
 
 A session for a person has principal ID `person:<id>` and holds no daemon-wide permission.
 
@@ -43,7 +43,9 @@ A grant gives one subject (person or group) a list of capabilities at one place 
 
 - **Additive only.** Missing authority denies. There is no deny rule and no precedence, as in [daemon permissions](permissions.md).
 - **Presets are labels.** Viewer, participant, editor and admin fill in a capability list. The grant stores the list; the preset name is never evaluated. Adding a capability to a preset later does not widen an existing grant.
-- **Attenuation.** A person with `place.share` can grant only capabilities they hold at that place, and the grant dies with theirs: when the issuer's own authority no longer covers it, it stops applying.
+- **Attenuation.** A person with `place.share` can grant only capabilities they hold at that place, and the grant dies with theirs: when the issuer's own authority no longer covers it, including when the issuer is disabled, it stops applying. Only the owner or a grant's issuer can change it.
+- **Execution cannot be handed on.** Inside a workspace, an execution capability in a grant issued by a person applies only while that issuer's own execution is honored there. Someone the owner did not trust with the Host cannot give Host execution to someone the owner did.
+- **Owner only for now.** Invitations, moves, folders, groups, private marks, removing a grant and choosing a workspace's execution mode. `place.share` and `place.move` are defined so they can be delegated later; a non-owner move will be refused whenever anyone would gain access.
 - **`place.read` gates everything.** Without it at a place, no other capability applies there.
 
 ### Private places
@@ -55,7 +57,7 @@ A place marked private stops inheritance. Grants on its ancestors do not reach i
 The capabilities of person P at place X are the union of every unexpired grant whose subject is P or a group containing P, and whose place is X or an ancestor of X, walking upward and stopping after the first private place. A disabled person holds nothing. Then:
 
 1. If `place.read` is absent, the result is empty.
-2. For a workspace, or anything inside one, `EXECUTION_CAPABILITIES` are removed unless that workspace's execution is `sandboxed` with a target the daemon reports ready, or `trusted_host` naming this person.
+2. `EXECUTION_CAPABILITIES` are removed everywhere outside a workspace. For a workspace, or anything inside one, they are removed unless that workspace's execution is `sandboxed` with a target the daemon reports ready, or `trusted_host` naming this person.
 
 A workspace is reachable only once it has a placement record. A grant at the root or at a space never reaches a workspace the owner has not placed, so sharing a workspace is always an explicit act.
 
@@ -69,7 +71,7 @@ A missing place, a hidden place and a forbidden operation all return the same `a
 
 ### Moves
 
-Moving a workspace or space changes who can reach it. `previewMove` returns, for every person, the capabilities gained and lost at each affected place. The interface shows that list and asks for confirmation before any move that changes someone's access.
+Moving a workspace or space changes who can reach it. `previewMove` returns, for every person, the capabilities gained and lost at each affected place, computed before execution is stripped, so it also shows authority that becomes live later when a sandbox turns ready. The interface shows that list and asks for confirmation before any move that changes someone's access.
 
 ## Enforcement
 
@@ -77,8 +79,12 @@ Items 1, 2 and 4 are built as standalone modules; nothing calls them yet. In ord
 
 1. **Policy engine** (`packages/server/src/server/sharing/policy.ts`): pure functions over a snapshot. No I/O.
 2. **Store** (`packages/server/src/server/sharing/sharing-store.ts`): one private file, `$PASEO_HOME/sharing/sharing.json`, written atomically, plus an append-only audit log. An unreadable file admits nobody and refuses writes, like the service principal store.
-3. **Session guard**: built so far is the closed default only: a session whose principal starts with `person:` or `gateway:` may send nothing. Planned: a person session may send only an explicit allowlist of operations. Each allowed operation names how to find its place and which capability it needs. Everything else is refused before any handler runs, so a new operation stays closed until reviewed. Outbound messages are delivered only when every place they concern is readable by that person, and directory data is projected.
+3. **Session guard**: built so far is the closed default only: a session whose principal is not the owner, a Hub relationship or a service principal may send nothing, so a new kind of principal starts closed. Planned: a person session may send only an explicit allowlist of operations. Each allowed operation names how to find its place and which capability it needs. Everything else is refused before any handler runs, so a new operation stays closed until reviewed. Outbound messages are delivered only when every place they concern is readable by that person, and directory data is projected.
 4. **Path confinement**: a person never addresses the filesystem. File, git and terminal operations name a workspace; the daemon resolves paths inside that workspace's root and refuses anything that resolves outside it, including through symbolic links. Path confinement limits the interface. It is not isolation: only the execution target isolates code.
+
+   The daemon applies path confinement only to a workspace whose files its own account alone writes. For a workspace an untrusted account can write, which includes every sandboxed workspace, file operations run inside the execution target and never through the daemon's account. The path check and the operation that follows it are separate lookups, and an account that can write the workspace can redirect the operation outside the root with a plain rename loop; no precise timing is needed.
+
+   Reading a file is the one operation that holds against such a writer. On macOS 11 or later, the daemon opens the file so that no link at any depth is followed, and refuses a file that has a second name (a hard link). Linux has the same design through a descriptor walk, unverified until its tests have run on Linux. On any other platform, Windows included, confined reads are refused. Writes, creates, renames, deletes and listings have no such guarantee on any platform.
 
 ## Gateway
 
@@ -96,6 +102,7 @@ Not built. The share gateway is a separate process on a public hostname. It term
 - **A thread's mode** stays with the owner. A mode change can remove approval prompts, so `thread.configure` excludes it.
 - **Owner questions.** `thread.send` answers only questions addressed to the sender; a question with no audience is the owner's.
 - **A person's message** is plain text that joins the running turn. It cannot interrupt, carry attachments or run slash commands, and a leading `@` is neutralized because providers expand it into file contents.
+- **Configuration can be execution.** Inherited configuration, workspace apps and plugins run code. Until each has its own review, `place.configure` and `thing.write` reach none of them.
 - **Reading is not harmless.** `thread.read` shows whatever agents printed and `files.read` shows every file in the root, secrets included. The interface says so when the owner shares.
 
 ## Later layers

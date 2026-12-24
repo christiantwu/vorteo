@@ -113,9 +113,10 @@ function person(id: string, disabledAt: string | null = null) {
 interface WorldOptions {
   grants: GrantSpec[];
   ready?: string[];
+  alsoPrivate?: PlaceRef[];
 }
 
-function world({ grants, ready = [] }: WorldOptions): SharingPolicyInput {
+function world({ grants, ready = [], alsoPrivate = [] }: WorldOptions): SharingPolicyInput {
   const threads: Record<string, string> = { "t-open": "open", "t-box": "box" };
   return {
     snapshot: {
@@ -140,7 +141,7 @@ function world({ grants, ready = [] }: WorldOptions): SharingPolicyInput {
         placed(workspace("shelved"), ARCHIVED),
         placed(workspace("looped"), LOOP_A),
       ],
-      privateMarks: [{ place: SECRET, markedAt: PAST }],
+      privateMarks: [SECRET, ...alsoPrivate].map((place) => ({ place, markedAt: PAST })),
       grants: grants.map(grant),
       groups: [
         { id: CREW, name: "crew", memberPersonIds: [BEN], createdAt: PAST, updatedAt: PAST },
@@ -148,7 +149,7 @@ function world({ grants, ready = [] }: WorldOptions): SharingPolicyInput {
       persons: [person(ANA), person(BEN), person(CY, PAST), person(DEE)],
     },
     workspaceOfThread: (threadId) => threads[threadId] ?? null,
-    parentOfThing: () => null,
+    parentOfThing: (thingId) => (thingId === "team-note" ? TEAM : null),
     readySandboxTargets: new Set(ready),
     now: NOW,
   };
@@ -286,12 +287,33 @@ const ALLOW_CASES: AllowCase[] = [
     expected: false,
   },
   {
-    name: "a space itself has no execution mode to strip",
+    name: "execution is stripped at a space, which runs nothing",
     grants: [{ to: ANA, at: TEAM, caps: EDITOR }],
     who: ANA,
     at: TEAM,
     can: "thread.configure",
-    expected: true,
+    expected: false,
+  },
+  {
+    name: "execution is stripped for a thing a space created",
+    grants: [{ to: ANA, at: TEAM, caps: EDITOR }],
+    ready: ["box"],
+    who: ANA,
+    at: { kind: "thing", id: "team-note" },
+    can: "terminal.use",
+    expected: false,
+  },
+  {
+    name: "an untrusted sharer cannot give Host execution to a trusted person",
+    grants: [
+      { to: BEN, at: TRUSTED, caps: ["place.read", "place.share", "terminal.use"] },
+      { to: ANA, at: TRUSTED, caps: ["place.read"] },
+      { to: ANA, at: TRUSTED, caps: ["terminal.use"], by: BEN },
+    ],
+    who: ANA,
+    at: TRUSTED,
+    can: "terminal.use",
+    expected: false,
   },
   {
     name: "an unknown thread resolves to nothing",
@@ -427,11 +449,16 @@ describe("sharing policy", () => {
       policy.canIssueGrant({ issuerPrincipalId, place, capabilities });
 
     expect(policy.allows({ personId: ANA, place: OPEN, capability: "files.write" })).toBe(false);
-    expect(issue(`person:${ANA}`, OPEN, ["place.read", "files.write"])).toBe(true);
+    expect(issue(`person:${ANA}`, TEAM, ["place.read", "files.write"])).toBe(true);
+    expect(issue(`person:${ANA}`, OPEN, ["place.read", "files.write"])).toBe(false);
+    expect(issue(`person:${ANA}`, TRUSTED, ["place.read", "files.write"])).toBe(true);
+    expect(issue(`person:${ANA}`, OPEN, ["place.read", "files.read"])).toBe(true);
     expect(issue(`person:${ANA}`, OPEN, ["place.read", "thing.wipe"])).toBe(false);
     expect(issue(`person:${ANA}`, SECRET, ["place.read"])).toBe(false);
     expect(issue(`person:${DEE}`, OPEN, ["place.read"])).toBe(false);
-    expect(issue("service:lanes", OPEN, ["place.read"])).toBe(false);
+    for (const impostor of ["service:lanes", "service:owner", "Owner", `Person:${ANA}`]) {
+      expect(issue(impostor, OPEN, ["place.read"])).toBe(false);
+    }
     expect(issue("owner", SECRET, ["place.read"])).toBe(true);
     expect(issue("owner", workspace("looped"), ["place.read"])).toBe(false);
   });
@@ -452,6 +479,17 @@ describe("sharing policy", () => {
     expect(policy.visibleRoots(ANA)).toEqual([SUB, thread("t-open")]);
     expect(policy.visibleRoots(BEN)).toEqual([TEAM]);
     expect(policy.visibleRoots(DEE)).toEqual([]);
+
+    const underPrivateSpace = new SharingPolicy(
+      world({
+        grants: [
+          { to: ANA, at: ROOT, caps: VIEWER },
+          { to: ANA, at: TRUSTED, caps: VIEWER },
+        ],
+        alsoPrivate: [SUB],
+      }),
+    );
+    expect(underPrivateSpace.visibleRoots(ANA)).toEqual([ROOT, TRUSTED]);
   });
 
   test("previewing a move reports what each person gains and loses", () => {
@@ -473,6 +511,25 @@ describe("sharing policy", () => {
         { personId: ANA, place: OPEN, gained: [], lost: [...VIEWER] },
         { personId: ANA, place: thread("t-open"), gained: [], lost: [...VIEWER] },
       ],
+    });
+    const latent: ShareCapability[] = ["place.read", "files.write", "terminal.use", "place.share"];
+    const hidden = world({ grants: [{ to: ANA, at: TEAM, caps: latent }] });
+    expect(previewMove({ ...hidden, move: { moved: LOOSE, toSpaceId: idOf(TEAM) } })).toEqual({
+      status: "ok",
+      changes: [{ personId: ANA, place: LOOSE, gained: latent, lost: [] }],
+    });
+    // Ana keeps `terminal.use` on paper, but only through Ben, whom the workspace does
+    // not trust with the Host, so she can no longer use it there.
+    const trustPath = world({
+      grants: [
+        { to: ANA, at: TEAM, caps: ["place.read", "terminal.use"] },
+        { to: BEN, at: SUB, caps: ["place.read", "place.share", "terminal.use"] },
+        { to: ANA, at: SUB, caps: ["place.read", "terminal.use"], by: BEN },
+      ],
+    });
+    expect(previewMove({ ...trustPath, move: { moved: SUB, toSpaceId: null } })).toEqual({
+      status: "ok",
+      changes: [{ personId: ANA, place: TRUSTED, gained: [], lost: ["terminal.use"] }],
     });
     expect(previewMove({ ...input, move: { moved: TEAM, toSpaceId: idOf(SUB) } })).toEqual({
       status: "refused",

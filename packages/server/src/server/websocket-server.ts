@@ -99,6 +99,7 @@ import type { TerminalActivity } from "@getpaseo/protocol/terminal-activity";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
 import type { HostnamesConfig } from "./hostnames.js";
 import { isHostnameAllowed } from "./hostnames.js";
+import { isSharingRestrictedPrincipal } from "./authorization/service-restrictions.js";
 import {
   Session,
   type SessionLifecycleIntent,
@@ -1638,7 +1639,11 @@ export class VoiceAssistantWebSocketServer {
     connection: SessionConnection,
     msg: SessionOutboundMessage,
   ): SessionOutboundMessage | null {
-    if (!connection.principalId.startsWith("service:")) return msg;
+    if (
+      !connection.principalId.startsWith("service:") &&
+      !isSharingRestrictedPrincipal(connection.principalId)
+    )
+      return msg;
     // The handshake server_info is written directly to the socket, not through here.
     // Directory projection happens in session delivery, before delivery proofs attach.
     return connection.session.allowsOutbound(msg) ? msg : null;
@@ -4389,7 +4394,11 @@ function servicesHelloIsCompatible(
   admission: SessionAdmission | null | undefined,
   hello: WSHelloMessage,
 ): boolean {
-  if (!admission?.principalId.startsWith("service:")) return true;
+  if (
+    !admission?.principalId.startsWith("service:") &&
+    !isSharingRestrictedPrincipal(admission?.principalId)
+  )
+    return true;
   return (
     hello.capabilities?.[CLIENT_CAPS.ownedSubscriptions] === true &&
     hello.capabilities?.[CLIENT_CAPS.selectiveAgentTimeline] === true

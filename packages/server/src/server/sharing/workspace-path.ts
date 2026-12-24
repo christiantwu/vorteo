@@ -1,5 +1,6 @@
-import { constants, type BigIntStats } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -7,12 +8,30 @@ import path from "node:path";
  *
  * A person never addresses the filesystem. A file, git or terminal operation names a
  * workspace, and every path it carries goes through `resolveWorkspacePath`, which returns a
- * path proven to resolve inside that workspace's root, or throws `WorkspacePathError`.
+ * path that resolved inside that workspace's root when it was checked, or throws
+ * `WorkspacePathError`.
  *
- * This confines the interface. It is not isolation. Code a person can run in the workspace
- * (an agent with tools, a terminal, a script) reads and writes whatever its account can,
- * and is confined only by the workspace's execution target. The same code can also plant a
- * hard link to a file outside the root, which no path check can tell from an ordinary file.
+ * This confines the interface. It is not isolation: code a person can run in the workspace
+ * is confined only by the workspace's execution target.
+ *
+ * Use it only for a workspace whose files the daemon's own account alone writes. Never use
+ * it for a workspace an untrusted account can write, and that includes every sandboxed
+ * workspace: there the sandbox account writes the files while the daemon would read and
+ * write as the Host account, so a link planted by the sandbox turns a check that is wrong
+ * for one moment into Host file access. File operations on such a workspace run inside the
+ * execution target, never through the daemon's account.
+ *
+ * What holds against an account that can write the workspace while the daemon works:
+ *
+ * - `resolveWorkspacePath`: nothing, on any platform. Its answer comes from separate path
+ *   lookups (`realpath`, then `lstat`), and a plain loop that renames a directory to a link
+ *   and back makes it report an outside file as inside within seconds. No exact timing is
+ *   needed. Every write, create, rename, delete and listing built on its result inherits
+ *   this, because Node has no `openat` to carry the check into the operation.
+ * - `openConfinedFileForRead` on Linux and on macOS 11 or later: the returned descriptor is
+ *   a regular file inside the root with no other name, however the workspace is rewritten
+ *   during the call. The function comment gives the mechanism and what it rests on.
+ * - `openConfinedFileForRead` anywhere else, Windows included: it refuses.
  *
  * Containment is decided on canonical paths (`realpath`), compared by segment with
  * `path.relative`, the rule `file-explorer/service.ts` already uses. `realpath` returns the
@@ -20,18 +39,19 @@ import path from "node:path";
  * so no separate case rule exists here.
  */
 
-export type WorkspacePathRefusal = "root_unavailable" | "refused";
+export type WorkspacePathRefusal = "root_unavailable" | "refused" | "unsupported_platform";
 
 const REFUSAL_MESSAGES: Record<WorkspacePathRefusal, string> = {
   root_unavailable: "Workspace root is not available",
   refused: "Path is not available in this workspace",
+  unsupported_platform: "Confined file reads are not supported on this platform",
 };
 
 /**
  * The only error this module throws. `refused` covers every reason a path is not admitted
- * (outside the root, a link that leaves it, a dangling link, a malformed path, a file that
- * changed after the check) with one fixed message and no path, so a caller that forwards it
- * cannot reveal whether anything exists outside the root.
+ * (outside the root, a link, a dangling link, a malformed path, a file with a second name,
+ * a file that changed after the check) with one fixed message and no path, so a caller that
+ * forwards it cannot reveal whether anything exists outside the root.
  */
 export class WorkspacePathError extends Error {
   readonly reason: WorkspacePathRefusal;
@@ -41,11 +61,6 @@ export class WorkspacePathError extends Error {
     this.name = "WorkspacePathError";
     this.reason = reason;
   }
-}
-
-export interface FileIdentity {
-  dev: bigint;
-  ino: bigint;
 }
 
 interface ConfinedPathBase {
@@ -59,16 +74,17 @@ interface ConfinedPathBase {
 
 export interface ExistingConfinedPath extends ConfinedPathBase {
   kind: "existing";
-  /** `path` is canonical: no component of it was a link when it was checked. */
+  /**
+   * What `path` named at the check, read by a second lookup. Under a concurrent writer it
+   * can describe a file outside the root, so treat it as a hint, never as proof.
+   */
   entry: "file" | "directory" | "other";
-  /** What `path` named when it was checked. `openConfinedFileForRead` holds the open to it. */
-  identity: FileIdentity;
 }
 
 export interface NewConfinedPath extends ConfinedPathBase {
   /**
-   * Nothing exists at `path` yet. Its deepest existing ancestor is a canonical directory
-   * inside the root; the remaining segments are joined on unchanged.
+   * Nothing existed at `path` at the check. Its deepest existing ancestor was a canonical
+   * directory inside the root; the remaining segments are joined on unchanged.
    */
   kind: "new";
 }
@@ -83,25 +99,18 @@ export interface ResolveWorkspacePathInput {
 }
 
 /**
- * Returns a path proven to resolve inside the workspace root, or throws.
+ * Returns a path that resolved inside the workspace root when it was checked, or throws.
  *
  * Refused: a NUL byte, any `..` segment (even one that would stay inside), an absolute path
  * outside the root, a link at any depth that leaves the root, a dangling link, and on
  * Windows a drive-relative path or a switch to another drive or share. `~` is an ordinary
  * file name here, not the home directory.
  *
- * The result is true when it is computed. Nothing holds it afterwards:
- *
- * - Reading a file: pass the result to `openConfinedFileForRead`, which pins the check to
- *   the descriptor it returns.
- * - Writing, creating, renaming, deleting and listing have no such pin. Anyone able to
- *   change the workspace between this check and the caller's use of `path` can replace a
- *   directory on the way with a link, and the operation then lands outside the root. Node
- *   offers no `openat`, so this module cannot close that window. Create files with
- *   `O_CREAT | O_EXCL | O_NOFOLLOW` so at least the final component cannot be a planted
- *   link, and check each entry of a directory listing on its own. Only someone who can
- *   already write or run code in the workspace can use the window, and the execution
- *   target, not this check, is what bounds them.
+ * The result is a statement about the past. It is sound only while nothing but the daemon's
+ * account writes the workspace; see the module comment for what a concurrent writer can do
+ * with it. To read a file, pass the result to `openConfinedFileForRead`. Create files with
+ * `O_CREAT | O_EXCL | O_NOFOLLOW`, which keeps a link left behind at the final component
+ * from being followed; it does nothing about a directory on the way.
  */
 export async function resolveWorkspacePath({
   root,
@@ -129,7 +138,6 @@ export async function resolveWorkspacePath({
       path: canonical.path,
       relativePath: relativeToRoot(canonicalRoot, canonical.path),
       entry: entryKind(canonical.stats),
-      identity: { dev: canonical.stats.dev, ino: canonical.stats.ino },
     };
   }
 
@@ -146,56 +154,95 @@ export async function resolveWorkspacePath({
 }
 
 /**
- * Opens a checked regular file for reading and proves the descriptor is the file that was
- * checked, so a link swapped in after `resolveWorkspacePath` cannot redirect the read.
+ * Opens a checked file for reading without trusting the check. The descriptor it returns is
+ * a regular file reached from the root through real directories only, with no second name.
+ * The caller owns the handle and must close it.
  *
- * - `O_NOFOLLOW` refuses a link as the final component. Windows has no such flag; the
- *   identity comparison covers it there.
- * - The opened descriptor must have the device and file ID recorded at the check. That
- *   catches a parent directory replaced by a link, which `O_NOFOLLOW` does not see.
- * - The path is then resolved again and must still be the same canonical file.
- * - `O_NONBLOCK` keeps a FIFO swapped in after the check from blocking the open.
+ * The checked path is canonical, so a link met on the way now was planted after the check
+ * and is refused, never followed:
  *
- * A file legitimately replaced between the check and the open (an editor's atomic save) is
- * refused as well; resolve again and retry. The caller owns the handle and must close it.
+ * - Linux: the root is opened as a directory, then each component is opened by name
+ *   through the descriptor of its parent (`/proc/self/fd/<n>/<name>`) with `O_NOFOLLOW`.
+ *   Every lookup starts from a directory already held open, so renaming or replacing any
+ *   path component afterwards cannot move it. Needs `/proc`; without it every read is
+ *   refused.
+ * - macOS 11 or later: one `open` with `O_NOFOLLOW_ANY`, which makes the kernel fail the
+ *   lookup when any component of the whole path is a link. The decision is made inside that
+ *   single lookup, so there is no second check to race.
+ * - Any other platform, Windows included: `unsupported_platform`. Node offers nothing there
+ *   that holds against a concurrent writer.
  *
- * What remains: the two checks around the open are separate system calls, so a writer who
- * swaps a parent directory to a link for the open and back for each check, with exact
- * timing, still gets through. Closing that needs `openat` from the root, which Node lacks.
+ * Then, on the descriptor: it must be a regular file, and its link count must be one. A
+ * hard link to a file outside the root is otherwise read as an inside file, and no path
+ * check can see it. Files that legitimately have several names are refused too.
+ *
+ * This rests on two things the caller must make true. Only the daemon's account may write
+ * the root directory's ancestors, which are opened by path. And directories outside the
+ * root must not be movable into it by the writer: a real directory renamed into the
+ * workspace is, correctly, inside it.
  */
 export async function openConfinedFileForRead(confined: ExistingConfinedPath): Promise<FileHandle> {
-  if (confined.entry !== "file") throw new WorkspacePathError("refused");
-
-  let handle: FileHandle;
+  const handle = await openThroughRealDirectories(confined);
   try {
-    handle = await open(
-      confined.path,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-  } catch {
-    // ELOOP is a planted link, and reporting any other failure apart would describe what
-    // now sits at the path, which may be outside the root.
-    throw new WorkspacePathError("refused");
-  }
-
-  try {
-    const opened = await handle.stat({ bigint: true });
-    const rechecked = await resolveWorkspacePath({
-      root: confined.root,
-      requestedPath: confined.path,
-    });
-    const isCheckedFile =
-      opened.isFile() &&
-      isSameFile(opened, confined.identity) &&
-      rechecked.kind === "existing" &&
-      rechecked.path === confined.path &&
-      isSameFile(rechecked.identity, confined.identity);
-    if (!isCheckedFile) throw new WorkspacePathError("refused");
+    const opened = await handle.stat();
+    const isOnlyNameOfRegularFile = opened.isFile() && opened.nlink === 1;
+    if (!isOnlyNameOfRegularFile) throw new WorkspacePathError("refused");
     return handle;
   } catch (error) {
     await handle.close().catch(() => undefined);
     throw error instanceof WorkspacePathError ? error : new WorkspacePathError("refused");
   }
+}
+
+// O_NONBLOCK keeps a FIFO planted after the check from blocking the open, and O_NOCTTY
+// keeps a planted terminal device from becoming the daemon's controlling terminal.
+const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY;
+const HELD_DIRECTORY_FLAGS = READ_FLAGS | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+// From <sys/fcntl.h> on macOS 11 (Darwin 20) and later. Node does not export it.
+const DARWIN_O_NOFOLLOW_ANY = 0x20000000;
+const DARWIN_FIRST_RELEASE_WITH_NOFOLLOW_ANY = 20;
+
+async function openThroughRealDirectories(confined: ExistingConfinedPath): Promise<FileHandle> {
+  const isLinux = process.platform === "linux";
+  // An older kernel ignores the unknown flag instead of failing, so it must not be reached.
+  const isDarwinWithLinkRefusal =
+    process.platform === "darwin" &&
+    Number.parseInt(os.release(), 10) >= DARWIN_FIRST_RELEASE_WITH_NOFOLLOW_ANY;
+  if (!isLinux && !isDarwinWithLinkRefusal) throw new WorkspacePathError("unsupported_platform");
+
+  try {
+    if (isLinux) return await openByDescriptorWalk(confined);
+    return await open(confined.path, READ_FLAGS | DARWIN_O_NOFOLLOW_ANY);
+  } catch {
+    // ELOOP is a planted link, and reporting any other failure apart would describe what
+    // now sits at the path, which may be outside the root.
+    throw new WorkspacePathError("refused");
+  }
+}
+
+async function openByDescriptorWalk(confined: ExistingConfinedPath): Promise<FileHandle> {
+  const segments = confined.relativePath.split("/");
+  const fileName = segments.pop();
+  if (fileName === undefined || !isPlainSegment(fileName) || !segments.every(isPlainSegment)) {
+    throw new WorkspacePathError("refused");
+  }
+
+  let directory = await open(confined.root, HELD_DIRECTORY_FLAGS);
+  try {
+    for (const segment of segments) {
+      const child = await open(childOfHeldDirectory(directory, segment), HELD_DIRECTORY_FLAGS);
+      await directory.close();
+      directory = child;
+    }
+    return await open(childOfHeldDirectory(directory, fileName), READ_FLAGS | constants.O_NOFOLLOW);
+  } finally {
+    await directory.close();
+  }
+}
+
+/** Linux resolves this from the open directory itself, not from the path it was opened by. */
+function childOfHeldDirectory(directory: FileHandle, name: string): string {
+  return `/proc/self/fd/${directory.fd}/${name}`;
 }
 
 async function resolveRoot(root: string): Promise<string> {
@@ -263,13 +310,13 @@ async function entryExists(candidate: string): Promise<boolean> {
 
 interface CanonicalEntry {
   path: string;
-  stats: BigIntStats;
+  stats: Stats;
 }
 
 async function canonicalEntry(existing: string): Promise<CanonicalEntry> {
   try {
     const canonicalPath = await realpath(existing);
-    return { path: canonicalPath, stats: await lstat(canonicalPath, { bigint: true }) };
+    return { path: canonicalPath, stats: await lstat(canonicalPath) };
   } catch {
     // A dangling link, a link loop or an unreadable target. Telling these apart would
     // report on whatever the link points at, which may be outside the root.
@@ -277,7 +324,7 @@ async function canonicalEntry(existing: string): Promise<CanonicalEntry> {
   }
 }
 
-function entryKind(stats: BigIntStats): ExistingConfinedPath["entry"] {
+function entryKind(stats: Stats): ExistingConfinedPath["entry"] {
   if (stats.isFile()) return "file";
   if (stats.isDirectory()) return "directory";
   return "other";
@@ -290,10 +337,4 @@ function isPlainSegment(segment: string): boolean {
 function relativeToRoot(canonicalRoot: string, confinedPath: string): string {
   const relative = path.relative(canonicalRoot, confinedPath);
   return relative === "" ? "." : relative.split(path.sep).join("/");
-}
-
-/** Same rule as `bounded-file-read.ts`: a platform reporting no file ID (0) compares by device. */
-function isSameFile(left: FileIdentity, right: FileIdentity): boolean {
-  if (left.dev !== right.dev) return false;
-  return left.ino === 0n || right.ino === 0n || left.ino === right.ino;
 }

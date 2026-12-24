@@ -128,6 +128,26 @@ function indexUnique<T>(records: readonly T[], idOf: (record: T) => string): Map
 }
 
 /**
+ * Whose execution counts while grants are followed. Inside a workspace, a person can
+ * pass an execution capability on only if their own execution is honored there;
+ * otherwise someone the owner never trusted with the Host could hand Host execution
+ * to someone the owner did. Results differ per scope, so each keeps its own memo.
+ */
+interface DelegationScope {
+  /** The people whose execution is honored; null honors everyone. */
+  honored: ReadonlySet<string> | null;
+  localMasks: Map<string, Map<string, number>>;
+}
+
+function createScope(honored: ReadonlySet<string> | null): DelegationScope {
+  return { honored, localMasks: new Map() };
+}
+
+function honors(scope: DelegationScope, personId: string): boolean {
+  return scope.honored === null || scope.honored.has(personId);
+}
+
+/**
  * One evaluation over one snapshot at one instant. Build a new one whenever the
  * snapshot, the ready targets or the time changes; results are memoized per place
  * for the lifetime of the instance.
@@ -141,7 +161,12 @@ export class SharingPolicy {
   private readonly liveGrants: ShareGrant[];
   private readonly grantsByPlace = new Map<string, ShareGrant[]>();
   private readonly chains = new Map<string, readonly PlaceRef[] | null>();
-  private readonly localMasks = new Map<string, Map<string, number>>();
+  /** A ready sandbox, and authority before stripping: nobody's execution is filtered. */
+  private readonly everyone = createScope(null);
+  /** Outside a workspace, and in one that is unset or not ready. */
+  private readonly nobody = createScope(new Set());
+  /** One scope per `trusted_host` workspace, naming the people it trusts. */
+  private readonly trustScopes = new Map<string, DelegationScope>();
 
   constructor(private readonly input: SharingPolicyInput) {
     const { snapshot } = input;
@@ -190,9 +215,21 @@ export class SharingPolicy {
   }
 
   /**
+   * What the person would hold at the place if execution were honored for everyone:
+   * the read-gated union of their grants, before any execution stripping. Use it to
+   * show authority, never to allow an action.
+   */
+  latentCapabilities({ personId, place }: PlaceQuery): ShareCapability[] {
+    const chain = this.ancestry(place);
+    return chain ? capabilitiesOf(this.authorityMask(this.everyone, personId, chain, 0)) : [];
+  }
+
+  /**
    * Whether the principal may issue a grant of these capabilities at the place. A
-   * person needs `place.share` and every capability there. Issuing is not running
-   * code, so the execution stripping does not apply to it.
+   * person needs `place.share` and every capability there. Inside a workspace that
+   * means what they can actually do, so nobody issues execution they cannot use. A
+   * space or the root runs nothing, so issuing there goes by authority before
+   * stripping, and evaluation filters the grant again inside each workspace.
    */
   canIssueGrant(query: IssueGrantQuery): boolean {
     const chain = this.ancestry(query.place);
@@ -201,34 +238,39 @@ export class SharingPolicy {
     if (query.issuerPrincipalId === OWNER_PRINCIPAL_ID) return true;
     const issuerId = personIdOfPrincipal(query.issuerPrincipalId);
     if (issuerId === null) return false;
-    const authority = this.authorityMask(issuerId, chain, 0);
+    const isInWorkspace = chain.some((place) => place.kind === "workspace");
+    const authority = isInWorkspace
+      ? this.effectiveAt(issuerId, chain)
+      : this.authorityMask(this.everyone, issuerId, chain, 0);
     return (authority & SHARE_BIT) !== 0 && (authority & requested) === requested;
   }
 
   /**
-   * The topmost places the person can read: where their tree starts. No ancestor of a
-   * returned place is readable by them, and none is returned.
+   * Where the person's tree starts: every place they can read whose parent they
+   * cannot. A readable place below an unreadable one is its own start even when
+   * something further up is readable too; the places between are never returned.
    */
   visibleRoots(personId: string): PlaceRef[] {
     const roots = new Map<string, PlaceRef>();
-    // Reading always traces back to a grant on the readable place or above it, so the
-    // topmost readable places are among the places that carry a grant to the person.
+    // A readable place with an unreadable parent reads through a grant on itself, so
+    // the starts are among the places that carry a grant to the person.
     for (const grant of this.liveGrants) {
       if (!this.members(grant.subject).includes(personId)) continue;
       const chain = this.ancestry(grant.place);
-      if (chain && this.isTopmostReadable(personId, chain)) {
+      if (chain && this.isTreeStart(personId, chain)) {
         roots.set(placeKey(grant.place), grant.place);
       }
     }
     return [...roots.values()];
   }
 
-  private isTopmostReadable(personId: string, chain: readonly PlaceRef[]): boolean {
-    // The read gate makes any non-empty authority imply `place.read`.
-    const topmostReadable = chain.findLastIndex(
-      (_, index) => this.authorityMask(personId, chain, index) !== 0,
-    );
-    return topmostReadable === 0;
+  private isTreeStart(personId: string, chain: readonly PlaceRef[]): boolean {
+    // The read gate makes any non-empty authority imply `place.read`. Reading does not
+    // depend on execution, so any scope gives the same answer.
+    const canRead = (index: number) =>
+      this.authorityMask(this.everyone, personId, chain, index) !== 0;
+    const hasParent = chain.length > 1;
+    return canRead(0) && !(hasParent && canRead(1));
   }
 
   private resolveChain(place: PlaceRef): readonly PlaceRef[] | null {
@@ -273,38 +315,58 @@ export class SharingPolicy {
   private effectiveMask({ personId, place }: PlaceQuery): number {
     const chain = this.ancestry(place);
     if (!chain) return 0;
-    const authority = this.authorityMask(personId, chain, 0);
-    return this.honorsExecution(personId, chain) ? authority : authority & ~EXECUTION_MASK;
+    return this.effectiveAt(personId, chain);
+  }
+
+  private effectiveAt(personId: string, chain: readonly PlaceRef[]): number {
+    const scope = this.scopeOf(chain);
+    const authority = this.authorityMask(scope, personId, chain, 0);
+    return honors(scope, personId) ? authority : authority & ~EXECUTION_MASK;
   }
 
   /**
-   * Step 2 of evaluation, the safety contract. Decided by the workspace the place is
-   * or sits inside, whichever place the grant itself is on, so a grant at a space
-   * does not carry execution into an unisolated workspace. Trusting people with the
-   * Host only keeps what their grants already give; it grants nothing itself. A space
-   * or the root has no execution mode and nothing to strip.
+   * Step 2 of evaluation, the safety contract: whose execution is honored at the
+   * place. Decided by the workspace the place is or sits inside, whichever place a
+   * grant itself is on, so a grant at a space does not carry execution into an
+   * unisolated workspace. Outside a workspace nothing runs, so nobody's is honored:
+   * not at a space, not at the root, not for a thing a space created. Trusting people
+   * with the Host only keeps what their grants already give; it grants nothing itself.
    */
-  private honorsExecution(personId: string, chain: readonly PlaceRef[]): boolean {
+  private scopeOf(chain: readonly PlaceRef[]): DelegationScope {
     const workspace = chain.find((place) => place.kind === "workspace");
-    if (workspace?.kind !== "workspace") return true;
+    if (workspace?.kind !== "workspace") return this.nobody;
     const execution = this.placements.get(workspace.id)?.execution;
-    if (!execution) return false;
+    if (execution?.mode === "sandboxed") {
+      return this.input.readySandboxTargets.has(execution.targetId) ? this.everyone : this.nobody;
+    }
+    if (execution?.mode !== "trusted_host") return this.nobody;
     // Trust is per person and by name: holding a grant here, or belonging to a group
     // that does, never implies it.
-    if (execution.mode === "trusted_host") return execution.personIds.includes(personId);
-    return execution.mode === "sandboxed" && this.input.readySandboxTargets.has(execution.targetId);
+    const scope = this.trustScopes.get(workspace.id) ?? createScope(new Set(execution.personIds));
+    this.trustScopes.set(workspace.id, scope);
+    return scope;
   }
 
   /** The person's capabilities at `chain[index]` after the read gate, before stripping. */
-  private authorityMask(personId: string, chain: readonly PlaceRef[], index: number): number {
-    return readGated(this.rawMask(personId, chain, index));
+  private authorityMask(
+    scope: DelegationScope,
+    personId: string,
+    chain: readonly PlaceRef[],
+    index: number,
+  ): number {
+    return readGated(this.rawMask(scope, personId, chain, index));
   }
 
   /** The union of applicable grants walking upward, stopping after the first private place. */
-  private rawMask(personId: string, chain: readonly PlaceRef[], index: number): number {
+  private rawMask(
+    scope: DelegationScope,
+    personId: string,
+    chain: readonly PlaceRef[],
+    index: number,
+  ): number {
     let mask = 0;
     for (let at = index; at < chain.length; at += 1) {
-      mask |= this.localAt(chain, at).get(personId) ?? 0;
+      mask |= this.localAt(scope, chain, at).get(personId) ?? 0;
       if (this.privateKeys.has(placeKey(chain[at]))) break;
     }
     return mask;
@@ -319,11 +381,16 @@ export class SharingPolicy {
    * issuer's grants each time that issuer gains something. People who grant only each
    * other never gain a first capability, so such a cycle yields nothing, whatever the
    * order of evaluation. Authority from above is settled first; grants only reach
-   * downward, so there is no cycle between places.
+   * downward, so there is no cycle between places. An issuer whose execution the
+   * scope does not honor passes on no execution capability, however they hold it.
    */
-  private localAt(chain: readonly PlaceRef[], index: number): Map<string, number> {
+  private localAt(
+    scope: DelegationScope,
+    chain: readonly PlaceRef[],
+    index: number,
+  ): Map<string, number> {
     const key = placeKey(chain[index]);
-    const cached = this.localMasks.get(key);
+    const cached = scope.localMasks.get(key);
     if (cached) return cached;
 
     const local = new Map<string, number>();
@@ -343,15 +410,16 @@ export class SharingPolicy {
     for (let issuerId = pending.pop(); issuerId !== undefined; issuerId = pending.pop()) {
       const issued = delegated.get(issuerId);
       if (!issued) continue;
-      const inherited = isPrivate ? 0 : this.rawMask(issuerId, chain, index + 1);
+      const inherited = isPrivate ? 0 : this.rawMask(scope, issuerId, chain, index + 1);
       const authority = readGated((local.get(issuerId) ?? 0) | inherited);
       if ((authority & SHARE_BIT) === 0) continue;
+      const passable = honors(scope, issuerId) ? authority : authority & ~EXECUTION_MASK;
       for (const grant of issued) {
-        pending.push(...this.give(local, grant, maskOf(grant.capabilities) & authority));
+        pending.push(...this.give(local, grant, maskOf(grant.capabilities) & passable));
       }
     }
 
-    this.localMasks.set(key, local);
+    scope.localMasks.set(key, local);
     return local;
   }
 
@@ -382,6 +450,12 @@ export class SharingPolicy {
  * thread or thing below it that carries its own grant or private mark; any other
  * thread or thing changes exactly as its workspace does. Refuses a move that would
  * put a space inside itself.
+ *
+ * A change is reported when either view changes: what the person can do now, or
+ * their latent capabilities before execution stripping (what they would hold once
+ * execution is honored, including authority to issue). So the owner sees everyone
+ * whose authority changes, even where an unset workspace hides it today. Where the
+ * two views disagree about a capability, what the person can do now wins.
  */
 export function previewMove(input: MovePreviewInput): MovePreview {
   const { move, snapshot } = input;
@@ -409,16 +483,45 @@ export function previewMove(input: MovePreviewInput): MovePreview {
     if (!isBelowMoved) continue;
     for (const person of snapshot.persons) {
       const query = { personId: person.id, place };
-      const held = before.effectiveCapabilities(query);
-      const holds = after.effectiveCapabilities(query);
-      const gained = holds.filter((capability) => !held.includes(capability));
-      const lost = held.filter((capability) => !holds.includes(capability));
+      const effective = capabilityDelta(
+        before.effectiveCapabilities(query),
+        after.effectiveCapabilities(query),
+      );
+      const latent = capabilityDelta(
+        before.latentCapabilities(query),
+        after.latentCapabilities(query),
+      );
+      const gained = SHARE_CAPABILITIES.filter(
+        (capability) =>
+          effective.gained.has(capability) ||
+          (latent.gained.has(capability) && !effective.lost.has(capability)),
+      );
+      const lost = SHARE_CAPABILITIES.filter(
+        (capability) =>
+          effective.lost.has(capability) ||
+          (latent.lost.has(capability) && !effective.gained.has(capability)),
+      );
       if (gained.length > 0 || lost.length > 0) {
         changes.push({ personId: person.id, place, gained, lost });
       }
     }
   }
   return { status: "ok", changes };
+}
+
+interface CapabilityDelta {
+  gained: ReadonlySet<ShareCapability>;
+  lost: ReadonlySet<ShareCapability>;
+}
+
+function capabilityDelta(
+  held: readonly ShareCapability[],
+  holds: readonly ShareCapability[],
+): CapabilityDelta {
+  return {
+    gained: new Set(holds.filter((capability) => !held.includes(capability))),
+    lost: new Set(held.filter((capability) => !holds.includes(capability))),
+  };
 }
 
 function applyMove({ snapshot, move, now }: MovePreviewInput): SharingSnapshot {

@@ -400,7 +400,10 @@ import type { DaemonWebSocketRuntimeDiagnosticSnapshot } from "./session/daemon/
 import type { HubRelationshipManagement } from "./hub/relationship-controller.js";
 import type { ServicePrincipal } from "@getpaseo/protocol/messages";
 import { ServicePrincipalError } from "./authorization/service-principals.js";
-import { sessionRestrictionsFor } from "./authorization/service-restrictions.js";
+import {
+  isSharingRestrictedPrincipal,
+  sessionRestrictionsFor,
+} from "./authorization/service-restrictions.js";
 import { AGENT_GRANT_OPERATIONS, AgentGrantGuard } from "./authorization/agent-grants.js";
 import { projectServiceDirectoryMessage } from "./authorization/service-projections.js";
 import type { AgentGrant } from "@getpaseo/protocol/messages";
@@ -1129,7 +1132,7 @@ export class Session {
     (source, message) => {
       const adapted = this.workspaceSetupMessageForClient(message, source);
       // Delivery proofs follow the projected object, so service projection happens here.
-      return this.isServicePrincipal() ? projectServiceDirectoryMessage(adapted) : adapted;
+      return this.isRestrictedPrincipal() ? projectServiceDirectoryMessage(adapted) : adapted;
     },
     (request, message) =>
       this.sessionLogger.warn(
@@ -3063,7 +3066,7 @@ export class Session {
   }
 
   private isOwnerAccountOrderSend(): boolean {
-    return isOwnerAppClient(this.currentClientType()) && !this.isServicePrincipal();
+    return this.isOwnerAppClientSession() && !this.isServicePrincipal();
   }
 
   /**
@@ -3087,6 +3090,16 @@ export class Session {
 
   private isServicePrincipal(): boolean {
     return this.principalId?.startsWith("service:") === true;
+  }
+
+  /** A service or sharing principal: never the owner. Sharing sessions reach no handler yet. */
+  private isRestrictedPrincipal(): boolean {
+    return this.isServicePrincipal() || isSharingRestrictedPrincipal(this.principalId);
+  }
+
+  /** The owner's app by declared client type, which a sharing principal never is. */
+  private isOwnerAppClientSession(clientType = this.currentClientType()): boolean {
+    return isOwnerAppClient(clientType) && !isSharingRestrictedPrincipal(this.principalId);
   }
 
   public allowsOutbound(message: SessionOutboundMessage): boolean {
@@ -3313,12 +3326,12 @@ export class Session {
     // Service sessions reach individual agents only through agent grants: daemon-wide
     // workspace.read must not return full snapshots, permission requests or timelines.
     if (
-      this.isServicePrincipal() &&
+      this.isRestrictedPrincipal() &&
       this.agentGrants === null &&
       AGENT_GRANT_OPERATIONS.has(message.type)
     )
       return false;
-    if (this.isServicePrincipal() && this.agentGrants?.handlesInbound(message.type))
+    if (this.isRestrictedPrincipal() && this.agentGrants?.handlesInbound(message.type))
       return this.agentGrants.allowsInbound(message);
     if (this.authorization.allowsInbound(message)) return true;
     // Agent grants authorize only their own operations, on resolved exact agent IDs.
@@ -3831,7 +3844,7 @@ export class Session {
   ): boolean {
     if (msg.pluginId !== "factory") return false;
     const fields = factoryOwnerOnlyFields(msg.method, msg.input);
-    if (fields.length === 0 || isOwnerAppClient(this.currentClientType())) return false;
+    if (fields.length === 0 || this.isOwnerAppClientSession()) return false;
     const request = (msg.input ?? {}) as { projectId?: unknown; role?: unknown };
     this.sessionLogger.warn(
       {
@@ -5536,7 +5549,7 @@ export class Session {
         type: "agent.native_session.continue_in_copy.response",
         payload: { requestId: msg.requestId, agentId, accepted: error === null, error },
       });
-    if (this.isServicePrincipal()) {
+    if (this.isRestrictedPrincipal()) {
       // The same scope as an account switch or archive: refused to service principals only.
       respond(msg.agentId, "A service principal cannot continue a thread in a copy.");
       return;
@@ -5864,7 +5877,7 @@ export class Session {
     source?: object,
   ): Promise<void> {
     // Only daemon code sets reserved labels; a CLI or other non-app client cannot (#360).
-    if (!isOwnerAppClient(this.currentClientType())) assertNoReservedLabels(labels);
+    if (!this.isOwnerAppClientSession()) assertNoReservedLabels(labels);
     assertMayWriteFolderLabel(labels, this.isOwnerAppAsOwner());
     const cleanedNodeUpdates = extractDefinedNodeUpdates(nodeUpdates);
     if (cleanedNodeUpdates && !this.canMutateExecutionNodes(source)) {
@@ -6969,7 +6982,7 @@ export class Session {
         applyAccountOrder: this.isOwnerAccountOrderSend(),
         // A typed or spoken message from the human answers any permission the
         // agent is blocked on.
-        clearPendingPermissions: true,
+        clearPendingPermissions: !this.isRestrictedPrincipal(),
         logger: this.sessionLogger,
       });
       return { ok: true };
@@ -7950,8 +7963,7 @@ export class Session {
     resolved: { config: { profileId?: string }; intent: { parentAgentId: string | null } },
     labels: Record<string, string> | undefined,
   ): Promise<void> {
-    if (callerAgentId || !isOwnerAppClient(this.currentClientType()))
-      assertNoReservedLabels(labels);
+    if (callerAgentId || !this.isOwnerAppClientSession()) assertNoReservedLabels(labels);
     assertMayWriteFolderLabel(labels, this.isOwnerAppAsOwner());
     return this.sessionPresetFence("session_create_agent", callerAgentId, {
       kind: "launch",
@@ -8001,7 +8013,7 @@ export class Session {
     // be what turns them on, so the check is on the result, not on one field. Lowering, or
     // sending the choice unchanged, needs only the owner's app below.
     this.refuseUnfencedPaidMoves(rest.usageRollover, source);
-    if (!isOwnerAppClient(this.clientTypeFor(source) ?? this.currentClientType())) {
+    if (!this.isOwnerAppClientSession(this.clientTypeFor(source) ?? this.currentClientType())) {
       if (Object.hasOwn(rest, "accountQuotaPolicy"))
         throw new Error("Only the owner's app can change the account quota policy.");
       // An agent or a command-line client must never switch model moves or gateway spending on.
@@ -8055,7 +8067,7 @@ export class Session {
       before: stored.policy ?? null,
       requested,
     };
-    if (!isOwnerAppClient(this.currentClientType())) {
+    if (!this.isOwnerAppClientSession()) {
       this.sessionLogger.warn(fields, "Preset fence setting change refused");
       throw new Error("Only the owner's app can change the preset fence setting.");
     }
@@ -8287,7 +8299,7 @@ export class Session {
   private async handleImportAgentRequest(
     msg: Extract<SessionInboundMessage, { type: "import_agent_request" }>,
   ): Promise<void> {
-    if (!isOwnerAppClient(this.currentClientType())) assertNoReservedLabels(msg.labels);
+    if (!this.isOwnerAppClientSession()) assertNoReservedLabels(msg.labels);
     assertMayWriteFolderLabel(msg.labels, this.isOwnerAppAsOwner());
     const normalized = normalizeImportAgentRequest(msg);
     if ("error" in normalized) {
@@ -9108,7 +9120,7 @@ export class Session {
       }
       // Ratings, picks and pairing tickets are the owner's. Agent bridges, tools and hubs
       // share the daemon credential but never speak for the owner.
-      if (!isOwnerAppClient(this.currentClientType()))
+      if (!this.isOwnerAppClientSession())
         throw new Error("Rate and review previews from the Vorteo app.");
       const ownerAuthorized = this.isAuthenticatedOwnerRequest(source);
       if (msg.scope === "global") {
@@ -9172,7 +9184,7 @@ export class Session {
       const answer = msg.answer.trim();
       if (!answer) throw new Error("Write an answer before sending it.");
       // Agent bridges, tools and hubs share the daemon credential but never speak for the owner.
-      if (!isOwnerAppClient(this.currentClientType()))
+      if (!this.isOwnerAppClientSession())
         throw new Error("Answer open questions from the Vorteo app.");
       await ensureUnarchivedAgentLoaded(msg.agentId, {
         agentManager: this.agentManager,
@@ -9209,7 +9221,7 @@ export class Session {
       });
     try {
       // Agent bridges, tools and hubs share the daemon credential but never speak for the owner.
-      if (!isOwnerAppClient(this.currentClientType()))
+      if (!this.isOwnerAppClientSession())
         throw new Error("Delete open questions from the Vorteo app.");
       await ensureUnarchivedAgentLoaded(msg.agentId, {
         agentManager: this.agentManager,
@@ -10331,7 +10343,7 @@ export class Session {
     search: string,
   ): { query: string; index: TranscriptTextIndex } | undefined {
     if (!agentDirectorySearchesMessages(request)) return undefined;
-    if (this.isServicePrincipal()) {
+    if (this.isRestrictedPrincipal()) {
       throw new SessionRequestError(
         "message_search_forbidden",
         "Searching message text needs an agent grant, which daemon-wide workspace access is not.",
@@ -12347,7 +12359,7 @@ export class Session {
   ): Promise<void> {
     try {
       // Workspace-wide service access does not grant access to every thread's timeline.
-      if (this.isServicePrincipal()) throw new Error("Shared files require a user session.");
+      if (this.isRestrictedPrincipal()) throw new Error("Shared files require a user session.");
       const coverage = { incomplete: false };
       const index = await buildWorkspaceSharedFileIndex({
         threads: this.sharedFilePages(request.workspaceId, coverage),
@@ -14002,7 +14014,7 @@ export class Session {
 
       const recordOwnerMessage = async () => {
         // Service principals never acquire owner provenance for their messages.
-        if (!msg.origin && !msg.sourceAgentId && !this.isServicePrincipal()) {
+        if (!msg.origin && !msg.sourceAgentId && !this.isRestrictedPrincipal()) {
           await this.ownerEvidence.record({
             taskId: agentId,
             principalId: this.principalId,
@@ -14012,8 +14024,12 @@ export class Session {
           });
         }
       };
+      // Only steering is open to services (agent grants); a sharing principal gets no more.
+      const activeTurnBehavior = isSharingRestrictedPrincipal(this.principalId)
+        ? "steer"
+        : (msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"));
       const prompt = buildAgentPrompt(
-        this.isServicePrincipal() ? this.attributeServiceText(msg.text) : msg.text,
+        this.isRestrictedPrincipal() ? this.attributeServiceText(msg.text) : msg.text,
         msg.images,
         msg.attachments,
       );
@@ -14046,7 +14062,7 @@ export class Session {
                 ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
                 : undefined,
             },
-            activeTurnBehavior: msg.activeTurnBehavior ?? "steer",
+            activeTurnBehavior,
             sessionMode: msg.sessionMode,
             clearPendingPermissions: false,
           });
@@ -14061,12 +14077,12 @@ export class Session {
           agentId,
           prompt,
           messageId: msg.messageId,
-          activeTurnBehavior: msg.activeTurnBehavior ?? "interrupt",
+          activeTurnBehavior,
           runOptions: msg.origin ? { origin: msg.origin } : undefined,
           sessionMode: msg.sessionMode,
           applyAccountOrder: !msg.origin && this.isOwnerAccountOrderSend(),
           // A service message must not answer the owner's pending approvals for them.
-          clearPendingPermissions: !this.isServicePrincipal(),
+          clearPendingPermissions: !this.isRestrictedPrincipal(),
           logger: this.sessionLogger,
         });
         // The owner's account order held the send: it waits in the thread's queue.
@@ -14089,12 +14105,11 @@ export class Session {
               sourceAgentId: msg.sourceAgentId,
               sourceAgentServerId: msg.sourceAgentServerId,
               sessionMode: msg.sessionMode,
-              activeTurnBehavior:
-                msg.activeTurnBehavior ?? (msg.sourceAgentId ? "steer" : "interrupt"),
+              activeTurnBehavior,
             },
             prepare: async () => {
               // Service messages neither title the agent nor count as owner evidence.
-              if (!msg.sourceAgentId && !this.isServicePrincipal()) {
+              if (!msg.sourceAgentId && !this.isRestrictedPrincipal()) {
                 await this.prepareAgentMessage(agentId, msg.text, msg.origin);
                 await recordOwnerMessage();
               }

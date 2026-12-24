@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -20,6 +20,11 @@ interface Fixture {
   rootLink: string;
   sibling: string;
   outside: string;
+}
+
+interface ChangeAfterCheck {
+  name: string;
+  change(fixture: Fixture, file: string): Promise<void>;
 }
 
 interface ConfinementCase {
@@ -139,24 +144,49 @@ describe("workspace path confinement", () => {
     });
   }
 
-  it.skipIf(cannotLink)("refuses a read when a link is swapped in after the check", async () => {
-    const target = path.join(fixture.root, "src", "swapped.txt");
-    await writeFile(target, "inside\n");
-    const checked = await resolveWorkspacePath({
-      root: fixture.root,
-      requestedPath: "src/swapped.txt",
+  // The read variant must not rely on the check: each change below is made after it.
+  const changesAfterCheck: ChangeAfterCheck[] = [
+    {
+      name: "the file is replaced by a link to an outside file",
+      async change({ outside }, file) {
+        await rm(file);
+        await symlink(path.join(outside, "secret.txt"), file);
+      },
+    },
+    {
+      name: "its directory is replaced by a link to an outside directory",
+      async change({ outside }, file) {
+        await rename(path.dirname(file), `${path.dirname(file)}-moved`);
+        await symlink(outside, path.dirname(file));
+      },
+    },
+    {
+      name: "the file is replaced by a second name for an outside file",
+      async change({ outside }, file) {
+        await rm(file);
+        await link(path.join(outside, "secret.txt"), file);
+      },
+    },
+  ];
+
+  for (const [index, changeAfterCheck] of changesAfterCheck.entries()) {
+    it.skipIf(cannotLink)(`refuses a read when ${changeAfterCheck.name}`, async () => {
+      const requestedPath = `read-${index}/secret.txt`;
+      const file = path.join(fixture.root, requestedPath);
+      await mkdir(path.dirname(file));
+      await writeFile(file, "inside\n");
+      const checked = await resolveWorkspacePath({ root: fixture.root, requestedPath });
+      if (checked.kind !== "existing") throw new Error("fixture file is missing");
+
+      const handle = await openConfinedFileForRead(checked);
+      expect(await handle.readFile("utf8")).toBe("inside\n");
+      await handle.close();
+
+      await changeAfterCheck.change(fixture, file);
+
+      const error = await openConfinedFileForRead(checked).catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(WorkspacePathError);
+      expect(error).toHaveProperty("reason", "refused");
     });
-    if (checked.kind !== "existing") throw new Error("fixture file is missing");
-
-    const handle = await openConfinedFileForRead(checked);
-    expect(await handle.readFile("utf8")).toBe("inside\n");
-    await handle.close();
-
-    await rm(target);
-    await symlink(path.join(fixture.outside, "secret.txt"), target);
-
-    const error = await openConfinedFileForRead(checked).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(WorkspacePathError);
-    expect(error).toHaveProperty("reason", "refused");
-  });
+  }
 });

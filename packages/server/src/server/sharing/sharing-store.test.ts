@@ -1,8 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import type { ShareInvite } from "@getpaseo/protocol/sharing";
+import type { Person, ShareInvite } from "@getpaseo/protocol/sharing";
 import {
   SharingStore,
   type IssuingAuthority,
@@ -37,6 +45,12 @@ function inviteInput(overrides: Partial<NewInvite> = {}): NewInvite {
     maxUses: 1,
     ...overrides,
   };
+}
+
+/** People exist only through invitations, so tests admit them the same way. */
+async function admit(sharing: SharingStore, identity: SignInIdentity = signIn()): Promise<Person> {
+  const { token } = await sharing.createInvite(inviteInput(), OWNER);
+  return (await sharing.redeemInvite(token, identity)).person;
 }
 
 interface Attempt {
@@ -93,9 +107,86 @@ const REFUSALS: RefusalCase[] = [
   {
     name: "a disabled person",
     arrange: async (sharing, token) => {
-      const person = await sharing.recordSignIn(signIn());
+      const person = await admit(sharing);
       await sharing.disablePerson(person.id, "owner");
       return { token };
+    },
+  },
+];
+
+interface HostileInput {
+  name: string;
+  run(sharing: SharingStore, dir: string): Promise<void>;
+}
+
+const HOSTILE_INPUTS: HostileInput[] = [
+  {
+    name: "a token that is not a string, or is enormous, is refused like any other",
+    run: async (sharing) => {
+      const fromWire = JSON.parse('{"token":123}');
+      for (const token of [fromWire.token, `pvsi.${"a".repeat(200_000)}`])
+        await expect(sharing.redeemInvite(token, signIn())).rejects.toMatchObject({
+          code: "invite_refused",
+        });
+    },
+  },
+  {
+    name: "a lookalike letter never satisfies an email allowlist",
+    run: async (sharing) => {
+      const kelvin = "\u212Aate@example.com";
+      await expect(
+        sharing.createInvite(inviteInput({ emailAllowlist: [kelvin] }), OWNER),
+      ).rejects.toMatchObject({ code: "invalid_input" });
+      const { token } = await sharing.createInvite(
+        inviteInput({ emailAllowlist: ["kate@example.com"] }),
+        OWNER,
+      );
+      await expect(sharing.redeemInvite(token, signIn({ email: kelvin }))).rejects.toMatchObject({
+        code: "invite_refused",
+      });
+    },
+  },
+  {
+    name: "invisible characters are stripped from a name, and an empty name becomes the email",
+    run: async (sharing) => {
+      const ada = await admit(sharing, signIn({ displayName: "\u202EAda\u0000\u200B" }));
+      expect(ada.displayName).toBe("Ada");
+      const blank = signIn({ displayName: "\u200B\u0000 \u202E" });
+      expect((await sharing.recordSignIn(blank))?.displayName).toBe(blank.email);
+    },
+  },
+  {
+    name: "an avatar is kept only when it is an https URL",
+    run: async (sharing) => {
+      const ada = await admit(sharing, signIn({ avatarUrl: "https://example.com/a.png" }));
+      expect(ada.avatarUrl).toBe("https://example.com/a.png");
+      for (const avatarUrl of ["javascript:alert(1)", "http://example.com/a.png", "a.png"])
+        await expect(sharing.recordSignIn(signIn({ avatarUrl }))).resolves.toMatchObject({
+          avatarUrl: null,
+        });
+    },
+  },
+  {
+    name: "a store file that cannot be opened admits nobody and refuses writes",
+    run: async (sharing, dir) => {
+      const isEnforced = process.platform !== "win32" && process.getuid?.() !== 0;
+      if (!isEnforced) return;
+      await admit(sharing);
+      const file = join(dir, "sharing", "sharing.json");
+      chmodSync(file, 0o000);
+      // A fresh instance has to open the file; one that already read it may keep its copy.
+      const reopened = new SharingStore(dir);
+      try {
+        await expect(reopened.snapshot()).resolves.toMatchObject({
+          readable: false,
+          snapshot: { persons: [], grants: [] },
+        });
+        await expect(
+          reopened.createSpace({ name: "Shared", parentSpaceId: null }, "owner"),
+        ).rejects.toMatchObject({ code: "store_unreadable" });
+      } finally {
+        chmodSync(file, 0o600);
+      }
     },
   },
 ];
@@ -174,24 +265,115 @@ describe("sharing store", () => {
     expect((await sharing.snapshot()).snapshot.grants).toHaveLength(grantsBefore);
   });
 
-  test("a person is found by issuer and subject, never by email", async () => {
-    const { sharing } = store();
-    const ada = await sharing.recordSignIn(signIn());
+  test("a sign-in nobody invited creates no person and writes nothing", async () => {
+    const { dir, sharing } = store();
+    await expect(sharing.recordSignIn(signIn())).resolves.toBeNull();
+    expect(existsSync(join(dir, "sharing", "sharing.json"))).toBe(false);
+    expect(existsSync(join(dir, "sharing", "audit.jsonl"))).toBe(false);
+
+    const ada = await admit(sharing);
+    const audit = join(dir, "sharing", "audit.jsonl");
+    const auditBefore = readFileSync(audit, "utf8");
     await expect(
       sharing.recordSignIn(signIn({ subject: "subject-2", emailVerified: false })),
     ).rejects.toMatchObject({ code: "unverified_email" });
-
-    // The same verified email under another subject is a different person.
-    const other = await sharing.recordSignIn(signIn({ subject: "subject-2" }));
-    expect(other.id).not.toBe(ada.id);
-
-    const renamed = await sharing.recordSignIn(signIn({ email: "ada@new.example" }));
-    expect(renamed.id).toBe(ada.id);
-    expect(renamed.identities).toMatchObject([{ email: "ada@new.example" }]);
+    // The same verified email under another subject is not Ada, and not anyone.
+    await expect(sharing.recordSignIn(signIn({ subject: "subject-2" }))).resolves.toBeNull();
     await expect(
       sharing.findPerson({ issuer: "https://accounts.google.com", subject: "Ada@Example.com" }),
     ).resolves.toBeNull();
-    expect((await sharing.snapshot()).snapshot.persons).toHaveLength(2);
+    expect(readFileSync(audit, "utf8")).toBe(auditBefore);
+
+    await expect(sharing.recordSignIn(signIn({ email: "ada@new.example" }))).resolves.toMatchObject(
+      { id: ada.id, identities: [{ email: "ada@new.example" }] },
+    );
+    expect((await sharing.snapshot()).snapshot.persons).toHaveLength(1);
+  });
+
+  test("one issuer spelled differently is still the same, disabled person", async () => {
+    const { dir, sharing } = store();
+    const ada = await admit(sharing);
+    await sharing.disablePerson(ada.id, "owner");
+    const { token } = await sharing.createInvite(inviteInput({ maxUses: 5 }), OWNER);
+    for (const issuer of ["accounts.google.com", "HTTPS://Accounts.Google.com/"]) {
+      await expect(sharing.redeemInvite(token, signIn({ issuer }))).rejects.toMatchObject({
+        code: "invite_refused",
+      });
+      await expect(sharing.findPerson({ issuer, subject: "subject-1" })).resolves.toMatchObject({
+        id: ada.id,
+      });
+    }
+    expect((await sharing.snapshot()).snapshot.persons).toHaveLength(1);
+
+    // A file holding the same identity twice under two spellings is not merged.
+    const file = join(dir, "sharing", "sharing.json");
+    const stored = JSON.parse(readFileSync(file, "utf8"));
+    const twin = structuredClone(stored.persons[0]);
+    twin.id = "per_00000000000000aa";
+    twin.identities[0].issuer = "accounts.google.com";
+    twin.disabledAt = null;
+    stored.persons.push(twin);
+    writeFileSync(file, JSON.stringify(stored));
+    await expect(new SharingStore(dir).snapshot()).resolves.toMatchObject({ readable: false });
+  });
+
+  test("a sharer cannot rewrite a grant somebody else issued", async () => {
+    const { sharing } = store();
+    const ada = await admit(sharing);
+    const grace = await admit(sharing, signIn({ subject: "subject-2" }));
+    const asAda: IssuingAuthority = { principalId: `person:${ada.id}`, canIssue: () => true };
+    const ownerGrant = (await sharing.snapshot()).snapshot.grants.find(
+      (grant) => grant.subject.id === grace.id,
+    );
+    if (!ownerGrant) throw new Error("the invitation should have granted Grace access");
+
+    await expect(
+      sharing.setGrantCapabilities(
+        ownerGrant.id,
+        { capabilities: ["place.read"], preset: null },
+        asAda,
+      ),
+    ).rejects.toMatchObject({ code: "not_authorized" });
+    expect((await sharing.snapshot()).snapshot.grants).toContainEqual(ownerGrant);
+
+    const adaGrant = await sharing.addGrant(
+      {
+        subject: { kind: "person", id: grace.id },
+        place: WORKSPACE,
+        capabilities: ["place.read", "files.read"],
+        preset: null,
+        expiresAt: null,
+      },
+      asAda,
+    );
+    await expect(
+      sharing.setGrantCapabilities(
+        adaGrant.id,
+        { capabilities: ["place.read"], preset: null },
+        asAda,
+      ),
+    ).resolves.toMatchObject({
+      capabilities: ["place.read"],
+      issuerPrincipalId: asAda.principalId,
+    });
+  });
+
+  test("a second instance never writes from a stale read", async () => {
+    const { dir, sharing: first } = store();
+    const ada = await admit(first);
+    const second = new SharingStore(dir);
+    await second.snapshot();
+    await first.disablePerson(ada.id, "owner");
+
+    await second.createSpace({ name: "Shared", parentSpaceId: null }, "owner");
+    const { snapshot } = await first.snapshot();
+    expect(snapshot.spaces).toHaveLength(1);
+    expect(snapshot.persons).toMatchObject([{ id: ada.id, disabledAt: expect.any(String) }]);
+  });
+
+  test.each(HOSTILE_INPUTS)("$name", async ({ run }) => {
+    const { dir, sharing } = store();
+    await run(sharing, dir);
   });
 
   test("an unreadable store admits nobody and is never overwritten", async () => {
@@ -230,7 +412,7 @@ describe("sharing store", () => {
 
   test("only the owner sets execution, and trusted_host names known people", async () => {
     const { sharing } = store();
-    const ada = await sharing.recordSignIn(signIn());
+    const ada = await admit(sharing);
     await expect(
       sharing.setWorkspaceExecution(
         WORKSPACE.id,
