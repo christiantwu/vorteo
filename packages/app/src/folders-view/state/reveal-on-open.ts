@@ -59,14 +59,15 @@ export function noteOpenAtStart(state: RevealState, open: FolderViewThreadKey | 
 
 /**
  * What opening a thread does: the folders above it are held open and its row is to be shown. The
- * same thread changes nothing again until something asks for it by name, as "Open" and "Next" do.
+ * same thread changes nothing again until something asks for it by name, as "Open" and "Next" do, or
+ * for the threads it started, as the phone's threads strip does.
  */
 export function openThread(
   state: RevealState,
-  input: ShownThread & Pick<RowToShow, "top">,
+  input: ShownThread & Pick<RowToShow, "top"> & { familyAsked?: boolean },
 ): RevealState {
-  const { key, requestId, folders, top } = input;
-  const asked = requestId !== null && requestId !== state.shown?.requestId;
+  const { key, requestId, folders, top, familyAsked = false } = input;
+  const asked = familyAsked || (requestId !== null && requestId !== state.shown?.requestId);
   if (state.shown?.key === key && !asked) return state;
   const foldedByHand = new Set(state.foldedByHand);
   const startersUnfolded = new Set(state.startersUnfolded);
@@ -133,6 +134,11 @@ export function showAgain(state: RevealState): RevealState {
   if (shown === null || foldedByHand.has(shown.key)) return state;
   return { ...state, toShow: { key: shown.key, top: null } };
 }
+
+/** The thread whose started threads were asked for, until the list has shown them. */
+export const useThreadFamilyRequest = create<{ key: FolderViewThreadKey | null }>(() => ({
+  key: null,
+}));
 
 export const useThreadReveal = create<RevealState>(() => NOTHING_SHOWN);
 

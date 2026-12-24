@@ -8,6 +8,7 @@ import {
   createSubagentsForParentSelector,
   selectManagedSubagentLookup,
   selectProviderSubagentsForParent,
+  selectStartedThreadStates,
   selectSubagentsForParent,
 } from "./select";
 import { createWorkspaceAgentVisibilitySelector } from "@/workspace-tabs/agent-visibility";
@@ -901,6 +902,40 @@ describe("selectManagedSubagentLookup", () => {
       );
     expect(lookup({ [`${SERVER_ID}:worker`]: true })).toBe("missing");
     expect(lookup({})).toBe("archived");
+  });
+});
+
+describe("selectStartedThreadStates", () => {
+  it("lists the threads below at any depth as the sidebar does, without archived or pending ones", () => {
+    const open = {
+      phase: "open" as const,
+      turnId: null,
+      startedAt: null,
+      cancellationRequestId: null,
+    };
+    const inSpace = (id: string, parentAgentId: string | null, rest: Partial<Agent> = {}) =>
+      makeAgent({ id, workspaceId: "space", parentAgentId, ...rest });
+    setAgents([
+      inSpace("parent", null),
+      inSpace("failed", "parent", { status: "error" }),
+      inSpace("idle", "parent"),
+      inSpace("grandchild", "idle", { workspaceId: "other", status: "running", turn: open }),
+      inSpace("archived", "parent", { archivedAt: new Date() }),
+      inSpace("leaving", "parent"),
+      inSpace("in history", "parent", { finishedHelperSince: "2026-08-26T00:00:00.000Z" }),
+      inSpace("reported", "parent", {
+        status: "error",
+        stopSeenByParentAt: "2026-08-26T00:00:00.000Z",
+      }),
+    ]);
+    const states = (startedThreadsReadDone: boolean) =>
+      selectStartedThreadStates(
+        useSessionStore.getState(),
+        { serverId: SERVER_ID, parentAgentId: "parent", startedThreadsReadDone },
+        new Set([`${SERVER_ID}:leaving`]),
+      );
+    expect(states(true)).toEqual(["failed", "done", "failed_seen", "running"]);
+    expect(states(false)).toEqual(["failed", "done", "failed", "running"]);
   });
 });
 

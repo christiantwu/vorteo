@@ -261,6 +261,21 @@ export function threadWantsYou(state: SidebarStatusKeyState): boolean {
   );
 }
 
+/** How many threads a thread started, and how many of them need the owner or are working. */
+export interface ThreadFamilyCounts {
+  count: number;
+  needYou: number;
+  working: number;
+}
+
+export function countThreadFamily(states: readonly SidebarStatusKeyState[]): ThreadFamilyCounts {
+  return {
+    count: states.length,
+    needYou: states.filter(threadWantsYou).length,
+    working: states.filter((state) => state === "running").length,
+  };
+}
+
 /** The thread open on screen, for the lines of one workspace. */
 export interface OpenThread {
   /** The thread or helper on screen, when this workspace is the one open. */

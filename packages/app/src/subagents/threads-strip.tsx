@@ -1,0 +1,147 @@
+import { useCallback, useMemo } from "react";
+import { Text } from "react-native";
+import equal from "fast-deep-equal";
+import { ChevronRight } from "lucide-react-native";
+import { useTranslation } from "react-i18next";
+import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { useStoreWithEqualityFn } from "zustand/traditional";
+import { TaskCardRowIcon } from "@/agent-stream/task-card-row";
+import {
+  TASK_CARD_ICON_CENTER,
+  TASK_CARD_TOUCH_ROW_HEIGHT,
+  taskCardDepthSurfaceStyle,
+  taskCardStyles,
+} from "@/agent-stream/task-card-styles";
+import { useIsDepthDeclared, useIsDockedChrome } from "@/appearance/shape";
+import {
+  countThreadFamily,
+  type ThreadFamilyCounts,
+} from "@/components/sidebar/thread-outline-model";
+import { StatusMark } from "@/components/status-mark";
+import { PressHighlight } from "@/components/ui/press-highlight";
+import { treeThreadEntry } from "@/folders-view/model/tree-wire";
+import { useThreadFamilyRequest } from "@/folders-view/state/reveal-on-open";
+import { useFolderThreadFoldStore } from "@/folders-view/state/thread-fold-store";
+import { usePendingArchiveAgentKeys } from "@/hooks/use-archive-agent";
+import { usePanelStore } from "@/stores/panel-store";
+import { useSessionStore, type Agent } from "@/stores/session-store";
+import { hoverStyle } from "@/styles/hover";
+import type { Theme } from "@/styles/theme";
+import {
+  aggregateSidebarStatusKeyStates,
+  type SidebarStatusKeyState,
+} from "@/utils/sidebar-agent-state";
+import { selectStartedThreadStates } from "./select";
+
+const ThemedChevronRight = withUnistyles(ChevronRight);
+const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+
+interface ThreadFamily extends ThreadFamilyCounts {
+  /** The most urgent state among the started threads. */
+  state: SidebarStatusKeyState;
+}
+
+type SessionStoreSnapshot = ReturnType<typeof useSessionStore.getState>;
+
+/** Counts again only when the host's threads change, not on every stream tick. */
+function createThreadFamilySelector(
+  serverId: string,
+  agentId: string,
+  startedThreadsReadDone: boolean,
+  pendingArchive: ReadonlySet<string>,
+) {
+  let counted: { agents: ReadonlyMap<string, Agent> | undefined; family: ThreadFamily } | null =
+    null;
+  return (state: SessionStoreSnapshot): ThreadFamily => {
+    const agents = state.sessions[serverId]?.agents;
+    if (counted === null || counted.agents !== agents) {
+      const params = { serverId, parentAgentId: agentId, startedThreadsReadDone };
+      const states = selectStartedThreadStates(state, params, pendingArchive);
+      const family = {
+        ...countThreadFamily(states),
+        state: aggregateSidebarStatusKeyStates(states),
+      };
+      counted = { agents, family };
+    }
+    return counted.family;
+  };
+}
+
+/** Opens the phone's sidebar drawer at a thread, with the threads it started folded out. */
+function showStartedThreads(serverId: string, agentId: string): void {
+  const threadKey = treeThreadEntry(serverId, agentId);
+  useFolderThreadFoldStore.getState().setFolded(threadKey, false);
+  useThreadFamilyRequest.setState({ key: threadKey });
+  usePanelStore.getState().openAgentListForLayout({ isCompact: true });
+}
+
+/**
+ * One line for the threads this thread started, for layouts where the sidebar that lists them is a
+ * closed drawer. It counts them as the thread's own sidebar row does, apart from the runs of graphs
+ * that row also holds, and opens the drawer there.
+ */
+export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId: string }) {
+  const { t } = useTranslation();
+  const depthDeclared = useIsDepthDeclared();
+  // The folder sidebar's own rule: the docked themes keep each started thread's state as it is.
+  const startedThreadsReadDone = !useIsDockedChrome();
+  const pendingArchive = usePendingArchiveAgentKeys();
+  const selectFamily = useMemo(
+    () => createThreadFamilySelector(serverId, agentId, startedThreadsReadDone, pendingArchive),
+    [agentId, pendingArchive, serverId, startedThreadsReadDone],
+  );
+  const family = useStoreWithEqualityFn(useSessionStore, selectFamily, equal);
+  const open = useCallback(() => showStartedThreads(serverId, agentId), [agentId, serverId]);
+  const { count, needYou, working, state } = family;
+  if (count === 0) return null;
+
+  const needs: string[] = [];
+  if (needYou > 0) needs.push(t("sidebar.threadFamily.needYou", { count: needYou }));
+  if (working > 0) needs.push(t("sidebar.threadFamily.working", { count: working }));
+  const started = [t("sidebar.threadFamily.started", { count }), ...needs].join(", ");
+  return (
+    <PressHighlight
+      accessibilityRole="button"
+      accessibilityLabel={`${started}. ${t("sidebar.threadFamily.show")}`}
+      onPress={open}
+      style={[
+        taskCardStyles.surface,
+        taskCardDepthSurfaceStyle("card", depthDeclared),
+        styles.strip,
+      ]}
+      highlightStyle={styles.pressed}
+      testID="threads-strip"
+    >
+      <TaskCardRowIcon>
+        <StatusMark state={state} surface="surface1" />
+      </TaskCardRowIcon>
+      <Text style={styles.counts} numberOfLines={1}>
+        <Text style={styles.total}>
+          {count === 1 ? t("subagents.pillLabelOne") : t("subagents.pillLabelMany", { count })}
+        </Text>
+        {needs.map((need) => ` · ${need}`).join("")}
+      </Text>
+      <ThemedChevronRight size={14} uniProps={mutedColorMapping} />
+    </PressHighlight>
+  );
+}
+
+const styles = StyleSheet.create((theme) => ({
+  strip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
+    minHeight: TASK_CARD_TOUCH_ROW_HEIGHT,
+    // Centers the arrow under the cards' right-hand heading controls.
+    paddingRight: TASK_CARD_ICON_CENTER - 7,
+    ...hoverStyle({ backgroundColor: theme.colors.cardHeaderHover }),
+  },
+  pressed: { backgroundColor: theme.colors.cardHeaderHover },
+  counts: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: theme.fontSize.base,
+    color: theme.colors.foregroundMuted,
+  },
+  total: { color: theme.colors.foreground },
+}));

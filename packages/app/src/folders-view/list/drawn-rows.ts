@@ -1,8 +1,9 @@
 import { shallow } from "zustand/shallow";
 import {
+  countThreadFamily,
   NO_OPEN_THREAD,
-  threadWantsYou,
   type OpenThread,
+  type ThreadFamilyCounts,
 } from "@/components/sidebar/thread-outline-model";
 import type { DirectoryMarks } from "@/folders-view/model/directory-mark";
 import type { FolderRollup } from "@/folders-view/model/rollup";
@@ -69,15 +70,12 @@ export interface DrawnFolderRow extends PlacedRow, FolderMenuRow {
 }
 
 /** What a thread holds: how many threads at any depth, and how many need the owner or are working. */
-interface ThreadsBelow {
+interface ThreadsBelow extends ThreadFamilyCounts {
   /**
    * How a thread drawn with threads under it stands, or null for any other thread. The focused one
    * is the top of the list and stays open.
    */
   fold: "open" | "folded" | "focused" | null;
-  count: number;
-  needYou: number;
-  working: number;
   /** What waits for the owner in the threads under it, at any depth; its own is on its row already. */
   questionsBelow: number;
   /**
@@ -186,9 +184,7 @@ function threadsBelow(
     .map(({ thread }) => thread.row.state);
   return {
     fold,
-    count: counted.length,
-    needYou: counted.filter(threadWantsYou).length,
-    working: counted.filter((state) => state === "running").length,
+    ...countThreadFamily(counted),
     // Each thread's count already holds what is under it.
     questionsBelow: node.helpers.reduce((sum, helper) => sum + (helper.thread.ownerWait ?? 0), 0),
     state: fold === "folded" ? rollUpFolderStatus([own, ...states]) : own,

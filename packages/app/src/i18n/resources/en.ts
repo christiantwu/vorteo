@@ -2507,7 +2507,8 @@ export const en = {
     threadFamily: {
       started_one: "Started {{count}} thread",
       started_other: "Started {{count}} threads",
-      needYou: "{{count}} need you",
+      needYou_one: "{{count}} needs you",
+      needYou_other: "{{count}} need you",
       working: "{{count}} working",
       done: "Done",
       finished: "Done · {{count}}",

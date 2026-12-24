@@ -17,6 +17,8 @@ import { presetNickname } from "@/agent-profiles/nickname";
 import { useAgentProfiles } from "@/agent-profiles/internal/use-agent-profiles";
 import { deriveWorkspaceAgentVisibility } from "@/workspace-tabs/agent-visibility";
 import { isPostponed } from "@/open-questions/model";
+import { listedThreadState } from "@/utils/workspace-agent-activity";
+import type { SidebarStatusKeyState } from "@/utils/sidebar-agent-state";
 
 export interface PaseoSubagentRow {
   kind: "paseo";
@@ -470,6 +472,37 @@ export function countActiveManagedSubagents(
   for (const parentAgentId of parentAgentIds)
     count += countActiveSubagentsForParent(state, { serverId, parentAgentId }, pendingKeys);
   return count;
+}
+
+/**
+ * The states of the threads a thread started on its own host, at any depth, as their rows under it
+ * in the folder sidebar show them.
+ */
+export function selectStartedThreadStates(
+  state: SessionStoreSnapshot,
+  {
+    serverId,
+    parentAgentId,
+    startedThreadsReadDone,
+  }: SelectSubagentsParams & { startedThreadsReadDone: boolean },
+  pendingArchiveIds: ReadonlySet<string>,
+): SidebarStatusKeyState[] {
+  const agents = state.sessions[serverId]?.agents;
+  if (!agents) return [];
+  const startedBy = buildChildIndex(state, pendingArchiveIds);
+  const seen = new Set([parentAgentId]);
+  const states: SidebarStatusKeyState[] = [];
+  // A set takes the ids added while it is walked, so each level brings in the next one.
+  for (const starterId of seen) {
+    for (const child of startedBy(serverId, starterId)) {
+      if (child.serverId !== serverId || seen.has(child.id)) continue;
+      const shown = listedThreadState(agents, child, startedThreadsReadDone);
+      if (shown === null) continue;
+      seen.add(child.id);
+      states.push(shown);
+    }
+  }
+  return states;
 }
 
 /**
