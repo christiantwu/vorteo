@@ -1,0 +1,107 @@
+# Sharing
+
+Sharing lets the owner give other people, signed in with Google, authority over specific folders and workspaces. This page is the design contract. It says which parts are built; anything not marked built is a decision, not shipped behavior.
+
+Status on 2026-12-24: the schemas in `packages/protocol/src/sharing.ts` exist, and the policy engine, store and path confinement under `packages/server/src/server/sharing/` are built and tested in isolation. Nothing calls them, nothing is reachable from a client, and no daemon advertises `server_info.features.sharing`.
+
+## Decisions
+
+Owner decisions of 2026-12-22 and 2026-12-23:
+
+- **Google sign-in only.** No anonymous or name-only joins. Other providers can follow; the schema already names the provider and issuer.
+- **Isolated execution by default.** A person other than the owner runs code only where execution is isolated, unless the owner explicitly trusts them with the Host account for one workspace.
+- **One platform.** Sharing, multi-person threads, shared documents, boards, widgets, workspace apps and hot-reloaded plugins use one places tree and one policy engine.
+
+Carried over from the provisional decision of 2026-11-03: public traffic gets its own hostname and its own gateway process, and never reaches the owner's daemon or coordinator listeners directly. Neither grants authority to a loopback peer as such; the exposure is that anything able to reach them and read the daemon user's files can present an owner credential.
+
+Owner decision of 2026-12-24: sign-in is Google OpenID Connect with PKCE, run by the gateway, which can additionally require a Cloudflare Access assertion. The daemon, not the gateway, verifies the resulting ID token and creates the session; see [Gateway](#gateway).
+
+## Places
+
+```text
+root
+ ├── space (shared folder)
+ │    ├── space
+ │    └── workspace ── thread, thing (document, board, widget)
+ └── workspace (not in any space)
+```
+
+- A **space** is a server-enforced folder stored by the sharing store. Sidebar folders stay cosmetic and per person; they are never a security boundary.
+- **Workspaces** and **threads** keep their registries. The sharing store records only where a workspace sits (`ShareWorkspacePlacement`) and how it runs code for other people.
+- A thread belongs to its agent's workspace. A thing belongs to the workspace or space that created it.
+- Projects are not places. A workspace is shared, or the space holding it; a project is the owner's grouping.
+
+## People and groups
+
+A person is keyed by sign-in identity `(issuer, subject)`. Email is display data and the way to address an invitation; it never identifies a person. A group is a named list of people. The owner is not a person record: the owner principal holds every capability everywhere and is never evaluated by this engine.
+
+A session for a person has principal ID `person:<id>` and holds no daemon-wide permission.
+
+## Capabilities and grants
+
+A grant gives one subject (person or group) a list of capabilities at one place and everything below it. `SHARE_CAPABILITIES` lists them.
+
+- **Additive only.** Missing authority denies. There is no deny rule and no precedence, as in [daemon permissions](permissions.md).
+- **Presets are labels.** Viewer, participant, editor and admin fill in a capability list. The grant stores the list; the preset name is never evaluated. Adding a capability to a preset later does not widen an existing grant.
+- **Attenuation.** A person with `place.share` can grant only capabilities they hold at that place, and the grant dies with theirs: when the issuer's own authority no longer covers it, it stops applying.
+- **`place.read` gates everything.** Without it at a place, no other capability applies there.
+
+### Private places
+
+A place marked private stops inheritance. Grants on its ancestors do not reach it or anything below it; grants on the place itself still apply. This is how the owner keeps one workspace out of a shared folder's audience without a deny rule.
+
+### Evaluation
+
+The capabilities of person P at place X are the union of every unexpired grant whose subject is P or a group containing P, and whose place is X or an ancestor of X, walking upward and stopping after the first private place. A disabled person holds nothing. Then:
+
+1. If `place.read` is absent, the result is empty.
+2. For a workspace, or anything inside one, `EXECUTION_CAPABILITIES` are removed unless that workspace's execution is `sandboxed` with a target the daemon reports ready, or `trusted_host` naming this person.
+
+A workspace is reachable only once it has a placement record. A grant at the root or at a space never reaches a workspace the owner has not placed, so sharing a workspace is always an explicit act.
+
+Only the owner sets a workspace's execution mode. `trusted_host` lists the people it covers; a person granted access later is not trusted until the owner adds them.
+
+Step 2 is the safety contract. `thread.send` to an agent with tools, `files.write` and `terminal.use` all run code as the workspace's execution account. On the Host that account can read the owner credential, provider sign-ins and every other repository, so authority over one folder would be authority over the machine. An unset or unready workspace fails closed to read-only.
+
+### No existence oracle
+
+A missing place, a hidden place and a forbidden operation all return the same `access_denied`. A person's tree starts at the topmost places they can read; ancestors are not shown, not even as names.
+
+### Moves
+
+Moving a workspace or space changes who can reach it. `previewMove` returns, for every person, the capabilities gained and lost at each affected place. The interface shows that list and asks for confirmation before any move that changes someone's access.
+
+## Enforcement
+
+Items 1, 2 and 4 are built as standalone modules; nothing calls them yet. In order:
+
+1. **Policy engine** (`packages/server/src/server/sharing/policy.ts`): pure functions over a snapshot. No I/O.
+2. **Store** (`packages/server/src/server/sharing/sharing-store.ts`): one private file, `$PASEO_HOME/sharing/sharing.json`, written atomically, plus an append-only audit log. An unreadable file admits nobody and refuses writes, like the service principal store.
+3. **Session guard**: built so far is the closed default only: a session whose principal starts with `person:` or `gateway:` may send nothing. Planned: a person session may send only an explicit allowlist of operations. Each allowed operation names how to find its place and which capability it needs. Everything else is refused before any handler runs, so a new operation stays closed until reviewed. Outbound messages are delivered only when every place they concern is readable by that person, and directory data is projected.
+4. **Path confinement**: a person never addresses the filesystem. File, git and terminal operations name a workspace; the daemon resolves paths inside that workspace's root and refuses anything that resolves outside it, including through symbolic links. Path confinement limits the interface. It is not isolation: only the execution target isolates code.
+
+## Gateway
+
+Not built. The share gateway is a separate process on a public hostname. It terminates sign-in, holds a dedicated non-owner link to the daemon, and opens each person's channel as `person:<id>`.
+
+- **The daemon decides.** The gateway asks the daemon to begin a sign-in and receives a single-use nonce. It runs the Google flow and hands the raw ID token back. The daemon verifies the token, finds the person or redeems the invitation, and creates the session. The gateway never holds the list of people or invitations.
+- **Sessions are bound to the link.** The daemon honors a session token only on the gateway link that created it, for an enabled person whose sign-ins have not been ended and who still holds some capability. Disabling a person, ending their sign-ins or their capabilities becoming empty closes their live sessions at once.
+- **A compromised gateway is contained.** The link's own principal may send only sign-in and channel operations. It cannot create a session, so it can at most replay people who are signed in at that moment, within their grants.
+- **Separate account.** The gateway runs under a different OS account or in a container, with no read access to the daemon home, the installation state or the owner password file.
+- Widgets are served from an origin that holds no Vorteo session.
+
+### What a capability does not cover
+
+- **Tool approvals** stay with the owner. Approving a command is execution.
+- **A thread's mode** stays with the owner. A mode change can remove approval prompts, so `thread.configure` excludes it.
+- **Owner questions.** `thread.send` answers only questions addressed to the sender; a question with no audience is the owner's.
+- **A person's message** is plain text that joins the running turn. It cannot interrupt, carry attachments or run slash commands, and a leading `@` is neutralized because providers expand it into file contents.
+- **Reading is not harmless.** `thread.read` shows whatever agents printed and `files.read` shows every file in the root, secrets included. The interface says so when the owner shares.
+
+## Later layers
+
+Each builds on the engine above and is designed with it, not after it: verified authors on every message, presence, mentions expanded under the agent's authority, agents capped below the people who run them with timed elevation, shared documents, boards and widgets as things, workspace apps, and plugins that reload without a restart.
+
+## Compatibility
+
+Every schema is new. Daemons advertise `server_info.features.sharing` once the session guard ships; clients show sharing controls only then. Existing owner, service and Hub sessions are unaffected.

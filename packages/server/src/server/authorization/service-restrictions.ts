@@ -86,11 +86,23 @@ export const SERVICE_ALLOWED_OPERATIONS: ReadonlySet<string> = new Set([
   "subscription.release.request",
 ]);
 
+const NO_OPERATIONS: ReadonlySet<string> = new Set();
+
+/**
+ * Principal prefixes reserved for sharing (docs/sharing.md). Until the sharing
+ * session guard reviews each operation for them, a session under either prefix
+ * may send nothing: several operations need no permission at all, so an empty
+ * permission list alone would not close them.
+ */
+const SHARING_PRINCIPAL_PREFIXES = ["person:", "gateway:"];
+
 /** Service sessions reach only allowlisted operations, never path-addressed, routed or owner-state ones. */
 export function sessionRestrictionsFor(
   principalId: string | null | undefined,
 ): SessionRestrictions | undefined {
-  return principalId?.startsWith("service:")
-    ? { allowedInbound: SERVICE_ALLOWED_OPERATIONS, deniedInbound: SERVICE_DENIED_OPERATIONS }
-    : undefined;
+  if (principalId?.startsWith("service:"))
+    return { allowedInbound: SERVICE_ALLOWED_OPERATIONS, deniedInbound: SERVICE_DENIED_OPERATIONS };
+  if (SHARING_PRINCIPAL_PREFIXES.some((prefix) => principalId?.startsWith(prefix)))
+    return { allowedInbound: NO_OPERATIONS, deniedInbound: NO_OPERATIONS };
+  return undefined;
 }
