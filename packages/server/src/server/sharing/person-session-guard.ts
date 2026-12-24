@@ -4,11 +4,11 @@ import {
   type PlaceRef,
   type ShareCapability,
 } from "@getpaseo/protocol/sharing";
-import { projectAgentSnapshot } from "../authorization/service-projections.js";
 import type {
   AgentSnapshotPayload,
   SessionInboundMessage,
   SessionOutboundMessage,
+  WorkspaceDescriptorPayload,
 } from "../messages.js";
 import {
   personInboundTargets,
@@ -23,8 +23,10 @@ import type { SharingPolicy } from "./policy.js";
 /**
  * The single decision point for a person session (docs/sharing.md, "Enforcement",
  * item 3). The session asks it before any handler runs and before any message leaves.
- * It holds no state of its own: every decision reads the sharing state again, so a
- * revoked grant, a disabled person or ended sign-ins take effect on the next message.
+ * It keeps no authority: every decision reads the sharing state again, so a revoked
+ * grant, a disabled person or ended sign-ins take effect on the next message. The one
+ * thing it remembers is which threads and workspaces it has shown this session, so it
+ * can tell the person when one of them goes away and stay silent about any other ID.
  */
 
 /** The sharing state one decision is made against. */
@@ -49,6 +51,12 @@ export interface PersonInboundAllowed {
    * timeline and refuse instead of resuming the thread through its provider.
    */
   passiveTimelineOnly: boolean;
+  /**
+   * True for the two directory listings: the handler must not answer. The wiring
+   * sends the complete, unpaged listing through `projectOutbound`, which keeps what
+   * this person can read.
+   */
+  personDirectory: boolean;
 }
 
 /**
@@ -67,8 +75,37 @@ const REFUSED: PersonInboundRefused = Object.freeze({ allowed: false, error: SHA
 /** What a person sees when a handler fails. Handler errors are written for the owner. */
 export const PERSON_REQUEST_FAILED = "request_failed";
 
+/**
+ * The one group every shared workspace and thread is listed under. A person is never
+ * shown the owner's projects or the spaces above what they can read, so a workspace
+ * inside a space they cannot read looks exactly like one shared on its own.
+ */
+export const PERSON_GROUP_ID = "shared";
+export const PERSON_GROUP_NAME = "Shared with you";
+/** Stands in for the provider, which would name the owner's vendor or account. */
+export const PERSON_PROVIDER = "shared";
+
 type RpcError = Extract<SessionOutboundMessage, { type: "rpc_error" }>;
 type AgentStream = Extract<SessionOutboundMessage, { type: "agent_stream" }>;
+type AgentUpdate = Extract<SessionOutboundMessage, { type: "agent_update" }>;
+type WorkspaceUpdate = Extract<SessionOutboundMessage, { type: "workspace_update" }>;
+type AgentsResponse = Extract<SessionOutboundMessage, { type: "fetch_agents_response" }>;
+type AgentDirectoryEntry = AgentsResponse["payload"]["entries"][number];
+type DirectoryPage = AgentsResponse["payload"]["pageInfo"];
+
+/** Thread and workspace IDs to compare between two policies. */
+export interface PlaceCandidates {
+  threadIds: Iterable<string>;
+  workspaceIds: Iterable<string>;
+}
+
+/** What one person gained and lost between two policies, by exact ID. */
+export interface PersonVisibilityDelta {
+  addedThreadIds: string[];
+  removedThreadIds: string[];
+  addedWorkspaceIds: string[];
+  removedWorkspaceIds: string[];
+}
 
 /** The answer to send for a refused request; null when the request carries no request ID. */
 export function accessDeniedReply(message: SessionInboundMessage): RpcError | null {
@@ -85,6 +122,10 @@ export function accessDeniedReply(message: SessionInboundMessage): RpcError | nu
 }
 
 export class PersonSessionGuard {
+  // Every ID here was readable when it was added, so naming it again reveals nothing.
+  private readonly shownThreads = new Set<string>();
+  private readonly shownWorkspaces = new Set<string>();
+
   constructor(private readonly options: PersonSessionGuardOptions) {}
 
   /** Decides one inbound message. Call it before any handler, resolver or lookup runs. */
@@ -96,8 +137,9 @@ export class PersonSessionGuard {
     if (!targets) return REFUSED;
     const rule = personOperationRule(message.type);
     const passiveTimelineOnly = rule.access === "at_place" && rule.passiveTimelineOnly;
+    const personDirectory = rule.access === "at_place" && rule.personDirectory;
     if (targets.kind === "none" || targets.kind === "filtered")
-      return { allowed: true, passiveTimelineOnly };
+      return { allowed: true, passiveTimelineOnly, personDirectory };
 
     const capability = requiredPersonCapability(message.type);
     if (!capability) return REFUSED;
@@ -108,18 +150,20 @@ export class PersonSessionGuard {
         ? targets.ids.map((id) => ({ kind: "thread", id }))
         : [{ kind: "workspace", id: targets.id }];
     const holdsAll = places.every((place) => this.holds(view, place, capability));
-    return holdsAll ? { allowed: true, passiveTimelineOnly } : REFUSED;
+    return holdsAll ? { allowed: true, passiveTimelineOnly, personDirectory } : REFUSED;
   }
 
   /**
    * Decides one outbound message: the message, a safe replacement, or null to drop it.
    * Every send path to a person's socket goes through here, including broadcasts.
+   * Projecting its own result again gives the same answer, so the wiring may ask twice.
    */
   projectOutbound(message: SessionOutboundMessage): SessionOutboundMessage | null {
     const view = this.options.current();
     if (!this.isSignedIn(view)) return null;
     const rule = personOutboundRule(message.type);
     if (rule.delivery === "never" || rule.delivery === "projected") return null;
+    if (rule.delivery === "directory") return this.projectDirectory(view, message);
     if (message.type === "rpc_error") return withoutHandlerText(message);
     if (rule.delivery === "reply") return message;
 
@@ -133,6 +177,126 @@ export class PersonSessionGuard {
     );
     if (!readsThreads || !readsWorkspaces) return null;
     return projectReadable(message);
+  }
+
+  /**
+   * What this person gained and lost between two policies, among the candidates. With
+   * no candidates it checks what this session was shown, which finds every loss; the
+   * wiring passes the daemon's thread and workspace IDs to find gains as well. An ID
+   * the session was shown counts as visible before, whatever `before` says, so nothing
+   * shown is ever left behind.
+   *
+   * Call it when the sharing state changes. Send `visibilityRemovals` of the result,
+   * and re-emit the ordinary upsert for each added ID; both go through `projectOutbound`.
+   */
+  visibilityDelta(
+    before: SharingPolicy,
+    after: SharingPolicy,
+    candidates: PlaceCandidates = {
+      threadIds: this.shownThreads,
+      workspaceIds: this.shownWorkspaces,
+    },
+  ): PersonVisibilityDelta {
+    const { personId } = this.options;
+    const delta: PersonVisibilityDelta = {
+      addedThreadIds: [],
+      removedThreadIds: [],
+      addedWorkspaceIds: [],
+      removedWorkspaceIds: [],
+    };
+    for (const id of new Set(candidates.threadIds)) {
+      const query = { personId, place: { kind: "thread", id } as const, capability: THREAD_READ };
+      const sawBefore = this.shownThreads.has(id) || before.allows(query);
+      const seesNow = after.allows(query);
+      if (sawBefore && !seesNow) delta.removedThreadIds.push(id);
+      if (!sawBefore && seesNow) delta.addedThreadIds.push(id);
+    }
+    for (const id of new Set(candidates.workspaceIds)) {
+      const query = { personId, place: { kind: "workspace", id } as const, capability: PLACE_READ };
+      const sawBefore = this.shownWorkspaces.has(id) || before.allows(query);
+      const seesNow = after.allows(query);
+      if (sawBefore && !seesNow) delta.removedWorkspaceIds.push(id);
+      if (!sawBefore && seesNow) delta.addedWorkspaceIds.push(id);
+    }
+    return delta;
+  }
+
+  private readsThread(view: PersonSessionView, agent: AgentSnapshotPayload): boolean {
+    // Internal agents are hidden from every listing, whatever the grants say.
+    if (agent.internal === true) return false;
+    return this.holds(view, { kind: "thread", id: agent.id }, THREAD_READ);
+  }
+
+  private readsWorkspace(view: PersonSessionView, workspace: WorkspaceDescriptorPayload): boolean {
+    if (workspace.internal === true || workspace.background === true) return false;
+    return this.holds(view, { kind: "workspace", id: workspace.id }, PLACE_READ);
+  }
+
+  /**
+   * Lists and list changes. Entries are kept one by one and rebuilt from named fields.
+   * Paging and sync counters are dropped: they describe the installation's whole
+   * list, and a cursor is built from the last entry of a page, readable or not.
+   */
+  private projectDirectory(
+    view: PersonSessionView,
+    message: SessionOutboundMessage,
+  ): SessionOutboundMessage | null {
+    switch (message.type) {
+      case "fetch_agents_response": {
+        const { requestId, subscriptionId, entries } = message.payload;
+        const kept: AgentDirectoryEntry[] = [];
+        for (const { agent } of entries) {
+          if (!this.readsThread(view, agent)) continue;
+          this.shownThreads.add(agent.id);
+          kept.push({ agent: personThread(agent), project: personPlacement() });
+        }
+        const payload = { requestId, subscriptionId, entries: kept, pageInfo: onePage() };
+        return { type: message.type, payload };
+      }
+      case "fetch_workspaces_response": {
+        const { requestId, subscriptionId, entries } = message.payload;
+        const kept: WorkspaceDescriptorPayload[] = [];
+        for (const workspace of entries) {
+          if (!this.readsWorkspace(view, workspace)) continue;
+          this.shownWorkspaces.add(workspace.id);
+          kept.push(personWorkspace(workspace));
+        }
+        // Empty projects are the owner's grouping and are never listed.
+        const payload = {
+          requestId,
+          subscriptionId,
+          entries: kept,
+          emptyProjects: [],
+          pageInfo: onePage(),
+        };
+        return { type: message.type, payload };
+      }
+      case "agent_update": {
+        const update = message.payload;
+        if (update.kind === "upsert" && this.readsThread(view, update.agent)) {
+          this.shownThreads.add(update.agent.id);
+          return threadUpsert(update.subscriptionId, update.agent);
+        }
+        // A removal, or a change that leaves the thread unreadable (it moved, or became
+        // internal). Either way the person hears of it only if they were shown the thread.
+        const agentId = update.kind === "upsert" ? update.agent.id : update.agentId;
+        if (!this.shownThreads.has(agentId)) return null;
+        return threadRemoval(update.subscriptionId, agentId);
+      }
+      case "workspace_update": {
+        const update = message.payload;
+        if (update.kind === "upsert" && this.readsWorkspace(view, update.workspace)) {
+          this.shownWorkspaces.add(update.workspace.id);
+          return workspaceUpsert(update.subscriptionId, update.workspace);
+        }
+        const workspaceId = update.kind === "upsert" ? update.workspace.id : update.id;
+        if (!this.shownWorkspaces.has(workspaceId)) return null;
+        return workspaceRemoval(update.subscriptionId, workspaceId);
+      }
+      default:
+        // A directory type nobody wrote a projection for stays closed.
+        return null;
+    }
   }
 
   private holds(view: PersonSessionView, place: PlaceRef, capability: ShareCapability): boolean {
@@ -169,13 +333,136 @@ function fixedError(error: string | null): string | null {
   return error === null ? null : PERSON_REQUEST_FAILED;
 }
 
+const THREAD_READ: ShareCapability = "thread.read";
+const PLACE_READ: ShareCapability = "place.read";
+
 /**
- * A snapshot carries the Host path, pending approvals and the provider session handle.
- * The service projection keeps identity, status and timestamps only. It returns an
- * untyped record that fills the fields the wire schema requires, hence the cast.
+ * A thread as a reader sees it in a list: identity, title, status, timestamps and the
+ * workspace it sits in. Built field by field, so a field added to the snapshot later
+ * stays hidden until someone lists it here. The remaining fields are the ones the wire
+ * schema requires, filled with values that say nothing: no Host path, provider,
+ * model, mode, pending approval or session handle.
  */
-function projectSnapshot(agent: AgentSnapshotPayload): AgentSnapshotPayload {
-  return projectAgentSnapshot(agent) as unknown as AgentSnapshotPayload;
+function personThread(agent: AgentSnapshotPayload): AgentSnapshotPayload {
+  return {
+    id: agent.id,
+    title: agent.title,
+    status: agent.status,
+    workspaceId: agent.workspaceId,
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    lastUserMessageAt: agent.lastUserMessageAt,
+    archivedAt: agent.archivedAt,
+    requiresAttention: agent.requiresAttention,
+    attentionReason: agent.attentionReason,
+    attentionTimestamp: agent.attentionTimestamp,
+    provider: PERSON_PROVIDER,
+    cwd: "",
+    model: null,
+    currentModeId: null,
+    availableModes: [],
+    pendingPermissions: [],
+    persistence: null,
+    labels: {},
+    capabilities: {
+      supportsStreaming: false,
+      supportsSessionPersistence: false,
+      supportsDynamicModes: false,
+      supportsMcpServers: false,
+      supportsReasoningStream: false,
+      supportsToolInvocations: false,
+    },
+  };
+}
+
+/** The placement every listed thread carries: the one shared group and no checkout. */
+function personPlacement(): AgentDirectoryEntry["project"] {
+  return {
+    projectKey: PERSON_GROUP_ID,
+    projectName: PERSON_GROUP_NAME,
+    workspaceName: null,
+    checkout: {
+      cwd: "",
+      isGit: false,
+      currentBranch: null,
+      remoteUrl: null,
+      worktreeRoot: null,
+      isPaseoOwnedWorktree: false,
+      mainRepoRoot: null,
+    },
+  };
+}
+
+/**
+ * A workspace as a reader sees it: identity, name, status and timestamps, under the
+ * one shared group. Built field by field like `personThread`. Paths, the project,
+ * git and forge state, scripts, labels, pins and usage holds are not listed.
+ */
+function personWorkspace(workspace: WorkspaceDescriptorPayload): WorkspaceDescriptorPayload {
+  return {
+    id: workspace.id,
+    name: workspace.name,
+    title: workspace.title,
+    status: workspace.status,
+    statusEnteredAt: workspace.statusEnteredAt,
+    activityAt: workspace.activityAt,
+    createdAt: workspace.createdAt,
+    lastUserMessageAt: workspace.lastUserMessageAt,
+    archivingAt: workspace.archivingAt,
+    projectId: PERSON_GROUP_ID,
+    projectDisplayName: PERSON_GROUP_NAME,
+    projectRootPath: "",
+    workspaceDirectory: "",
+    projectKind: "directory",
+    workspaceKind: "directory",
+    scripts: [],
+    gitRuntime: null,
+    githubRuntime: null,
+  };
+}
+
+/** The answer is always the person's whole list, so there is never another page. */
+function onePage(): DirectoryPage {
+  return { nextCursor: null, prevCursor: null, hasMore: false };
+}
+
+function threadUpsert(
+  subscriptionId: string | undefined,
+  agent: AgentSnapshotPayload,
+): AgentUpdate {
+  return {
+    type: "agent_update",
+    payload: { subscriptionId, kind: "upsert", agent: personThread(agent), project: null },
+  };
+}
+
+function threadRemoval(subscriptionId: string | undefined, agentId: string): AgentUpdate {
+  return { type: "agent_update", payload: { subscriptionId, kind: "remove", agentId } };
+}
+
+function workspaceUpsert(
+  subscriptionId: string | undefined,
+  workspace: WorkspaceDescriptorPayload,
+): WorkspaceUpdate {
+  return {
+    type: "workspace_update",
+    payload: { subscriptionId, kind: "upsert", workspace: personWorkspace(workspace) },
+  };
+}
+
+function workspaceRemoval(subscriptionId: string | undefined, id: string): WorkspaceUpdate {
+  return { type: "workspace_update", payload: { subscriptionId, kind: "remove", id } };
+}
+
+/**
+ * The removals to send for what a person lost. They carry no subscription ID: emit
+ * each through the owner of the matching directory subscription, which stamps its own.
+ */
+export function visibilityRemovals(delta: PersonVisibilityDelta): SessionOutboundMessage[] {
+  return [
+    ...delta.removedThreadIds.map((id) => threadRemoval(undefined, id)),
+    ...delta.removedWorkspaceIds.map((id) => workspaceRemoval(undefined, id)),
+  ];
 }
 
 /**
@@ -192,7 +479,7 @@ function projectReadable(message: SessionOutboundMessage): SessionOutboundMessag
       // The placement names the owner's project and checkout; projects are not places.
       const payload = {
         requestId,
-        agent: agent && projectSnapshot(agent),
+        agent: agent && personThread(agent),
         project: null,
         error: fixedError(error),
       };
@@ -202,7 +489,7 @@ function projectReadable(message: SessionOutboundMessage): SessionOutboundMessag
       const { agent, error } = message.payload;
       const payload = {
         ...message.payload,
-        agent: agent && projectSnapshot(agent),
+        agent: agent && personThread(agent),
         error: fixedError(error),
       };
       return { type: message.type, payload };
@@ -223,6 +510,12 @@ function projectReadable(message: SessionOutboundMessage): SessionOutboundMessag
         ...message,
         payload: { ...message.payload, error: fixedError(message.payload.error) },
       };
+    case "agent_attention_required": {
+      // The push text quotes the pending approval, and a guest's client never alerts.
+      const { subscriptionId, agentId, reason, timestamp } = message.payload;
+      const payload = { subscriptionId, agentId, reason, timestamp, shouldNotify: false };
+      return { type: message.type, payload };
+    }
     case "agent.timeline.replacement":
     case "agent.timeline.set_subscription.response":
       return message;

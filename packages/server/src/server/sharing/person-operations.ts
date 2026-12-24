@@ -34,10 +34,8 @@ export type PersonRefusalReason =
  * - `sandbox`: sending and stopping wait for isolated execution (owner direction of 2026-12-24).
  * - `workspace_id`: the request names a `cwd` today. It needs a workspace ID field so
  *   the daemon, not the person, chooses the root.
- * - `person_projection`: the handler lists or watches the whole installation and its
- *   answer is `projected`, so today it would do that work and deliver nothing.
  */
-export type PersonOperationHold = "sandbox" | "workspace_id" | "person_projection";
+export type PersonOperationHold = "sandbox" | "workspace_id";
 
 /**
  * How an allowed operation names what it acts on.
@@ -72,6 +70,14 @@ export interface PlacedOperation {
    * cannot enforce this; it reports the requirement with every allowed decision.
    */
   passiveTimelineOnly: boolean;
+  /**
+   * True for the two directory listings. Their handlers page the whole installation at
+   * 200 entries and hand out cursors built from the last entry of a page, which can be
+   * one this person cannot read. So the handler must not answer a person: the wiring
+   * answers from the complete, unpaged listing and the guard keeps what is readable.
+   * The guard reports the requirement with every allowed decision.
+   */
+  personDirectory: boolean;
 }
 
 export type PersonOperationRule = RefusedOperation | PlaceFreeOperation | PlacedOperation;
@@ -87,7 +93,14 @@ function atAgent(
   capability: ShareCapability,
   heldFor: PersonOperationHold | null = null,
 ): PlacedOperation {
-  return { access: "at_place", capability, target: "agent", heldFor, passiveTimelineOnly: false };
+  return {
+    access: "at_place",
+    capability,
+    target: "agent",
+    heldFor,
+    passiveTimelineOnly: false,
+    personDirectory: false,
+  };
 }
 
 function atAgentTimeline(capability: ShareCapability): PlacedOperation {
@@ -97,6 +110,7 @@ function atAgentTimeline(capability: ShareCapability): PlacedOperation {
     target: "agent",
     heldFor: null,
     passiveTimelineOnly: true,
+    personDirectory: false,
   };
 }
 
@@ -107,6 +121,7 @@ function atAgents(capability: ShareCapability): PlacedOperation {
     target: "agents",
     heldFor: null,
     passiveTimelineOnly: false,
+    personDirectory: false,
   };
 }
 
@@ -117,25 +132,38 @@ function atWorkspace(capability: ShareCapability, heldFor: PersonOperationHold):
     target: "workspace",
     heldFor,
     passiveTimelineOnly: false,
+    personDirectory: false,
   };
 }
 
-function filtered(capability: ShareCapability, heldFor: PersonOperationHold): PlacedOperation {
+function filtered(capability: ShareCapability): PlacedOperation {
   return {
     access: "at_place",
     capability,
     target: "filtered",
-    heldFor,
+    heldFor: null,
     passiveTimelineOnly: false,
+    personDirectory: false,
+  };
+}
+
+function directory(capability: ShareCapability): PlacedOperation {
+  return {
+    access: "at_place",
+    capability,
+    target: "filtered",
+    heldFor: null,
+    passiveTimelineOnly: false,
+    personDirectory: true,
   };
 }
 
 const INBOUND_RULES: Readonly<Record<InboundOperation, PersonOperationRule>> = {
   // Sendable today, and classified but held. Each handler was read before it was listed.
   "subscription.release.request": PLACE_FREE,
-  "session.events.set_subscription.request": filtered("thread.read", "person_projection"),
-  fetch_agents_request: filtered("thread.read", "person_projection"),
-  fetch_workspaces_request: filtered("place.read", "person_projection"),
+  "session.events.set_subscription.request": filtered("thread.read"),
+  fetch_agents_request: directory("thread.read"),
+  fetch_workspaces_request: directory("place.read"),
   fetch_agent_request: atAgent("thread.read"),
   send_agent_message_request: atAgent("thread.send", "sandbox"),
   cancel_agent_request: atAgent("thread.stop", "sandbox"),
@@ -603,12 +631,20 @@ export function isAttentionOnlySubscription(message: EventsSubscription): boolea
 }
 
 /**
- * A person's directory request cannot ask for internal agents or workspaces, which
- * every listing hides, or resume from a sync cursor: directory sequence numbers count
- * changes across the whole installation, so the gaps reveal activity in hidden places.
+ * A person asks for their whole list and nothing narrower.
+ * - No sync cursor: directory sequence numbers count changes across the installation,
+ *   so the gaps reveal activity in hidden places.
+ * - No page cursor: the answer is one complete page, so a cursor can only be forged.
+ * - No filter: labels, project keys, search text and internal or background flags
+ *   select on fields a person is not shown, which would let them test those fields.
  */
 export function isPlainDirectoryRequest(message: DirectoryRequest): boolean {
-  return message.sync === undefined && message.filter?.includeInternal !== true;
+  return (
+    message.sync === undefined &&
+    message.page?.cursor === undefined &&
+    message.filter === undefined &&
+    message.includeBackground !== true
+  );
 }
 
 /**
@@ -644,9 +680,11 @@ export function satisfiesPersonConstraints(message: SessionInboundMessage): bool
  * - `never`: not delivered. The default.
  * - `reply`: names no place, and is delivered only as the answer to this person's own request.
  * - `readable`: delivered when this person can read every agent and workspace it names.
- * - `projected`: a transport filter cannot make it safe, because the message mixes
- *   readable and hidden places or counts installation-wide changes. It stays denied
- *   until its producer builds a copy for this person.
+ * - `directory`: a list or a list change. The guard keeps the entries this person can
+ *   read, rebuilds each from named fields, and drops paging and sync counters. A
+ *   removal is delivered only for an entry this session was shown.
+ * - `projected`: a transport filter cannot make it safe because it describes the
+ *   whole daemon. It stays denied until its producer builds a copy for this person.
  */
 export type PersonOutboundRule =
   | { delivery: "never" }
@@ -660,20 +698,17 @@ export type PersonOutboundRule =
        */
       embedsAgentSnapshot: boolean;
     }
+  | { delivery: "directory" }
   | { delivery: "projected"; reason: PersonProjectionReason };
 
-/**
- * - `mixed_list`: entries for readable and hidden places arrive in one message.
- * - `removal`: a removal names only an ID, so readability can no longer be evaluated
- *   and delivering it would confirm the ID existed.
- * - `server_state`: daemon-wide status such as `server_info`.
- */
-export type PersonProjectionReason = "mixed_list" | "removal" | "server_state";
+/** `server_state`: daemon-wide status such as `server_info`. */
+export type PersonProjectionReason = "server_state";
 
 const NEVER: PersonOutboundRule = { delivery: "never" };
 const REPLY: PersonOutboundRule = { delivery: "reply" };
 const READABLE: PersonOutboundRule = { delivery: "readable", embedsAgentSnapshot: false };
 const READABLE_SNAPSHOT: PersonOutboundRule = { delivery: "readable", embedsAgentSnapshot: true };
+const DIRECTORY: PersonOutboundRule = { delivery: "directory" };
 
 function projected(reason: PersonProjectionReason): PersonOutboundRule {
   return { delivery: "projected", reason };
@@ -692,17 +727,16 @@ const OUTBOUND_RULES: Readonly<Record<OutboundOperation, PersonOutboundRule>> = 
   "agent.timeline.set_subscription.response": READABLE,
   "agent.timeline.replacement": READABLE,
   agent_stream: READABLE,
-  fetch_agents_response: projected("mixed_list"),
-  fetch_workspaces_response: projected("mixed_list"),
-  agent_update: projected("removal"),
-  workspace_update: projected("removal"),
+  "session.events.set_subscription.response": REPLY,
+  agent_attention_required: READABLE,
+  fetch_agents_response: DIRECTORY,
+  fetch_workspaces_response: DIRECTORY,
+  agent_update: DIRECTORY,
+  workspace_update: DIRECTORY,
   status: projected("server_state"),
 
   // Everything else, including the answers to held operations: a file answer names
   // a `cwd`, not a workspace, so it cannot be checked until the wire carries a workspace ID.
-  // The attention subscription is held, so its answer and its event are too.
-  "session.events.set_subscription.response": NEVER,
-  agent_attention_required: NEVER,
   "hosts.list.response": NEVER,
   "hosts.changed": NEVER,
   "hosts.add.response": NEVER,
@@ -1056,6 +1090,7 @@ function readableTargets(message: SessionOutboundMessage): PersonOutboundTargets
     case "agent.checklist.get.response":
     case "agent.timeline.replacement":
     case "agent_stream":
+    case "agent_attention_required":
       return agents(message.payload.agentId);
     case "agent.timeline.set_subscription.response":
       return agents(...message.payload.agentIds);
@@ -1066,8 +1101,9 @@ function readableTargets(message: SessionOutboundMessage): PersonOutboundTargets
 
 /**
  * The places a person must be able to read before this message is delivered; null
- * when it is never delivered to a person. A `reply` names no place, so its lists are
- * empty and the guard delivers it only to the session whose request it answers.
+ * when it is never delivered to a person, and for a `directory` message, whose entries
+ * the guard checks one by one. A `reply` names no place, so its lists are empty and
+ * the guard delivers it only to the session whose request it answers.
  */
 export function personOutboundTargets(
   message: SessionOutboundMessage,

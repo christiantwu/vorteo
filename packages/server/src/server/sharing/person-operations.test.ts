@@ -31,7 +31,10 @@ describe("person operations", () => {
       "agent.timeline.set_subscription.request",
       "fetch_agent_request",
       "fetch_agent_timeline_request",
+      "fetch_agents_request",
+      "fetch_workspaces_request",
       "ping",
+      "session.events.set_subscription.request",
       "subscription.release.request",
     ]);
   });
@@ -116,8 +119,42 @@ describe("person operations", () => {
       capability: "thread.stop",
       heldFor: "sandbox",
     });
-    // Listings run installation-wide and their answers are not built for a person yet.
-    expect(personInboundTargets({ type: "fetch_agents_request", requestId: "r1" })).toBeNull();
+  });
+
+  it("opens the listings only as whole lists the guard answers, and attention events only", () => {
+    const list = { type: "fetch_agents_request", requestId: "r1" } as const;
+    expect(personInboundTargets(list)).toEqual({ kind: "filtered" });
+    for (const operation of ["fetch_agents_request", "fetch_workspaces_request"]) {
+      expect(personOperationRule(operation), operation).toMatchObject({ personDirectory: true });
+    }
+    expect(satisfiesPersonConstraints(list)).toBe(true);
+    const narrowed: Array<Partial<Extract<SessionInboundMessage, { type: typeof list.type }>>> = [
+      { filter: { labels: { team: "x" } } },
+      { page: { limit: 50, cursor: "forged" } },
+      { sync: { afterSeq: 4 } },
+      { includeBackground: true },
+    ];
+    for (const change of narrowed) {
+      expect(satisfiesPersonConstraints({ ...list, ...change }), JSON.stringify(change)).toBe(
+        false,
+      );
+    }
+
+    const events = { type: "session.events.set_subscription.request", requestId: "r1" } as const;
+    expect(satisfiesPersonConstraints({ ...events, events: ["agent_attention_required"] })).toBe(
+      true,
+    );
+    const refused: Array<Partial<Extract<SessionInboundMessage, { type: typeof events.type }>>> = [
+      { events: ["agent_attention_required", "agent_permission_request"] },
+      { events: ["agent_attention_required"], notifications: true },
+      { events: [] },
+    ];
+    for (const change of refused) {
+      expect(
+        satisfiesPersonConstraints({ ...events, events: [], ...change }),
+        JSON.stringify(change),
+      ).toBe(false);
+    }
   });
 
   it("marks every timeline read as passive only and refuses a history retry", () => {

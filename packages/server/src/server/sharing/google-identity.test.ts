@@ -102,7 +102,19 @@ describe("verifyGoogleIdToken", () => {
         displayName: "Ana Example",
         avatarUrl: "https://lh3.googleusercontent.com/a/ana",
       },
+      hostedDomain: null,
     });
+  });
+
+  test.each<[string, unknown, string | null]>([
+    ["a Workspace domain", "example.com", "example.com"],
+    ["a domain with uppercase letters", "Example.com", null],
+    ["a domain with a lookalike letter", "ex\u0430mple.com", null],
+    ["an oversized domain", `${"a".repeat(254)}.com`, null],
+    ["a domain that is not a string", 42, null],
+  ])("reports %s as the hosted domain it can vouch for", async (_name, hd, hostedDomain) => {
+    const result = await verify(signedToken({ claims: { hd } }));
+    expect(result).toMatchObject({ status: "verified", hostedDomain });
   });
 
   test.each<[string, Json]>([

@@ -26,6 +26,10 @@ const NAME_LIMIT = 256;
 const AVATAR_URL_LIMIT = 2048;
 const MINIMUM_MODULUS_BITS = 2048;
 
+// A domain name is at most 253 characters. Uppercase and non-ASCII letters are left
+// out on purpose: nothing here folds case, so a lookalike can never equal a real domain.
+const HOSTED_DOMAIN = /^[a-z0-9.-]{1,253}$/;
+
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 // Empty is allowed here so an unsigned token is refused for its algorithm, by name.
 const BASE64URL_OR_EMPTY = /^[A-Za-z0-9_-]*$/;
@@ -67,9 +71,24 @@ export type GoogleIdentityRefusalReason =
   | "email_missing"
   | "email_unverified";
 
-export interface GoogleIdentityVerified {
-  status: "verified";
+interface VerifiedSignIn {
   identity: SignInIdentity;
+  /**
+   * The Google Workspace or Cloud Identity domain the account belongs to, from the
+   * `hd` claim. Null for a personal account, and for a value that is not a plain
+   * lowercase ASCII domain.
+   *
+   * Reported, not enforced. An allowlist by domain would need to compare this value
+   * exactly and refuse null. It must not use the part of the email after the `@`: a
+   * personal Google account can carry an address at any domain. It would be decided
+   * in the daemon, because the `hd` parameter the gateway can add to the Google
+   * request only filters the account chooser and the person can remove it.
+   */
+  hostedDomain: string | null;
+}
+
+export interface GoogleIdentityVerified extends VerifiedSignIn {
+  status: "verified";
 }
 
 export interface GoogleIdentityRefused {
@@ -136,7 +155,7 @@ export async function verifyGoogleIdToken(
   check: GoogleIdTokenCheck,
 ): Promise<GoogleIdentityResult> {
   try {
-    return { status: "verified", identity: await verifiedIdentity(check) };
+    return { status: "verified", ...(await verifiedSignIn(check)) };
   } catch (error) {
     if (error instanceof Refusal)
       return { status: "refused", code: "sign_in_refused", reason: error.reason };
@@ -144,7 +163,7 @@ export async function verifyGoogleIdToken(
   }
 }
 
-async function verifiedIdentity(check: GoogleIdTokenCheck): Promise<SignInIdentity> {
+async function verifiedSignIn(check: GoogleIdTokenCheck): Promise<VerifiedSignIn> {
   const expectation = readExpectation(check);
   const token = splitToken(check.token);
   const kid = readKeyId(token.header);
@@ -152,7 +171,7 @@ async function verifiedIdentity(check: GoogleIdTokenCheck): Promise<SignInIdenti
   if (!hasValidSignature(token, key)) throw new Refusal("bad_signature");
   const claims = decodeObject(token.payload);
   checkClaims(claims, expectation);
-  return readIdentity(claims);
+  return { identity: readIdentity(claims), hostedDomain: readHostedDomain(claims) };
 }
 
 /**
@@ -280,6 +299,11 @@ function readIdentity(claims: JsonObject): SignInIdentity {
     displayName: isBoundedString(name, NAME_LIMIT) ? name : "",
     avatarUrl: isBoundedString(picture, AVATAR_URL_LIMIT) ? picture : null,
   };
+}
+
+function readHostedDomain(claims: JsonObject): string | null {
+  const { hd } = claims;
+  return typeof hd === "string" && HOSTED_DOMAIN.test(hd) ? hd : null;
 }
 
 function isBoundedString(value: unknown, limit: number): value is string {

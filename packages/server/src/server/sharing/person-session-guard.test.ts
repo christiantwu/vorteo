@@ -9,6 +9,7 @@ import {
   PERSON_REQUEST_FAILED,
   PersonSessionGuard,
   accessDeniedReply,
+  visibilityRemovals,
 } from "./person-session-guard.js";
 import { SharingPolicy } from "./policy.js";
 
@@ -17,13 +18,37 @@ const SIGNED_IN = new Date("2026-12-24T10:00:00.000Z");
 const EARLIER = "2026-12-24T09:00:00.000Z";
 const LATER = "2026-12-24T11:00:00.000Z";
 const ANA = "per_0000000000000001";
+const BEN = "per_0000000000000002";
+const TEAM = "spc_0000000000000001";
 const REFUSED = { allowed: false, error: "access_denied" };
 
 /*
- * Ana is a viewer of workspace "open" and holds nothing in workspace "hidden".
- * Threads: t-open in open, t-hidden in hidden. Nothing else exists.
+ * root
+ *  ├── open ── t-open, t-internal   Ana is a viewer here
+ *  ├── hidden ── t-hidden           nobody is granted anything
+ *  └── TEAM ("Team secret") ── nested ── t-nested
+ * Some tests add grants: Ana on nested alone, Ben on TEAM.
  */
-const THREADS: Record<string, string> = { "t-open": "open", "t-hidden": "hidden" };
+const THREADS: Record<string, string> = {
+  "t-open": "open",
+  "t-internal": "open",
+  "t-hidden": "hidden",
+  "t-nested": "nested",
+};
+const SPACE_OF: Record<string, string | null> = { open: null, hidden: null, nested: TEAM };
+
+function viewerAt(personId: string, place: ShareGrant["place"], n: number): ShareGrant {
+  return {
+    id: `sgr_000000000000000${n}`,
+    subject: { kind: "person", id: personId },
+    place,
+    capabilities: [...SHARE_ROLE_PRESET_CAPABILITIES.viewer],
+    preset: null,
+    issuerPrincipalId: "owner",
+    createdAt: EARLIER,
+    expiresAt: null,
+  };
+}
 
 interface World {
   grants: ShareGrant[];
@@ -32,18 +57,7 @@ interface World {
 
 function world(): World {
   return {
-    grants: [
-      {
-        id: "sgr_0000000000000001",
-        subject: { kind: "person", id: ANA },
-        place: { kind: "workspace", id: "open" },
-        capabilities: [...SHARE_ROLE_PRESET_CAPABILITIES.viewer],
-        preset: null,
-        issuerPrincipalId: "owner",
-        createdAt: EARLIER,
-        expiresAt: null,
-      },
-    ],
+    grants: [viewerAt(ANA, { kind: "workspace", id: "open" }, 1)],
     person: {
       id: ANA,
       displayName: "Ana",
@@ -56,35 +70,132 @@ function world(): World {
   };
 }
 
-function guardOf(state: World): PersonSessionGuard {
+function policyOf(state: World): SharingPolicy {
+  const persons = [state.person, { ...state.person, id: BEN, displayName: "Ben" }];
+  return new SharingPolicy({
+    snapshot: {
+      spaces: [
+        {
+          id: TEAM,
+          name: "Team secret",
+          parentSpaceId: null,
+          createdAt: EARLIER,
+          updatedAt: EARLIER,
+          archivedAt: null,
+        },
+      ],
+      placements: Object.entries(SPACE_OF).map(([workspaceId, spaceId]) => ({
+        workspaceId,
+        spaceId,
+        execution: { mode: "unset" },
+        updatedAt: EARLIER,
+      })),
+      privateMarks: [],
+      grants: state.grants,
+      groups: [],
+      persons,
+    },
+    workspaceOfThread: (threadId) => THREADS[threadId] ?? null,
+    parentOfThing: () => null,
+    readySandboxTargets: new Set(),
+    now: NOW,
+  });
+}
+
+function guardOf(state: World, personId: string = ANA): PersonSessionGuard {
   return new PersonSessionGuard({
-    personId: ANA,
+    personId,
     signedInAt: SIGNED_IN,
     // Rebuilt on every call, as the wiring must: the guard never keeps a policy.
     current: () => ({
-      persons: [state.person],
-      policy: new SharingPolicy({
-        snapshot: {
-          spaces: [],
-          placements: ["open", "hidden"].map((workspaceId) => ({
-            workspaceId,
-            spaceId: null,
-            execution: { mode: "unset" },
-            updatedAt: EARLIER,
-          })),
-          privateMarks: [],
-          grants: state.grants,
-          groups: [],
-          persons: [state.person],
-        },
-        workspaceOfThread: (threadId) => THREADS[threadId] ?? null,
-        parentOfThing: () => null,
-        readySandboxTargets: new Set(),
-        now: NOW,
-      }),
+      persons: [{ ...state.person, id: personId }],
+      policy: policyOf(state),
     }),
   });
 }
+
+/** What the installation-wide handlers produce: every thread, with the owner's details. */
+const ownerThread = (id: string, extra: object = {}) => ({
+  agent: {
+    id,
+    title: `Thread ${id}`,
+    status: "idle",
+    workspaceId: THREADS[id],
+    provider: "claude-owner-account",
+    cwd: "/Users/owner/repo",
+    labels: { team: "payroll" },
+    futureSecret: "/Users/owner/later",
+    ...extra,
+  },
+  project: { projectKey: "/Users/owner/repo", projectName: "Owner Project" },
+  syncSeq: 41,
+});
+
+const allThreads = {
+  type: "fetch_agents_response",
+  payload: {
+    requestId: "r1",
+    entries: [
+      ownerThread("t-open"),
+      ownerThread("t-internal", { internal: true }),
+      ownerThread("t-hidden"),
+      ownerThread("t-nested"),
+    ],
+    pageInfo: { nextCursor: "cursor-naming-t-hidden", prevCursor: null, hasMore: true },
+    sync: { generation: "g1", headSeq: 900, mode: "snapshot", removals: [] },
+  },
+} as unknown as SessionOutboundMessage;
+
+const allWorkspaces = {
+  type: "fetch_workspaces_response",
+  payload: {
+    requestId: "r1",
+    entries: Object.keys(SPACE_OF).map((id) => ({
+      id,
+      name: `Workspace ${id}`,
+      status: "done",
+      activityAt: EARLIER,
+      projectId: "/Users/owner/repo",
+      projectDisplayName: "Owner Project",
+      projectRootPath: "/Users/owner/repo",
+      gitRuntime: { remoteUrl: "git@example.com:owner/private.git" },
+      futureSecret: "/Users/owner/later",
+    })),
+    emptyProjects: [{ projectId: "/Users/owner/other" }],
+    pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+  },
+} as unknown as SessionOutboundMessage;
+
+const OWNER_ONLY_TEXT = [
+  "/Users/owner",
+  "claude-owner-account",
+  "payroll",
+  "futureSecret",
+  "Owner Project",
+  "private.git",
+  "cursor-naming",
+  "Team secret",
+  TEAM,
+  "t-hidden",
+  "t-internal",
+];
+
+interface ListedEntry {
+  id?: string;
+  projectId?: string;
+  agent?: { id: string };
+}
+
+interface Listed {
+  entries: ListedEntry[];
+  emptyProjects?: unknown[];
+}
+
+const listed = (message: SessionOutboundMessage | null): Listed =>
+  (message as unknown as { payload: Listed }).payload;
+
+const idsOf = (message: SessionOutboundMessage | null) =>
+  listed(message).entries.map((entry) => entry.agent?.id ?? entry.id);
 
 const fetchAgent = (agentId: string): SessionInboundMessage => ({
   type: "fetch_agent_request",
@@ -104,6 +215,12 @@ describe("person session guard", () => {
     expect(guard.checkInbound(fetchAgent("t-open"))).toEqual({
       allowed: true,
       passiveTimelineOnly: false,
+      personDirectory: false,
+    });
+    expect(guard.checkInbound({ type: "fetch_agents_request", requestId: "r1" })).toEqual({
+      allowed: true,
+      passiveTimelineOnly: false,
+      personDirectory: true,
     });
     expect(
       guard.checkInbound({
@@ -111,7 +228,7 @@ describe("person session guard", () => {
         requestId: "r1",
         agentId: "t-open",
       }),
-    ).toEqual({ allowed: true, passiveTimelineOnly: true });
+    ).toEqual({ allowed: true, passiveTimelineOnly: true, personDirectory: false });
   });
 
   it("gives one refusal for missing, unreadable, forbidden, held and unknown requests", () => {
@@ -124,7 +241,10 @@ describe("person session guard", () => {
         "owner-only operation",
         { type: "delete_agent_request", requestId: "r1", agentId: "t-open" },
       ],
-      ["held listing", { type: "fetch_agents_request", requestId: "r1" }],
+      [
+        "listing narrowed by a hidden field",
+        { type: "fetch_agents_request", requestId: "r1", filter: { labels: { team: "payroll" } } },
+      ],
       [
         "one unreadable thread in a list",
         {
@@ -215,7 +335,7 @@ describe("person session guard", () => {
     });
 
     const dropped: Array<[string, object]> = [
-      ["projected listing", { type: "fetch_agents_response", payload: { entries: [] } }],
+      ["daemon status", { type: "status", payload: { status: "server_info" } }],
       ["unknown type", { type: "sharing.future.event", payload: { agentId: "t-open" } }],
       ["inherited object key", { type: "constructor", payload: {} }],
       [
@@ -260,5 +380,67 @@ describe("person session guard", () => {
       payload: { agent: { id: "t-open", title: "Thread", cwd: "" }, project: null },
     });
     expect(JSON.stringify(fetched)).not.toContain("/Users/owner");
+  });
+  it("shows two people different lists from one response, without the owner's details", () => {
+    const state = world();
+    state.grants.push(
+      viewerAt(ANA, { kind: "workspace", id: "nested" }, 2),
+      viewerAt(BEN, { kind: "space", id: TEAM }, 3),
+    );
+    const ana = guardOf(state);
+    const anaThreads = ana.projectOutbound(allThreads);
+    expect(idsOf(anaThreads)).toEqual(["t-open", "t-nested"]);
+    expect(idsOf(guardOf(state, BEN).projectOutbound(allThreads))).toEqual(["t-nested"]);
+    expect(anaThreads).toMatchObject({
+      payload: { pageInfo: { nextCursor: null, hasMore: false } },
+    });
+
+    // "nested" sits in a space Ana cannot read. It is listed beside "open", under the
+    // same group, with nothing naming the space above it.
+    const anaWorkspaces = ana.projectOutbound(allWorkspaces);
+    expect(idsOf(anaWorkspaces)).toEqual(["open", "nested"]);
+    const groups = listed(anaWorkspaces).entries.map((entry) => entry.projectId);
+    expect(new Set(groups).size).toBe(1);
+    expect(listed(anaWorkspaces).emptyProjects).toEqual([]);
+
+    const sent = JSON.stringify([anaThreads, anaWorkspaces]);
+    for (const text of OWNER_ONLY_TEXT) expect(sent, text).not.toContain(text);
+    // The wiring asks again about what the guard already projected.
+    expect(ana.projectOutbound(anaThreads as SessionOutboundMessage)).toEqual(anaThreads);
+  });
+
+  it("reports what a revocation removed and delivers removals only for what was shown", () => {
+    const state = world();
+    const guard = guardOf(state);
+    guard.projectOutbound(allThreads);
+    guard.projectOutbound(allWorkspaces);
+    const before = policyOf(state);
+
+    state.grants = [viewerAt(ANA, { kind: "workspace", id: "hidden" }, 4)];
+    const after = policyOf(state);
+
+    expect(guard.visibilityDelta(before, after)).toEqual({
+      addedThreadIds: [],
+      removedThreadIds: ["t-open"],
+      addedWorkspaceIds: [],
+      removedWorkspaceIds: ["open"],
+    });
+    const delta = guard.visibilityDelta(before, after, {
+      threadIds: Object.keys(THREADS),
+      workspaceIds: Object.keys(SPACE_OF),
+    });
+    expect(delta.addedThreadIds).toEqual(["t-hidden"]);
+    expect(delta.addedWorkspaceIds).toEqual(["hidden"]);
+
+    // The wider comparison also names threads this session never listed; their
+    // removals are dropped below like any other unseen ID.
+    const removals = visibilityRemovals(guard.visibilityDelta(before, after));
+    expect(removals.map((message) => guard.projectOutbound(message))).toEqual(removals);
+    // A removal of a thread this session never saw would confirm that it existed.
+    const unseen = {
+      type: "agent_update",
+      payload: { kind: "remove", agentId: "t-nested" },
+    } as SessionOutboundMessage;
+    expect(guard.projectOutbound(unseen)).toBeNull();
   });
 });

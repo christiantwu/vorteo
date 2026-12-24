@@ -404,6 +404,19 @@ import {
   isSharingRestrictedPrincipal,
   sessionRestrictionsFor,
 } from "./authorization/service-restrictions.js";
+import {
+  accessDeniedReply,
+  PERSON_GROUP_ID,
+  PERSON_GROUP_NAME,
+  PersonSessionGuard,
+  type PersonInboundAllowed,
+} from "./sharing/person-session-guard.js";
+import {
+  PersonDirectory,
+  personIdOfPrincipal,
+  type PersonSessionSource,
+} from "./sharing/person-session-wiring.js";
+import type { SharingPolicy } from "./sharing/policy.js";
 import { AGENT_GRANT_OPERATIONS, AgentGrantGuard } from "./authorization/agent-grants.js";
 import { projectServiceDirectoryMessage } from "./authorization/service-projections.js";
 import type { AgentGrant } from "@getpaseo/protocol/messages";
@@ -766,6 +779,10 @@ export interface SessionOptions {
   clientId: string;
   /** From authenticated transport admission, never client request data. */
   principalId?: string | null;
+  /** The daemon's sharing state. A `person:` session without it can do nothing. */
+  personSessions?: PersonSessionSource;
+  /** When a person session signed in, from admission. */
+  signedInAt?: Date;
   /** Self-declared in hello; distinguishes owner interfaces from bridges and tools. */
   clientType?: "mobile" | "browser" | "cli" | "mcp" | "hub";
   permissions: readonly DaemonPermission[];
@@ -1120,19 +1137,21 @@ export class Session {
   }
   readonly delivery = new SessionDelivery(
     (source, message) => {
-      if (!this.authorization.allowsOutbound(message)) return;
+      if (!this.permitsOutbound(message)) return;
       if (this.onMessageToSource) return this.onMessageToSource(source, message);
       this.onMessage(message);
     },
     (source, frame) => {
+      if (this.sharingRestricted) return;
       if (this.onBinaryMessageToSource) {
         return this.onBinaryMessageToSource(source, frame);
       } else this.emitBinary(frame);
     },
     (source, message) => {
       const adapted = this.workspaceSetupMessageForClient(message, source);
-      // Delivery proofs follow the projected object, so service projection happens here.
-      return this.isRestrictedPrincipal() ? projectServiceDirectoryMessage(adapted) : adapted;
+      // Delivery proofs follow the projected object, so projection happens here.
+      if (this.sharingRestricted) return this.projectForPerson(adapted);
+      return this.isServicePrincipal() ? projectServiceDirectoryMessage(adapted) : adapted;
     },
     (request, message) =>
       this.sessionLogger.warn(
@@ -1150,6 +1169,19 @@ export class Session {
   private readonly authorization: SessionAuthorization;
   private readonly ownerEvidence: TaskOwnerEvidenceStore;
   private readonly principalId: string | null | undefined;
+  /** True for a `person:` or `gateway:` principal: the sharing guard alone decides for it. */
+  private readonly sharingRestricted: boolean;
+  private readonly personSessions: PersonSessionSource | null;
+  private readonly personGuard: PersonSessionGuard | null;
+  // Messages the guard produced for this session; only these may reach its sockets.
+  private readonly personProjected = new WeakSet<object>();
+  private readonly personRefusals = new WeakSet<object>();
+  // Inbound messages the guard admitted, on their way through handleRequest.
+  private readonly personAdmitted = new WeakSet<object>();
+  private personDirectory: PersonDirectory | null = null;
+  // A person's open listings, by subscription. Visibility changes are sent through them.
+  private readonly personThreadFeeds = new Map<string, OwnedSubscription>();
+  private readonly personWorkspaceFeeds = new Map<string, OwnedSubscription>();
   private readonly readProfileRouteFacts: ReadProfileRouteFacts | undefined;
   /** How each socket's own transport admission authenticated it; never request data. */
   private readonly sourceCredentials = new WeakMap<object, SessionCredentialKind | null>();
@@ -1364,6 +1396,10 @@ export class Session {
     this.servicePrincipals = options.servicePrincipals ?? null;
     this.principalLabel = options.principalLabel;
     this.principalId = options.principalId;
+    const sharing = sharingSessionParts(options);
+    this.sharingRestricted = sharing.restricted;
+    this.personSessions = sharing.personSessions;
+    this.personGuard = sharing.personGuard;
     this.readProfileRouteFacts = options.readProfileRouteFacts;
     this.clientType = options.clientType;
     this.ownerEvidence = new TaskOwnerEvidenceStore(paseoHome);
@@ -2938,7 +2974,174 @@ export class Session {
    * Main entry point for processing session messages
    */
   public async handleMessage(msg: SessionInboundMessage, source?: object): Promise<void> {
-    return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
+    return this.delivery.request(source, msg, () =>
+      this.sharingRestricted
+        ? this.handlePersonRequest(msg, source)
+        : this.handleRequest(msg, source),
+    );
+  }
+
+  /**
+   * The guard is the only thing that opens an operation to a sharing principal, and its
+   * refusal names neither the operation nor whether its target exists.
+   */
+  private async handlePersonRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
+    const decision = await this.personDecision(msg);
+    if (!decision) {
+      this.refusePerson(msg);
+      return;
+    }
+    // A listing is answered from the person's own reach, never by the owner's handler.
+    if (decision.personDirectory) return this.answerPersonDirectory(msg);
+    this.personAdmitted.add(msg);
+    return this.handleRequest(msg, source);
+  }
+
+  /** The person's own listing, built once per session; null without a guard. */
+  private personListing(): PersonDirectory | null {
+    const personId = personIdOfPrincipal(this.principalId);
+    if (!personId || !this.personGuard || !this.personSessions) return null;
+    this.personDirectory ??= new PersonDirectory({
+      personId,
+      source: this.personSessions,
+      guard: this.personGuard,
+      liveThreads: () => this.agentManager.listAgents(),
+      storedThreads: () => this.agentStorage.list(),
+      threadPayload: async (threadId) => {
+        const live = this.agentManager.getAgent(threadId);
+        if (live) return this.buildAgentPayload(live);
+        const record = await this.agentStorage.get(threadId);
+        return record ? this.buildStoredAgentPayload(record) : null;
+      },
+      workspacePayload: async (workspaceId) => {
+        const record = await this.workspaceRegistry.get(workspaceId);
+        return record && !record.archivedAt ? this.describeWorkspaceRecord(record) : null;
+      },
+      onTruncated: (kind, readable) =>
+        this.sessionLogger.warn({ kind, readable }, "Person listing left entries out"),
+    });
+    return this.personDirectory;
+  }
+
+  private async answerPersonDirectory(msg: SessionInboundMessage): Promise<void> {
+    const listing = this.personListing();
+    try {
+      if (listing && msg.type === "fetch_agents_request") {
+        await this.listPersonThreads(listing, msg);
+        return;
+      }
+      if (listing && msg.type === "fetch_workspaces_request") {
+        await this.listPersonWorkspaces(listing, msg);
+        return;
+      }
+    } catch (error) {
+      this.sessionLogger.error({ err: error }, "Failed to answer a person listing");
+    }
+    // An unknown listing type, or one that failed: the same answer as any refusal.
+    this.refusePerson(msg);
+  }
+
+  /**
+   * A person's thread list: one complete page of what they can read. A subscription
+   * joins the session's agent updates, whose every message passes the guard, so a
+   * thread created in or moved out of a readable workspace reaches an open list.
+   */
+  private async listPersonThreads(
+    listing: PersonDirectory,
+    request: Extract<SessionInboundMessage, { type: "fetch_agents_request" }>,
+  ): Promise<void> {
+    const owner = request.subscribe
+      ? this.delivery.begin("agents", request.subscribe.subscriptionId, (id) => {
+          this.agentUpdates.clearSubscription(id);
+          this.personThreadFeeds.delete(id);
+          this.refreshObservationProducers();
+        })
+      : null;
+    try {
+      if (owner) {
+        this.agentUpdates.beginSubscription({
+          subscriptionId: owner.id,
+          // The guard replaces the provider, so the client's provider filter has no say.
+          isProviderVisible: () => true,
+          emit: (message) => {
+            if (message.type === "agent_update") owner.emit(message);
+          },
+        });
+        this.personThreadFeeds.set(owner.id, owner);
+        this.refreshObservationProducers();
+      }
+      const agents = await listing.threads();
+      this.emit({
+        type: "fetch_agents_response",
+        payload: {
+          requestId: request.requestId,
+          ...(owner ? { subscriptionId: owner.responseId } : {}),
+          entries: agents.map((agent) => ({ agent, project: PERSON_ENTRY_PLACEMENT })),
+          pageInfo: PERSON_ONE_PAGE,
+        },
+      });
+      if (owner) this.agentUpdates.flushBootstrapped(owner.id);
+    } catch (error) {
+      await owner?.release();
+      throw error;
+    }
+  }
+
+  /**
+   * A person's workspace list. Its subscription is held here alone: it joins none of
+   * the owner's workspace machinery, so it starts no git observer and builds no
+   * installation-wide descriptor. It carries visibility changes only.
+   */
+  private async listPersonWorkspaces(
+    listing: PersonDirectory,
+    request: Extract<SessionInboundMessage, { type: "fetch_workspaces_request" }>,
+  ): Promise<void> {
+    const owner = request.subscribe
+      ? this.delivery.begin("workspaces", request.subscribe.subscriptionId, (id) => {
+          this.personWorkspaceFeeds.delete(id);
+        })
+      : null;
+    try {
+      if (owner) this.personWorkspaceFeeds.set(owner.id, owner);
+      const entries = await listing.workspaces();
+      this.emit({
+        type: "fetch_workspaces_response",
+        payload: {
+          requestId: request.requestId,
+          ...(owner ? { subscriptionId: owner.responseId } : {}),
+          entries,
+          emptyProjects: [],
+          pageInfo: PERSON_ONE_PAGE,
+        },
+      });
+    } catch (error) {
+      await owner?.release();
+      throw error;
+    }
+  }
+
+  /**
+   * The sharing state's notice that this person's policy was replaced. Open listings
+   * get a removal for what they showed and lost and an upsert for what they gained.
+   */
+  public personVisibilityChanged(before: SharingPolicy, after: SharingPolicy): void {
+    const listing = this.personListing();
+    if (!listing) return;
+    if (this.personThreadFeeds.size === 0 && this.personWorkspaceFeeds.size === 0) return;
+    void listing
+      .changes(before, after)
+      .then((changes) => {
+        for (const owner of this.personThreadFeeds.values()) {
+          for (const message of changes.threads) owner.emit(message);
+        }
+        for (const owner of this.personWorkspaceFeeds.values()) {
+          for (const message of changes.workspaces) owner.emit(message);
+        }
+        return undefined;
+      })
+      .catch((error: unknown) => {
+        this.sessionLogger.error({ err: error }, "Failed to send a person's visibility changes");
+      });
   }
 
   private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
@@ -3103,7 +3306,79 @@ export class Session {
   }
 
   public allowsOutbound(message: SessionOutboundMessage): boolean {
-    return this.authorization.allowsOutbound(message);
+    return this.permitsOutbound(message);
+  }
+
+  /**
+   * Whether a message may leave this session. For a sharing principal the guard alone
+   * decides: permissions give it nothing, and a message that needs no permission would
+   * otherwise pass.
+   */
+  private permitsOutbound(message: SessionOutboundMessage): boolean {
+    if (!this.sharingRestricted) return this.authorization.allowsOutbound(message);
+    return this.personRefusals.has(message) || this.guardProjection(message) !== null;
+  }
+
+  /** The guard's answer for an outbound message; no guard, or a guard that throws, drops it. */
+  private guardProjection(message: SessionOutboundMessage): SessionOutboundMessage | null {
+    try {
+      return this.personGuard?.projectOutbound(message) ?? null;
+    } catch (error) {
+      this.sessionLogger.error({ err: error }, "Sharing guard failed on an outbound message");
+      return null;
+    }
+  }
+
+  /**
+   * The guard's version of an outbound message. A message the guard drops is returned
+   * unmarked, and personDelivery refuses everything unmarked.
+   */
+  private projectForPerson(message: SessionOutboundMessage): SessionOutboundMessage {
+    if (this.personRefusals.has(message)) return message;
+    const projected = this.guardProjection(message);
+    if (!projected) return message;
+    this.personProjected.add(projected);
+    return projected;
+  }
+
+  /**
+   * The transport's question for a sharing principal's socket: the message when it is
+   * the guard's own refusal or a guard projection that still holds now, otherwise null.
+   */
+  public personDelivery(message: SessionOutboundMessage): SessionOutboundMessage | null {
+    if (this.personRefusals.has(message)) return message;
+    if (!this.personProjected.has(message)) return null;
+    return this.guardProjection(message) ? message : null;
+  }
+
+  /**
+   * Decides one inbound message for a sharing principal, on freshly read sharing state.
+   * Null is a refusal, including when there is no guard or the guard throws.
+   */
+  private async personDecision(
+    message: SessionInboundMessage,
+  ): Promise<PersonInboundAllowed | null> {
+    if (!this.personGuard || !this.personSessions) return null;
+    try {
+      await this.personSessions.refresh();
+      const decision = this.personGuard.checkInbound(message);
+      return decision.allowed ? decision : null;
+    } catch (error) {
+      this.sessionLogger.error({ err: error }, "Sharing guard failed on an inbound message");
+      return null;
+    }
+  }
+
+  /**
+   * Sends the one refusal a person ever sees. It bypasses the guard's outbound check so
+   * a signed-out person gets the same answer as a forbidden one. A gateway gets nothing.
+   */
+  private refusePerson(message: SessionInboundMessage): void {
+    if (personIdOfPrincipal(this.principalId) === null) return;
+    const reply = accessDeniedReply(message);
+    if (!reply) return;
+    this.personRefusals.add(reply);
+    this.emit(reply);
   }
 
   /**
@@ -3322,6 +3597,8 @@ export class Session {
   }
 
   private allowsInboundMessage(message: SessionInboundMessage): boolean | Promise<boolean> {
+    // Permissions give a sharing principal nothing: only a message its guard admitted passes.
+    if (this.sharingRestricted) return this.personAdmitted.has(message);
     if (this.authorization.restrictsOperation(message.type)) return false;
     // Service sessions reach individual agents only through agent grants: daemon-wide
     // workspace.read must not return full snapshots, permission requests or timelines.
@@ -3366,7 +3643,7 @@ export class Session {
   }
 
   public publishToSource(source: object, message: SessionOutboundMessage): void {
-    if (!this.authorization.allowsOutbound(message)) return;
+    if (!this.permitsOutbound(message)) return;
     this.emitSubscribedEvent(message, source);
   }
 
@@ -3911,7 +4188,7 @@ export class Session {
       return;
     }
     // The frame is the binary form of the response, so it needs the response's permission.
-    if (!this.authorization.allowsOutbound(response)) return;
+    if (!this.permitsOutbound(response)) return;
     if (!this.supports(CLIENT_CAPS.pluginBinaryPayloads) || this.onBinaryMessage === null)
       throw new Error(
         `Update Paseo to receive the binary output of plugin RPC ${request.pluginId}.${request.method}`,
@@ -3963,7 +4240,7 @@ export class Session {
           owner.emit(message);
           return;
         }
-        if (!this.authorization.allowsOutbound(message)) return;
+        if (!this.permitsOutbound(message)) return;
         if (
           !this.supportsForSource(CLIENT_CAPS.pluginBinaryPayloads, owner.source) ||
           this.onBinaryMessage === null
@@ -5170,6 +5447,8 @@ export class Session {
   }
 
   public async handleBinaryFrame(binaryFrame: BinaryFrame, source: object): Promise<void> {
+    // No operation open to a sharing principal has a binary form.
+    if (this.sharingRestricted) return;
     if (binaryFrame.kind === "host_route") {
       this.connectedHostSession?.binary(binaryFrame.frame, source);
       return;
@@ -13405,6 +13684,10 @@ export class Session {
       isStoredAgentProviderAvailable(record, registeredProviders) &&
       !this.readsHistoryPassively(record.persistence.provider) &&
       !this.agentManager.hasCompleteRetainedTimeline(agentId);
+    if (this.sharingRestricted) {
+      const loads = Boolean(loadsForHistory);
+      return this.readTimelinePassively({ agentId, live, record, loads, readSaved, readLive });
+    }
     if (!live && record && !loadsForHistory) {
       try {
         return await readSaved(record, registeredProviders);
@@ -13434,6 +13717,38 @@ export class Session {
       return readSaved(latest, registeredProviders);
     }
     return readLive(agent);
+  }
+
+  /**
+   * A sharing principal never starts or resumes a provider: it reads a hydrated running
+   * thread or a saved or retained timeline, and every path that would load is refused.
+   */
+  private async readTimelinePassively<T>(params: {
+    agentId: string;
+    live: ManagedAgent | null | undefined;
+    record: StoredAgentRecord | null | undefined;
+    /** True when the saved thread could only be read by loading it through its provider. */
+    loads: boolean;
+    readSaved: (
+      saved: StoredAgentRecord,
+      registeredProviders: readonly AgentSnapshotPayload["provider"][],
+    ) => Promise<T>;
+    readLive: (agent: ManagedAgent) => Promise<T>;
+  }): Promise<T> {
+    const { agentId, live, record, loads, readSaved, readLive } = params;
+    if (live) {
+      if (this.agentManager.needsTimelineHydration(agentId)) throw new PersonAccessRefused();
+      return readLive(live);
+    }
+    if (!record || loads) throw new PersonAccessRefused();
+    try {
+      const registeredProviders = this.providerSnapshotManager.listRegisteredProviderIds({
+        enabledOnly: true,
+      });
+      return await readSaved(record, registeredProviders);
+    } catch {
+      throw new PersonAccessRefused();
+    }
   }
 
   private async fetchControlTimeline(
@@ -13571,6 +13886,10 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (error instanceof PersonAccessRefused) {
+        this.refusePerson(msg);
+        return;
+      }
       if (!(error instanceof TimelineHistoryRetryError)) {
         this.sessionLogger.error(
           { err: error, agentId: msg.agentId },
@@ -13651,6 +13970,10 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (error instanceof PersonAccessRefused) {
+        this.refusePerson(msg);
+        return;
+      }
       this.emitForSource(
         {
           type: "agent.timeline.search.response",
@@ -13709,6 +14032,10 @@ export class Session {
         source,
       );
     } catch (error) {
+      if (error instanceof PersonAccessRefused) {
+        this.refusePerson(msg);
+        return;
+      }
       if (!(error instanceof TimelineHistoryRetryError)) {
         this.sessionLogger.error(
           { err: error, agentId: msg.agentId },
@@ -14378,7 +14705,7 @@ export class Session {
   private emitSubscribedEvent(message: SessionOutboundMessage, onlySource?: object): boolean {
     const event = sessionEventCategory(message);
     if (!event) return false;
-    if (!this.authorization.allowsOutbound(message)) return true;
+    if (!this.permitsOutbound(message)) return true;
     const delivered = new Set<object>();
     const notified = new Set<object>();
     for (const subscription of this.eventSubscriptions.values()) {
@@ -14411,7 +14738,7 @@ export class Session {
   }
 
   private emit(msg: SessionOutboundMessage): void {
-    if (!this.authorization.allowsOutbound(msg)) return;
+    if (!this.permitsOutbound(msg)) return;
     if (msg.type === "workspace_setup_progress") {
       const { workspaceId, subscriptionId: _subscriptionId, ...snapshot } = msg.payload;
       this.workspaceSetupObservation.publish(workspaceId, snapshot);
@@ -14471,7 +14798,7 @@ export class Session {
   }
 
   private emitBinary(frame: Uint8Array): void {
-    if (!this.onBinaryMessage) {
+    if (!this.onBinaryMessage || this.sharingRestricted) {
       return;
     }
     try {
@@ -14482,6 +14809,7 @@ export class Session {
   }
 
   private async emitBinaryReply(frame: Uint8Array, source?: object): Promise<void> {
+    if (this.sharingRestricted) return;
     if (source && this.onBinaryMessageToSource) {
       this.delivery.authorizeBinaryReply(frame, source);
       await this.onBinaryMessageToSource(source, frame);
@@ -14683,6 +15011,57 @@ function createHostSession(options: SessionOptions, session: Session): Connected
 
 function hostSource(options: SessionOptions): string {
   return options.sourceId ?? "owner";
+}
+
+/** The placement a person's listing entry carries until the guard writes its own over it. */
+const PERSON_ENTRY_PLACEMENT: ProjectPlacementPayload = {
+  projectKey: PERSON_GROUP_ID,
+  projectName: PERSON_GROUP_NAME,
+  workspaceName: null,
+  checkout: {
+    cwd: "",
+    isGit: false,
+    currentBranch: null,
+    remoteUrl: null,
+    worktreeRoot: null,
+    isPaseoOwnedWorktree: false,
+    mainRepoRoot: null,
+  },
+};
+
+/** A person's listing is always complete, so it never has another page. */
+const PERSON_ONE_PAGE = { nextCursor: null, prevCursor: null, hasMore: false };
+
+/** Thrown inside a handler to answer a sharing principal with the guard's opaque refusal. */
+class PersonAccessRefused extends Error {}
+
+/**
+ * What a session holds for a sharing principal. Without a person ID, the sharing state
+ * and a sign-in time there is no guard, and a sharing principal without a guard sends
+ * and receives nothing.
+ */
+function sharingSessionParts(
+  options: Pick<SessionOptions, "principalId" | "personSessions" | "signedInAt">,
+): {
+  restricted: boolean;
+  personSessions: PersonSessionSource | null;
+  personGuard: PersonSessionGuard | null;
+} {
+  const personId = personIdOfPrincipal(options.principalId);
+  const personSessions = options.personSessions ?? null;
+  const personGuard =
+    personId && personSessions && options.signedInAt
+      ? new PersonSessionGuard({
+          personId,
+          signedInAt: options.signedInAt,
+          current: () => personSessions.viewFor(personId),
+        })
+      : null;
+  return {
+    restricted: isSharingRestrictedPrincipal(options.principalId),
+    personSessions,
+    personGuard,
+  };
 }
 
 /**

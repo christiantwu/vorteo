@@ -89,10 +89,11 @@ export const SERVICE_ALLOWED_OPERATIONS: ReadonlySet<string> = new Set([
 const NO_OPERATIONS: ReadonlySet<string> = new Set();
 
 /**
- * Principal prefixes reserved for sharing (docs/sharing.md). Until the sharing
- * session guard reviews each operation for them, a session under either prefix
- * may send nothing: several operations need no permission at all, so an empty
- * permission list alone would not close them.
+ * Principal prefixes reserved for sharing (docs/sharing.md). The permission system
+ * gives a session under either prefix nothing: several operations need no permission
+ * at all, so an empty permission list alone would not close them. The person session
+ * guard is the only thing that opens an operation to `person:`, and it runs in the
+ * session before this restriction is consulted. `gateway:` has no guard and stays closed.
  */
 const SHARING_PRINCIPAL_PREFIXES = ["person:", "gateway:"];
 

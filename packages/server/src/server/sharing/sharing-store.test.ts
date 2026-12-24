@@ -16,6 +16,7 @@ import {
   type IssuingAuthority,
   type NewGrant,
   type NewInvite,
+  type SharingSnapshotRead,
   type SignInIdentity,
 } from "./sharing-store.js";
 
@@ -457,6 +458,56 @@ describe("sharing store", () => {
     const { snapshot } = await first.snapshot();
     expect(snapshot.spaces).toHaveLength(1);
     expect(snapshot.persons).toMatchObject([{ id: ada.id, disabledAt: expect.any(String) }]);
+  });
+
+  test("an unchanged store hands out one frozen snapshot, and a new one after a change", async () => {
+    const { sharing } = store();
+    const ada = await admit(sharing);
+    const before = await sharing.snapshot();
+    expect(await sharing.snapshot()).toBe(before);
+    expect(Object.isFrozen(before.snapshot.persons[0].identities[0])).toBe(true);
+
+    // A call that changes nothing keeps the same object.
+    await sharing.enablePerson(ada.id, "owner");
+    expect(await sharing.snapshot()).toBe(before);
+
+    await sharing.disablePerson(ada.id, "owner");
+    const after = await sharing.snapshot();
+    expect(after.snapshot).not.toBe(before.snapshot);
+    expect(before.snapshot.persons[0].disabledAt).toBeNull();
+    expect(after.snapshot.persons[0].disabledAt).toEqual(expect.any(String));
+  });
+
+  test("listeners hear each commit and each changed re-read, and cannot break a write", async () => {
+    const { dir, sharing } = store();
+    const heard: SharingSnapshotRead[] = [];
+    const failures: unknown[] = [];
+    sharing.onChange(
+      () => {
+        throw new Error("listener failed");
+      },
+      (error) => failures.push(error),
+    );
+    const unsubscribe = sharing.onChange((current) => heard.push(current));
+
+    const ada = await admit(sharing);
+    // The first read of the missing file, the invitation, then its redemption.
+    expect(heard).toHaveLength(3);
+    expect(failures).toHaveLength(3);
+    expect(heard[2].snapshot.persons).toMatchObject([{ id: ada.id }]);
+    expect(await sharing.snapshot()).toBe(heard[2]);
+    expect(heard).toHaveLength(3);
+
+    // Another handle's write is announced by the read that notices the file changed.
+    await new SharingStore(dir).disablePerson(ada.id, "owner");
+    const reread = await sharing.snapshot();
+    expect(heard).toHaveLength(4);
+    expect(heard[3]).toBe(reread);
+    expect(reread.snapshot.persons[0].disabledAt).toEqual(expect.any(String));
+
+    unsubscribe();
+    await sharing.enablePerson(ada.id, "owner");
+    expect(heard).toHaveLength(4);
   });
 
   test.each(HOSTILE_INPUTS)("$name", async ({ run }) => {

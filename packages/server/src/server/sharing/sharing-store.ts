@@ -119,14 +119,30 @@ export class SharingStoreError extends Error {
   }
 }
 
-/** The policy engine's input, as plain data the caller may keep. */
+/**
+ * The policy engine's input. It is deeply frozen and shared: the store hands every
+ * caller the same object until the state changes, so object identity tells a caller
+ * whether anything changed. Copy it before changing it.
+ */
 export interface SharingSnapshotRead {
   /**
    * False when the store file exists but cannot be trusted. The snapshot is then
    * empty, so evaluating it denies everything.
    */
-  readable: boolean;
-  snapshot: SharingSnapshot;
+  readonly readable: boolean;
+  readonly snapshot: SharingSnapshot;
+}
+
+/**
+ * Called synchronously at the moment the store replaces its state in memory: after a
+ * committed write, and after a read that found the file changed, the first read
+ * included. It runs inside the store's transaction, so it must not await the store.
+ */
+export type SharingChangeListener = (current: SharingSnapshotRead) => void;
+
+interface ChangeSubscription {
+  listener: SharingChangeListener;
+  onError: ((error: unknown) => void) | null;
 }
 
 export interface IssueRequest {
@@ -257,8 +273,10 @@ interface FileStamp {
 
 interface LoadedFile {
   stamp: FileStamp | null;
-  /** Null when the file exists but cannot be read or trusted. */
+  /** Null when the file exists but cannot be read or trusted. Deeply frozen. */
   state: SharingState | null;
+  /** What `snapshot()` hands out for this state: built once, never copied. */
+  view: SharingSnapshotRead;
 }
 
 /**
@@ -280,6 +298,7 @@ export class SharingStore {
   private loaded: LoadedFile | null = null;
   // Loads and writes run one at a time so concurrent changes never drop each other.
   private queue: Promise<unknown> = Promise.resolve();
+  private readonly subscriptions = new Set<ChangeSubscription>();
 
   constructor(directory: string) {
     this.directory = join(directory, DIRECTORY_NAME);
@@ -287,12 +306,28 @@ export class SharingStore {
     this.auditPath = join(this.directory, AUDIT_FILE_NAME);
   }
 
+  /**
+   * The current state for the policy engine. While nothing changed this costs one
+   * `stat` and resolves to the very same frozen object as the call before, so a
+   * caller can compare by identity and skip rebuilding what it derived.
+   */
   snapshot(): Promise<SharingSnapshotRead> {
-    const unreadable: SharingSnapshotRead = {
-      readable: false,
-      snapshot: toSnapshot(emptyState()),
+    return this.enqueue(async () => (await this.load()).view);
+  }
+
+  /**
+   * Subscribes to state changes and returns the function that unsubscribes.
+   *
+   * A listener that throws never breaks the write or read that called it: by then the
+   * change is committed, so the error is handed to `onError` when one was given and
+   * otherwise dropped, and the remaining listeners still run.
+   */
+  onChange(listener: SharingChangeListener, onError?: (error: unknown) => void): () => void {
+    const subscription: ChangeSubscription = { listener, onError: onError ?? null };
+    this.subscriptions.add(subscription);
+    return () => {
+      this.subscriptions.delete(subscription);
     };
-    return this.read(unreadable, (state) => ({ readable: true, snapshot: toSnapshot(state) }));
   }
 
   /** Looks a person up by sign-in identity. An email never identifies a person. */
@@ -853,7 +888,7 @@ export class SharingStore {
         );
       await this.appendAudit({ at: now, ...audit });
       await writePrivateFileAtomic(this.filePath, `${JSON.stringify(next.data, null, 2)}\n`);
-      this.loaded = { stamp: await readStamp(this.filePath), state: next.data };
+      this.commit(await readStamp(this.filePath), next.data);
       return result;
     });
   }
@@ -877,8 +912,32 @@ export class SharingStore {
     const stamp = await readStamp(this.filePath);
     if (this.loaded && isSameStamp(this.loaded.stamp, stamp)) return this.loaded;
     const state = stamp === null ? emptyState() : await readState(this.filePath);
-    this.loaded = { stamp, state };
+    return this.commit(stamp, state);
+  }
+
+  /**
+   * Makes a state the current one and tells listeners, with no await in between, so
+   * the view a listener switches to is never behind the store's own.
+   */
+  private commit(stamp: FileStamp | null, state: SharingState | null): LoadedFile {
+    const previous = this.loaded;
+    const view = state ? sharedView(deepFreeze(state)) : UNREADABLE_VIEW;
+    this.loaded = { stamp, state, view };
+    // Every unreadable state shares one view, so a file that stays unreadable is not
+    // announced again on each read.
+    if (previous?.view !== view) this.notify(view);
     return this.loaded;
+  }
+
+  private notify(view: SharingSnapshotRead): void {
+    for (const { listener, onError } of this.subscriptions) {
+      try {
+        listener(view);
+      } catch (error) {
+        // The change is already committed; a listener cannot undo or fail it.
+        onError?.(error);
+      }
+    }
   }
 
   private async appendAudit(entry: SharingAuditEntry): Promise<void> {
@@ -978,6 +1037,11 @@ function canonicalIssuer(issuer: string): string {
   return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, "")}`;
 }
 
+const UNREADABLE_VIEW: SharingSnapshotRead = deepFreeze({
+  readable: false,
+  snapshot: { persons: [], groups: [], spaces: [], placements: [], privateMarks: [], grants: [] },
+});
+
 function emptyState(): SharingState {
   return {
     version: 1,
@@ -991,6 +1055,27 @@ function emptyState(): SharingState {
   };
 }
 
+/** The frozen state's own arrays, shared and not copied. */
+function sharedView(state: SharingState): SharingSnapshotRead {
+  const snapshot: SharingSnapshot = Object.freeze({
+    persons: state.persons,
+    groups: state.groups,
+    spaces: state.spaces,
+    placements: state.placements,
+    privateMarks: state.privateMarks,
+    grants: state.grants,
+  });
+  return Object.freeze({ readable: true, snapshot });
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value !== "object" || value === null || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+  return value;
+}
+
+/** A private, changeable copy, for a caller's check inside a transaction. */
 function toSnapshot(state: SharingState): SharingSnapshot {
   return structuredClone({
     persons: state.persons,
