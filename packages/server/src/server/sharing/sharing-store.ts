@@ -1,0 +1,1088 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { appendFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import {
+  PersonIdSchema,
+  PersonSchema,
+  PlaceRefSchema,
+  SHARE_CAPABILITIES,
+  ShareCapabilitySchema,
+  ShareGrantSchema,
+  ShareGroupSchema,
+  ShareInviteSchema,
+  SharePrivateMarkSchema,
+  ShareSpaceSchema,
+  ShareSubjectSchema,
+  ShareWorkspacePlacementSchema,
+  personSessionPrincipalId,
+  type Person,
+  type PlaceRef,
+  type ShareCapability,
+  type ShareGrant,
+  type ShareGroup,
+  type ShareInvite,
+  type ShareRolePreset,
+  type ShareSpace,
+  type ShareSubject,
+  type ShareWorkspacePlacement,
+} from "@getpaseo/protocol/sharing";
+import type { SharingSnapshot } from "./policy.js";
+import {
+  ensurePrivateDirectory,
+  ensurePrivateFileAsync,
+  PRIVATE_FILE_MODE,
+  writePrivateFileAtomic,
+} from "../private-files.js";
+
+const DIRECTORY_NAME = "sharing";
+const FILE_NAME = "sharing.json";
+const AUDIT_FILE_NAME = "audit.jsonl";
+const TOKEN_PREFIX = "pvsi";
+const INVITE_ID_PATTERN = /^[0-9a-f]{16}$/;
+const SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const OWNER_PRINCIPAL_ID = "owner";
+const NAME_LIMIT = 120;
+const AVATAR_URL_LIMIT = 2048;
+
+const StoredInviteSchema = ShareInviteSchema.extend({
+  // SHA-256 of the secret. Secrets are 256 random bits, so a slow hash adds nothing.
+  secretHash: z.string().regex(/^[0-9a-f]{64}$/),
+  // Lets a second redemption by the same person change nothing and count no use.
+  redeemedPersonIds: z.array(PersonIdSchema),
+});
+
+const StoreFileSchema = z.object({
+  version: z.literal(1),
+  persons: z.array(PersonSchema),
+  groups: z.array(ShareGroupSchema),
+  spaces: z.array(ShareSpaceSchema),
+  placements: z.array(ShareWorkspacePlacementSchema),
+  privateMarks: z.array(SharePrivateMarkSchema),
+  grants: z.array(ShareGrantSchema),
+  invites: z.array(StoredInviteSchema),
+});
+
+const SignInIdentitySchema = z.object({
+  provider: z.string().min(1),
+  issuer: z.string().min(1),
+  subject: z.string().min(1),
+  email: z.string().min(3).max(320),
+  emailVerified: z.boolean(),
+  displayName: z.string(),
+  avatarUrl: z.string().nullable(),
+});
+
+type StoredInvite = z.infer<typeof StoredInviteSchema>;
+type SharingState = z.infer<typeof StoreFileSchema>;
+
+/** What the gateway verified about one sign-in. `emailVerified` false is always refused. */
+export type SignInIdentity = z.infer<typeof SignInIdentitySchema>;
+
+export type SharingStoreErrorCode =
+  | "store_unreadable"
+  | "invalid_input"
+  | "not_found"
+  | "not_authorized"
+  | "unverified_email"
+  | "person_disabled"
+  | "space_cycle"
+  | "space_archived"
+  | "invite_refused";
+
+export class SharingStoreError extends Error {
+  constructor(
+    readonly code: SharingStoreErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SharingStoreError";
+  }
+}
+
+/** The policy engine's input, as plain data the caller may keep. */
+export interface SharingSnapshotRead {
+  /**
+   * False when the store file exists but cannot be trusted. The snapshot is then
+   * empty, so evaluating it denies everything.
+   */
+  readable: boolean;
+  snapshot: SharingSnapshot;
+}
+
+export interface IssueRequest {
+  place: PlaceRef;
+  capabilities: readonly ShareCapability[];
+  /** Group an invitation would add its redeemer to; null for a plain grant. */
+  joinsGroupId: string | null;
+  /** State the grant or invitation would be added to, read inside the same transaction. */
+  snapshot: SharingSnapshot;
+}
+
+/** Who is issuing, and the policy engine's verdict on whether they may. */
+export interface IssuingAuthority {
+  principalId: string;
+  canIssue(request: IssueRequest): boolean;
+}
+
+export interface PersonKey {
+  issuer: string;
+  subject: string;
+}
+
+export interface NewGroup {
+  name: string;
+  memberPersonIds: readonly string[];
+}
+
+export interface NewSpace {
+  name: string;
+  parentSpaceId: string | null;
+}
+
+/**
+ * `trusted_host` names the people trusted with the Host account. The store records
+ * the accepting principal and the time itself; a caller cannot supply them.
+ */
+export type ExecutionChoice =
+  | { mode: "unset" }
+  | { mode: "sandboxed"; targetId: string }
+  | { mode: "trusted_host"; personIds: readonly string[] };
+
+export interface GrantCapabilities {
+  capabilities: readonly ShareCapability[];
+  preset: ShareRolePreset | null;
+}
+
+export interface NewGrant extends GrantCapabilities {
+  subject: ShareSubject;
+  place: PlaceRef;
+  expiresAt: string | null;
+}
+
+export interface NewInvite extends GrantCapabilities {
+  place: PlaceRef;
+  groupId: string | null;
+  emailAllowlist: readonly string[] | null;
+  expiresAt: string;
+  maxUses: number;
+}
+
+export interface IssuedInvite {
+  invite: ShareInvite;
+  /** `pvsi.<id>.<secret>`. Shown once; only its hash is stored. */
+  token: string;
+}
+
+export interface InviteRedemption {
+  person: Person;
+  invite: ShareInvite;
+  /** Null when this person had already redeemed the invitation. */
+  grant: ShareGrant | null;
+}
+
+export type SharingAuditAction =
+  | "person.create"
+  | "person.update"
+  | "person.disable"
+  | "person.enable"
+  | "person.end_sign_ins"
+  | "group.create"
+  | "group.rename"
+  | "group.set_members"
+  | "group.delete"
+  | "space.create"
+  | "space.rename"
+  | "space.move"
+  | "space.archive"
+  | "workspace.set_space"
+  | "workspace.set_execution"
+  | "private.set"
+  | "private.clear"
+  | "grant.add"
+  | "grant.set_capabilities"
+  | "grant.remove"
+  | "grant.remove_subject"
+  | "invite.create"
+  | "invite.revoke"
+  | "invite.redeem";
+
+/** One line of `audit.jsonl`. `ids` names records only: no secrets, tokens or emails. */
+export interface SharingAuditEntry {
+  at: string;
+  actorPrincipalId: string;
+  action: SharingAuditAction;
+  ids: Record<string, string>;
+}
+
+type AuditRecord = Omit<SharingAuditEntry, "at">;
+
+interface Written<T> {
+  result: T;
+  /** Null means the operation changed nothing, so nothing is written. */
+  audit: AuditRecord | null;
+}
+
+interface PersonUpsert {
+  person: Person;
+  change: "created" | "updated" | "none";
+}
+
+/**
+ * Daemon-owned sharing state: people, groups, spaces, workspace placements, private
+ * marks, grants and invitations (docs/sharing.md). Every public method is one
+ * transaction: it runs alone, and either persists completely or changes nothing.
+ *
+ * The store records who acted but decides no policy. Callers authorize each change;
+ * issuing a grant or invitation additionally runs the caller's `canIssue` check
+ * against the state inside the transaction.
+ */
+export class SharingStore {
+  private readonly directory: string;
+  private readonly filePath: string;
+  private readonly auditPath: string;
+  private state: SharingState | null = null;
+  // Set when the store file exists but cannot be parsed. Reads then admit nobody and
+  // writes throw, so the file and its grant and revocation history stay intact.
+  private unreadable = false;
+  // Loads and writes run one at a time so concurrent changes never drop each other.
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(directory: string) {
+    this.directory = join(directory, DIRECTORY_NAME);
+    this.filePath = join(this.directory, FILE_NAME);
+    this.auditPath = join(this.directory, AUDIT_FILE_NAME);
+  }
+
+  snapshot(): Promise<SharingSnapshotRead> {
+    const unreadable: SharingSnapshotRead = {
+      readable: false,
+      snapshot: toSnapshot(emptyState()),
+    };
+    return this.read(unreadable, (state) => ({ readable: true, snapshot: toSnapshot(state) }));
+  }
+
+  /** Looks a person up by sign-in identity. An email never identifies a person. */
+  findPerson(key: PersonKey): Promise<Person | null> {
+    return this.read(null, (state) => {
+      const person = findByIdentity(state.persons, key);
+      return person ? structuredClone(person) : null;
+    });
+  }
+
+  /**
+   * Creates the person on their first verified sign-in and refreshes display name,
+   * avatar and email on later ones. Refuses an unverified email and a disabled person.
+   */
+  recordSignIn(signIn: SignInIdentity): Promise<Person> {
+    return this.write((draft, now) => {
+      const identity = parseSignIn(signIn);
+      if (!identity.emailVerified)
+        throw new SharingStoreError("unverified_email", "This sign-in has no verified email");
+      if (findByIdentity(draft.persons, identity)?.disabledAt)
+        throw new SharingStoreError("person_disabled", "This person is disabled");
+      return personWritten(upsertPerson(draft, identity, now));
+    });
+  }
+
+  disablePerson(personId: string, actorPrincipalId: string): Promise<Person> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const person = requirePerson(draft, personId);
+      if (person.disabledAt) return { result: person, audit: null };
+      person.disabledAt = now;
+      return {
+        result: person,
+        audit: { actorPrincipalId, action: "person.disable", ids: { personId } },
+      };
+    });
+  }
+
+  enablePerson(personId: string, actorPrincipalId: string): Promise<Person> {
+    return this.write((draft) => {
+      requireOwner(actorPrincipalId);
+      const person = requirePerson(draft, personId);
+      if (!person.disabledAt) return { result: person, audit: null };
+      person.disabledAt = null;
+      return {
+        result: person,
+        audit: { actorPrincipalId, action: "person.enable", ids: { personId } },
+      };
+    });
+  }
+
+  /** Sessions signed in before now are refused from here on. */
+  endSignIns(personId: string, actorPrincipalId: string): Promise<Person> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const person = requirePerson(draft, personId);
+      person.signInsEndedAt = now;
+      return {
+        result: person,
+        audit: { actorPrincipalId, action: "person.end_sign_ins", ids: { personId } },
+      };
+    });
+  }
+
+  createGroup(input: NewGroup, actorPrincipalId: string): Promise<ShareGroup> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const group: ShareGroup = {
+        id: newId("grp_"),
+        name: normalizeName(input.name),
+        memberPersonIds: knownPersonIds(draft, input.memberPersonIds),
+        createdAt: now,
+        updatedAt: now,
+      };
+      draft.groups.push(group);
+      return {
+        result: group,
+        audit: { actorPrincipalId, action: "group.create", ids: { groupId: group.id } },
+      };
+    });
+  }
+
+  renameGroup(groupId: string, name: string, actorPrincipalId: string): Promise<ShareGroup> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const group = requireGroup(draft, groupId);
+      group.name = normalizeName(name);
+      group.updatedAt = now;
+      return {
+        result: group,
+        audit: { actorPrincipalId, action: "group.rename", ids: { groupId } },
+      };
+    });
+  }
+
+  setGroupMembers(
+    groupId: string,
+    memberPersonIds: readonly string[],
+    actorPrincipalId: string,
+  ): Promise<ShareGroup> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const group = requireGroup(draft, groupId);
+      group.memberPersonIds = knownPersonIds(draft, memberPersonIds);
+      group.updatedAt = now;
+      return {
+        result: group,
+        audit: { actorPrincipalId, action: "group.set_members", ids: { groupId } },
+      };
+    });
+  }
+
+  /** Deletes the group, every grant made to it, and its link from pending invitations. */
+  deleteGroup(groupId: string, actorPrincipalId: string): Promise<void> {
+    return this.write((draft) => {
+      requireOwner(actorPrincipalId);
+      requireGroup(draft, groupId);
+      draft.groups = draft.groups.filter((group) => group.id !== groupId);
+      draft.grants = draft.grants.filter((grant) => !isSubject(grant, "group", groupId));
+      for (const invite of draft.invites) if (invite.groupId === groupId) invite.groupId = null;
+      return {
+        result: undefined,
+        audit: { actorPrincipalId, action: "group.delete", ids: { groupId } },
+      };
+    });
+  }
+
+  createSpace(input: NewSpace, actorPrincipalId: string): Promise<ShareSpace> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      if (input.parentSpaceId !== null) requireOpenSpace(draft, input.parentSpaceId);
+      const space: ShareSpace = {
+        id: newId("spc_"),
+        name: normalizeName(input.name),
+        parentSpaceId: input.parentSpaceId,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+      };
+      draft.spaces.push(space);
+      return {
+        result: space,
+        audit: { actorPrincipalId, action: "space.create", ids: { spaceId: space.id } },
+      };
+    });
+  }
+
+  renameSpace(spaceId: string, name: string, actorPrincipalId: string): Promise<ShareSpace> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const space = requireSpace(draft, spaceId);
+      space.name = normalizeName(name);
+      space.updatedAt = now;
+      return {
+        result: space,
+        audit: { actorPrincipalId, action: "space.rename", ids: { spaceId } },
+      };
+    });
+  }
+
+  /** Moves a space under another space, or to the root with null. */
+  moveSpace(
+    spaceId: string,
+    parentSpaceId: string | null,
+    actorPrincipalId: string,
+  ): Promise<ShareSpace> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const space = requireSpace(draft, spaceId);
+      if (parentSpaceId !== null) {
+        requireOpenSpace(draft, parentSpaceId);
+        if (isSpaceAtOrBelow(draft, parentSpaceId, spaceId))
+          throw new SharingStoreError("space_cycle", "A space cannot move into itself");
+      }
+      space.parentSpaceId = parentSpaceId;
+      space.updatedAt = now;
+      const ids = { spaceId, parentSpaceId: parentSpaceId ?? "root" };
+      return { result: space, audit: { actorPrincipalId, action: "space.move", ids } };
+    });
+  }
+
+  archiveSpace(spaceId: string, actorPrincipalId: string): Promise<ShareSpace> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const space = requireSpace(draft, spaceId);
+      if (space.archivedAt) return { result: space, audit: null };
+      space.archivedAt = now;
+      space.updatedAt = now;
+      return {
+        result: space,
+        audit: { actorPrincipalId, action: "space.archive", ids: { spaceId } },
+      };
+    });
+  }
+
+  /**
+   * Places a workspace in a space, or directly under the root with null. The first
+   * placement creates the workspace's record, which is what makes it reachable.
+   */
+  setWorkspaceSpace(
+    workspaceId: string,
+    spaceId: string | null,
+    actorPrincipalId: string,
+  ): Promise<ShareWorkspacePlacement> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      if (spaceId !== null) requireOpenSpace(draft, spaceId);
+      const placement = placementOf(draft, workspaceId, now);
+      placement.spaceId = spaceId;
+      placement.updatedAt = now;
+      const ids = { workspaceId, spaceId: spaceId ?? "root" };
+      return { result: placement, audit: { actorPrincipalId, action: "workspace.set_space", ids } };
+    });
+  }
+
+  /**
+   * Chooses how a workspace runs code for people other than the owner. Owner only:
+   * `trusted_host` lets the people it names act as the Host account.
+   */
+  setWorkspaceExecution(
+    workspaceId: string,
+    choice: ExecutionChoice,
+    actorPrincipalId: string,
+  ): Promise<ShareWorkspacePlacement> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const placement = placementOf(draft, workspaceId, now);
+      if (choice.mode === "trusted_host") {
+        placement.execution = {
+          mode: "trusted_host",
+          personIds: trustablePersonIds(draft, choice.personIds),
+          acceptedAt: now,
+          acceptedBy: actorPrincipalId,
+        };
+      } else {
+        placement.execution = choice;
+      }
+      placement.updatedAt = now;
+      const ids = { workspaceId, mode: choice.mode };
+      return {
+        result: placement,
+        audit: { actorPrincipalId, action: "workspace.set_execution", ids },
+      };
+    });
+  }
+
+  setPrivate(place: PlaceRef, actorPrincipalId: string): Promise<void> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const known = requireKnownPlace(draft, place);
+      const key = placeKey(known);
+      if (draft.privateMarks.some((mark) => placeKey(mark.place) === key))
+        return { result: undefined, audit: null };
+      draft.privateMarks.push({ place: known, markedAt: now });
+      return {
+        result: undefined,
+        audit: { actorPrincipalId, action: "private.set", ids: { place: key } },
+      };
+    });
+  }
+
+  clearPrivate(place: PlaceRef, actorPrincipalId: string): Promise<void> {
+    return this.write((draft) => {
+      requireOwner(actorPrincipalId);
+      const key = placeKey(place);
+      const remaining = draft.privateMarks.filter((mark) => placeKey(mark.place) !== key);
+      if (remaining.length === draft.privateMarks.length) return { result: undefined, audit: null };
+      draft.privateMarks = remaining;
+      return {
+        result: undefined,
+        audit: { actorPrincipalId, action: "private.clear", ids: { place: key } },
+      };
+    });
+  }
+
+  addGrant(input: NewGrant, authority: IssuingAuthority): Promise<ShareGrant> {
+    return this.write((draft, now) => {
+      const subject = requireKnownSubject(draft, input.subject);
+      const place = requireKnownPlace(draft, input.place);
+      const capabilities = normalizeCapabilities(input.capabilities);
+      requireIssuer(draft, authority, { place, capabilities, joinsGroupId: null });
+      const grant: ShareGrant = {
+        id: newId("sgr_"),
+        subject,
+        place,
+        capabilities,
+        preset: input.preset,
+        issuerPrincipalId: authority.principalId,
+        createdAt: now,
+        expiresAt: input.expiresAt === null ? null : futureTimestamp(input.expiresAt, now),
+      };
+      draft.grants.push(grant);
+      return {
+        result: grant,
+        audit: {
+          actorPrincipalId: authority.principalId,
+          action: "grant.add",
+          ids: { grantId: grant.id, subject: subjectKey(subject), place: placeKey(place) },
+        },
+      };
+    });
+  }
+
+  /**
+   * Replaces a grant's capabilities. The acting principal becomes the grant's issuer,
+   * so the new list lives and dies with the authority that was checked for it.
+   */
+  setGrantCapabilities(
+    grantId: string,
+    input: GrantCapabilities,
+    authority: IssuingAuthority,
+  ): Promise<ShareGrant> {
+    return this.write((draft) => {
+      const grant = requireGrant(draft, grantId);
+      const capabilities = normalizeCapabilities(input.capabilities);
+      requireIssuer(draft, authority, { place: grant.place, capabilities, joinsGroupId: null });
+      grant.capabilities = capabilities;
+      grant.preset = input.preset;
+      grant.issuerPrincipalId = authority.principalId;
+      return {
+        result: grant,
+        audit: {
+          actorPrincipalId: authority.principalId,
+          action: "grant.set_capabilities",
+          ids: { grantId },
+        },
+      };
+    });
+  }
+
+  removeGrant(grantId: string, actorPrincipalId: string): Promise<void> {
+    return this.write((draft) => {
+      requireOwner(actorPrincipalId);
+      requireGrant(draft, grantId);
+      draft.grants = draft.grants.filter((grant) => grant.id !== grantId);
+      return {
+        result: undefined,
+        audit: { actorPrincipalId, action: "grant.remove", ids: { grantId } },
+      };
+    });
+  }
+
+  /** Removes every grant made directly to a person or group. Resolves to how many went. */
+  removeGrantsOfSubject(subject: ShareSubject, actorPrincipalId: string): Promise<number> {
+    return this.write((draft) => {
+      requireOwner(actorPrincipalId);
+      const remaining = draft.grants.filter((grant) => !isSubject(grant, subject.kind, subject.id));
+      const removed = draft.grants.length - remaining.length;
+      if (removed === 0) return { result: 0, audit: null };
+      draft.grants = remaining;
+      const ids = { subject: subjectKey(subject), removed: String(removed) };
+      return { result: removed, audit: { actorPrincipalId, action: "grant.remove_subject", ids } };
+    });
+  }
+
+  createInvite(input: NewInvite, authority: IssuingAuthority): Promise<IssuedInvite> {
+    return this.write((draft, now) => {
+      const place = requireKnownPlace(draft, input.place);
+      const capabilities = normalizeCapabilities(input.capabilities);
+      if (input.groupId !== null) requireGroup(draft, input.groupId);
+      // Joining a group inherits every grant the group holds anywhere, which a check
+      // at one place cannot cover, so only the owner invites people into a group.
+      if (input.groupId !== null) requireOwner(authority.principalId);
+      requireIssuer(draft, authority, { place, capabilities, joinsGroupId: input.groupId });
+      const secret = randomBytes(32).toString("base64url");
+      const invite: StoredInvite = {
+        id: randomBytes(8).toString("hex"),
+        place,
+        capabilities,
+        preset: input.preset,
+        groupId: input.groupId,
+        emailAllowlist: normalizeAllowlist(input.emailAllowlist),
+        issuerPrincipalId: authority.principalId,
+        createdAt: now,
+        expiresAt: futureTimestamp(input.expiresAt, now),
+        maxUses: input.maxUses,
+        uses: 0,
+        revokedAt: null,
+        secretHash: hashSecret(secret),
+        redeemedPersonIds: [],
+      };
+      draft.invites.push(invite);
+      return {
+        result: { invite: toPublicInvite(invite), token: `${TOKEN_PREFIX}.${invite.id}.${secret}` },
+        audit: {
+          actorPrincipalId: authority.principalId,
+          action: "invite.create",
+          ids: { inviteId: invite.id, place: placeKey(place) },
+        },
+      };
+    });
+  }
+
+  /** Every invitation, including revoked, expired and used-up ones, without its secret hash. */
+  listInvites(): Promise<ShareInvite[]> {
+    return this.read([], (state) => state.invites.map(toPublicInvite));
+  }
+
+  revokeInvite(inviteId: string, actorPrincipalId: string): Promise<ShareInvite> {
+    return this.write((draft, now) => {
+      requireOwner(actorPrincipalId);
+      const invite = draft.invites.find((candidate) => candidate.id === inviteId);
+      if (!invite) throw new SharingStoreError("not_found", "Unknown invitation");
+      if (invite.revokedAt) return { result: toPublicInvite(invite), audit: null };
+      invite.revokedAt = now;
+      return {
+        result: toPublicInvite(invite),
+        audit: { actorPrincipalId, action: "invite.revoke", ids: { inviteId } },
+      };
+    });
+  }
+
+  /**
+   * Redeems an invitation for a verified sign-in: finds or creates the person, then
+   * adds the invitation's grant and group membership once. Every refusal throws the
+   * same `invite_refused` error, so a caller cannot learn which check failed.
+   */
+  redeemInvite(token: string, signIn: SignInIdentity): Promise<InviteRedemption> {
+    return this.write<InviteRedemption>((draft, now) => {
+      // Shape errors are independent of the token, so they reveal nothing about it.
+      const identity = parseSignIn(signIn);
+      const invite = matchInvite(draft.invites, token);
+      if (!invite || !isRedeemableBy(invite, identity, now)) throw inviteRefused();
+      const existing = findByIdentity(draft.persons, identity);
+      if (existing?.disabledAt) throw inviteRefused();
+      if (existing && invite.redeemedPersonIds.includes(existing.id)) {
+        const refreshed = upsertPerson(draft, identity, now);
+        return {
+          result: { person: refreshed.person, invite: toPublicInvite(invite), grant: null },
+          audit: personWritten(refreshed).audit,
+        };
+      }
+      if (invite.uses >= invite.maxUses) throw inviteRefused();
+
+      const { person } = upsertPerson(draft, identity, now);
+      const grant: ShareGrant = {
+        id: newId("sgr_"),
+        subject: { kind: "person", id: person.id },
+        place: invite.place,
+        capabilities: invite.capabilities,
+        preset: invite.preset,
+        // The inviter's authority backs this grant, so it stops applying with theirs.
+        issuerPrincipalId: invite.issuerPrincipalId,
+        createdAt: now,
+        expiresAt: null,
+      };
+      draft.grants.push(grant);
+      const group = draft.groups.find((candidate) => candidate.id === invite.groupId);
+      if (group && !group.memberPersonIds.includes(person.id)) {
+        group.memberPersonIds.push(person.id);
+        group.updatedAt = now;
+      }
+      invite.uses += 1;
+      invite.redeemedPersonIds.push(person.id);
+      return {
+        result: { person, invite: toPublicInvite(invite), grant },
+        audit: {
+          actorPrincipalId: personSessionPrincipalId(person.id),
+          action: "invite.redeem",
+          ids: { inviteId: invite.id, personId: person.id, grantId: grant.id },
+        },
+      };
+    });
+  }
+
+  private read<T>(whenUnreadable: T, operation: (state: SharingState) => T): Promise<T> {
+    return this.enqueue(async () => {
+      const state = await this.load();
+      return state ? operation(state) : whenUnreadable;
+    });
+  }
+
+  /**
+   * Runs one change against a private copy of the state. A throw leaves the stored
+   * state untouched. The audit line is written before the state, so a change is
+   * never persisted without its record.
+   */
+  private write<T>(operation: (draft: SharingState, now: string) => Written<T>): Promise<T> {
+    return this.enqueue(async () => {
+      const state = await this.load();
+      if (!state)
+        throw new SharingStoreError(
+          "store_unreadable",
+          `The sharing store is unreadable; repair or remove ${FILE_NAME}`,
+        );
+      const now = new Date(Date.now()).toISOString();
+      const draft = structuredClone(state);
+      const { result, audit } = operation(draft, now);
+      if (!audit) return result;
+      // Never write a file this store could not read back.
+      const next = StoreFileSchema.safeParse(draft);
+      if (!next.success) throw new SharingStoreError("invalid_input", describeIssues(next.error));
+      await this.appendAudit({ at: now, ...audit });
+      await writePrivateFileAtomic(this.filePath, `${JSON.stringify(next.data, null, 2)}\n`);
+      this.state = next.data;
+      return result;
+    });
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(operation);
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Resolves to null when the file exists but is unparseable or of another version. */
+  private async load(): Promise<SharingState | null> {
+    if (this.unreadable) return null;
+    if (this.state) return this.state;
+    let raw: string;
+    try {
+      raw = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.state = emptyState();
+      return this.state;
+    }
+    const parsed = StoreFileSchema.safeParse(safeJson(raw));
+    if (!parsed.success) {
+      this.unreadable = true;
+      return null;
+    }
+    this.state = parsed.data;
+    return this.state;
+  }
+
+  private async appendAudit(entry: SharingAuditEntry): Promise<void> {
+    ensurePrivateDirectory(this.directory);
+    await appendFile(this.auditPath, `${JSON.stringify(entry)}\n`, { mode: PRIVATE_FILE_MODE });
+    await ensurePrivateFileAsync(this.auditPath);
+  }
+}
+
+function emptyState(): SharingState {
+  return {
+    version: 1,
+    persons: [],
+    groups: [],
+    spaces: [],
+    placements: [],
+    privateMarks: [],
+    grants: [],
+    invites: [],
+  };
+}
+
+function toSnapshot(state: SharingState): SharingSnapshot {
+  return structuredClone({
+    persons: state.persons,
+    groups: state.groups,
+    spaces: state.spaces,
+    placements: state.placements,
+    privateMarks: state.privateMarks,
+    grants: state.grants,
+  });
+}
+
+function toPublicInvite(invite: StoredInvite): ShareInvite {
+  const { secretHash: _secretHash, redeemedPersonIds: _redeemedPersonIds, ...shown } = invite;
+  return structuredClone(shown);
+}
+
+function hashSecret(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex");
+}
+
+function newId(prefix: "per_" | "grp_" | "spc_" | "sgr_"): string {
+  return `${prefix}${randomBytes(8).toString("hex")}`;
+}
+
+function inviteRefused(): SharingStoreError {
+  return new SharingStoreError("invite_refused", "This invitation cannot be used");
+}
+
+/**
+ * Finds the invitation a token names and proves. The hash comparison runs even for
+ * an unknown ID, in constant time, so timing does not reveal which IDs exist.
+ */
+function matchInvite(invites: StoredInvite[], token: string): StoredInvite | null {
+  const [prefix, id, secret, ...rest] = token.split(".");
+  if (prefix !== TOKEN_PREFIX || rest.length > 0) return null;
+  if (!id || !INVITE_ID_PATTERN.test(id) || !secret || !SECRET_PATTERN.test(secret)) return null;
+  const invite = invites.find((candidate) => candidate.id === id);
+  const expected = Buffer.from(invite ? invite.secretHash : "0".repeat(64), "hex");
+  const actual = Buffer.from(hashSecret(secret), "hex");
+  return timingSafeEqual(expected, actual) && invite ? invite : null;
+}
+
+function isRedeemableBy(invite: StoredInvite, identity: SignInIdentity, now: string): boolean {
+  // An unparseable expiry compares false and so counts as expired.
+  const isLive = invite.revokedAt === null && Date.parse(invite.expiresAt) > Date.parse(now);
+  if (!isLive || !identity.emailVerified) return false;
+  if (invite.emailAllowlist === null) return true;
+  const email = identity.email.trim().toLowerCase();
+  return invite.emailAllowlist.some((allowed) => allowed.toLowerCase() === email);
+}
+
+function parseSignIn(signIn: SignInIdentity): SignInIdentity {
+  const parsed = SignInIdentitySchema.safeParse(signIn);
+  if (!parsed.success) throw new SharingStoreError("invalid_input", describeIssues(parsed.error));
+  return parsed.data;
+}
+
+function findByIdentity(persons: Person[], key: PersonKey): Person | undefined {
+  return persons.find((person) =>
+    person.identities.some(
+      (identity) => identity.issuer === key.issuer && identity.subject === key.subject,
+    ),
+  );
+}
+
+/** Finds the person by `(issuer, subject)` or creates them; the caller has checked the email is verified. */
+function upsertPerson(draft: SharingState, signIn: SignInIdentity, now: string): PersonUpsert {
+  const displayName = (signIn.displayName.trim() || signIn.email).slice(0, NAME_LIMIT);
+  const isUsableAvatar = signIn.avatarUrl !== null && signIn.avatarUrl.length <= AVATAR_URL_LIMIT;
+  const avatarUrl = isUsableAvatar ? signIn.avatarUrl : null;
+  const existing = findByIdentity(draft.persons, signIn);
+  if (!existing) {
+    const person: Person = {
+      id: newId("per_"),
+      displayName,
+      avatarUrl,
+      identities: [
+        {
+          provider: signIn.provider,
+          issuer: signIn.issuer,
+          subject: signIn.subject,
+          email: signIn.email,
+          emailVerified: true,
+          linkedAt: now,
+        },
+      ],
+      createdAt: now,
+      disabledAt: null,
+      signInsEndedAt: null,
+    };
+    draft.persons.push(person);
+    return { person, change: "created" };
+  }
+  const before = JSON.stringify(existing);
+  existing.displayName = displayName;
+  existing.avatarUrl = avatarUrl;
+  for (const identity of existing.identities) {
+    if (identity.issuer !== signIn.issuer || identity.subject !== signIn.subject) continue;
+    identity.email = signIn.email;
+    identity.emailVerified = true;
+  }
+  const change = JSON.stringify(existing) === before ? "none" : "updated";
+  return { person: existing, change };
+}
+
+function personWritten({ person, change }: PersonUpsert): Written<Person> {
+  if (change === "none") return { result: person, audit: null };
+  const action = change === "created" ? "person.create" : "person.update";
+  const actorPrincipalId = personSessionPrincipalId(person.id);
+  return { result: person, audit: { actorPrincipalId, action, ids: { personId: person.id } } };
+}
+
+function requirePerson(state: SharingState, personId: string): Person {
+  const person = state.persons.find((candidate) => candidate.id === personId);
+  if (!person) throw new SharingStoreError("not_found", "Unknown person");
+  return person;
+}
+
+function requireGroup(state: SharingState, groupId: string): ShareGroup {
+  const group = state.groups.find((candidate) => candidate.id === groupId);
+  if (!group) throw new SharingStoreError("not_found", "Unknown group");
+  return group;
+}
+
+function requireSpace(state: SharingState, spaceId: string): ShareSpace {
+  const space = state.spaces.find((candidate) => candidate.id === spaceId);
+  if (!space) throw new SharingStoreError("not_found", "Unknown space");
+  return space;
+}
+
+/** A space that can receive children: it exists and is not archived. */
+function requireOpenSpace(state: SharingState, spaceId: string): ShareSpace {
+  const space = requireSpace(state, spaceId);
+  if (space.archivedAt) throw new SharingStoreError("space_archived", "That space is archived");
+  return space;
+}
+
+function requireGrant(state: SharingState, grantId: string): ShareGrant {
+  const grant = state.grants.find((candidate) => candidate.id === grantId);
+  if (!grant) throw new SharingStoreError("not_found", "Unknown grant");
+  return grant;
+}
+
+/**
+ * Spaces are the only places this store owns, so only they are checked for
+ * existence. Workspaces, threads and things are named by reference.
+ */
+function requireKnownPlace(state: SharingState, place: PlaceRef): PlaceRef {
+  const parsed = PlaceRefSchema.safeParse(place);
+  if (!parsed.success) throw new SharingStoreError("invalid_input", describeIssues(parsed.error));
+  if (parsed.data.kind === "space") requireSpace(state, parsed.data.id);
+  return parsed.data;
+}
+
+function requireKnownSubject(state: SharingState, subject: ShareSubject): ShareSubject {
+  const parsed = ShareSubjectSchema.safeParse(subject);
+  if (!parsed.success) throw new SharingStoreError("invalid_input", describeIssues(parsed.error));
+  if (parsed.data.kind === "person") requirePerson(state, parsed.data.id);
+  else requireGroup(state, parsed.data.id);
+  return parsed.data;
+}
+
+function requireIssuer(
+  state: SharingState,
+  authority: IssuingAuthority,
+  request: Omit<IssueRequest, "snapshot">,
+): void {
+  if (authority.canIssue({ ...request, snapshot: toSnapshot(state) })) return;
+  throw new SharingStoreError("not_authorized", "You cannot share those capabilities here");
+}
+
+/** People who can be trusted with the Host account: at least one, each known and enabled. */
+function trustablePersonIds(state: SharingState, personIds: readonly string[]): string[] {
+  const unique = knownPersonIds(state, personIds);
+  if (unique.length === 0)
+    throw new SharingStoreError("invalid_input", "trusted_host must name at least one person");
+  for (const personId of unique)
+    if (requirePerson(state, personId).disabledAt)
+      throw new SharingStoreError("person_disabled", "A disabled person cannot be trusted");
+  return unique;
+}
+
+/**
+ * People, groups, spaces, placements, private marks and removals change who can reach
+ * what, and stay with the owner until the session guard delegates any of them.
+ */
+function requireOwner(actorPrincipalId: string): void {
+  if (actorPrincipalId === OWNER_PRINCIPAL_ID) return;
+  throw new SharingStoreError("not_authorized", "Only the owner can do this");
+}
+
+function knownPersonIds(state: SharingState, personIds: readonly string[]): string[] {
+  const unique = [...new Set(personIds)];
+  for (const personId of unique) requirePerson(state, personId);
+  return unique;
+}
+
+/**
+ * The workspace's record. A workspace without one is unreachable, so creating it
+ * here, outside every space and with execution unset, is what first shares it.
+ */
+function placementOf(draft: SharingState, workspaceId: string, now: string) {
+  const existing = draft.placements.find((placement) => placement.workspaceId === workspaceId);
+  if (existing) return existing;
+  const placement: ShareWorkspacePlacement = {
+    workspaceId,
+    spaceId: null,
+    execution: { mode: "unset" },
+    updatedAt: now,
+  };
+  draft.placements.push(placement);
+  return placement;
+}
+
+/** Walks up from `spaceId`; the visited set stops a cycle already present in a damaged file. */
+function isSpaceAtOrBelow(state: SharingState, spaceId: string, ancestorId: string): boolean {
+  const visited = new Set<string>();
+  let cursor: string | null = spaceId;
+  while (cursor !== null && !visited.has(cursor)) {
+    if (cursor === ancestorId) return true;
+    visited.add(cursor);
+    const current: string = cursor;
+    const space = state.spaces.find((candidate) => candidate.id === current);
+    cursor = space ? space.parentSpaceId : null;
+  }
+  return false;
+}
+
+function isSubject(grant: ShareGrant, kind: ShareSubject["kind"], id: string): boolean {
+  return grant.subject.kind === kind && grant.subject.id === id;
+}
+
+function placeKey(place: PlaceRef): string {
+  return place.kind === "root" ? "root" : `${place.kind}:${place.id}`;
+}
+
+function subjectKey(subject: ShareSubject): string {
+  return `${subject.kind}:${subject.id}`;
+}
+
+function normalizeName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > NAME_LIMIT)
+    throw new SharingStoreError("invalid_input", `A name needs 1 to ${NAME_LIMIT} characters`);
+  return trimmed;
+}
+
+/** Validated, deduplicated and in the declared order, so equal lists are stored identically. */
+function normalizeCapabilities(capabilities: readonly ShareCapability[]): ShareCapability[] {
+  const parsed = z.array(ShareCapabilitySchema).min(1).safeParse(capabilities);
+  if (!parsed.success) throw new SharingStoreError("invalid_input", describeIssues(parsed.error));
+  return SHARE_CAPABILITIES.filter((capability) => parsed.data.includes(capability));
+}
+
+function normalizeAllowlist(emails: readonly string[] | null): string[] | null {
+  if (emails === null) return null;
+  const unique = [...new Set(emails.map((email) => email.trim().toLowerCase()))];
+  if (unique.length === 0)
+    throw new SharingStoreError("invalid_input", "An email allowlist needs at least one address");
+  return unique;
+}
+
+function futureTimestamp(value: string, now: string): string {
+  const time = Date.parse(value);
+  if (!(time > Date.parse(now)))
+    throw new SharingStoreError("invalid_input", "expiresAt must be a future ISO timestamp");
+  return new Date(time).toISOString();
+}
+
+function describeIssues(error: z.ZodError): string {
+  return error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ");
+}
+
+function safeJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}

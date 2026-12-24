@@ -1,0 +1,281 @@
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import type { ShareInvite } from "@getpaseo/protocol/sharing";
+import {
+  SharingStore,
+  type IssuingAuthority,
+  type NewInvite,
+  type SignInIdentity,
+} from "./sharing-store.js";
+
+const OWNER: IssuingAuthority = { principalId: "owner", canIssue: () => true };
+const WORKSPACE = { kind: "workspace", id: "ws-1" } as const;
+
+function signIn(overrides: Partial<SignInIdentity> = {}): SignInIdentity {
+  return {
+    provider: "google",
+    issuer: "https://accounts.google.com",
+    subject: "subject-1",
+    email: "Ada@Example.com",
+    emailVerified: true,
+    displayName: "Ada",
+    avatarUrl: null,
+    ...overrides,
+  };
+}
+
+function inviteInput(overrides: Partial<NewInvite> = {}): NewInvite {
+  return {
+    place: WORKSPACE,
+    capabilities: ["thread.read", "place.read", "place.read"],
+    preset: null,
+    groupId: null,
+    emailAllowlist: null,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    maxUses: 1,
+    ...overrides,
+  };
+}
+
+interface Attempt {
+  token: string;
+  identity?: SignInIdentity;
+  clockSkewMs?: number;
+}
+
+interface RefusalCase {
+  name: string;
+  invite?: Partial<NewInvite>;
+  arrange(sharing: SharingStore, token: string, invite: ShareInvite): Promise<Attempt>;
+}
+
+const REFUSALS: RefusalCase[] = [
+  {
+    name: "a wrong secret",
+    arrange: async (_sharing, token) => ({ token: `${token.slice(0, -4)}AAAA` }),
+  },
+  {
+    name: "an unknown invitation",
+    arrange: async (_sharing, token) => ({
+      token: `pvsi.0000000000000000.${token.split(".")[2]}`,
+    }),
+  },
+  { name: "a malformed token", arrange: async () => ({ token: "pvsi.nope" }) },
+  {
+    name: "a revoked invitation",
+    arrange: async (sharing, token, invite) => {
+      await sharing.revokeInvite(invite.id, "owner");
+      return { token };
+    },
+  },
+  {
+    name: "an expired invitation",
+    arrange: async (_sharing, token) => ({ token, clockSkewMs: 120_000 }),
+  },
+  {
+    name: "an exhausted invitation",
+    arrange: async (sharing, token) => {
+      await sharing.redeemInvite(token, signIn({ subject: "someone-else" }));
+      return { token };
+    },
+  },
+  {
+    name: "an unverified email",
+    arrange: async (_sharing, token) => ({ token, identity: signIn({ emailVerified: false }) }),
+  },
+  {
+    name: "an email outside the allowlist",
+    invite: { emailAllowlist: ["grace@example.com"] },
+    arrange: async (_sharing, token) => ({ token }),
+  },
+  {
+    name: "a disabled person",
+    arrange: async (sharing, token) => {
+      const person = await sharing.recordSignIn(signIn());
+      await sharing.disablePerson(person.id, "owner");
+      return { token };
+    },
+  },
+];
+
+describe("sharing store", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  function store() {
+    const dir = mkdtempSync(join(tmpdir(), "sharing-store-"));
+    dirs.push(dir);
+    return { dir, sharing: new SharingStore(dir) };
+  }
+
+  test("redeeming an invitation admits the person once, however often it is redeemed", async () => {
+    const { dir, sharing } = store();
+    const group = await sharing.createGroup({ name: "Reviewers", memberPersonIds: [] }, "owner");
+    const { invite, token } = await sharing.createInvite(
+      inviteInput({ groupId: group.id, emailAllowlist: [" ADA@example.com "], maxUses: 2 }),
+      OWNER,
+    );
+    expect(token).toMatch(/^pvsi\.[0-9a-f]{16}\.[A-Za-z0-9_-]{43}$/);
+
+    const first = await sharing.redeemInvite(token, signIn());
+    expect(first.grant).toMatchObject({
+      subject: { kind: "person", id: first.person.id },
+      place: WORKSPACE,
+      capabilities: ["place.read", "thread.read"],
+      issuerPrincipalId: "owner",
+    });
+
+    const second = await sharing.redeemInvite(token, signIn({ displayName: "Ada L." }));
+    expect(second.grant).toBeNull();
+    expect(second.person).toMatchObject({ id: first.person.id, displayName: "Ada L." });
+
+    const { snapshot } = await sharing.snapshot();
+    expect(snapshot.persons).toHaveLength(1);
+    expect(snapshot.grants).toHaveLength(1);
+    expect(snapshot.groups[0].memberPersonIds).toEqual([first.person.id]);
+    await expect(sharing.listInvites()).resolves.toMatchObject([{ id: invite.id, uses: 1 }]);
+
+    // Neither file can be used to rebuild the token, and the audit log names no email.
+    const secret = token.split(".")[2];
+    const stored = readFileSync(join(dir, "sharing", "sharing.json"), "utf8");
+    const audit = readFileSync(join(dir, "sharing", "audit.jsonl"), "utf8");
+    expect(stored).not.toContain(secret);
+    expect(audit).not.toContain(secret);
+    expect(audit.toLowerCase()).not.toContain("example.com");
+    expect(
+      audit
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).action),
+    ).toEqual(["group.create", "invite.create", "invite.redeem", "person.update"]);
+  });
+
+  test.each(REFUSALS)("refuses $name with the one invitation error", async (refusal) => {
+    const { sharing } = store();
+    const { invite, token } = await sharing.createInvite(inviteInput(refusal.invite), OWNER);
+    const attempt = await refusal.arrange(sharing, token, invite);
+    const grantsBefore = (await sharing.snapshot()).snapshot.grants.length;
+
+    const realNow = Date.now;
+    Date.now = () => realNow() + (attempt.clockSkewMs ?? 0);
+    try {
+      await expect(
+        sharing.redeemInvite(attempt.token, attempt.identity ?? signIn()),
+      ).rejects.toMatchObject({
+        code: "invite_refused",
+        message: "This invitation cannot be used",
+      });
+    } finally {
+      Date.now = realNow;
+    }
+    expect((await sharing.snapshot()).snapshot.grants).toHaveLength(grantsBefore);
+  });
+
+  test("a person is found by issuer and subject, never by email", async () => {
+    const { sharing } = store();
+    const ada = await sharing.recordSignIn(signIn());
+    await expect(
+      sharing.recordSignIn(signIn({ subject: "subject-2", emailVerified: false })),
+    ).rejects.toMatchObject({ code: "unverified_email" });
+
+    // The same verified email under another subject is a different person.
+    const other = await sharing.recordSignIn(signIn({ subject: "subject-2" }));
+    expect(other.id).not.toBe(ada.id);
+
+    const renamed = await sharing.recordSignIn(signIn({ email: "ada@new.example" }));
+    expect(renamed.id).toBe(ada.id);
+    expect(renamed.identities).toMatchObject([{ email: "ada@new.example" }]);
+    await expect(
+      sharing.findPerson({ issuer: "https://accounts.google.com", subject: "Ada@Example.com" }),
+    ).resolves.toBeNull();
+    expect((await sharing.snapshot()).snapshot.persons).toHaveLength(2);
+  });
+
+  test("an unreadable store admits nobody and is never overwritten", async () => {
+    for (const damaged of ["{ not json", JSON.stringify({ version: 2, persons: [] })]) {
+      const { dir, sharing: first } = store();
+      const { token } = await first.createInvite(inviteInput(), OWNER);
+      await first.redeemInvite(token, signIn());
+      const file = join(dir, "sharing", "sharing.json");
+      writeFileSync(file, damaged);
+
+      const reopened = new SharingStore(dir);
+      await expect(reopened.snapshot()).resolves.toMatchObject({
+        readable: false,
+        snapshot: { persons: [], grants: [], placements: [] },
+      });
+      await expect(reopened.findPerson(signIn())).resolves.toBeNull();
+      await expect(reopened.listInvites()).resolves.toEqual([]);
+      await expect(reopened.recordSignIn(signIn())).rejects.toMatchObject({
+        code: "store_unreadable",
+      });
+      await expect(reopened.redeemInvite(token, signIn())).rejects.toMatchObject({
+        code: "store_unreadable",
+      });
+      expect(readFileSync(file, "utf8")).toBe(damaged);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("keeps its files private", async () => {
+    const { dir, sharing } = store();
+    await sharing.createSpace({ name: "Shared", parentSpaceId: null }, "owner");
+    const mode = (name: string) => statSync(join(dir, name)).mode & 0o777;
+    expect(mode("sharing")).toBe(0o700);
+    expect(mode("sharing/sharing.json")).toBe(0o600);
+    expect(mode("sharing/audit.jsonl")).toBe(0o600);
+  });
+
+  test("only the owner sets execution, and trusted_host names known people", async () => {
+    const { sharing } = store();
+    const ada = await sharing.recordSignIn(signIn());
+    await expect(
+      sharing.setWorkspaceExecution(
+        WORKSPACE.id,
+        { mode: "sandboxed", targetId: "box-1" },
+        `person:${ada.id}`,
+      ),
+    ).rejects.toMatchObject({ code: "not_authorized" });
+    await expect(
+      sharing.setWorkspaceExecution(
+        WORKSPACE.id,
+        { mode: "trusted_host", personIds: [ada.id, "per_00000000000000aa"] },
+        "owner",
+      ),
+    ).rejects.toMatchObject({ code: "not_found" });
+    // A refused choice records nothing, so the workspace stays unreachable.
+    expect((await sharing.snapshot()).snapshot.placements).toEqual([]);
+
+    await expect(
+      sharing.setWorkspaceExecution(
+        WORKSPACE.id,
+        { mode: "trusted_host", personIds: [ada.id, ada.id] },
+        "owner",
+      ),
+    ).resolves.toMatchObject({
+      execution: { mode: "trusted_host", personIds: [ada.id], acceptedBy: "owner" },
+    });
+  });
+
+  test("a space cannot move into itself, a descendant or an archived space", async () => {
+    const { sharing } = store();
+    const top = await sharing.createSpace({ name: "Top", parentSpaceId: null }, "owner");
+    const middle = await sharing.createSpace({ name: "Middle", parentSpaceId: top.id }, "owner");
+    const leaf = await sharing.createSpace({ name: "Leaf", parentSpaceId: middle.id }, "owner");
+    for (const target of [top.id, leaf.id])
+      await expect(sharing.moveSpace(top.id, target, "owner")).rejects.toMatchObject({
+        code: "space_cycle",
+      });
+
+    const attic = await sharing.createSpace({ name: "Attic", parentSpaceId: null }, "owner");
+    await sharing.archiveSpace(attic.id, "owner");
+    await expect(sharing.moveSpace(leaf.id, attic.id, "owner")).rejects.toMatchObject({
+      code: "space_archived",
+    });
+    await expect(sharing.moveSpace(leaf.id, null, "owner")).resolves.toMatchObject({
+      parentSpaceId: null,
+    });
+  });
+});

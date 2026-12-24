@@ -6218,7 +6218,7 @@ Sidebar integration review: shared state is integrated with the published Nova b
 
 - A development daemon took a private GitHub issue from its ready label to a pinned merge using separate Builder, Reviewer and Lead sessions on one Codex account. The hosted check passed and GitHub confirmed the reviewed head and merge commit. The Builder needed manual permissions to commit, push and open the pull request.
 
-- **Sharing with other people.** Design contract and schemas only: places, people, groups, capability grants, private places, invitations and per-workspace execution isolation are declared in `packages/protocol/src/sharing.ts`. Nothing evaluates or stores them, no client can reach them and no daemon advertises `sharing`. See [sharing](sharing.md).
+- **Sharing with other people.** Design contract and schemas only: places, people, groups, capability grants, private places, invitations and per-workspace execution isolation are declared in `packages/protocol/src/sharing.ts`. A pure policy engine, a private store for people, groups, grants and invitations, and workspace path confinement exist under `packages/server/src/server/sharing/` with their own tests; nothing calls them. Sessions under the reserved `person:` and `gateway:` principals are refused every operation. No client can reach any of it and no daemon advertises `sharing`. See [sharing](sharing.md).
 
 - **Linux Host adapters.** Inert source reads systemd user services through the pinned user manager and observes process identity through procfs. Linux Host provisioning, protocol support, launcher units, restarts, peer authentication, watchdog signal binding and recovery remain unimplemented. See the [Linux Host hardening](https://github.com/terran-labs/vorteo/issues/40).
 
