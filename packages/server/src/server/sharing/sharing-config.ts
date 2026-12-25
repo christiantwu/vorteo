@@ -32,6 +32,12 @@ export const SharingConfigSchema = z
       .string()
       .regex(/^[0-9a-f]{64}$/)
       .optional(),
+    /**
+     * The share gateway's public origin, the same value as its
+     * `VORTEO_SHARE_PUBLIC_ORIGIN`. The daemon only reports it to the owner's
+     * interface, which writes invitation links with it.
+     */
+    publicOrigin: z.string().min(1).max(256).optional(),
     link: z
       .object({
         /** Absolute path of the Unix socket the gateway dials. Default: inside the home. */
@@ -54,6 +60,8 @@ export interface SharingConfig {
   gatewayCredentialHash: string;
   linkSocketPath: string;
   linkSocketMode: number;
+  /** Null when the file does not name it; invitation links then cannot be written. */
+  publicOrigin: string | null;
 }
 
 interface WarnLogger {
@@ -131,7 +139,24 @@ function enabledConfig(
     gatewayCredentialHash,
     linkSocketPath,
     linkSocketMode: link?.groupAccess === true ? 0o660 : 0o600,
+    publicOrigin: parsed.publicOrigin === undefined ? null : httpsOrigin(parsed.publicOrigin),
   };
+}
+
+/**
+ * An HTTPS origin and nothing more. A link written from anything else would send the
+ * invitation token somewhere other than the gateway's own invitation page.
+ */
+function httpsOrigin(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new SharingConfigError("publicOrigin is not a URL");
+  }
+  if (url.protocol !== "https:" || url.origin !== value)
+    throw new SharingConfigError("publicOrigin is not an https origin without a path");
+  return value;
 }
 
 function isMissing(error: unknown): boolean {

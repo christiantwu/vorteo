@@ -361,6 +361,12 @@ export const SharingGetOverviewResponseSchema = z.object({
     requestId: RequestIdSchema,
     error: SharingManagementErrorSchema.nullable(),
     overview: SharingOverviewSchema.nullable(),
+    /**
+     * The share gateway's public origin, such as `https://share.example.com`, so the
+     * owner's interface can write an invitation link. Null when the daemon's sharing
+     * configuration does not name it; absent from a daemon that predates the field.
+     */
+    publicOrigin: z.string().min(1).max(256).nullable().optional(),
   }),
 });
 

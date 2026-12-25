@@ -832,7 +832,23 @@ describe("relay external socket reconnect behavior", () => {
       expect(await loadSharingConfig(paseoHome, logger)).toBeNull();
       expect(logger.warn).toHaveBeenCalledTimes(2);
       chmodSync(file, 0o600);
-      expect(await loadSharingConfig(paseoHome, logger)).toMatchObject({ linkSocketMode: 0o600 });
+      expect(await loadSharingConfig(paseoHome, logger)).toMatchObject({
+        linkSocketMode: 0o600,
+        publicOrigin: null,
+      });
+      // The share address is an https origin and nothing else, or sharing stays off.
+      writeFileSync(
+        file,
+        JSON.stringify({ ...complete, publicOrigin: "https://share.example.com" }),
+      );
+      expect(await loadSharingConfig(paseoHome, logger)).toMatchObject({
+        publicOrigin: "https://share.example.com",
+      });
+      writeFileSync(
+        file,
+        JSON.stringify({ ...complete, publicOrigin: "https://share.example.com/x" }),
+      );
+      expect(await loadSharingConfig(paseoHome, logger)).toBeNull();
     } finally {
       await server.close();
       rmSync(paseoHome, { recursive: true, force: true });

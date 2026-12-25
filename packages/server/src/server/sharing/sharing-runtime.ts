@@ -65,10 +65,12 @@ export class SharingRuntime implements SharingManagement {
   private readonly listener: ShareLinkListener;
   private readonly state: SharingState;
   private readonly logger: RuntimeLogger;
+  private readonly publicOrigin: string | null;
   private isClosed = false;
 
   constructor(config: SharingConfig, options: SharingRuntimeOptions) {
     this.state = options.state;
+    this.publicOrigin = config.publicOrigin;
     this.logger = options.logger;
     this.admission = createAdmission({
       clientId: config.googleClientId,
@@ -133,6 +135,7 @@ export class SharingRuntime implements SharingManagement {
         store: this.state.store,
         policyInput: (snapshot) => this.state.policyInputFor(snapshot),
         principalId,
+        publicOrigin: this.publicOrigin,
       },
       request,
     );

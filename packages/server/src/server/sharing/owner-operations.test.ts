@@ -48,11 +48,13 @@ function askAs(
   { store }: Stage,
   principalId: Principal,
   request: SharingManagementRequest,
+  publicOrigin?: string,
 ): Promise<SharingManagementResponse> {
   return handleSharingManagementRequest(
     {
       store,
       principalId,
+      publicOrigin,
       policyInput: (snapshot) => ({
         snapshot,
         workspaceOfThread: () => null,
@@ -197,6 +199,16 @@ interface Case {
 }
 
 const CASES: Case[] = [
+  {
+    name: "the overview reports the share address only when the daemon is configured with one",
+    run: async (world) => {
+      const request = { type: "sharing.get_overview.request", requestId: ID } as const;
+      const configured = await askAs(world, "owner", request, "https://share.example.com");
+
+      expect(payloadOf(configured).publicOrigin).toBe("https://share.example.com");
+      expect(payloadOf(await ask(world, request)).publicOrigin).toBeNull();
+    },
+  },
   {
     name: "the overview lists people, spaces, placements, grants, invitations and marks",
     run: async (world) => {

@@ -22,6 +22,8 @@ import { useScrollOverflow } from "@/components/sidebar/list-reach";
 import { InstallationNameSection } from "@/screens/settings/general/installation-name-section";
 import { HelpSection } from "@/screens/settings/general/help-section";
 import { SystemPane } from "@/screens/settings/system/system-pane";
+import { SharingPane } from "@/sharing/sharing-pane";
+import { useHostFeatureMap } from "@/runtime/host-features";
 import {
   InstallationLiveDevelopment,
   InstallationSystemAdvanced,
@@ -67,6 +69,7 @@ import {
   KeyRound,
   Plus,
   FolderGit2,
+  Users,
   Sparkles,
   Mic,
   Wrench,
@@ -208,6 +211,7 @@ const SECTION_ICONS: Record<SettingsSectionId, IconComponent> = {
   voice: Mic,
   nodes: Server,
   projects: FolderGit2,
+  sharing: Users,
   tools: Wrench,
   appearance: Palette,
   chat: MessageSquare,
@@ -241,10 +245,15 @@ function useAvailabilityContext(): SettingsAvailabilityContext {
   const hasInstallation = readExecutionInstallation() !== null;
   const isLab = useIsLabInstallation();
   const projectScreens = useProjectScreensShown();
+  // Sharing appears only while a connected host says its owner switched it on.
+  const hostIds = useMemo(() => hosts.map((host) => host.serverId), [hosts]);
+  const sharingByHost = useHostFeatureMap(hostIds, "sharing");
+  const sharing = hostIds.some((serverId) => sharingByHost.get(serverId) === true);
   return useMemo(
     () => ({
       isLab,
       projectScreens,
+      sharing,
       isDesktopApp,
       hardwareKeyboardPresent,
       isWeb,
@@ -252,7 +261,15 @@ function useAvailabilityContext(): SettingsAvailabilityContext {
       hasHosts: hosts.length > 0,
       hasInstallation,
     }),
-    [hasInstallation, hosts.length, isDesktopApp, hardwareKeyboardPresent, isLab, projectScreens],
+    [
+      hasInstallation,
+      hosts.length,
+      isDesktopApp,
+      hardwareKeyboardPresent,
+      isLab,
+      projectScreens,
+      sharing,
+    ],
   );
 }
 
@@ -1366,6 +1383,7 @@ const PANE_RENDERERS: Record<string, (context: PaneContext) => ReactNode> = {
       <ConnectedHostsSection context={context} />
     </>
   ),
+  "sharing.people": () => <SharingPane />,
   "accounts.providers": installationPane("providers"),
   "accounts.newThread": () => <NewThreadProviderSection />,
   "accounts.profiles": installationPane("profiles"),

@@ -106,6 +106,11 @@ export interface OwnerOperationsContext {
    * owner's workspaces is not something to inherit by default.
    */
   principalId: string | null | undefined;
+  /**
+   * The share gateway's public origin from the daemon's sharing configuration, or null.
+   * Reported with the overview so the owner's interface can write invitation links.
+   */
+  publicOrigin?: string | null;
 }
 
 /** A refusal decided here and not by the store, with its stable wire code. */
@@ -214,7 +219,10 @@ export async function handleSharingManagementRequest(
           context,
           requestId,
           { overview: null },
-          async () => ({ overview: await readOverview(context) }),
+          async () => ({
+            overview: await readOverview(context),
+            publicOrigin: context.publicOrigin ?? null,
+          }),
         ),
       };
     case "sharing.place_workspace.request":

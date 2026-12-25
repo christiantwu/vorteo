@@ -116,13 +116,14 @@ Every schema is new. Daemons advertise `server_info.features.sharing` once the s
 
 ## Running it
 
-Status on 2026-12-24: the daemon side and the gateway process are built and connected, and both are off by default. Sharing is not usable yet. It needs the owner's Google OAuth client and a public hostname, and there is no interface for a signed-in person beyond a sign-in page.
+Status on 2026-12-24: the daemon side and the gateway process are built and connected, and both are off by default. Sharing is not usable yet. It needs the owner's Google OAuth client and a public hostname, and there is no interface for a signed-in person beyond a sign-in page. The owner manages it in Settings, Sharing, which appears only while the daemon advertises sharing.
 
 What is built:
 
 - **The switch.** The daemon reads `$PASEO_HOME/sharing/config.json` once at start. With no file, or `enabled` false, it builds nothing, listens on nothing and does not advertise `server_info.features.sharing`. A file it cannot use (invalid, too large, owned by another account, or writable by group or others) leaves sharing off and logs one warning; it never stops the daemon.
 - **The link.** With sharing on, the daemon listens for the gateway on a Unix socket, `$PASEO_HOME/sharing/gateway-link.sock` by default, mode 0600. It removes the socket at shutdown, and at start only when nothing answers on it. The link speaks WebSocket text frames, without compression.
 - **Owner management.** The 19 `sharing.*` requests are answered for the owner only, and need the `access.manage` permission. A daemon with sharing off answers them with the error code `sharing_off`.
+- **The owner's screen.** Settings, Sharing in the app lists every workspace with who can read it, the Google address, what they can do and when it was granted. The owner invites one Google address to a workspace (read-only, one use, 7 days), copies the link, revokes access or an unused invitation, and marks a workspace Private. The first invitation to a workspace also places it under the root, which is the explicit act that makes it reachable. Access that arrives through a shared folder is listed with the folder's name and is not removable from the workspace row.
 - **The gateway process.** `packages/server/scripts/share-gateway-entrypoint.ts`, built to `dist/scripts/share-gateway-entrypoint.js`. It serves sign-in, a signed-in notice at `/` and a no-access page at `/no-access`.
 
 The daemon's file:
@@ -132,9 +133,12 @@ The daemon's file:
   "enabled": true,
   "googleClientId": "<client id>.apps.googleusercontent.com",
   "gatewayCredentialHash": "<64 hex characters>",
+  "publicOrigin": "https://share.example.com",
   "link": { "socketPath": "/absolute/path/gateway-link.sock", "groupAccess": true }
 }
 ```
+
+`publicOrigin` is the share hostname as an HTTPS origin with no path, and must equal the gateway's `VORTEO_SHARE_PUBLIC_ORIGIN`. The daemon only reports it to the owner's interface, which writes invitation links as `<publicOrigin>/join#<token>`. It is optional: without it the owner's screen shows a new invitation's bare token and says the share address is not configured. A value that is not an HTTPS origin leaves sharing off, like any other invalid file. Nothing checks that the two values match; a mismatch produces links to the wrong host.
 
 `link` is optional. `gatewayCredentialHash` is the SHA-256 of the gateway credential; the credential itself is never given to the daemon. `groupAccess` sets the socket to mode 0660 so a gateway under its own account can connect. That account then needs a `socketPath` in a directory it can enter, since the daemon home is closed to it.
 
@@ -170,4 +174,4 @@ To switch it on:
 3. Write the daemon's file with mode 0600 and restart the daemon through the installation's restart workflow.
 4. Start the gateway under its own account with the environment above, behind a tunnel or proxy that terminates TLS for the share hostname. With a Cloudflare Tunnel that includes `VORTEO_SHARE_TRUST_CF_CONNECTING_IP=1`.
 
-Not built: the Cloudflare Access assertion gate (the gateway runs with it off), a client interface for a signed-in person, and any control in the owner's app. Live sign-in against Google has not been exercised.
+Not built: the Cloudflare Access assertion gate (the gateway runs with it off), a client interface for a signed-in person, and owner controls for folders, groups, disabling a person, moves and execution modes. Live sign-in against Google has not been exercised.
