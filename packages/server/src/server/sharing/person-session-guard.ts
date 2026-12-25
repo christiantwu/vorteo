@@ -94,6 +94,7 @@ type TimelineEntry = Extract<
   { type: "fetch_agent_timeline_response" }
 >["payload"]["entries"][number];
 type TimelineItem = TimelineEntry["item"];
+type ToolDetail = Extract<TimelineItem, { type: "tool_call" }>["detail"];
 type TimelineTask = Extract<TimelineItem, { type: "todo" }>["items"][number];
 type AgentUpdate = Extract<SessionOutboundMessage, { type: "agent_update" }>;
 type WorkspaceUpdate = Extract<SessionOutboundMessage, { type: "workspace_update" }>;
@@ -600,16 +601,34 @@ function projectReadable(
       return { type: message.type, payload };
     }
     // One case each: a shared body would widen the payload to the union of all three.
-    case "agent.timeline.search.response":
-      return {
-        ...message,
-        payload: { ...message.payload, error: fixedError(message.payload.error) },
+    case "agent.timeline.search.response": {
+      const { requestId, agentId, epoch, locations, nextCursor, error } = message.payload;
+      const payload = {
+        requestId,
+        agentId,
+        epoch,
+        locations: locations.map(({ seq, role, count }) => ({ seq, role, count })),
+        nextCursor,
+        error: fixedError(error),
       };
-    case "agent.timeline.list_prompts.response":
-      return {
-        ...message,
-        payload: { ...message.payload, error: fixedError(message.payload.error) },
+      return { type: message.type, payload };
+    }
+    case "agent.timeline.list_prompts.response": {
+      const { requestId, agentId, epoch, prompts, error } = message.payload;
+      const payload = {
+        requestId,
+        agentId,
+        epoch,
+        prompts: prompts.map(({ seq, timestamp, preview, origin }) => ({
+          seq,
+          timestamp,
+          preview,
+          origin,
+        })),
+        error: fixedError(error),
       };
+      return { type: message.type, payload };
+    }
     case "agent.checklist.get.response": {
       const { agentId, requestId, tasks, error } = message.payload;
       const payload = {
@@ -645,6 +664,79 @@ function personTask(task: TimelineTask): TimelineTask {
 }
 
 /**
+ * A tool call's detail as a reader sees it, rebuilt from named fields per variant. What
+ * the agent did is the shared content: commands, paths, queries, file text and output.
+ * These do not leave: a sub-agent's provider session ID, the raw input and output of a
+ * tool with no mapping (unshaped provider values, MCP tools included), and a worktree
+ * setup's path, commands and logs, which are the owner's install scripts talking.
+ */
+function personToolDetail(detail: ToolDetail): ToolDetail {
+  switch (detail.type) {
+    case "shell": {
+      const { type, command, cwd, output, exitCode } = detail;
+      return { type, command, cwd, output, exitCode };
+    }
+    case "read": {
+      const { type, filePath, content, offset, limit } = detail;
+      return { type, filePath, content, offset, limit };
+    }
+    case "edit": {
+      const { type, filePath, oldString, newString, unifiedDiff } = detail;
+      return { type, filePath, oldString, newString, unifiedDiff };
+    }
+    case "write":
+      return { type: detail.type, filePath: detail.filePath, content: detail.content };
+    case "search": {
+      const { type, query, toolName, content, filePaths, webResults, annotations } = detail;
+      const { numFiles, numMatches, truncated, mode } = detail;
+      return {
+        type,
+        query,
+        toolName,
+        content,
+        filePaths,
+        webResults: webResults?.map(({ title, url }) => ({ title, url })),
+        annotations,
+        numFiles,
+        numMatches,
+        truncated,
+        mode,
+      };
+    }
+    case "fetch": {
+      const { type, url, prompt, result, code, codeText } = detail;
+      return { type, url, prompt, result, code, codeText };
+    }
+    case "worktree_setup":
+      return {
+        type: detail.type,
+        worktreePath: "",
+        branchName: detail.branchName,
+        log: "",
+        commands: [],
+      };
+    case "sub_agent": {
+      const { type, subAgentType, description, log } = detail;
+      const actions = detail.actions?.map(({ index, toolName, summary }) => ({
+        index,
+        toolName,
+        summary,
+      }));
+      return { type, subAgentType, description, log, actions };
+    }
+    case "plain_text": {
+      const { type, label, text, icon } = detail;
+      return { type, label, text, icon };
+    }
+    case "plan":
+      return { type: detail.type, text: detail.text };
+    default:
+      // A tool with no mapping, and any variant nobody wrote a projection for.
+      return { type: "unknown", input: null, output: null };
+  }
+}
+
+/**
  * One timeline item as a reader sees it. Each kind is rebuilt from named fields, so a
  * field added to the schema later stays hidden until it is listed here. Message text,
  * reasoning and a tool call's name, state and detail are the content that was shared.
@@ -663,7 +755,8 @@ function personTimelineItem(item: TimelineItem): TimelineItem {
     case "reasoning":
       return { type: item.type, text: item.text };
     case "tool_call": {
-      const { type, callId, name, detail } = item;
+      const { type, callId, name } = item;
+      const detail = personToolDetail(item.detail);
       if (item.status === "failed") {
         return { type, callId, name, detail, status: item.status, error: PERSON_REQUEST_FAILED };
       }
