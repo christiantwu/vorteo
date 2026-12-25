@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "../support/fixtures";
 import { getServerId } from "../support/helpers/server-id";
-import { connectSeedClient } from "../support/helpers/seed-client";
+import { openAgentRoute } from "../support/helpers/mock-agent";
+import { connectSeedClient, seedWorkspace } from "../support/helpers/seed-client";
 import { createTempGitRepo } from "../support/helpers/workspace";
 import { buildHostWorkspaceRoute } from "@/utils/host-routes";
 import {
@@ -121,6 +122,32 @@ test.describe("Archive tab reconciliation", () => {
       });
     } finally {
       await passivePage.close();
+    }
+  });
+
+  test("Close inactive tabs keeps a workspace's only thread closed", async ({ page }) => {
+    const workspace = await seedWorkspace({ repoPrefix: "close-inactive-tabs-" });
+    try {
+      const { id } = await createIdleAgent(workspace.client, {
+        cwd: workspace.repoPath,
+        workspaceId: workspace.workspaceId,
+        title: "Only thread",
+      });
+      await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: id });
+      const tab = page.getByTestId(`workspace-tab-agent_${id}`).first();
+      await expect(tab).toBeVisible();
+      const actions = page.getByRole("button", { name: "More actions", exact: true });
+      await actions.click();
+      page.once("dialog", (dialog) => dialog.accept());
+      await page.getByText("Close inactive tabs", { exact: true }).click();
+      await expect(tab).toHaveCount(0);
+      // A closed tab is not remembered across a reload: a workspace with no tab opens its thread.
+      await page.reload();
+      await expect(actions).toBeVisible();
+      await expect(tab).toBeVisible();
+      expect(await fetchAgentArchivedAt(workspace.client, id)).toBeNull();
+    } finally {
+      await workspace.cleanup();
     }
   });
 

@@ -21,7 +21,7 @@ import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/componen
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import { useOptionalToast } from "@/contexts/toast-context";
-import { readSidebarViewMode, setSidebarViewMode } from "@/folders-view/directories/view-mode";
+import { showFolderList } from "@/folders-view/directories/show-folder-list";
 import { FolderPlaceIcon } from "@/folders-view/list/folder-row";
 import { EDITS_PAUSED } from "@/folders-view/list/words";
 import { readTreeState } from "@/folders-view/model/tree-wire";
@@ -38,7 +38,6 @@ import { useSidebarFolderStore } from "@/sidebar-folders/store";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
 import { useSessionStore } from "@/stores/session-store";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
-import { useSidebarViewStore } from "@/stores/sidebar-view-store";
 import { hoverGroup, hoverStyle, revealOnGroupHover, rowSurface } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
 import { hasVisibleOrderChanged, mergeWithRemainder } from "@/utils/sidebar-reorder";
@@ -73,15 +72,6 @@ export interface PinnedFolderItem {
   id: string;
   name: string;
   createdAt: string;
-}
-
-/** A focused folder shows in the folder list only, so a press on one brings that list back. */
-function showFolderList(): void {
-  const view = useSidebarViewStore.getState();
-  if (view.groupMode === "status") view.setGroupMode("project");
-  if (readSidebarViewMode(useSidebarFolderStore.getState().sidebarViewMode) === "directory") {
-    setSidebarViewMode("folders");
-  }
 }
 
 function openFolder(folderId: string): void {

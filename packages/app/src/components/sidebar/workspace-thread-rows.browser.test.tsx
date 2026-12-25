@@ -391,13 +391,16 @@ describe("folding a workspace's threads out in the sidebar", () => {
 });
 
 describe("sidebar rows as glyphs", () => {
-  function mountWithSettings(settings: Partial<AppSettings>): HTMLDivElement {
-    const client = new QueryClient();
-    client.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_CLIENT_SETTINGS, ...settings });
-    seed([
+  function mountWithSettings(
+    settings: Partial<AppSettings>,
+    agents = [
       thread("working", "w", { status: "running", turn: OPEN_TURN as Agent["turn"] }),
       thread("quiet", "w"),
-    ]);
+    ],
+  ): HTMLDivElement {
+    const client = new QueryClient();
+    client.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_CLIENT_SETTINGS, ...settings });
+    seed(agents);
     useSidebarThreadFoldStore.setState({ openWorkspaceKeys: new Set(["srv:w"]) });
     return mount(
       <QueryClientProvider client={client}>
@@ -417,6 +420,17 @@ describe("sidebar rows as glyphs", () => {
     const container = mountWithSettings({ sidebarRows: "word" });
     expect(line(container).textContent).toContain("Working");
     expect(container.querySelector('[data-testid^="sidebar-guide-"]')).toBeNull();
+  });
+
+  // No conversation lists the threads a thread started, so without folders this is the way to them.
+  it.each(["mark", "word"] as const)("opens a workspace's only started thread (%s)", (rows) => {
+    const agents = [thread("lead", "w"), thread("helper", "w", { parentAgentId: "lead" })];
+    const container = mountWithSettings({ sidebarRows: rows }, agents);
+    const press = (testID: string) =>
+      act(() => container.querySelector<HTMLElement>(`[data-testid="${testID}"]`)?.click());
+    press("sidebar-thread-subagents-toggle-lead");
+    press("sidebar-subagent-row-helper");
+    expect(navigation.opened).toEqual(["sidebar hidden", "helper"]);
   });
 
   it("draws the state as a mark alone on a tree line by default, and still says it to a reader", () => {

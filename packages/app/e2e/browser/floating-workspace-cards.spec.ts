@@ -1,6 +1,7 @@
 import { expect, test } from "../support/fixtures";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { connectDaemonClient } from "../support/helpers/daemon-client-loader";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 
 for (const width of [1900, 390]) {
   test(`card tooltips preserve keyboard focus and fit the viewport at ${width}px`, async ({
@@ -14,18 +15,15 @@ for (const width of [1900, 390]) {
       title: "Tooltip card review",
       initialPrompt: "emit 2 agent stream updates",
     });
+    const client = await connectDaemonClient<DaemonClient>({ clientIdPrefix: "tooltip-cards" });
     try {
-      await agent.client.createAgent({
-        provider: "mock",
-        cwd: agent.cwd,
-        workspaceId: agent.workspaceId,
-        title: "Tooltip fixture child",
-        modeId: "load-test",
-        model: "e2e-fast-stream",
-        labels: { [PARENT_AGENT_ID_LABEL]: agent.agentId },
+      await client.mutateAgentChecklist(agent.agentId, {
+        operation: "create",
+        id: "tooltip",
+        text: "Tooltip fixture task",
       });
       await openAgentRoute(page, agent);
-      const trigger = page.getByTestId("subagents-group-paseo-info");
+      const trigger = page.getByTestId("checklist-edit-mode").filter({ visible: true });
       await expect(trigger).toBeVisible();
       await page.keyboard.press("Tab");
       await trigger.focus();
@@ -46,8 +44,9 @@ for (const width of [1900, 390]) {
       await page.keyboard.press("Escape");
       await expect(tooltip).toHaveCount(0);
       await expect(trigger).toBeFocused();
-      await expect(page.getByTestId("subagents-group-paseo-toggle")).toBeVisible();
+      await expect(page.getByTestId("checklist-toggle").filter({ visible: true })).toBeVisible();
     } finally {
+      await client.close();
       await agent.cleanup();
     }
   });

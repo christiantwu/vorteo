@@ -294,7 +294,7 @@ export const NO_OPEN_THREAD: OpenThread = { agentId: null, ancestorIds: new Set(
 export function resolveThreadLineOutline(input: {
   agentId: string;
   open: OpenThread;
-  /** Helper outlines are offered: the sidebar is focused on one project. */
+  /** Helper outlines are offered. False where helpers have rows of their own in the list. */
   outlines: boolean;
   /** The explicit choice, or null to follow the open helper. */
   unfolded: boolean | null;

@@ -15,17 +15,22 @@ import {
 import { useIsDepthDeclared, useIsDockedChrome } from "@/appearance/shape";
 import {
   countThreadFamily,
+  useSidebarSubagentFoldStore,
   type ThreadFamilyCounts,
 } from "@/components/sidebar/thread-outline-model";
 import { StatusMark } from "@/components/status-mark";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { showFolderList } from "@/folders-view/directories/show-folder-list";
 import { treeThreadEntry } from "@/folders-view/model/tree-wire";
 import { useThreadFamilyRequest } from "@/folders-view/state/reveal-on-open";
 import { useFolderThreadFoldStore } from "@/folders-view/state/thread-fold-store";
 import { usePendingArchiveAgentKeys } from "@/hooks/use-archive-agent";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
+import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
+import { useSidebarThreadFoldStore } from "@/stores/sidebar-thread-fold-store";
 import { hoverStyle } from "@/styles/hover";
+import { resolveWorkspaceProjectViewKey } from "@/styles/project-colors";
 import type { Theme } from "@/styles/theme";
 import {
   aggregateSidebarStatusKeyStates,
@@ -67,11 +72,31 @@ function createThreadFamilySelector(
   };
 }
 
+/**
+ * A Host that does not file threads in folders lists started threads under their Project and Space,
+ * by folds of its own.
+ */
+function unfoldInOlderList(serverId: string, agentId: string): void {
+  useSidebarSubagentFoldStore.getState().setParentExpanded(agentId, true);
+  const session = useSessionStore.getState().sessions[serverId];
+  const workspaceId = session?.agents.get(agentId)?.workspaceId;
+  const workspace = workspaceId ? session?.workspaces.get(workspaceId) : undefined;
+  if (!workspace) return;
+  useSidebarThreadFoldStore.getState().openWorkspaceThreads(`${serverId}:${workspaceId}`);
+  const projectKey = resolveWorkspaceProjectViewKey(serverId, workspace);
+  if (projectKey) {
+    useSidebarCollapsedSectionsStore.getState().setProjectCollapsed(projectKey, false);
+  }
+}
+
 /** Opens the phone's sidebar drawer at a thread, with the threads it started folded out. */
-function showStartedThreads(serverId: string, agentId: string): void {
+export function showStartedThreads(serverId: string, agentId: string): void {
   const threadKey = treeThreadEntry(serverId, agentId);
   useFolderThreadFoldStore.getState().setFolded(threadKey, false);
   useThreadFamilyRequest.setState({ key: threadKey });
+  // Active and By directory do not list started threads.
+  showFolderList();
+  unfoldInOlderList(serverId, agentId);
   usePanelStore.getState().openAgentListForLayout({ isCompact: true });
 }
 

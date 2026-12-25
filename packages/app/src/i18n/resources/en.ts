@@ -3432,8 +3432,6 @@ export const en = {
       parentAgent: "Supervisor",
       openParent: "Open parent",
     },
-    title: "Threads",
-    currentThread: "Current",
     pillLabelOne: "1 thread",
     pillLabelMany: "{{count}} threads",
     pillLabelWorking: "{{count}} working",
@@ -3443,14 +3441,7 @@ export const en = {
     pillLabelNeedsInputOne: "1 needs input",
     pillLabelNeedsInputMany: "{{count}} need input",
     pillLabelReadyToReview: "{{count}} ready to review",
-    detachAction: "Detach {{label}}",
-    detachTooltip: "Detach subagent",
-    archiveAction: "Archive {{label}}",
-    archiveTooltip: "Archive subagent",
     archiveFinishedAction: "Clear finished",
-    workersTitle: "Threads",
-    workersInfo:
-      "The other threads in this workspace and the workers this thread started. Hover over or tap one to see its state, profile, model, reasoning setting and token use, and select it to open it. Archive and detach apply to this thread's own workers: archive removes a worker from the active list; detach makes it an independent task.",
     providerTitle: "System sub-agents",
     providerInfo:
       "Created inside the coding provider’s session, outside Vorteo’s worker profile and concurrency controls. Model not reported means model metadata is missing. Dismiss hides finished children until this app reloads; it does not archive their sessions. Clear finished dismisses finished children in this section.",

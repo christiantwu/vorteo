@@ -14,7 +14,6 @@ import { useSessionStore } from "@/stores/session-store";
 
 import { ParentAgentCallout } from "@/subagents/parent";
 import { useSubagentsForParent } from "@/subagents/select";
-import { useSubagentSheetTab } from "@/subagents/sheet-tab";
 import { SubagentsTrack } from "@/subagents/track";
 import {
   providerSubagentKey,
@@ -29,11 +28,9 @@ import type { StreamItem } from "@/types/stream";
 import { deriveSidebarStateBucket } from "@/utils/sidebar-agent-state";
 import { TIMELINE_FETCH_PAGE_SIZE } from "@/timeline/timeline-fetch-policy";
 import type { TurnPresentation } from "@/timeline/turn-liveness";
-import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 
 const EMPTY_PERMISSIONS = new Map<string, PendingPermission>();
 const EMPTY_STREAM_ITEMS: StreamItem[] = [];
-const NOOP_SUBAGENT = () => undefined;
 
 function historyProgressKey(epoch: string | null | undefined, firstSeq: number | null) {
   return epoch && firstSeq !== null ? `${epoch}:${firstSeq}` : null;
@@ -82,7 +79,7 @@ function useProviderSubagentDescriptor(
 
 function ProviderSubagentPanel() {
   const { t } = useTranslation();
-  const { serverId, workspaceId, tabId, target, openFileInWorkspace, openTab } = usePaneContext();
+  const { serverId, target, openFileInWorkspace, openTab } = usePaneContext();
   invariant(target.kind === "provider_subagent", "ProviderSubagentPanel requires provider target");
   const key = providerSubagentKey(serverId, target.parentAgentId, target.subagentId);
   const streamId = `provider:${encodeURIComponent(target.parentAgentId)}:${encodeURIComponent(target.subagentId)}`;
@@ -104,16 +101,16 @@ function ProviderSubagentPanel() {
   const supported = serverInfo?.features?.projectedSubagentTimeline === true;
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
 
-  const childRows = useSubagentsForParent({
+  const childHelpers = useSubagentsForParent({
     serverId,
     parentAgentId: target.parentAgentId,
     providerParentSubagentId: target.subagentId,
   });
-  const childTrackClearance = { tail: 0, controls: 0 };
-  const sheetTabFor = useSubagentSheetTab(
-    buildWorkspaceTabPersistenceKey({ serverId, workspaceId }),
-    tabId,
+  const childRows = useMemo(
+    () => childHelpers.filter((row) => row.kind === "provider"),
+    [childHelpers],
   );
+  const childTrackClearance = { tail: 0, controls: 0 };
   const openProviderChild = useCallback(
     (parentAgentId: string, subagentId: string) => {
       openTab({ kind: "provider_subagent", parentAgentId, subagentId });
@@ -124,16 +121,12 @@ function ProviderSubagentPanel() {
   const childCard = useMemo(
     () => (
       <SubagentsTrack
-        inline
         serverId={serverId}
         rows={childRows}
-        sheetTabFor={sheetTabFor}
-        onOpenSubagent={NOOP_SUBAGENT}
         onOpenProviderSubagent={openProviderChild}
-        onArchiveSubagent={NOOP_SUBAGENT}
       />
     ),
-    [serverId, childRows, openProviderChild, sheetTabFor],
+    [serverId, childRows, openProviderChild],
   );
 
   useEffect(() => {

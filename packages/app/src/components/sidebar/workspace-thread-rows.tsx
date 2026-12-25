@@ -56,6 +56,7 @@ import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { threadRowStateWord } from "@/utils/sidebar-agent-state";
 import { startedThreadNote, STATUS_EXPLANATION } from "./explanations";
 import {
+  buildWorkspaceHelperRows,
   buildWorkspaceThreadRows,
   sameWorkspaceThreadRows,
   threadRowBuilder,
@@ -105,15 +106,19 @@ export function useWorkspaceThreadRows(
 }
 
 /**
- * How many threads the workspace would fold out. The count on a row and in its hover card
- * subscribe to this number, not to the rows, so a thread changing title or state leaves them
- * alone.
+ * How many threads the workspace would fold out, with the ones its threads started. The count on a
+ * row and in its hover card subscribe to this number, not to the rows, so a thread changing title
+ * or state leaves them alone.
  */
 export function useWorkspaceThreadCount(serverId: string, workspaceId: string): number {
   const pending = usePendingArchiveAgentIds(serverId);
   return useSessionStore((state) => {
     const agents = state.sessions[serverId]?.agents;
-    return agents ? buildWorkspaceThreadRows(agents, workspaceId, pending).length : 0;
+    if (!agents) return 0;
+    return (
+      buildWorkspaceThreadRows(agents, workspaceId, pending).length +
+      buildWorkspaceHelperRows(agents, workspaceId, pending).length
+    );
   });
 }
 
@@ -176,7 +181,10 @@ export function WorkspaceThreadFoldToggle({ workspace }: { workspace: SidebarWor
   );
 }
 
-/** The threads folded out under a workspace row, one line each. */
+/**
+ * The threads folded out under a workspace row, one line each, with the threads each one started
+ * under it. No other list shows those on a Host that does not file threads in folders.
+ */
 export function WorkspaceThreadLines({
   workspace,
   indentLevel = 0,
@@ -193,13 +201,14 @@ export function WorkspaceThreadLines({
 }) {
   const threadRows = useWorkspaceThreadRows(workspace.serverId, workspace.workspaceId);
   const rows = useThreadRowsInOrder(workspace.serverId, threadRows);
+  const count = useWorkspaceThreadCount(workspace.serverId, workspace.workspaceId);
   const open = useSidebarThreadFoldStore((state) =>
     state.openWorkspaceKeys.has(workspace.workspaceKey),
   );
   // Thread rows as marks: each line sits on a tree line, lit for the thread on screen, with its
   // state as a mark alone and its helpers as an outline below.
   const glyphs = useLayoutSetting("sidebarRows") === "mark";
-  if (rows.length < MIN_FOLDABLE_THREADS) return null;
+  if (count < MIN_FOLDABLE_THREADS) return null;
   const Lines = glyphs ? OutlinedThreadLines : StockThreadLines;
   return (
     <SidebarDisclosureBody expanded={open}>
@@ -222,18 +231,32 @@ interface ThreadLinesProps {
   onBeforeNavigate?: () => void;
 }
 
-/** The stock lines. They mark no thread as open, so they read nothing about the open thread. */
+/** The lines with their state in words. They hang off no tree line. */
 function StockThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: ThreadLinesProps) {
   const openThread = useOpenThread(workspace);
   return rows.map((row) => (
-    <WorkspaceThreadLine
+    <ThreadOutlineRow
       key={row.agentId}
       serverId={workspace.serverId}
-      row={row}
+      workspaceId={workspace.workspaceId}
+      agentId={row.agentId}
       indentLevel={indentLevel}
-      selected={openThread.agentId === row.agentId}
+      open={openThread}
+      rail={false}
       onBeforeNavigate={onBeforeNavigate}
-    />
+    >
+      {({ lit, disclosure }) => (
+        <WorkspaceThreadLine
+          serverId={workspace.serverId}
+          row={row}
+          indentLevel={indentLevel}
+          selected={lit}
+          disclosure={disclosure}
+          rowOwnsSurface
+          onBeforeNavigate={onBeforeNavigate}
+        />
+      )}
+    </ThreadOutlineRow>
   ));
 }
 

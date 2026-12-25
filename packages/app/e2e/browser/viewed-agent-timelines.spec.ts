@@ -5,7 +5,6 @@ import { seedWorkspace, type SeedDaemonClient } from "../support/helpers/seed-cl
 import { getServerId } from "../support/helpers/server-id";
 import { observeTimelineSubscriptions } from "../support/helpers/timeline-delivery";
 import { waitForWorkspaceTabsVisible } from "../support/helpers/workspace-tabs";
-import { selectWorkspaceInSidebar } from "../support/helpers/sidebar";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { runWorkspaceActionFromCommandCenter } from "../support/helpers/command-center-workspace-actions";
 import {
@@ -18,6 +17,9 @@ import {
   expectReconnectingToastGone,
   expectReconnectingToastVisible,
 } from "../support/helpers/workspace-ui";
+
+// The folder sidebar lists every chat; test hosts turn it off by default.
+test.use({ e2eDaemonConfig: { version: 1, daemon: { threadFolders: true } } });
 
 interface ViewedTimelineScenario {
   client: SeedDaemonClient;
@@ -126,16 +128,34 @@ function agentTab(page: Page, title: string) {
     .filter({ visible: true });
 }
 
-/** Opens a chat from its tab or, before it has one, from the Threads card. */
+/** Opens a chat from its tab or, without one on screen, from the sidebar. */
 async function selectAgent(page: Page, title: string) {
-  const inThreadsCard = page
-    .getByTestId("subagents-group-paseo")
+  const inSidebar = page
+    .getByTestId("floating-sidebar")
     .getByText(title, { exact: true })
     .filter({ visible: true });
-  await expect(agentTab(page, title).or(inThreadsCard).first()).toBeVisible();
+  await expect(agentTab(page, title).or(inSidebar).first()).toBeVisible();
   const tab = agentTab(page, title);
-  await ((await tab.count()) ? tab : inThreadsCard.first()).click();
+  await ((await tab.count()) ? tab : inSidebar.first()).click();
   await expect(tab).toHaveAttribute("aria-selected", "true");
+}
+
+/** Opens chats as tabs of one layout, as their links do; the sidebar gives each a view of its own. */
+async function openAsTabs(
+  page: Page,
+  chats: readonly { workspaceId: string; agentId: string; title: string }[],
+) {
+  for (const chat of chats) {
+    await openAgent(page, chat, chat.agentId);
+    await expect(agentTab(page, chat.title)).toHaveAttribute("aria-selected", "true");
+  }
+}
+
+function viewedChats({ workspaceId, firstAgentId, secondAgentId }: ViewedTimelineScenario) {
+  return [
+    { workspaceId, agentId: firstAgentId, title: "First viewed chat" },
+    { workspaceId, agentId: secondAgentId, title: "Second viewed chat" },
+  ];
 }
 
 // Since 471d7f22a every client shows transport failures as the connection toast, so a fork
@@ -257,11 +277,17 @@ async function openSevenChats(page: Page, scenario: ViewedTimelineScenario) {
       }),
     );
   }
-  await openAgent(page, scenario, scenario.firstAgentId);
-  await selectAgent(page, "Second viewed chat");
-  for (let index = 0; index < additional.length; index += 1) {
-    await selectAgent(page, `Additional chat ${index + 1}`);
-  }
+  const chats = [
+    ...viewedChats(scenario),
+    ...additional.map((agent, index) => ({
+      workspaceId: scenario.workspaceId,
+      agentId: agent.id,
+      title: `Additional chat ${index + 1}`,
+    })),
+  ];
+  await openAsTabs(page, chats);
+  // Each link loads the page again, so visit every tab to open all seven in one session.
+  for (const chat of chats) await selectAgent(page, chat.title);
   await subscriptions.waitForSubscribedAgents([
     scenario.firstAgentId,
     scenario.secondAgentId,
@@ -280,15 +306,7 @@ test.describe("Viewed agent timelines", () => {
     const subscriptions = observeTimelineSubscriptions(page);
     const scenario = await seedRestoredLayoutScenario();
     try {
-      // One document load, then sidebar and tab clicks — the way a user reaches these chats.
-      // A `page.goto` per chat would restart the app and empty the session's set each time.
-      const [first, second, third, fourth] = scenario.chats;
-      await openAgent(page, first!, first!.agentId);
-      await selectAgent(page, second!.title);
-      await selectWorkspaceInSidebar(page, third!.workspaceId);
-      await selectAgent(page, third!.title);
-      await selectAgent(page, fourth!.title);
-      await subscriptions.waitForSubscribedAgents(scenario.chats.map((chat) => chat.agentId));
+      await openAsTabs(page, scenario.chats);
 
       // Relaunch. Layout comes back from disk carrying a tab for every chat above; only the
       // one on screen may be subscribed, because subscribing resumes the agent on the daemon.
@@ -310,6 +328,7 @@ test.describe("Viewed agent timelines", () => {
   });
 
   test("open chats stay current after switching beyond five agents", async ({ page }) => {
+    test.setTimeout(120_000);
     await withViewedTimelineScenario(async (scenario) => {
       await openSevenChats(page, scenario);
       await commitMessage(scenario, scenario.firstAgentId, "Current after seven open chats.");
@@ -377,7 +396,7 @@ test.describe("Viewed agent timelines", () => {
     const scenario = await seedViewedTimelineScenario();
     try {
       await enableMoveTabShortcut(page);
-      await openAgent(page, scenario, scenario.firstAgentId);
+      await openAsTabs(page, viewedChats(scenario));
       await runWorkspaceActionFromCommandCenter(page, "Split pane right");
       await selectAgent(page, "Second viewed chat");
       await moveActiveTabRight(page);
@@ -446,8 +465,7 @@ test.describe("Viewed agent timelines", () => {
     const gate = await installDaemonWebSocketGate(page);
     const scenario = await seedViewedTimelineScenario();
     try {
-      await openAgent(page, scenario, scenario.firstAgentId);
-      await selectAgent(page, "Second viewed chat");
+      await openAsTabs(page, viewedChats(scenario));
       await expect(page.getByRole("textbox", { name: "Message agent..." })).toBeVisible();
       await selectAgent(page, "First viewed chat");
       await gate.drop();

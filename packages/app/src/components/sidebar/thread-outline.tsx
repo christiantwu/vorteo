@@ -17,7 +17,6 @@ import { PressHighlight } from "@/components/ui/press-highlight";
 import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePendingArchiveAgentIds } from "@/hooks/use-archive-agent";
 import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
-import { useSidebarFocus } from "@/sidebar-focus/context";
 import { useSessionStore } from "@/stores/session-store";
 import { framedHoverSurface, hoverGroup, hoverStyle, rowSurface } from "@/styles/hover";
 import { useIsDockedChrome } from "@/appearance/shape";
@@ -433,9 +432,7 @@ export function ThreadOutlineRow({
   children: (line: { lit: boolean; disclosure: ThreadRowDisclosure | null }) => ReactNode;
 }) {
   const { t } = useTranslation();
-  // Helper outlines open only while the sidebar is focused on one project, as the room for them.
-  const focused = Boolean(useSidebarFocus()?.focus);
-  const outlines = focused && familyFolded === undefined;
+  const outlines = familyFolded === undefined;
   const docked = useIsDockedChrome();
   const helpers = useThreadHelpers(serverId, workspaceId, agentId, outlines);
   const unfolded = useSidebarSubagentFoldStore(
