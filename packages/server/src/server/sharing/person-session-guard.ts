@@ -93,6 +93,8 @@ type TimelineEntry = Extract<
   SessionOutboundMessage,
   { type: "fetch_agent_timeline_response" }
 >["payload"]["entries"][number];
+type TimelineItem = TimelineEntry["item"];
+type TimelineTask = Extract<TimelineItem, { type: "todo" }>["items"][number];
 type AgentUpdate = Extract<SessionOutboundMessage, { type: "agent_update" }>;
 type WorkspaceUpdate = Extract<SessionOutboundMessage, { type: "workspace_update" }>;
 type AgentsResponse = Extract<SessionOutboundMessage, { type: "fetch_agents_response" }>;
@@ -608,11 +610,16 @@ function projectReadable(
         ...message,
         payload: { ...message.payload, error: fixedError(message.payload.error) },
       };
-    case "agent.checklist.get.response":
-      return {
-        ...message,
-        payload: { ...message.payload, error: fixedError(message.payload.error) },
+    case "agent.checklist.get.response": {
+      const { agentId, requestId, tasks, error } = message.payload;
+      const payload = {
+        agentId,
+        requestId,
+        tasks: tasks && tasks.map(personTask),
+        error: fixedError(error),
       };
+      return { type: message.type, payload };
+    }
     case "agent_attention_required": {
       // The push text quotes the pending approval, and a guest's client never alerts.
       const { subscriptionId, agentId, reason, timestamp } = message.payload;
@@ -628,11 +635,64 @@ function projectReadable(
   }
 }
 
-/** A saved timeline row: the item whole, its position, and no provider name. */
+/** What a reader sees in place of an owner notice, an error or an item with no projection. */
+const PERSON_NOTICE = "notice_hidden";
+const PERSON_SWITCH_NOTICE = "session_changed";
+
+/** One task as a reader sees it: its text and state, never its owner, notes or metadata. */
+function personTask(task: TimelineTask): TimelineTask {
+  return { text: task.text, completed: task.completed, status: task.status };
+}
+
+/**
+ * One timeline item as a reader sees it. Each kind is rebuilt from named fields, so a
+ * field added to the schema later stays hidden until it is listed here. Message text,
+ * reasoning and a tool call's name, state and detail are the content that was shared.
+ * These do not leave: the model and profile names, tool call metadata and the other
+ * agent's identity, a tool or turn error's text, a notice's text (written for the owner
+ * and able to quote an account or a limit), a compaction's token count and summary, a
+ * task's owner, description and metadata, and plugin data. A switch of account or model
+ * and a plugin item become a fixed notice, which keeps the row and its position.
+ */
+function personTimelineItem(item: TimelineItem): TimelineItem {
+  switch (item.type) {
+    case "user_message":
+      return { type: item.type, text: item.text, messageId: item.messageId, origin: item.origin };
+    case "assistant_message":
+      return { type: item.type, text: item.text, messageId: item.messageId };
+    case "reasoning":
+      return { type: item.type, text: item.text };
+    case "tool_call": {
+      const { type, callId, name, detail } = item;
+      if (item.status === "failed") {
+        return { type, callId, name, detail, status: item.status, error: PERSON_REQUEST_FAILED };
+      }
+      return { type, callId, name, detail, status: item.status, error: null };
+    }
+    case "todo":
+      return { type: item.type, items: item.items.map(personTask) };
+    case "error":
+      return { type: item.type, message: PERSON_REQUEST_FAILED };
+    case "notification": {
+      // The wiring projects twice, so a notice this function wrote keeps its fixed text.
+      const message = item.message === PERSON_SWITCH_NOTICE ? item.message : PERSON_NOTICE;
+      return { type: item.type, level: item.level, message };
+    }
+    case "compaction":
+      return { type: item.type, status: item.status, trigger: item.trigger };
+    case "profile_switch":
+      return { type: "notification", level: "info", message: PERSON_SWITCH_NOTICE };
+    default:
+      // Plugin data, and any kind nobody wrote a projection for, stays closed.
+      return { type: "notification", level: "info", message: PERSON_NOTICE };
+  }
+}
+
+/** A saved timeline row: the projected item, its position, and no provider name. */
 function personTimelineEntry(entry: TimelineEntry): TimelineEntry {
   return {
     provider: PERSON_PROVIDER,
-    item: entry.item,
+    item: personTimelineItem(entry.item),
     turnId: entry.turnId,
     timestamp: entry.timestamp,
     seqStart: entry.seqStart,
@@ -650,7 +710,7 @@ const PERSON_CANCEL_REASON = "canceled";
  * named fields, so a field added to the schema later stays hidden until it is listed
  * here. A reader keeps the turn boundaries and the timeline item; the provider name,
  * usage and cost, the provider's session ID, error text, error codes and diagnostics
- * do not leave. The timeline item itself is delivered whole by contract.
+ * do not leave. The timeline item is rebuilt by personTimelineItem.
  *
  * Tool approvals stay with the owner (docs/sharing.md, "What a capability does not
  * cover"). A person cannot answer one, so the request, with its tool input, suggested
@@ -671,7 +731,12 @@ function personStreamEvent(event: StreamEvent): StreamEvent | null {
     case "turn_canceled":
       return { type: event.type, provider, turnId: event.turnId, reason: PERSON_CANCEL_REASON };
     case "timeline":
-      return { type: event.type, provider, item: event.item, turnId: event.turnId };
+      return {
+        type: event.type,
+        provider,
+        item: personTimelineItem(event.item),
+        turnId: event.turnId,
+      };
     case "attention_required": {
       const { type, reason, timestamp } = event;
       return { type, provider, reason, timestamp, shouldNotify: false };

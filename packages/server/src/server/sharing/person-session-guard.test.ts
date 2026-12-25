@@ -426,6 +426,68 @@ describe("person session guard", () => {
       expect(sent, text).not.toContain(text);
     }
 
+    // Timeline items are rebuilt too: only the shared content leaves.
+    const items = [
+      { type: "assistant_message", text: "hello", model: "owner-model-9" },
+      {
+        type: "tool_call",
+        callId: "c1",
+        name: "Bash",
+        status: "failed",
+        error: { stderr: "/Users/owner/.claude/credentials" },
+        detail: { type: "shell", command: "ls" },
+        metadata: { account: "claude-owner-account" },
+      },
+      {
+        type: "todo",
+        items: [
+          { text: "Ship", completed: false, owner: "owner-thread", metadata: { k: "v-secret" } },
+        ],
+      },
+      { type: "error", message: "limit reached for claude-owner-account" },
+      {
+        type: "profile_switch",
+        switchId: "s1",
+        reason: "quota",
+        from: { provider: "claude-owner-account", profileName: "Owner Max" },
+        to: { provider: "claude-owner-account-2" },
+        carriedContextChars: 10,
+      },
+      {
+        type: "plugin",
+        id: "p1",
+        pluginId: "owner.plugin",
+        kind: "k",
+        version: 1,
+        data: { s: "v-secret" },
+      },
+    ];
+    for (const item of items) {
+      const once = guard.projectOutbound(
+        streamOf("t-open", { type: "timeline", provider: "claude-owner-account", item }),
+      );
+      const text = JSON.stringify(once);
+      for (const hidden of [
+        "owner-model-9",
+        "/Users/owner",
+        "claude-owner-account",
+        "owner-thread",
+        "v-secret",
+        "Owner Max",
+        "owner.plugin",
+        "quota",
+      ]) {
+        expect(text, `${item.type}: ${hidden}`).not.toContain(hidden);
+      }
+      expect(guard.projectOutbound(once as SessionOutboundMessage)).toEqual(once);
+    }
+    const shown = JSON.stringify(
+      guard.projectOutbound(
+        streamOf("t-open", { type: "timeline", provider: "x", item: items[1] }),
+      ),
+    );
+    expect(shown).toContain('"command":"ls"');
+
     const started = streamOf("t-open", {
       type: "thread_started",
       provider: "claude-owner-account",
