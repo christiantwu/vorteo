@@ -138,6 +138,13 @@ The daemon's file:
 
 `link` is optional. `gatewayCredentialHash` is the SHA-256 of the gateway credential; the credential itself is never given to the daemon. `groupAccess` sets the socket to mode 0660 so a gateway under its own account can connect. That account then needs a `socketPath` in a directory it can enter, since the daemon home is closed to it.
 
+With `groupAccess` the socket's group is whatever group its directory gives it, and on macOS a new file takes its directory's group, which is often `staff`: every ordinary account on the machine. Any of them could then connect to the link. The credential in `link.hello` still stands in the way, but it should not be the only barrier. So create the socket directory yourself:
+
+- Owned by the daemon's account, with a group that holds the gateway's account and nobody else.
+- Mode 0750: the daemon writes, the gateway's group may enter, others cannot reach the socket at all.
+
+Check with `ls -ld <directory>` and `ls -l <socket>` after the daemon starts.
+
 The gateway's environment:
 
 | Variable                              | Meaning                                                                               |
@@ -149,6 +156,10 @@ The gateway's environment:
 | `VORTEO_SHARE_LINK_SOCKET`            | Absolute path of the daemon's link socket.                                            |
 | `VORTEO_SHARE_LISTEN`                 | Where to listen for the tunnel or proxy. Default `127.0.0.1:8787`.                    |
 | `VORTEO_SHARE_TRUST_CF_CONNECTING_IP` | `1` to read the browser's address from `CF-Connecting-IP`, from a loopback peer only. |
+| `VORTEO_SHARE_CLIENT_ADDRESS_HEADER`  | The same for another proxy: the header it sets, such as `X-Real-IP`.                  |
+| `VORTEO_SHARE_DIRECT_NO_PROXY`        | `1` to state that browsers connect directly, with no tunnel or proxy in front.        |
+
+**One of the last three is required when the gateway listens on a loopback address**, which is the default; otherwise it exits before it listens and says so. With a Cloudflare Tunnel set `VORTEO_SHARE_TRUST_CF_CONNECTING_IP=1`. The gateway limits sign-ins and connections per client network. Behind a tunnel or proxy on the same machine every request arrives from `127.0.0.1`, so without the header the whole internet counts as one client and a single sender can lock everyone else out. The header is believed only from a loopback peer. Of a list, as in `X-Forwarded-For`, the last address counts, because that is the one the proxy added; choose a header your proxy sets or appends to itself. `VORTEO_SHARE_DIRECT_NO_PROXY` is for testing on one machine and cannot be combined with a header.
 
 A secret file must be readable by the gateway's account alone. With a secret missing the gateway exits before it listens, naming the setting and never a value.
 
@@ -157,6 +168,6 @@ To switch it on:
 1. Register a Google OAuth web client with the redirect URI `https://<share host>/auth/callback`.
 2. Create a random gateway credential, for example `openssl rand -base64 48 | tr '+/' '-_' | tr -d '='`, and give it to the gateway only. Compute its hash with `printf %s "<credential>" | shasum -a 256`.
 3. Write the daemon's file with mode 0600 and restart the daemon through the installation's restart workflow.
-4. Start the gateway under its own account with the environment above, behind a tunnel or proxy that terminates TLS for the share hostname.
+4. Start the gateway under its own account with the environment above, behind a tunnel or proxy that terminates TLS for the share hostname. With a Cloudflare Tunnel that includes `VORTEO_SHARE_TRUST_CF_CONNECTING_IP=1`.
 
 Not built: the Cloudflare Access assertion gate (the gateway runs with it off), a client interface for a signed-in person, and any control in the owner's app. Live sign-in against Google has not been exercised.

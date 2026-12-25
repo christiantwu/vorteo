@@ -2,7 +2,7 @@
 
 The gateway is the only Vorteo process on the public share hostname. It runs the Google sign-in redirect, keeps the browser's cookies and relays session frames between a signed-in person's browser and the daemon. The daemon decides everything about people: it issues the sign-in nonce, verifies Google's ID token, creates the session and admits each channel. See [Sharing](../../../../../../docs/sharing.md#gateway).
 
-Status: `link-protocol.ts` and `gateway-server.ts` are built and unit tested with fakes. Nothing runs them. The process entrypoint, the daemon's end of the link, the Cloudflare Access verifier and serving the interface are not built.
+Status: the gateway, its process entrypoint (`gateway-process.ts`) and the daemon's end of the link are built and unit tested. The Cloudflare Access verifier and serving the interface are not built. A live Google sign-in has not been exercised. See [Running it](../../../../../../docs/sharing.md#running-it) for the settings.
 
 ## How it is meant to run
 
@@ -34,7 +34,7 @@ It must never be given:
 
 1. Create a `GatewayLinkClient` with a `connect` function that opens the WebSocket to the daemon's link endpoint, and call `start()`.
 2. For each HTTP request, build a `GatewayRequest` and write the `GatewayResponse` back. Send every header in the list, including both `Set-Cookie` entries.
-3. Set `clientAddress` from the peer address, or from the forwarding header of the one front it trusts (for Cloudflare, `CF-Connecting-IP`). Never read a forwarding header from an untrusted peer.
+3. Set `clientAddress` from the peer address, or from the forwarding header of the one front it trusts (for Cloudflare, `CF-Connecting-IP`). Never read a forwarding header from an untrusted peer. Behind a tunnel or proxy on the same machine every peer is `127.0.0.1`, and every limit here is per client network, so without the header all visitors are one client and one sender can lock the rest out. `gateway-process.ts` therefore refuses to start on a loopback address until the operator names the header or states that no proxy is in front.
 4. For each upgrade request, call `handleUpgrade`. On refusal, write the response as plain HTTP and close. On acceptance, complete the WebSocket handshake and call `attach`, or call `abandon` if the handshake fails.
 5. Wrap the browser socket as a `BrowserSocket`: text messages as strings, a binary message as `null`. Cap incoming messages at 64 KiB in the WebSocket library as well.
 6. Answer any error thrown by `handleRequest` with a bare 500 and log only the error's name. An error can quote a request, and the token request holds the client secret.
@@ -65,6 +65,18 @@ The `Sec-Fetch` headers may be absent because older browsers do not send them; `
 
 The sign-in page's policy allows its form to post to this origin and to be redirected to Google's authorization endpoint, because Chrome applies `form-action` to the redirect that answers a form. No script is involved.
 
+## Pages that hold a form
+
+Every response carries `Referrer-Policy: no-referrer`, except a page that holds a form: the sign-in page and the entrypoint's signed-in page with its sign-out button. Those carry `same-origin`, and must be built with `formPage`.
+
+The reason is the `Origin` header. A form POST is a navigation, and for a navigation the browser derives `Origin` from the page's referrer policy: under `no-referrer` it sends the literal `null`, even to the page's own site. The Origin checks on `POST /auth/start` and `POST /auth/sign-out` would then refuse the site's own buttons. Under `same-origin` the form sends the real origin to this site only.
+
+Nothing more reaches Google. The redirect to Google is a 303 that itself carries `no-referrer`; the browser follows it with a GET that has no `Origin` and no `Referer`. Observed with a local stand-in for Google on 2026-12-24 in Chromium and WebKit: the form POST from a `no-referrer` page arrived with `Origin: null`, from a `same-origin` page with the real origin, and the redirect target received neither header in both cases. Firefox was not run; the Fetch standard specifies the same behavior.
+
+The invitation script's `fetch` is not affected. A script request keeps its origin under any referrer policy (the standard changes `Origin` by referrer policy only for requests that are not in `cors` mode, and `fetch` defaults to `cors`), which is also what Chromium and WebKit sent. So the invitation page stays on `no-referrer`.
+
+The tests build each form POST from the headers the page was served with, so a page that loses `same-origin` fails them.
+
 ## Invitation links
 
 An invitation link is `https://<share host>/join#<token>`. The token sits in the URL fragment, which browsers never send to a server, so it reaches no request URL, no proxy log and no `Referer`.
@@ -86,6 +98,8 @@ What this costs:
 - The token rests in a cookie for up to ten minutes on that browser. It is `HttpOnly`, `Secure` and bound to this host.
 
 An invitation is also bounded at the daemon by its expiry, its use count and, when set, its email list.
+
+**Someone else's invitation.** An attacker can send a victim a `/join` link holding the attacker's own invitation, and the victim then redeems it with their Google account without having been told who invited them or to what. While access is read-only this gives the attacker nothing: the victim can read what the invitation grants and no more. Revisit it before any capability that writes, because the victim's actions would then land in a place the attacker chose. One fix is to show who is inviting and to what, and ask, before the invitation is redeemed.
 
 ## Daemon-side link endpoint
 

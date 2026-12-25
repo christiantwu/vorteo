@@ -74,8 +74,8 @@ export interface ShareLinkLimits {
   channelsPerLink: number;
   channelsPerSession: number;
   /**
-   * After this many refused `channel.open` frames in one window, the rest of the
-   * window's opens are refused without asking the admission service.
+   * This many refused `channel.open` frames in one window is worth one line in the
+   * log. It changes nothing else: every open is still answered on its merits.
    */
   refusedOpensPerWindow: number;
   refusedOpenWindowMs: number;
@@ -124,8 +124,8 @@ export type ShareLinkCloseReason =
 export type ShareLinkEvent =
   | { kind: "link_ready"; linkId: string }
   | { kind: "link_closed"; linkId: string; reason: ShareLinkCloseReason; wasReady: boolean }
-  /** Opens are refused unasked until the window passes. Reported once per window. */
-  | { kind: "opens_shed"; linkId: string }
+  /** Many opens are being refused. Reported once per window; nothing is throttled. */
+  | { kind: "refused_opens_high"; linkId: string }
   | { kind: "fault"; linkId: string; operation: ShareLinkOperation; error: unknown };
 
 export type ShareLinkOperation =
@@ -516,11 +516,11 @@ class GatewayLink {
     const { requestId, channelId, sessionToken } = frame;
     const sessionKey = sessionKeyOf(sessionToken);
     let outcome: ChannelSocket | "refused" | "unavailable" = "refused";
-    // Refused opens never end the link: that would let anyone who can make the gateway
-    // forward junk sign every person out. Past the count the daemon only stops doing
-    // work for opens, and honest ones succeed again when the window passes.
-    const isShedding = this.refusedOpens.isFull(this.dependencies.now());
-    if (!isShedding && this.hasRoomFor(channelId, sessionKey)) {
+    // Refused opens never end the link or hold up other opens: either would let anyone
+    // who can make the gateway forward junk lock people out. An open that does not
+    // resolve costs a hash and a map lookup, and what is reserved here is given back
+    // below before the reply is written.
+    if (this.hasRoomFor(channelId, sessionKey)) {
       const session = this.sessions.get(sessionKey) ?? newSession(sessionToken);
       this.sessions.set(sessionKey, session);
       // Counted before the admission service is asked, so opens in flight cannot
@@ -540,7 +540,7 @@ class GatewayLink {
     if (typeof outcome === "string") {
       this.write({ type: "channel.open.result", requestId, channelId, status: "refused" });
       // The daemon having no room for a valid session is not the gateway's doing.
-      if (outcome === "refused" && !isShedding) this.countRefusedOpen();
+      if (outcome === "refused") this.countRefusedOpen();
       return;
     }
     outcome.isAnnounced = true;
@@ -604,9 +604,11 @@ class GatewayLink {
 
   private countRefusedOpen(): void {
     const nowMs = this.dependencies.now();
+    const wasFull = this.refusedOpens.isFull(nowMs);
     this.refusedOpens.add(nowMs);
-    // Nothing is counted while shedding, so this is reached once per window.
-    if (this.refusedOpens.isFull(nowMs)) this.report({ kind: "opens_shed", linkId: this.linkId });
+    // Once per window, so a flood cannot fill the log from here.
+    if (!wasFull && this.refusedOpens.isFull(nowMs))
+      this.report({ kind: "refused_opens_high", linkId: this.linkId });
   }
 
   /** One timer per link, and none while the link has no channel. */

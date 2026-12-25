@@ -624,7 +624,7 @@ test.each([
   expect(gateway.link.isUp()).toBe(true);
 });
 
-test("a flood of refused opens is shed without ending the link or anyone's session", async () => {
+test("a flood of refused opens neither ends the link nor keeps an honest open out", async () => {
   const daemon = createDaemon({ refusedOpensPerWindow: 3, refusedOpenWindowMs: 60_000 });
   const gateway = await connectedGateway(daemon.endpoint);
   const cookie = await signIn(daemon, gateway);
@@ -634,26 +634,20 @@ test("a flood of refused opens is shed without ending the link or anyone's sessi
     const forged = `${SESSION_COOKIE}=pvss.${String(attempt).repeat(43)}`;
     expect((await upgrade(gateway, forged)).accepted).toBe(false);
   }
-  // Only the first three reached the admission service.
-  expect(daemon.refusals.map((refusal) => refusal.reason)).toEqual(
-    Array(3).fill("session_unknown"),
-  );
-  expect(daemon.events.filter((event) => event.kind === "opens_shed")).toHaveLength(1);
-  // An honest open is refused for the rest of the window, and that is the whole cost.
-  expect(await upgrade(gateway, cookie)).toMatchObject({ accepted: false });
+  // Twice the count, and the log hears of it once.
+  expect(daemon.events.filter((event) => event.kind === "refused_opens_high")).toHaveLength(1);
+  expect(daemon.events.filter((event) => event.kind === "link_closed")).toEqual([]);
   expect(gateway.link.isUp()).toBe(true);
   expect(browser.closed).toBeNull();
-  expect(daemon.events.filter((event) => event.kind === "link_closed")).toEqual([]);
 
-  // The refused upgrade half way is a frame, so the link is not idle at the minute.
-  daemon.timers.advance(30_000);
-  expect(await upgrade(gateway, cookie)).toMatchObject({ accepted: false });
-  daemon.timers.advance(30_000);
+  // In the same window, an honest open is admitted and both channels relay.
   const second = await openBrowser(gateway, cookie);
   browser.receive(JSON.stringify(HELLO));
   second.receive(JSON.stringify(HELLO));
   await until(() => browser.sent.length === 1 && second.sent.length === 1);
-  expect(daemon.refusals).toHaveLength(3);
+  // Nothing of the forged opens is left behind: two sockets, two timers, no more.
+  expect(daemon.attached).toHaveLength(2);
+  expect(daemon.timers.pending).toBe(2);
 });
 
 test("connections that never say hello cannot keep the gateway out", async () => {

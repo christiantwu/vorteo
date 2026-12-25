@@ -7,6 +7,7 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { z } from "zod";
 import {
+  formPage,
   GatewayLinkClient,
   GatewayServer,
   SECURITY_HEADERS,
@@ -37,6 +38,8 @@ const ENV = {
   linkSocket: "VORTEO_SHARE_LINK_SOCKET",
   listen: "VORTEO_SHARE_LISTEN",
   trustCloudflare: "VORTEO_SHARE_TRUST_CF_CONNECTING_IP",
+  clientAddressHeader: "VORTEO_SHARE_CLIENT_ADDRESS_HEADER",
+  directNoProxy: "VORTEO_SHARE_DIRECT_NO_PROXY",
 } as const;
 
 const DEFAULT_LISTEN = "127.0.0.1:8787";
@@ -59,11 +62,14 @@ const GatewayProcessConfigSchema = z.object({
   listenHost: z.string().min(1).max(255),
   listenPort: z.number().int().min(0).max(65535),
   /**
-   * Read the browser's address from `CF-Connecting-IP`. Only for a gateway whose one
-   * front is a Cloudflare Tunnel connector on this machine: the header is believed
-   * only from a loopback peer.
+   * The request header, in lower case, that carries the browser's address, or null to
+   * use the peer's. Only for a gateway whose one front is a tunnel connector or proxy
+   * on this machine: the header is believed only from a loopback peer.
    */
-  trustCloudflareAddress: z.boolean(),
+  clientAddressHeader: z
+    .string()
+    .regex(/^[a-z0-9-]{1,64}$/)
+    .nullable(),
 });
 export type GatewayProcessConfig = z.infer<typeof GatewayProcessConfigSchema>;
 
@@ -90,7 +96,9 @@ export async function readGatewayProcessConfig(
     linkSocketPath: env[ENV.linkSocket],
     listenHost,
     listenPort,
-    trustCloudflareAddress: ["1", "true"].includes(env[ENV.trustCloudflare] ?? ""),
+    clientAddressHeader:
+      env[ENV.clientAddressHeader]?.toLowerCase() ||
+      (isSwitchedOn(env[ENV.trustCloudflare]) ? CLOUDFLARE_ADDRESS_HEADER : null),
   });
   if (!parsed.success) {
     const settings = [...new Set(parsed.error.issues.map((issue) => String(issue.path[0])))];
@@ -102,7 +110,23 @@ export async function readGatewayProcessConfig(
     throw new GatewayProcessConfigError(
       "The share gateway cannot start: the link socket path must be absolute, without colons",
     );
+  const isDirect = isSwitchedOn(env[ENV.directNoProxy]);
+  if (isDirect && parsed.data.clientAddressHeader !== null)
+    throw new GatewayProcessConfigError(
+      `The share gateway cannot start: ${ENV.directNoProxy} says no proxy is in front, yet a client address header is configured. Set one or the other`,
+    );
+  // Every limit here is per client network. Behind a tunnel or proxy on this machine
+  // every visitor arrives from 127.0.0.1, so without the header the whole internet is
+  // one client and a single sender can lock everyone else out.
+  if (isLoopback(parsed.data.listenHost) && parsed.data.clientAddressHeader === null && !isDirect)
+    throw new GatewayProcessConfigError(
+      `The share gateway cannot start: it listens on a loopback address, so a tunnel or proxy is in front and every visitor would count as one client. Set ${ENV.trustCloudflare}=1 behind a Cloudflare Tunnel, ${ENV.clientAddressHeader} to the header another proxy sets, or ${ENV.directNoProxy}=1 when browsers on this machine connect directly`,
+    );
   return parsed.data;
+}
+
+function isSwitchedOn(value: string | undefined): boolean {
+  return value === "1" || value === "true";
 }
 
 /** A secret from `NAME`, or from the private file `NAME_FILE` names. Undefined when neither is set. */
@@ -232,25 +256,32 @@ function gatewayRequest(request: IncomingMessage, config: GatewayProcessConfig):
     method: request.method ?? "",
     url: request.url ?? "",
     headers: request.headers,
-    clientAddress: clientAddressOf(request, config.trustCloudflareAddress),
+    clientAddress: clientAddressOf(request, config.clientAddressHeader),
   };
 }
 
 /**
- * The browser's address. The forwarding header counts only when the operator said the
- * front is Cloudflare and the peer is this machine, where the tunnel connector runs;
- * from any other peer it is a value the caller chose.
+ * The browser's address. The forwarding header counts only when the operator named it
+ * and the peer is this machine, where the tunnel connector or proxy runs; from any
+ * other peer it is a value the caller chose.
+ *
+ * Of a list, the last address counts: a proxy appends the peer it saw, and everything
+ * before that came from the caller.
  */
-function clientAddressOf(request: IncomingMessage, trustCloudflare: boolean): string | null {
+function clientAddressOf(request: IncomingMessage, header: string | null): string | null {
   const peer = request.socket.remoteAddress ?? null;
-  if (!trustCloudflare || peer === null || !isLoopback(peer)) return peer;
-  const forwarded = request.headers[CLOUDFLARE_ADDRESS_HEADER];
-  return typeof forwarded === "string" && isIP(forwarded) !== 0 ? forwarded : peer;
+  if (header === null || peer === null || !isLoopback(peer)) return peer;
+  const value = request.headers[header];
+  const forwarded = (Array.isArray(value) ? value.join(",") : (value ?? ""))
+    .split(",")
+    .at(-1)
+    ?.trim();
+  return forwarded !== undefined && isIP(forwarded) !== 0 ? forwarded : peer;
 }
 
 function isLoopback(address: string): boolean {
   const plain = address.toLowerCase().replace(/^::ffff:/, "");
-  return plain === "::1" || plain.startsWith("127.");
+  return plain === "::1" || plain === "localhost" || plain.startsWith("127.");
 }
 
 async function answer(
@@ -289,14 +320,15 @@ const NO_ACCESS_PAGE = pageOf(
 );
 
 /** The entrypoint's own pages. Fixed text: nothing from the request is written into one. */
-function staticPage(request: GatewayRequest): GatewayResponse | null {
+export function staticPage(request: GatewayRequest): GatewayResponse | null {
   if (request.method !== "GET") return null;
   const pathname = request.url.split("?", 1)[0];
   if (pathname === "/no-access") return htmlResponse(403, NO_ACCESS_PAGE);
   if (pathname !== "/") return null;
   const cookies = request.headers.cookie;
   const hasSession = typeof cookies === "string" && cookies.includes(`${SESSION_COOKIE}=`);
-  return htmlResponse(200, hasSession ? SIGNED_IN_PAGE : SIGN_IN_PAGE);
+  // The signed-in page holds the sign-out form, so it must keep its origin on a POST.
+  return hasSession ? formPage(SIGNED_IN_PAGE) : htmlResponse(200, SIGN_IN_PAGE);
 }
 
 function pageOf(title: string, body: string): string {

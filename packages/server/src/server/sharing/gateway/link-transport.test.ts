@@ -112,7 +112,27 @@ test("the gateway process refuses to start without its secrets and names no valu
   expect(refusal).toBeInstanceOf(GatewayProcessConfigError);
   expect((refusal as Error).message).toContain("linkCredential");
   expect((refusal as Error).message).not.toContain("google-secret-value");
+
+  // On loopback a tunnel or proxy is in front. Without a trusted address header every
+  // visitor would share one rate limit, so the operator must say which it is.
+  const complete = { ...env, VORTEO_SHARE_LINK_CREDENTIAL: CREDENTIAL };
+  const unsaid: unknown = await readGatewayProcessConfig(complete).catch((error: unknown) => error);
+  expect(unsaid).toBeInstanceOf(GatewayProcessConfigError);
+  expect((unsaid as Error).message).toContain("VORTEO_SHARE_TRUST_CF_CONNECTING_IP");
   expect(
-    await readGatewayProcessConfig({ ...env, VORTEO_SHARE_LINK_CREDENTIAL: CREDENTIAL }),
-  ).toMatchObject({ listenHost: "127.0.0.1", listenPort: 8787, trustCloudflareAddress: false });
+    await readGatewayProcessConfig({ ...complete, VORTEO_SHARE_TRUST_CF_CONNECTING_IP: "1" }),
+  ).toMatchObject({
+    listenHost: "127.0.0.1",
+    listenPort: 8787,
+    clientAddressHeader: "cf-connecting-ip",
+  });
+  expect(
+    await readGatewayProcessConfig({
+      ...complete,
+      VORTEO_SHARE_CLIENT_ADDRESS_HEADER: "X-Real-IP",
+    }),
+  ).toMatchObject({ clientAddressHeader: "x-real-ip" });
+  expect(
+    await readGatewayProcessConfig({ ...complete, VORTEO_SHARE_DIRECT_NO_PROXY: "1" }),
+  ).toMatchObject({ clientAddressHeader: null });
 });

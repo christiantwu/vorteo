@@ -702,7 +702,7 @@ export class GatewayServer {
       // Reading the sign-in page costs nothing and asks the daemon nothing. Only its
       // button starts a sign-in.
       if (request.method === "GET" && url.pathname === SIGN_IN_PATH)
-        return withPolicy(this.signInPagePolicy, "text/html; charset=utf-8", SIGN_IN_PAGE);
+        return formPage(SIGN_IN_PAGE, this.signInPagePolicy);
       if (request.method === "POST" && url.pathname === SIGN_IN_PATH)
         return await this.startSignIn(request);
       if (request.method === "GET" && url.pathname === CALLBACK_PATH)
@@ -825,7 +825,9 @@ export class GatewayServer {
    * other site may cause it: not with an image, a frame, a script or a form of its own.
    *
    * Origin must be this site exactly. Browsers send it on every POST, and a client
-   * that omits it is refused. Where the browser also reports how the request was made,
+   * that omits it is refused. A form sends `Origin: null` when its page was served with
+   * `Referrer-Policy: no-referrer`, which is why every page holding a form goes out
+   * through `formPage`. Where the browser also reports how the request was made,
    * it must be a same-origin top-level navigation: `none` (typed or bookmarked) cannot
    * be a POST from our page, and any destination but `document` is a subresource or a
    * frame. Absent Sec-Fetch headers are allowed because older browsers do not send
@@ -952,7 +954,8 @@ export class GatewayServer {
   }
 
   private signOut(request: GatewayRequest): GatewayResponse {
-    // Without this another site could sign the person out.
+    // Without this another site could sign the person out. The page holding the
+    // sign-out button must come from `formPage`, or its own Origin arrives as null.
     if (single(request.headers, "origin") !== this.origin) return forbidden();
     const sessionToken = readSessionCookie(request.headers);
     if (sessionToken !== null) this.dependencies.link.endSession(sessionToken);
@@ -1347,9 +1350,36 @@ const SIGN_IN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"
 
 /** A fixed page or script that needs its own policy in place of the usual one. */
 function withPolicy(policy: string, contentType: string, body: string): GatewayResponse {
+  return fixedResponse(body, contentType, { "Content-Security-Policy": policy });
+}
+
+/**
+ * A page that holds a form posting back to this origin, the entrypoint's included.
+ *
+ * Under the usual `Referrer-Policy: no-referrer` a browser sends `Origin: null` with a
+ * form POST, and the Origin checks here would refuse the site's own buttons. With
+ * `same-origin` the form carries the real origin to this site, and still nothing to
+ * any other: no Referer leaves for another origin, and the redirect to Google is
+ * itself answered with `no-referrer`.
+ */
+export function formPage(body: string, contentSecurityPolicy?: string): GatewayResponse {
+  return fixedResponse(body, "text/html; charset=utf-8", {
+    ...(contentSecurityPolicy === undefined
+      ? {}
+      : { "Content-Security-Policy": contentSecurityPolicy }),
+    "Referrer-Policy": "same-origin",
+  });
+}
+
+/** The usual headers with the named ones replaced. */
+function fixedResponse(
+  body: string,
+  contentType: string,
+  replaced: Readonly<Record<string, string>>,
+): GatewayResponse {
   const headers = SECURITY_HEADERS.map(([name, value]): readonly [string, string] => [
     name,
-    name === "Content-Security-Policy" ? policy : value,
+    replaced[name] ?? value,
   ]);
   return { status: 200, headers: [...headers, ["Content-Type", contentType]], body };
 }

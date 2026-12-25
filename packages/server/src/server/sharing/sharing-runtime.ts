@@ -31,6 +31,9 @@ interface RuntimeLogger {
   warn(fields: object, message: string): void;
 }
 
+const REFUSAL_LOG_WINDOW_MS = 60_000;
+const REFUSAL_LOG_LIMIT = 20;
+
 export interface SharingRuntimeOptions {
   paseoHome: string;
   /** The daemon's one sharing state. Admission and management use its store handle. */
@@ -77,7 +80,7 @@ export class SharingRuntime implements SharingManagement {
       now: Date.now,
       randomBytes,
       // The event holds a reason and at most a person ID: no nonce, token or email.
-      onRefusal: (event) => this.logger.info({ ...event }, "Sharing sign-in refused"),
+      onRefusal: (event) => this.logRefusal(event),
     });
     // No socket metadata: a channel is neither a relay nor a Hub socket, and without
     // metadata the socket server records it as local IPC, which is how it arrives.
@@ -145,6 +148,35 @@ export class SharingRuntime implements SharingManagement {
       request.type === "sharing.end_sign_ins.request"
     )
       this.admission.endSessionsOfPerson(request.personId);
+  }
+
+  private refusalWindowStart = 0;
+  private refusalsLogged = 0;
+  private refusalsSuppressed = 0;
+
+  /**
+   * A flood of forged sign-ins or session tokens produces one refusal each, so the log
+   * keeps the first few per minute and then one line saying how many it left out.
+   */
+  private logRefusal(event: object): void {
+    const now = Date.now();
+    if (now - this.refusalWindowStart >= REFUSAL_LOG_WINDOW_MS) {
+      if (this.refusalsSuppressed > 0) {
+        this.logger.warn(
+          { suppressed: this.refusalsSuppressed },
+          "Sharing sign-in refusals not logged in the last window",
+        );
+      }
+      this.refusalWindowStart = now;
+      this.refusalsLogged = 0;
+      this.refusalsSuppressed = 0;
+    }
+    if (this.refusalsLogged >= REFUSAL_LOG_LIMIT) {
+      this.refusalsSuppressed += 1;
+      return;
+    }
+    this.refusalsLogged += 1;
+    this.logger.info({ ...event }, "Sharing sign-in refused");
   }
 
   private report(event: ShareLinkEvent): void {

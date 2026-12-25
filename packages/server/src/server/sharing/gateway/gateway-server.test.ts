@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import {
   GatewayLinkClient,
+  formPage,
   GatewayServer,
+  SECURITY_HEADERS,
   INVITE_COOKIE,
   networkOf,
   SESSION_COOKIE,
@@ -16,6 +18,7 @@ import {
   type GatewayResponse,
   type GatewayTimers,
 } from "./gateway-server.js";
+import { staticPage } from "./gateway-process.js";
 import {
   GatewayToDaemonFrameSchema,
   type DaemonToGatewayFrame,
@@ -226,6 +229,17 @@ function cookiePair(setCookie: string | undefined): string {
   return setCookie?.split(";", 1)[0] ?? "";
 }
 
+/**
+ * The Origin a browser sends with a form POST from this page: the real one only when
+ * the page was not served with `no-referrer`, otherwise the literal `null`.
+ */
+function formOriginFrom(formPageResponse: GatewayResponse): string {
+  expect(formPageResponse.body).toContain('<form method="post"');
+  return headerValues(formPageResponse, "referrer-policy").join() === "no-referrer"
+    ? "null"
+    : ORIGIN;
+}
+
 /** The sign-in page's button being pressed. */
 function startRequest(
   headers: Record<string, string | undefined> = {},
@@ -260,6 +274,47 @@ async function openSocket(harness: Harness): Promise<FakeSocket> {
   decision.attach(socket);
   return socket;
 }
+
+describe("pages that hold a form", () => {
+  // Chrome sends `Origin: null` with a form POST from a no-referrer page. These build
+  // the POST from the headers the page was actually served with, so the page and the
+  // Origin check cannot drift apart again.
+  test("the sign-in page's button starts a sign-in", async () => {
+    const harness = await createHarness();
+    const signInPage = await harness.server.handleRequest(request("GET", "/auth/start"));
+    const started = await harness.server.handleRequest(
+      request("POST", "/auth/start", { origin: formOriginFrom(signInPage) }),
+    );
+
+    expect(headerValues(signInPage, "referrer-policy")).toEqual(["same-origin"]);
+    expect(started.status).toBe(303);
+    // Nothing about this site goes on to Google with the redirect.
+    expect(headerValues(started, "referrer-policy")).toEqual(["no-referrer"]);
+  });
+
+  test("the signed-in page's button signs out", async () => {
+    const harness = await createHarness();
+    const cookie = `${SESSION_COOKIE}=${SESSION}`;
+    const signedInPage = staticPage(request("GET", "/", { cookie }));
+    if (signedInPage === null) throw new Error("no signed-in page");
+    const signedOut = await harness.server.handleRequest(
+      request("POST", "/auth/sign-out", { origin: formOriginFrom(signedInPage), cookie }),
+    );
+
+    expect(headerValues(signedInPage, "referrer-policy")).toEqual(["same-origin"]);
+    expect(signedOut.status).toBe(303);
+  });
+
+  test("a sign-out form on a no-referrer page is refused", async () => {
+    const harness = await createHarness();
+    const noReferrerPage = { ...formPage('<form method="post">'), headers: [...SECURITY_HEADERS] };
+    const refused = await harness.server.handleRequest(
+      request("POST", "/auth/sign-out", { origin: formOriginFrom(noReferrerPage) }),
+    );
+
+    expect(refused.status).toBe(403);
+  });
+});
 
 describe("sign-in start", () => {
   test("redirects to Google with PKCE, state and the daemon's nonce", async () => {
@@ -332,6 +387,8 @@ describe("sign-in start", () => {
       status: 403,
     },
     { name: "a POST with no Origin", method: "POST", headers: {}, status: 403 },
+    // What a form sends from a page served with `Referrer-Policy: no-referrer`.
+    { name: "a POST with a null Origin", method: "POST", headers: { origin: "null" }, status: 403 },
     {
       name: "a POST claiming this origin from another site",
       method: "POST",
