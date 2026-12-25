@@ -21,7 +21,7 @@ import {
 import { SessionInboundMessageSchema } from "@getpaseo/protocol/messages";
 import { PERSON_ALLOWED_OPERATIONS, satisfiesPersonConstraints } from "../person-operations.js";
 import { staticPage, type GatewayPages } from "./gateway-process.js";
-import { requests } from "./guest/wire.js";
+import { readRow, requests } from "./guest/wire.js";
 import {
   GatewayToDaemonFrameSchema,
   type DaemonToGatewayFrame,
@@ -349,7 +349,7 @@ describe("guest page", () => {
     expect(staticPage(request("GET", "/guest.js/"), PAGES)).toBeNull();
   });
 
-  test("sends only requests a guest may send", () => {
+  test("sends only requests a guest may send, and draws the guard's codes as sentences", () => {
     const cursor = { epoch: "e1", seq: 4 };
     const sent = [
       requests.places("r1", "s1"),
@@ -365,6 +365,15 @@ describe("guest page", () => {
       expect(PERSON_ALLOWED_OPERATIONS.has(parsed.type)).toBe(true);
       expect(satisfiesPersonConstraints(parsed)).toBe(true);
     }
+    const notice = (message: string) => readRow({ type: "notification", level: "info", message });
+    expect(notice("notice_hidden")).toBeNull();
+    expect(notice("session_changed")?.kind).toBe("note");
+    // No code reaches the reader as text.
+    const drawn = [
+      notice("session_changed"),
+      readRow({ type: "error", message: "request_failed" }),
+    ];
+    expect(JSON.stringify(drawn)).not.toMatch(/session_changed|request_failed/);
   });
 });
 

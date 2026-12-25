@@ -95,7 +95,7 @@ What it sends, after `hello`: `fetch_workspaces_request` and `fetch_agents_reque
 What a guest sees:
 
 - **List.** The name of each shared workspace, and under it each shared thread's title and one status word. A thread shared on its own is listed under "Threads".
-- **Thread.** Its title, and each timeline row: a message or reply as text; thinking, folded; a tool call as its name and the command, file path, search text or address it was given, opening to its output, file content or diff, cut at 20,000 characters; a task list; an error or notice; one fixed sentence where the conversation was summarized or moved to another account or model. Plugin rows are not drawn.
+- **Thread.** Its title, and each timeline row: a message or reply as text; thinking, folded; a tool call as its name and the command, file path, search text or address it was given, opening to its output, file content or diff, cut at 20,000 characters; a task list; one fixed sentence each for an error, for a summarized conversation and for a move to another account or model. The guard sends fixed codes for those, never the original text, and the page draws its own sentence. Hidden notices and plugin rows are not drawn.
 
 The guard rebuilds each timeline item from named fields before it leaves the daemon. Message text, reasoning and a tool call's name, state and detail are delivered. Model, profile and provider names, tool call metadata, error and notice text, compaction summaries, task owners and metadata, and plugin data are not; a switch of account or model and a plugin item arrive as a notice with a fixed code (`session_changed`, `notice_hidden`), and a hidden error reads `request_failed`. `server_info` still carries the daemon's `serverId`.
 

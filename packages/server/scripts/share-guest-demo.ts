@@ -214,7 +214,7 @@ function tool(callId: string, name: string, status: string, detail: Json): Json 
     callId,
     name,
     status,
-    error: status === "failed" ? "exit 1" : null,
+    error: status === "failed" ? "request_failed" : null,
     detail,
   };
 }
@@ -296,7 +296,11 @@ function seededTimelines(): Map<string, DemoTimeline> {
     }),
     "l1",
   );
-  letter.add({ type: "error", message: "The draft file was not found." }, "l1");
+  // The guard's fixed codes, as a guest receives them: a hidden notice, a switch of
+  // account or model, and an error.
+  letter.add({ type: "notification", level: "info", message: "notice_hidden" }, "l1");
+  letter.add({ type: "notification", level: "info", message: "session_changed" }, "l1");
+  letter.add({ type: "error", message: "request_failed" }, "l1");
   letter.add(
     {
       type: "assistant_message",

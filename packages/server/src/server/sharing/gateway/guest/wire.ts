@@ -85,6 +85,9 @@ export type Inbound =
   | { type: "replaced"; agentId: string }
   | { type: "refused"; requestId: string };
 
+/** The guard's notice for a thread that moved to another account or model. */
+const SESSION_CHANGED = "session_changed";
+
 /** Long tool output is cut for display. The rest stays unread on the wire side. */
 export const DETAIL_CHARS_LIMIT = 20_000;
 
@@ -172,9 +175,9 @@ function toolDetail(detail: Json): string {
 /**
  * A timeline item as a drawn row, or null for one this page does not draw.
  *
- * Not drawn: plugin items, whose content only the plugin can explain. A switch of
- * account or model is drawn as one fixed sentence, without the profile, provider or
- * model names the item carries.
+ * The daemon's guard replaces some text with fixed codes (person-session-guard.ts):
+ * an error's message, a switch of account or model, and every other notice. The first
+ * two are drawn as one plain sentence each. A hidden notice draws nothing.
  */
 export function readRow(item: unknown, turnId = ""): Row | null {
   const from = recordOf(item);
@@ -205,21 +208,16 @@ export function readRow(item: unknown, turnId = ""): Row | null {
       return { kind: "todo", items };
     }
     case "error":
-      return { kind: "note", tone: "error", text: textOf(from.message) };
+      // The guard sends one fixed code in place of the error's text.
+      return { kind: "note", tone: "error", text: "The agent reported an error." };
     case "notification":
-      return {
-        kind: "note",
-        tone: from.level === "error" ? "error" : "info",
-        text: textOf(from.message),
-      };
+      // Only the switch notice is drawn. The guard's code for a hidden notice, and any
+      // text this page does not know, draws nothing.
+      return from.message === SESSION_CHANGED
+        ? { kind: "note", tone: "info", text: "The thread continued on another account or model." }
+        : null;
     case "compaction":
       return { kind: "note", tone: "info", text: "Earlier conversation was summarized here." };
-    case "profile_switch":
-      return {
-        kind: "note",
-        tone: "info",
-        text: "The thread continued on another account or model.",
-      };
     default:
       return null;
   }
