@@ -166,6 +166,8 @@ The gateway's environment:
 
 **One of the last three is required when the gateway listens on a loopback address**, which is the default; otherwise it exits before it listens and says so. With a Cloudflare Tunnel set `VORTEO_SHARE_TRUST_CF_CONNECTING_IP=1`. The gateway limits sign-ins and connections per client network. Behind a tunnel or proxy on the same machine every request arrives from `127.0.0.1`, so without the header the whole internet counts as one client and a single sender can lock everyone else out. The header is believed only from a loopback peer. Of a list, as in `X-Forwarded-For`, the last address counts, because that is the one the proxy added; choose a header your proxy sets or appends to itself. `VORTEO_SHARE_DIRECT_NO_PROXY` is for testing on one machine and cannot be combined with a header.
 
+A client address header is read from a loopback peer only, so the gateway refuses to start when one is configured and `VORTEO_SHARE_LISTEN` is not a loopback address. The header's value may be a plain address, an address with a port, or an IPv6 address in brackets. When the header is missing or holds anything else, that request counts under the proxy's own address, and the gateway logs one warning the first time it happens.
+
 A secret file must be readable by the gateway's account alone. With a secret missing the gateway exits before it listens, naming the setting and never a value.
 
 To switch it on:

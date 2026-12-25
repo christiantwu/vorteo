@@ -32,9 +32,12 @@ const RETRY_MS = [1000, 2000, 5000, 10_000, 30_000];
 const CLOSE_SESSION_ENDED = 4403;
 const CLOSE_POLICY = 1008;
 const THREAD_HASH = "#t=";
+// A refused upgrade, such as an expired cookie, looks like any failed connection.
+// After this many in a row without one success the page stops and offers the sign-in.
+const FAILURES_BEFORE_STOP = 5;
 const NEAR_BOTTOM_PX = 120;
 
-type Phase = "connecting" | "ready" | "retrying" | "ended";
+type Phase = "connecting" | "ready" | "retrying" | "stopped" | "ended";
 
 interface State {
   phase: Phase;
@@ -119,10 +122,14 @@ function connect(): void {
       draw();
       return;
     }
-    state.phase = "retrying";
-    const delay = RETRY_MS[Math.min(state.failures, RETRY_MS.length - 1)];
     state.failures += 1;
-    window.setTimeout(connect, delay);
+    if (state.failures >= FAILURES_BEFORE_STOP) {
+      state.phase = "stopped";
+      draw();
+      return;
+    }
+    state.phase = "retrying";
+    window.setTimeout(connect, RETRY_MS[Math.min(state.failures - 1, RETRY_MS.length - 1)]);
     draw();
   });
 }
@@ -229,9 +236,13 @@ function receive(inbound: Inbound): void {
 
 /** The thread the address names, or null for the list. */
 function addressedThread(): string | null {
-  return location.hash.startsWith(THREAD_HASH)
-    ? decodeURIComponent(location.hash.slice(THREAD_HASH.length)) || null
-    : null;
+  if (!location.hash.startsWith(THREAD_HASH)) return null;
+  try {
+    return decodeURIComponent(location.hash.slice(THREAD_HASH.length)) || null;
+  } catch {
+    // A mangled address, such as a lone percent sign, names no thread.
+    return null;
+  }
 }
 
 function route(): void {
@@ -277,6 +288,8 @@ function connectionNotice(): HTMLElement | null {
   const notice = el("p", "notice");
   if (state.phase === "ended") {
     notice.append("Your session ended. ");
+  } else if (state.phase === "stopped") {
+    notice.append("Cannot connect. Reload this page, or ");
   } else if (state.phase === "retrying" && state.failures >= 2) {
     notice.append("Cannot connect. Trying again. If this stays, ");
   } else {

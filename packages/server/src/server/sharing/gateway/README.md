@@ -67,7 +67,7 @@ The sign-in page's policy allows its form to post to this origin and to be redir
 
 ## Pages that hold a form
 
-Every response carries `Referrer-Policy: no-referrer`, except a page that holds a form: the sign-in page and the entrypoint's signed-in page with its sign-out button. Those carry `same-origin`, and must be built with `formPage`.
+Every response carries `Referrer-Policy: no-referrer`, except a page that holds a form: the sign-in page and the entrypoint's signed-in page with its sign-out button. Those carry `same-origin`, and must be built with `formPage`. The invitation page at `/join` carries `same-origin` as well: its script takes the token out of the address before it asks for anything.
 
 The reason is the `Origin` header. A form POST is a navigation, and for a navigation the browser derives `Origin` from the page's referrer policy: under `no-referrer` it sends the literal `null`, even to the page's own site. The Origin checks on `POST /auth/start` and `POST /auth/sign-out` would then refuse the site's own buttons. Under `same-origin` the form sends the real origin to this site only.
 

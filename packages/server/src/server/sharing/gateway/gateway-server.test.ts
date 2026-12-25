@@ -561,6 +561,7 @@ describe("sign-in callback", () => {
     expect(joinPage.body).toContain('<script src="/join.js" defer></script>');
     expect(joinPage.body.match(/<script/g)).toHaveLength(1);
     expect(headerValues(joinPage, "content-security-policy").join()).toContain("script-src 'self'");
+    expect(headerValues(joinPage, "referrer-policy")).toEqual(["same-origin"]);
     expect(headerValues(script, "content-type")).toEqual(["text/javascript; charset=utf-8"]);
     expect(script.body).toContain("location.hash");
   });

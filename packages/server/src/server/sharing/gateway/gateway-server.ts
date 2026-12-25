@@ -689,8 +689,10 @@ export class GatewayServer {
     const url = this.urlOf(request);
     if (!url) return page(400, "Bad request", "This address is not valid.");
     try {
+      // The token is out of the address before the page asks for anything, so the
+      // page's address is safe to name to this origin, like a form page's.
       if (request.method === "GET" && url.pathname === JOIN_PATH)
-        return withPolicy(JOIN_CONTENT_SECURITY_POLICY, "text/html; charset=utf-8", JOIN_PAGE);
+        return formPage(JOIN_PAGE, JOIN_CONTENT_SECURITY_POLICY);
       if (request.method === "GET" && url.pathname === JOIN_SCRIPT_PATH)
         return withPolicy(
           JOIN_CONTENT_SECURITY_POLICY,

@@ -9,7 +9,11 @@ import {
   type ShareLinkAdmission,
   type ShareLinkEvent,
 } from "./daemon-link.js";
-import { GatewayProcessConfigError, readGatewayProcessConfig } from "./gateway-process.js";
+import {
+  forwardedAddress,
+  GatewayProcessConfigError,
+  readGatewayProcessConfig,
+} from "./gateway-process.js";
 import { GatewayLinkClient, systemTimers } from "./gateway-server.js";
 import { connectShareLink, ShareLinkListener } from "./link-transport.js";
 
@@ -135,4 +139,15 @@ test("the gateway process refuses to start without its secrets and names no valu
   expect(
     await readGatewayProcessConfig({ ...complete, VORTEO_SHARE_DIRECT_NO_PROXY: "1" }),
   ).toMatchObject({ clientAddressHeader: null });
+
+  // The header is believed from a loopback peer only, so off loopback it would be ignored.
+  const exposed: unknown = await readGatewayProcessConfig({
+    ...complete,
+    VORTEO_SHARE_LISTEN: "0.0.0.0:8787",
+    VORTEO_SHARE_CLIENT_ADDRESS_HEADER: "X-Real-IP",
+  }).catch((error: unknown) => error);
+  expect(exposed).toBeInstanceOf(GatewayProcessConfigError);
+  expect(forwardedAddress("203.0.113.7:51234")).toBe("203.0.113.7");
+  expect(forwardedAddress("[2001:db8::1]:443")).toBe("2001:db8::1");
+  expect(forwardedAddress("203.0.113.7, evil")).toBeNull();
 });

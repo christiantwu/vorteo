@@ -117,6 +117,13 @@ export async function readGatewayProcessConfig(
     throw new GatewayProcessConfigError(
       `The share gateway cannot start: ${ENV.directNoProxy} says no proxy is in front, yet a client address header is configured. Set one or the other`,
     );
+  // The header is believed from a loopback peer only, and a gateway that listens
+  // elsewhere is reached by other peers. It would then be ignored without a word, and
+  // the operator would believe addresses were being read from it.
+  if (parsed.data.clientAddressHeader !== null && !isLoopback(parsed.data.listenHost))
+    throw new GatewayProcessConfigError(
+      `The share gateway cannot start: a client address header is configured, and it is read only from a tunnel or proxy on this machine, yet ${ENV.listen} is not a loopback address. Listen on 127.0.0.1, or remove the header setting`,
+    );
   // Every limit here is per client network. Behind a tunnel or proxy on this machine
   // every visitor arrives from 127.0.0.1, so without the header the whole internet is
   // one client and a single sender can lock everyone else out.
@@ -200,7 +207,18 @@ export async function startGatewayProcess(
     perMessageDeflate: false,
     maxPayload: CHANNEL_DATA_TO_DAEMON_LIMIT,
   });
-  const requestOf = (request: IncomingMessage) => gatewayRequest(request, config);
+  // Said once. Every request would repeat it, and a stranger can cause it at will when
+  // the proxy in front passes the header through.
+  let hasWarnedOfHeader = false;
+  const warnOfHeader = () => {
+    if (hasWarnedOfHeader) return;
+    hasWarnedOfHeader = true;
+    log(
+      "The client address header was missing or not an address; the proxy's own address is used for that request, so its visitors share one limit",
+    );
+  };
+  const requestOf = (request: IncomingMessage) =>
+    gatewayRequest(request, config.clientAddressHeader, warnOfHeader);
   const guest = await readGuestAssets();
   if (!guest) log("Guest page is not built; signed-in guests see a notice instead");
   const pages: GatewayPages = { guest, publicOrigin: config.publicOrigin };
@@ -256,12 +274,16 @@ function listen(server: Server, config: GatewayProcessConfig): Promise<void> {
   });
 }
 
-function gatewayRequest(request: IncomingMessage, config: GatewayProcessConfig): GatewayRequest {
+function gatewayRequest(
+  request: IncomingMessage,
+  header: string | null,
+  warnOfHeader: () => void,
+): GatewayRequest {
   return {
     method: request.method ?? "",
     url: request.url ?? "",
     headers: request.headers,
-    clientAddress: clientAddressOf(request, config.clientAddressHeader),
+    clientAddress: clientAddressOf(request, header, warnOfHeader),
   };
 }
 
@@ -273,15 +295,29 @@ function gatewayRequest(request: IncomingMessage, config: GatewayProcessConfig):
  * Of a list, the last address counts: a proxy appends the peer it saw, and everything
  * before that came from the caller.
  */
-function clientAddressOf(request: IncomingMessage, header: string | null): string | null {
+function clientAddressOf(
+  request: IncomingMessage,
+  header: string | null,
+  warnOfHeader: () => void,
+): string | null {
   const peer = request.socket.remoteAddress ?? null;
   if (header === null || peer === null || !isLoopback(peer)) return peer;
   const value = request.headers[header];
-  const forwarded = (Array.isArray(value) ? value.join(",") : (value ?? ""))
-    .split(",")
-    .at(-1)
-    ?.trim();
-  return forwarded !== undefined && isIP(forwarded) !== 0 ? forwarded : peer;
+  const last = (Array.isArray(value) ? value.join(",") : (value ?? "")).split(",").at(-1);
+  const forwarded = forwardedAddress(last?.trim() ?? "");
+  if (forwarded === null) warnOfHeader();
+  return forwarded ?? peer;
+}
+
+/**
+ * The address in one forwarded value, or null. Some proxies add the port or put an
+ * IPv6 address in brackets: `203.0.113.7:51234`, `[2001:db8::1]`, `[2001:db8::1]:443`.
+ */
+export function forwardedAddress(value: string): string | null {
+  const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value);
+  const withPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(value);
+  const address = bracketed?.[1] ?? withPort?.[1] ?? value;
+  return isIP(address) !== 0 ? address : null;
 }
 
 function isLoopback(address: string): boolean {
