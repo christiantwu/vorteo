@@ -116,7 +116,7 @@ Every schema is new. Daemons advertise `server_info.features.sharing` once the s
 
 ## Running it
 
-Status on 2026-12-24: the daemon side and the gateway process are built and connected, and both are off by default. Sharing is not usable yet. It needs the owner's Google OAuth client and a public hostname, and there is no interface for a signed-in person beyond a sign-in page. The owner manages it in Settings, Sharing, which appears only while the daemon advertises sharing.
+Status on 2026-12-24: the daemon side and the gateway process are built and connected, and both are off by default. Sharing is not usable yet. It needs the owner's Google OAuth client and a public hostname, and the guest's reading page has run only against made-up data, never against a daemon with sharing on. The owner manages it in Settings, Sharing, which appears only while the daemon advertises sharing.
 
 What is built:
 
@@ -124,7 +124,8 @@ What is built:
 - **The link.** With sharing on, the daemon listens for the gateway on a Unix socket, `$PASEO_HOME/sharing/gateway-link.sock` by default, mode 0600. It removes the socket at shutdown, and at start only when nothing answers on it. The link speaks WebSocket text frames, without compression.
 - **Owner management.** The 19 `sharing.*` requests are answered for the owner only, and need the `access.manage` permission. A daemon with sharing off answers them with the error code `sharing_off`.
 - **The owner's screen.** Settings, Sharing in the app lists every workspace with who can read it, the Google address, what they can do and when it was granted. The owner invites one Google address to a workspace (read-only, one use, 7 days), copies the link, revokes access or an unused invitation, and marks a workspace Private. The first invitation to a workspace also places it under the root, which is the explicit act that makes it reachable. Access that arrives through a shared folder is listed with the folder's name and is not removable from the workspace row.
-- **The gateway process.** `packages/server/scripts/share-gateway-entrypoint.ts`, built to `dist/scripts/share-gateway-entrypoint.js`. It serves sign-in, a signed-in notice at `/` and a no-access page at `/no-access`.
+- **The gateway process.** `packages/server/scripts/share-gateway-entrypoint.ts`, built to `dist/scripts/share-gateway-entrypoint.js`. It serves sign-in, the guest's reading page at `/` and a no-access page at `/no-access`.
+- **The guest's page.** A signed-in person sees the workspaces and threads shared with them and reads a thread's timeline as it grows. It is a small separate client the gateway serves, not the owner's app, and it can only read: there is no composer, and it has no code for settings, files, terminals or managing the Host. It shows a thread's messages, replies, thinking, tool calls with their input and output, task lists and errors, as plain text; a link in a message is text, not a link. See the gateway README, "The guest's reading page".
 
 The daemon's file:
 

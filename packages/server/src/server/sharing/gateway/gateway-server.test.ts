@@ -18,7 +18,10 @@ import {
   type GatewayResponse,
   type GatewayTimers,
 } from "./gateway-server.js";
-import { staticPage } from "./gateway-process.js";
+import { SessionInboundMessageSchema } from "@getpaseo/protocol/messages";
+import { PERSON_ALLOWED_OPERATIONS, satisfiesPersonConstraints } from "../person-operations.js";
+import { staticPage, type GatewayPages } from "./gateway-process.js";
+import { requests } from "./guest/wire.js";
 import {
   GatewayToDaemonFrameSchema,
   type DaemonToGatewayFrame,
@@ -38,6 +41,10 @@ const GOOD_ID_TOKEN = "header.payload.signature";
 const START_MS = Date.parse("2026-12-24T12:00:00.000Z");
 const HOUR_MS = 60 * 60 * 1000;
 const ADDRESS = "203.0.113.7";
+const PAGES: GatewayPages = {
+  guest: { script: "/* guest script */", style: "/* guest style */" },
+  publicOrigin: ORIGIN,
+};
 
 /** The daemon's end of the link, answering as the real endpoint is specified to. */
 class FakeDaemon implements GatewayLinkTransport {
@@ -295,7 +302,7 @@ describe("pages that hold a form", () => {
   test("the signed-in page's button signs out", async () => {
     const harness = await createHarness();
     const cookie = `${SESSION_COOKIE}=${SESSION}`;
-    const signedInPage = staticPage(request("GET", "/", { cookie }));
+    const signedInPage = staticPage(request("GET", "/", { cookie }), PAGES);
     if (signedInPage === null) throw new Error("no signed-in page");
     const signedOut = await harness.server.handleRequest(
       request("POST", "/auth/sign-out", { origin: formOriginFrom(signedInPage), cookie }),
@@ -313,6 +320,51 @@ describe("pages that hold a form", () => {
     );
 
     expect(refused.status).toBe(403);
+  });
+});
+
+describe("guest page", () => {
+  test("runs only its own script and connects only to its own origin", () => {
+    const cookie = `${SESSION_COOKIE}=${SESSION}`;
+    const signedOut = staticPage(request("GET", "/"), PAGES);
+    const signedIn = staticPage(request("GET", "/", { cookie }), PAGES);
+    const script = staticPage(request("GET", "/guest.js"), PAGES);
+    const policy = signedIn ? headerValues(signedIn, "content-security-policy").join() : "";
+    const sources = Object.fromEntries(
+      policy.split("; ").map((directive) => {
+        const [name, ...values] = directive.split(" ");
+        return [name, values];
+      }),
+    );
+
+    // A signed-out visitor is not handed the reading page.
+    expect(signedOut?.body).not.toContain("guest.js");
+    expect(sources["default-src"]).toEqual(["'none'"]);
+    expect(sources["script-src"]).toEqual(["'self'"]);
+    expect(sources["style-src"]).toEqual(["'self'"]);
+    expect(sources["connect-src"]).toEqual(["'self'", `wss://${HOST}`]);
+    expect(script ? headerValues(script, "x-content-type-options") : []).toEqual(["nosniff"]);
+    // Only a plain GET of the exact path is answered.
+    expect(staticPage(request("POST", "/guest.js"), PAGES)).toBeNull();
+    expect(staticPage(request("GET", "/guest.js/"), PAGES)).toBeNull();
+  });
+
+  test("sends only requests a guest may send", () => {
+    const cursor = { epoch: "e1", seq: 4 };
+    const sent = [
+      requests.places("r1", "s1"),
+      requests.threads("r2", "s2"),
+      requests.tail("r3", "agent-1", 100),
+      requests.older("r4", "agent-1", cursor, 100),
+      requests.follow("r5", ["agent-1"]),
+      requests.release("r6", "s1"),
+    ];
+
+    for (const message of sent) {
+      const parsed = SessionInboundMessageSchema.parse(message);
+      expect(PERSON_ALLOWED_OPERATIONS.has(parsed.type)).toBe(true);
+      expect(satisfiesPersonConstraints(parsed)).toBe(true);
+    }
   });
 });
 

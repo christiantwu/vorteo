@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { isIP } from "node:net";
 import path from "node:path";
 import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { z } from "zod";
 import {
@@ -23,7 +24,8 @@ import { connectShareLink } from "./link-transport.js";
 /**
  * The share gateway as a process (README.md in this directory, "What the entrypoint
  * must do"): node:http and `ws` around `GatewayServer`, one link to the daemon's Unix
- * socket, and three pages of fixed text. It imports nothing of the daemon.
+ * socket, three pages of fixed text and the guest's reading page. It imports nothing
+ * of the daemon.
  *
  * Configuration comes from the environment. The two secrets can instead be named as
  * files, which must be readable by this account alone. Nothing here logs a value from
@@ -199,11 +201,14 @@ export async function startGatewayProcess(
     maxPayload: CHANNEL_DATA_TO_DAEMON_LIMIT,
   });
   const requestOf = (request: IncomingMessage) => gatewayRequest(request, config);
+  const guest = await readGuestAssets();
+  if (!guest) log("Guest page is not built; signed-in guests see a notice instead");
+  const pages: GatewayPages = { guest, publicOrigin: config.publicOrigin };
 
   const server = createServer((request, response) => {
     // No route reads a body. Whatever was sent is discarded unread.
     request.resume();
-    answer(gateway, requestOf(request), response).catch((error: unknown) => {
+    answer(gateway, pages, requestOf(request), response).catch((error: unknown) => {
       // Only the name: an error can quote a request, and the token request holds the secret.
       log("Request failed", { error: nameOf(error) });
       if (response.headersSent) response.destroy();
@@ -286,12 +291,13 @@ function isLoopback(address: string): boolean {
 
 async function answer(
   gateway: GatewayServer,
+  pages: GatewayPages,
   request: GatewayRequest,
   response: ServerResponse,
 ): Promise<void> {
   const decided = await gateway.handleRequest(request);
   // A 404 passed the gateway's host and access checks, so a page may stand in for it.
-  const page = decided.status === 404 ? staticPage(request) : null;
+  const page = decided.status === 404 ? staticPage(request, pages) : null;
   writeResponse(response, page ?? decided);
 }
 
@@ -308,27 +314,102 @@ const SIGN_IN_PAGE = pageOf(
   "Sign in",
   '<p>This page is shared with invited people only.</p><p><a href="/auth/start">Sign in with Google</a></p>',
 );
-// Shown to anyone who holds a session cookie. Whether the session still stands is the
-// daemon's answer, given when a socket opens; there is no interface here to show yet.
+// Shown to a session cookie's holder when the guest page was not built.
 const SIGNED_IN_PAGE = pageOf(
   "Signed in",
-  '<p>You are signed in. There is nothing to show here yet.</p><form method="post" action="/auth/sign-out"><button type="submit">Sign out</button></form>',
+  '<p>You are signed in. The reading page is not installed on this share address.</p><form method="post" action="/auth/sign-out"><button type="submit">Sign out</button></form>',
 );
 const NO_ACCESS_PAGE = pageOf(
   "No access",
   '<p>You do not have access. Ask the person who invited you for a new invitation link.</p><p><a href="/auth/start">Sign in with another account</a></p>',
 );
 
-/** The entrypoint's own pages. Fixed text: nothing from the request is written into one. */
-export function staticPage(request: GatewayRequest): GatewayResponse | null {
+/**
+ * The guest's reading page: fixed markup around the bundled script and style sheet
+ * (guest/guest-client.ts). The sign-out form is in the markup, so it works when the
+ * script does not.
+ */
+const GUEST_PAGE =
+  '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Shared with you</title><link rel="stylesheet" href="/guest.css"></head><body><header><h1>Shared with you</h1><form method="post" action="/auth/sign-out"><button type="submit">Sign out</button></form></header><main id="app"><noscript>This page needs JavaScript to show what is shared with you.</noscript></main><script src="/guest.js" defer></script></body></html>';
+const GUEST_SCRIPT_PATH = "/guest.js";
+const GUEST_STYLE_PATH = "/guest.css";
+const GUEST_ASSET_BYTES_LIMIT = 1024 * 1024;
+// Beside the compiled gateway, and beside the source when it runs unbuilt.
+const GUEST_ASSET_DIRECTORIES = [
+  "../../../../server/share-guest/",
+  "../../../../dist/server/share-guest/",
+];
+
+/** The bundled guest page: scripts/build-share-guest.mjs writes both files. */
+export interface GuestAssets {
+  script: string;
+  style: string;
+}
+
+export interface GatewayPages {
+  /** Null when the bundle is missing; a signed-in guest then sees a notice. */
+  guest: GuestAssets | null;
+  publicOrigin: string;
+}
+
+/** Reads the bundle once. Null when it was never built. */
+export async function readGuestAssets(): Promise<GuestAssets | null> {
+  for (const relative of GUEST_ASSET_DIRECTORIES) {
+    const directory = fileURLToPath(new URL(relative, import.meta.url));
+    try {
+      const [script, style] = await Promise.all([
+        readFile(path.join(directory, "guest.js"), "utf8"),
+        readFile(path.join(directory, "guest.css"), "utf8"),
+      ]);
+      if (script.length <= GUEST_ASSET_BYTES_LIMIT && style.length <= GUEST_ASSET_BYTES_LIMIT)
+        return { script, style };
+    } catch {
+      // Not in this layout. The next one is tried.
+    }
+  }
+  return null;
+}
+
+/**
+ * The guest page's policy. Script and style come from this origin's two files; no
+ * inline script or style runs, so text a thread carries cannot become code even if the
+ * page's own escaping failed. The page may connect to this origin's socket and nowhere
+ * else, so it cannot send what it reads to another site. The socket is named
+ * explicitly because not every browser reads 'self' as covering wss.
+ */
+export function guestPagePolicy(publicOrigin: string): string {
+  const socketOrigin = `wss://${new URL(publicOrigin).host}`;
+  return `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' ${socketOrigin}; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+}
+
+/**
+ * The entrypoint's own pages. Fixed text: nothing from the request is written into one.
+ *
+ * The guest page and its two files hold no credential and nothing about the Host, and
+ * the same bytes go to every caller. The page is still kept for a session cookie's
+ * holder: a signed-out visitor has nothing to read with it. Holding a cookie proves
+ * nothing here. Whether the session stands is the daemon's answer when the socket opens.
+ */
+export function staticPage(request: GatewayRequest, pages: GatewayPages): GatewayResponse | null {
   if (request.method !== "GET") return null;
   const pathname = request.url.split("?", 1)[0];
   if (pathname === "/no-access") return htmlResponse(403, NO_ACCESS_PAGE);
+  if (pages.guest && pathname === GUEST_SCRIPT_PATH)
+    return assetResponse(pages.guest.script, "text/javascript; charset=utf-8");
+  if (pages.guest && pathname === GUEST_STYLE_PATH)
+    return assetResponse(pages.guest.style, "text/css; charset=utf-8");
   if (pathname !== "/") return null;
   const cookies = request.headers.cookie;
   const hasSession = typeof cookies === "string" && cookies.includes(`${SESSION_COOKIE}=`);
-  // The signed-in page holds the sign-out form, so it must keep its origin on a POST.
-  return hasSession ? formPage(SIGNED_IN_PAGE) : htmlResponse(200, SIGN_IN_PAGE);
+  if (!hasSession) return htmlResponse(200, SIGN_IN_PAGE);
+  // Both hold the sign-out form, so they must keep their origin on a POST.
+  return pages.guest
+    ? formPage(GUEST_PAGE, guestPagePolicy(pages.publicOrigin))
+    : formPage(SIGNED_IN_PAGE);
+}
+
+function assetResponse(body: string, contentType: string): GatewayResponse {
+  return { status: 200, headers: [...SECURITY_HEADERS, ["Content-Type", contentType]], body };
 }
 
 function pageOf(title: string, body: string): string {

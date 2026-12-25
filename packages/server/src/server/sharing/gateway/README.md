@@ -77,6 +77,30 @@ The invitation script's `fetch` is not affected. A script request keeps its orig
 
 The tests build each form POST from the headers the page was served with, so a page that loses `same-origin` fails them.
 
+## The guest's reading page
+
+`GET /` with a session cookie answers with the reading page: fixed markup, `/guest.js` and `/guest.css`. The source is `guest/guest-client.ts`, `guest/wire.ts` and `guest/guest.css`; `scripts/build-share-guest.mjs` bundles them into `dist/server/share-guest/` during the server build, and the entrypoint reads both files once at start. Without the bundle a signed-in guest sees a notice instead.
+
+It is a separate small client, not the owner's app, so no owner-only code is served from the public origin. It has no dependency at run time and no schema library: `wire.ts` reads each frame field by field and keeps only what the page draws.
+
+What is served, and to whom:
+
+- The two files and the page hold no credential and nothing about the Host. The same bytes go to every caller. The files are answered without a cookie; the page is answered only when a session cookie is present, and a signed-out visitor gets the sign-in page.
+- A cookie's presence proves nothing here. The daemon decides whether the session stands when the page opens `/ws`, and every answer after that passes the daemon's guard.
+
+The page's policy is `default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' wss://<share host>`, with the usual `base-uri`, `form-action` and `frame-ancestors`. No inline script or style runs, and the page can connect to this origin's socket and nowhere else, so text in a thread cannot run as code or be sent to another site. The page also writes every string from the daemon with `textContent`: nothing becomes markup, and a link in a message stays text. It holds the sign-out form, so it is built with `formPage`.
+
+What it sends, after `hello`: `fetch_workspaces_request` and `fetch_agents_request` with a subscription, `fetch_agent_timeline_request` for the newest rows and for earlier pages, `agent.timeline.set_subscription.request` for the open thread, `subscription.release.request`, and `ping`. One test parses each against the wire schema and the guest operation table. The `hello` carries a client ID: a random value the browser makes and keeps in `localStorage` so a reload resumes one daemon session instead of opening another. The daemon keys a session by the signed-in person together with that ID, so another guest's ID gives nothing.
+
+What a guest sees:
+
+- **List.** The name of each shared workspace, and under it each shared thread's title and one status word. A thread shared on its own is listed under "Threads".
+- **Thread.** Its title, and each timeline row: a message or reply as text; thinking, folded; a tool call as its name and the command, file path, search text or address it was given, opening to its output, file content or diff, cut at 20,000 characters; a task list; an error or notice; one fixed sentence where the conversation was summarized or moved to another account or model. Plugin rows are not drawn.
+
+The daemon delivers more than the page draws. A timeline item arrives whole, so a row's undrawn fields, and for a switch of account or model the profile, provider and model names, are in the frames a guest's browser receives. `server_info` carries the daemon's `serverId`. Narrowing either is the guard's job, not this page's.
+
+`scripts/share-guest-demo.ts` runs the page against made-up data for development. It is not compiled or packaged.
+
 ## Invitation links
 
 An invitation link is `https://<share host>/join#<token>`. The token sits in the URL fragment, which browsers never send to a server, so it reaches no request URL, no proxy log and no `Referer`.
