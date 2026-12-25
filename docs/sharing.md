@@ -113,3 +113,50 @@ Each builds on the engine above and is designed with it, not after it: verified 
 ## Compatibility
 
 Every schema is new. Daemons advertise `server_info.features.sharing` once the session guard ships; clients show sharing controls only then. Existing owner, service and Hub sessions are unaffected.
+
+## Running it
+
+Status on 2026-12-24: the daemon side and the gateway process are built and connected, and both are off by default. Sharing is not usable yet. It needs the owner's Google OAuth client and a public hostname, and there is no interface for a signed-in person beyond a sign-in page.
+
+What is built:
+
+- **The switch.** The daemon reads `$PASEO_HOME/sharing/config.json` once at start. With no file, or `enabled` false, it builds nothing, listens on nothing and does not advertise `server_info.features.sharing`. A file it cannot use (invalid, too large, owned by another account, or writable by group or others) leaves sharing off and logs one warning; it never stops the daemon.
+- **The link.** With sharing on, the daemon listens for the gateway on a Unix socket, `$PASEO_HOME/sharing/gateway-link.sock` by default, mode 0600. It removes the socket at shutdown, and at start only when nothing answers on it. The link speaks WebSocket text frames, without compression.
+- **Owner management.** The 19 `sharing.*` requests are answered for the owner only, and need the `access.manage` permission. A daemon with sharing off answers them with the error code `sharing_off`.
+- **The gateway process.** `packages/server/scripts/share-gateway-entrypoint.ts`, built to `dist/scripts/share-gateway-entrypoint.js`. It serves sign-in, a signed-in notice at `/` and a no-access page at `/no-access`.
+
+The daemon's file:
+
+```json
+{
+  "enabled": true,
+  "googleClientId": "<client id>.apps.googleusercontent.com",
+  "gatewayCredentialHash": "<64 hex characters>",
+  "link": { "socketPath": "/absolute/path/gateway-link.sock", "groupAccess": true }
+}
+```
+
+`link` is optional. `gatewayCredentialHash` is the SHA-256 of the gateway credential; the credential itself is never given to the daemon. `groupAccess` sets the socket to mode 0660 so a gateway under its own account can connect. That account then needs a `socketPath` in a directory it can enter, since the daemon home is closed to it.
+
+The gateway's environment:
+
+| Variable                              | Meaning                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------- |
+| `VORTEO_SHARE_PUBLIC_ORIGIN`          | The HTTPS origin, such as `https://share.example.com`.                                |
+| `VORTEO_SHARE_GOOGLE_CLIENT_ID`       | The same client ID the daemon holds.                                                  |
+| `VORTEO_SHARE_GOOGLE_CLIENT_SECRET`   | Secret. Or name a private file with `VORTEO_SHARE_GOOGLE_CLIENT_SECRET_FILE`.         |
+| `VORTEO_SHARE_LINK_CREDENTIAL`        | Secret, 32 to 128 characters. Or name a private file with `..._CREDENTIAL_FILE`.      |
+| `VORTEO_SHARE_LINK_SOCKET`            | Absolute path of the daemon's link socket.                                            |
+| `VORTEO_SHARE_LISTEN`                 | Where to listen for the tunnel or proxy. Default `127.0.0.1:8787`.                    |
+| `VORTEO_SHARE_TRUST_CF_CONNECTING_IP` | `1` to read the browser's address from `CF-Connecting-IP`, from a loopback peer only. |
+
+A secret file must be readable by the gateway's account alone. With a secret missing the gateway exits before it listens, naming the setting and never a value.
+
+To switch it on:
+
+1. Register a Google OAuth web client with the redirect URI `https://<share host>/auth/callback`.
+2. Create a random gateway credential, for example `openssl rand -base64 48 | tr '+/' '-_' | tr -d '='`, and give it to the gateway only. Compute its hash with `printf %s "<credential>" | shasum -a 256`.
+3. Write the daemon's file with mode 0600 and restart the daemon through the installation's restart workflow.
+4. Start the gateway under its own account with the environment above, behind a tunnel or proxy that terminates TLS for the share hostname.
+
+Not built: the Cloudflare Access assertion gate (the gateway runs with it off), a client interface for a signed-in person, and any control in the owner's app. Live sign-in against Google has not been exercised.

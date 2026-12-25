@@ -386,6 +386,25 @@ export class SharingState implements PersonSessionSource {
     }
   }
 
+  /**
+   * What the policy engine needs to evaluate `snapshot` now, resolved the same way
+   * person sessions are decided. For the owner's management operations, which evaluate
+   * snapshots of their own, inside a store transaction included. Reads memory only.
+   */
+  policyInputFor(snapshot: SharingSnapshot): SharingPolicyInput {
+    return this.policyInputAt(snapshot, this.now());
+  }
+
+  private policyInputAt(snapshot: SharingSnapshot, nowMs: number): SharingPolicyInput {
+    return {
+      snapshot,
+      workspaceOfThread: (threadId) => workspaceOfThread(this.options.threads, threadId),
+      parentOfThing: this.options.parentOfThing ?? (() => null),
+      readySandboxTargets: this.options.readySandboxTargets?.() ?? NO_TARGETS,
+      now: new Date(nowMs),
+    };
+  }
+
   /** Drops the policy, for a fact it fixed at construction that the store does not hold. */
   invalidate(): void {
     this.derived = null;
@@ -484,16 +503,8 @@ export class SharingState implements PersonSessionSource {
     const held = this.derived;
     if (held && held.from === from && nowMs < held.expiresAtMs) return held;
     const placeOf = (threadId: string) => workspaceOfThread(this.options.threads, threadId);
-    const policy = new LivePlacementPolicy(
-      {
-        snapshot: from,
-        workspaceOfThread: placeOf,
-        parentOfThing: this.options.parentOfThing ?? (() => null),
-        readySandboxTargets: this.options.readySandboxTargets?.() ?? NO_TARGETS,
-        now: new Date(nowMs),
-      },
-      placeOf,
-      (retired) => this.policyAfter(retired),
+    const policy = new LivePlacementPolicy(this.policyInputAt(from, nowMs), placeOf, (retired) =>
+      this.policyAfter(retired),
     );
     this.derived = {
       from,
@@ -542,6 +553,19 @@ export const PERSON_LIMITS = Object.freeze({
   /** Timeline searches at once before the steady rate applies; each scans a thread's rows. */
   searchBurst: 6,
   searchesPerSecond: 1,
+  /**
+   * Thread and workspace listings at once before the steady rate applies. Each walks
+   * every thread record and builds up to PERSON_DIRECTORY_LIMITS payloads; an interface
+   * asks for both once when it opens and again after a reconnect.
+   */
+  listingBurst: 4,
+  listingsPerSecond: 1,
+  /**
+   * Sessions alive at once, counting those in their reconnect grace. A session is keyed
+   * by client ID, which the guest chooses, so without this a new ID per hello would
+   * leave a session behind each time. Equal to `sockets`: one per tab or device.
+   */
+  sessions: 8,
 });
 
 /**
@@ -587,6 +611,10 @@ class TokenBucket {
 export type PersonFrameVerdict = "serve" | "drop" | "close";
 
 const SEARCH_REQUEST = "agent.timeline.search.request";
+const LISTING_REQUESTS: ReadonlySet<string> = new Set([
+  "fetch_agents_request",
+  "fetch_workspaces_request",
+]);
 
 /** What every sharing principal draws from together. */
 interface SharedCeiling {
@@ -605,6 +633,7 @@ export class SharingPrincipalBudget {
   lastUsedAt: number;
   private readonly frames: TokenBucket;
   private readonly searches: TokenBucket;
+  private readonly listings: TokenBucket;
   private drops = 0;
 
   constructor(
@@ -615,6 +644,11 @@ export class SharingPrincipalBudget {
     this.searches = new TokenBucket(
       PERSON_LIMITS.searchBurst,
       PERSON_LIMITS.searchesPerSecond,
+      now,
+    );
+    this.listings = new TokenBucket(
+      PERSON_LIMITS.listingBurst,
+      PERSON_LIMITS.listingsPerSecond,
       now,
     );
     this.lastUsedAt = now();
@@ -638,6 +672,7 @@ export class SharingPrincipalBudget {
     if (this.inflight >= PERSON_LIMITS.inflight) return false;
     if (this.ceiling.inflight >= SHARING_CEILING.inflight) return false;
     if (requestType === SEARCH_REQUEST && !this.searches.take()) return false;
+    if (LISTING_REQUESTS.has(requestType) && !this.listings.take()) return false;
     this.inflight += 1;
     this.ceiling.inflight += 1;
     return true;

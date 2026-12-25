@@ -107,6 +107,8 @@ import {
   SharingState,
   type SharingPrincipalBudget,
 } from "./sharing/person-session-wiring.js";
+import type { SharingConfig } from "./sharing/sharing-config.js";
+import { createSharingRuntime, type SharingRuntime } from "./sharing/sharing-runtime.js";
 import {
   Session,
   type SessionLifecycleIntent,
@@ -274,6 +276,8 @@ function ownerCommandLedgerFor(config: WebSocketServerConfig, paseoHome: string)
 }
 
 interface WebSocketServerConfig {
+  /** From `loadSharingConfig` at daemon start. Absent or null: sharing is off. */
+  sharing?: SharingConfig | null;
   /** Loaded by the daemon before any thread is shown; a server built without one starts empty. */
   ownerCommandLedger?: OwnerCommandLedger;
   workspaceLock?: WorkspaceLifecycleLock;
@@ -789,6 +793,8 @@ export class VoiceAssistantWebSocketServer {
    * its supervisor took the process lock; it reads nothing until a person session exists.
    */
   readonly sharing: SharingState;
+  // Null unless the owner switched sharing on (sharing/sharing-config.ts).
+  private readonly sharingRuntime: SharingRuntime | null;
   // The purpose-built server_info written to a sharing principal's socket at hello.
   private readonly sharingHandshakes = new WeakSet<object>();
   private readonly sharingBudgets = new SharingBudgets();
@@ -1162,6 +1168,12 @@ export class VoiceAssistantWebSocketServer {
       },
       onError: (err) => this.logger.warn({ err }, "Sharing state check failed"),
     });
+    this.sharingRuntime = createSharingRuntime(wsConfig.sharing, {
+      paseoHome,
+      state: this.sharing,
+      attach: (ws, metadata, admission) => this.attachExternalSocket(ws, metadata, admission),
+      logger: this.logger,
+    });
     this.servicePrincipalManagement = {
       list: () => this.servicePrincipals.list(),
       create: async (input) => {
@@ -1323,6 +1335,7 @@ export class VoiceAssistantWebSocketServer {
     this.startApplicationSocketLeaseInterval();
 
     this.logger.info("WebSocket server initialized on /ws");
+    this.openSharingLink();
   }
 
   private assignOptionalServices(params: {
@@ -1802,7 +1815,17 @@ export class VoiceAssistantWebSocketServer {
   public beginAcceptingConnections(): void {
     if (this.connectionLifecycle === "starting") {
       this.connectionLifecycle = "accepting";
+      this.openSharingLink();
     }
+  }
+
+  /**
+   * Opens the gateway link once connections are accepted, and not before: a channel
+   * attached while the server is starting would be closed as a shutdown. Does nothing
+   * with sharing off.
+   */
+  private openSharingLink(): void {
+    if (this.connectionLifecycle === "accepting") void this.sharingRuntime?.start();
   }
 
   /** Owner commands stop first, so none finishes into a delivery queue that is closing. */
@@ -1815,8 +1838,11 @@ export class VoiceAssistantWebSocketServer {
   public async close(): Promise<void> {
     // Before anything else closes: no stored-thread refresh reads storage or sends from here on.
     this.storedAgentAvailability.close();
+    // The gateway link ends first, so no channel outlives the state it is decided against.
+    const sharingLinkClosed = this.sharingRuntime?.close();
     this.sharing.close();
     this.prepareForShutdown();
+    await sharingLinkClosed;
     await this.closeAgentDeliveries();
     await this.connectedHosts.close();
     this.executionNodes.close();
@@ -2010,7 +2036,10 @@ export class VoiceAssistantWebSocketServer {
       ws,
       sharing ? this.createSharingServerInfoMessage() : this.createServerInfoMessage(session, ws),
     );
-    this.chunkedSocket(ws).enabled = hello.capabilities?.[CLIENT_CAPS.binaryChunkingV1] === true;
+    // A sharing socket is a text-only link channel: chunked frames are binary, so the
+    // transport stays off whatever its hello claims.
+    this.chunkedSocket(ws).enabled =
+      !sharing && hello.capabilities?.[CLIENT_CAPS.binaryChunkingV1] === true;
   }
 
   private readonly chunkedSockets = new WeakMap<WebSocketLike, ChunkedTransport>();
@@ -2640,6 +2669,7 @@ export class VoiceAssistantWebSocketServer {
       clientType: options.clientType,
       principalId: options.principalId,
       personSessions: this.sharing,
+      ...(this.sharingRuntime ? { sharingManagement: this.sharingRuntime } : {}),
       signedInAt: options.signedInAt,
       appVersion: options.appVersion,
       clientCapabilities: options.clientCapabilities,
@@ -2844,6 +2874,28 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
 
+    this.openNewSession({ ws, message, pending, admitted, clientId, sessionKey, pluginId });
+  }
+
+  /** The rest of a hello that resumes nothing: a new session, unless the principal is full. */
+  private openNewSession(params: {
+    ws: WebSocketLike;
+    message: WSHelloMessage;
+    pending: PendingConnection;
+    admitted: SessionAdmission;
+    clientId: string;
+    sessionKey: string;
+    pluginId: string | undefined;
+  }): void {
+    const { ws, message, pending, admitted, clientId, sessionKey, pluginId } = params;
+    if (this.sharingSessionsFull(admitted.principalId)) {
+      this.closePhysicalSocket({
+        ws,
+        logMessage: "Refused sharing session over the session limit",
+      });
+      return;
+    }
+
     const connectionLogger = pending.connectionLogger.child({ clientId });
     this.incrementRuntimeCounter("helloNew");
     const connection = this.createSessionConnection({
@@ -2876,6 +2928,21 @@ export class VoiceAssistantWebSocketServer {
       },
       "Client connected via hello",
     );
+  }
+
+  /**
+   * True when a sharing principal already holds as many sessions as allowed, counting
+   * those waiting out their reconnect grace. The session key includes the client ID,
+   * which the guest chooses, so a new ID per hello would otherwise leave a session
+   * behind each time. A hello that resumes an existing session is never refused.
+   */
+  private sharingSessionsFull(principalId: string): boolean {
+    if (!isSharingRestrictedPrincipal(principalId)) return false;
+    let held = 0;
+    for (const connection of this.externalSessionsByKey.values()) {
+      if (connection.principalId === principalId) held += 1;
+    }
+    return held >= PERSON_LIMITS.sessions;
   }
 
   private handleHelloSafely(params: {
@@ -3088,6 +3155,10 @@ export class VoiceAssistantWebSocketServer {
       : {};
   }
 
+  private sharingFeatures(): { sharing?: true } {
+    return this.sharingRuntime ? { sharing: true } : {};
+  }
+
   private buildExecutionNodeFeatures(session: Session, socket: WebSocketLike) {
     const liveAttachAllowed = session.canMutateExecutionNodes(socket);
     return {
@@ -3166,6 +3237,9 @@ export class VoiceAssistantWebSocketServer {
         hostMultiplexing: true,
         ...this.buildExecutionNodeFeatures(session, socket),
         ...this.webPushFeatures(session, socket),
+        // COMPAT(sharing): added in 26.12.2401, remove gate after 2027-06-24 once daemon floor >= 26.12.2401.
+        // Advertised only when the owner switched sharing on.
+        ...this.sharingFeatures(),
         // COMPAT(servicePrincipals): added 2026-11-03, remove gate after 2027-05-03.
         servicePrincipals: true,
         // COMPAT(serviceAgentGrants): added 2026-11-03, remove gate after 2027-05-03.

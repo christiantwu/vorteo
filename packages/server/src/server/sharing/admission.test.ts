@@ -487,46 +487,57 @@ describe("flood bounds", () => {
   const isBusy = (h: Harness, linkId: string, bucket?: unknown) =>
     h.admission.beginSignIn({ linkId, bucket }).status === "busy";
 
-  test("refuses new nonces at a limit and never cancels a sign-in in progress", async () => {
+  test("gives a client at its limit a new nonce in place of its own oldest", async () => {
     const h = harness();
-    const first = begin(h, LINK, "address-1");
-    for (let count = 1; count < 4; count += 1) begin(h, LINK, "address-1");
+    const neighbour = begin(h, LINK, "network-2");
+    const [oldest, second] = Array.from({ length: 8 }, () => begin(h, LINK, "network-1"));
+    if (!oldest || !second) throw new Error("no nonces were issued");
 
-    expect(h.admission.beginSignIn({ linkId: LINK, bucket: "address-1" })).toStrictEqual({
+    // Abandoned requests in the client's name, such as image tags on a page it visits,
+    // never lock it out: the ninth sign-in still starts.
+    const ninth = h.admission.beginSignIn({ linkId: LINK, bucket: "network-1" });
+    expect(ninth).toMatchObject({ status: "issued" });
+    expect(h.refusals).toEqual([]);
+
+    expect(await isOutstanding(h, LINK, oldest.nonce)).toBe(false);
+    expect(await isOutstanding(h, LINK, second.nonce)).toBe(true);
+    expect(await isOutstanding(h, LINK, neighbour.nonce)).toBe(true);
+  });
+
+  test("refuses new clients at the link and overall limits and cancels nobody", async () => {
+    const h = harness();
+    const first = begin(h, LINK, "network-0");
+    for (let count = 1; count < 8; count += 1) begin(h, LINK, "network-0");
+    // Filling the link takes 4,096 networks, each held at its limit.
+    for (let network = 1; network < 4096; network += 1)
+      for (let count = 0; count < 8; count += 1) begin(h, LINK, `network-${network}`);
+
+    expect(h.admission.beginSignIn({ linkId: LINK, bucket: "newcomer" })).toStrictEqual({
       status: "busy",
     });
     expect(h.refusals.at(-1)).toMatchObject({
       operation: "begin_sign_in",
-      reason: "nonce_limit_bucket",
+      reason: "nonce_limit_link",
     });
-    // Junk bucket values share one allowance, and the same address is counted per link.
-    for (let count = 0; count < 4; count += 1) begin(h, LINK, { junk: count });
-    expect(isBusy(h, LINK, 42)).toBe(true);
-    expect(isBusy(h, OTHER_LINK, "address-1")).toBe(false);
-
-    // Two buckets are full. Filling the link takes 8,190 more, each held at its limit.
-    for (let bucket = 2; bucket < 8192; bucket += 1)
-      for (let count = 0; count < 4; count += 1) begin(h, LINK, `flood-${bucket}`);
-    expect(isBusy(h, LINK, "address-2")).toBe(true);
-    expect(lastReason(h)).toBe("nonce_limit_link");
     expect(isBusy(h, LINK)).toBe(true);
+    // A network already on the full link still replaces its own oldest sign-in.
+    expect(isBusy(h, LINK, "network-1")).toBe(false);
 
-    // One nonce is out on the other link; filling it reaches the overall limit.
-    for (let count = 1; count < 32768; count += 1) begin(h, OTHER_LINK);
+    for (let count = 0; count < 32768; count += 1) begin(h, OTHER_LINK);
     expect(isBusy(h, "link-c")).toBe(true);
     expect(lastReason(h)).toBe("nonce_limit_total");
 
     // The flood cancelled nothing: the very first nonce is still good, and spending it
-    // makes room for exactly one more.
+    // makes room for exactly one newcomer.
     expect(await isOutstanding(h, LINK, first.nonce)).toBe(true);
-    expect(isBusy(h, LINK, "address-1")).toBe(false);
-    expect(isBusy(h, LINK, "address-1")).toBe(true);
+    expect(isBusy(h, LINK, "newcomer")).toBe(false);
+    expect(isBusy(h, LINK, "latecomer")).toBe(true);
 
     h.admission.dropLink(OTHER_LINK);
     expect(isBusy(h, "link-c")).toBe(false);
 
     h.clock.ms += 10 * 60 * 1000;
-    expect(isBusy(h, LINK, "address-1")).toBe(false);
+    expect(isBusy(h, LINK, "latecomer")).toBe(false);
   });
 
   test("evicts a person's oldest session once they hold too many", async () => {

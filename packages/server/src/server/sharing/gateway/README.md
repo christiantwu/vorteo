@@ -39,7 +39,53 @@ It must never be given:
 5. Wrap the browser socket as a `BrowserSocket`: text messages as strings, a binary message as `null`. Cap incoming messages at 64 KiB in the WebSocket library as well.
 6. Answer any error thrown by `handleRequest` with a bare 500 and log only the error's name. An error can quote a request, and the token request holds the client secret.
 
-Routes: `GET /auth/start` (optionally `?invite=<token>`, the invitation link), `GET /auth/callback`, `POST /auth/sign-out`, and the WebSocket at `/ws`. Everything else is 404. A successful sign-in redirects to `/`, which serves nothing until the interface is served here.
+Routes:
+
+| Route                   | What it does                                                                       |
+| ----------------------- | ---------------------------------------------------------------------------------- |
+| `GET /auth/start`       | The sign-in page: fixed text and one button. Never asks the daemon anything.       |
+| `POST /auth/start`      | The button. Gets a nonce from the daemon and answers 303 to Google.                |
+| `GET /auth/callback`    | Google's redirect back. Exchanges the code and hands the ID token to the daemon.   |
+| `POST /auth/sign-out`   | Ends the session and clears the cookie.                                            |
+| `GET /join`, `/join.js` | The invitation page and its script.                                                |
+| `POST /auth/invite`     | Takes the invitation token from the script, in a header, and parks it in a cookie. |
+| WebSocket `/ws`         | The session relay.                                                                 |
+
+Everything else is 404. A successful sign-in redirects to `/`, which serves nothing until the interface is served here.
+
+## Starting a sign-in is a deliberate act
+
+Each client network holds a small number of unfinished sign-ins at the daemon, and a new one pushes out that network's oldest. If a plain `GET` could start one, any web page could cancel its visitors' sign-ins with a few image tags. So only `POST /auth/start` starts one, and only when all of these hold:
+
+- `Origin` is exactly the public origin. Browsers send it on every POST; a request without it is refused.
+- `Sec-Fetch-Site`, when present, is `same-origin`. The value `none` means a typed or bookmarked address, which is never a POST from this page.
+- `Sec-Fetch-Dest`, when present, is `document`. Anything else is a script, an image or a frame.
+
+The `Sec-Fetch` headers may be absent because older browsers do not send them; `Origin` decides on its own there. A refused start answers 403 before the rate limiter, so another site cannot spend its visitor's allowance either.
+
+The sign-in page's policy allows its form to post to this origin and to be redirected to Google's authorization endpoint, because Chrome applies `form-action` to the redirect that answers a form. No script is involved.
+
+## Invitation links
+
+An invitation link is `https://<share host>/join#<token>`. The token sits in the URL fragment, which browsers never send to a server, so it reaches no request URL, no proxy log and no `Referer`.
+
+1. `GET /join` serves a fixed page that loads `/join.js`. There is no inline script; this page's policy allows scripts and requests to this origin only.
+2. The script reads the fragment, removes it from the address bar and the tab's history entry, and sends the token to `POST /auth/invite` in the `X-Vorteo-Invite` header.
+3. The gateway requires an exact `Origin`, checks the token's shape and answers 204 with the token in the `__Host-vorteo-share-invite` cookie for ten minutes.
+4. The script moves on to `/auth/start`. When the person presses the button, the gateway moves the token into the sign-in state cookie and clears the invite cookie. The daemon receives it with the ID token at the callback.
+
+`?invite=` on any URL is ignored, so no link format can put a token back into a request URL.
+
+Why a header and not a form field: the gateway reads no request bodies, so the entrypoint stays a thin adapter, and another site cannot send a custom header without a preflight this server never answers.
+
+What this costs:
+
+- An invitation link needs JavaScript. Without it the page says so and nothing happens.
+- The link itself is still a secret wherever the inviter sent it, and the browser may remember the full address it first opened, fragment included, in its history. The script removes it from the entry it can reach.
+- A front proxy configured to log every request header would see the token once. URLs are logged by default almost everywhere; custom headers almost nowhere.
+- The token rests in a cookie for up to ten minutes on that browser. It is `HttpOnly`, `Secure` and bound to this host.
+
+An invitation is also bounded at the daemon by its expiry, its use count and, when set, its email list.
 
 ## Daemon-side link endpoint
 
@@ -76,6 +122,8 @@ To be added by the wiring builder. The schemas in `link-protocol.ts` are the con
 | ----------------------------------- | ----------------------------------------- |
 | Sign-in starts per client network   | 10 per minute                             |
 | Callbacks per client network        | 20 per minute                             |
+| Socket upgrades per client network  | 60 per minute, refused attempts included  |
+| Frames to the daemon, whole link    | 2,000 per 10 seconds                      |
 | Browser message size                | 64 KiB, text only                         |
 | Browser messages per connection     | 240 per 10 seconds                        |
 | Bytes waiting for a slow browser    | 16 MiB                                    |
@@ -83,3 +131,9 @@ To be added by the wiring builder. The schemas in `link-protocol.ts` are the con
 | Link request without an answer      | 15 seconds, then the request fails closed |
 
 A client network is the IPv4 address or the IPv6 /64. The daemon receives only a salted hash of it as the sign-in bucket.
+
+**Socket upgrades.** Every attempt on `/ws` counts against its network before the gateway looks at `Origin` or the cookie, and a cookie that is not exactly a session token (`pvss.` and 43 base64url characters) is refused without asking the daemon. A flood of junk upgrades from one network reaches the daemon at most 60 times a minute.
+
+**Many networks.** Each per-network limiter tracks 10,000 networks. When it is full it forgets the network seen longest ago; it never turns a new network away, which would let anyone with 10,000 addresses lock everyone else out. The cost: a sender with more addresses than that can cycle through them and come back to each with a fresh allowance, so past that scale these limiters stop pacing them. A single IPv6 /48 holds 65,536 such networks.
+
+**The whole link.** What holds regardless of addresses is the link's total: sign-in requests, channel opens, session ends and browser frames together stay under 2,000 per 10 seconds (`framesPerWindow` and `frameWindowMs` on `GatewayLinkClient`). Channel closes, at most one per open, and pings are not counted. Over the total, sign-in requests answer 503, a sign-out still clears the cookie but the session lasts until it expires, and the channel whose frame went over is closed with 1013 so its browser reconnects. That channel may belong to a well-behaved reader: the bound protects the daemon, not fairness between readers.

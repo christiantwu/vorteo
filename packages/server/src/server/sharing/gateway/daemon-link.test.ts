@@ -18,6 +18,7 @@ import {
 import {
   GatewayLinkClient,
   GatewayServer,
+  INVITE_COOKIE,
   SESSION_COOKIE,
   SIGN_IN_STATE_COOKIE,
   systemTimers,
@@ -374,9 +375,19 @@ async function invitation(daemon: Daemon): Promise<string> {
 
 /** Starts a sign-in and returns the daemon's nonce with the state the browser keeps. */
 async function startSignIn(gateway: Gateway, invite?: string) {
-  const path = invite === undefined ? "/auth/start" : `/auth/start?invite=${invite}`;
-  const response = await gateway.server.handleRequest(request("GET", path));
-  expect(response.status).toBe(302);
+  // An invitation reaches the gateway in a header and travels on in a cookie.
+  const headers: Record<string, string> = {};
+  if (invite !== undefined) {
+    const accepted = await gateway.server.handleRequest(
+      request("POST", "/auth/invite", { origin: ORIGIN, "x-vorteo-invite": invite }),
+    );
+    expect(accepted.status).toBe(204);
+    headers.cookie = cookiePair(accepted, INVITE_COOKIE);
+  }
+  // The start is the sign-in page's own button: a POST from this origin.
+  headers.origin = ORIGIN;
+  const response = await gateway.server.handleRequest(request("POST", "/auth/start", headers));
+  expect(response.status).toBe(303);
   const location = new URL(header(response, "location")[0] ?? "about:blank");
   return {
     nonce: location.searchParams.get("nonce") ?? "",
@@ -491,7 +502,9 @@ test("closes a connection that presents the wrong credential without a frame", a
   expect(gateway.link.isUp()).toBe(false);
   expect(gateway.daemonEnds.flatMap((end) => end.sent)).toEqual([]);
   expect(daemon.readyLinkIds()).toEqual([]);
-  const response = await gateway.server.handleRequest(request("GET", "/auth/start"));
+  const response = await gateway.server.handleRequest(
+    request("POST", "/auth/start", { origin: ORIGIN }),
+  );
   expect(response.status).toBe(503);
 });
 
@@ -611,23 +624,60 @@ test.each([
   expect(gateway.link.isUp()).toBe(true);
 });
 
-test("a flood of refused opens closes the link", async () => {
-  const daemon = createDaemon({ refusedOpensPerWindow: 3 });
+test("a flood of refused opens is shed without ending the link or anyone's session", async () => {
+  const daemon = createDaemon({ refusedOpensPerWindow: 3, refusedOpenWindowMs: 60_000 });
   const gateway = await connectedGateway(daemon.endpoint);
-  const browser = await openBrowser(gateway, await signIn(daemon, gateway));
+  const cookie = await signIn(daemon, gateway);
+  const browser = await openBrowser(gateway, cookie);
 
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     const forged = `${SESSION_COOKIE}=pvss.${String(attempt).repeat(43)}`;
     expect((await upgrade(gateway, forged)).accepted).toBe(false);
   }
-  await until(() => daemon.closedFor("refused_opens"));
+  // Only the first three reached the admission service.
+  expect(daemon.refusals.map((refusal) => refusal.reason)).toEqual(
+    Array(3).fill("session_unknown"),
+  );
+  expect(daemon.events.filter((event) => event.kind === "opens_shed")).toHaveLength(1);
+  // An honest open is refused for the rest of the window, and that is the whole cost.
+  expect(await upgrade(gateway, cookie)).toMatchObject({ accepted: false });
+  expect(gateway.link.isUp()).toBe(true);
+  expect(browser.closed).toBeNull();
+  expect(daemon.events.filter((event) => event.kind === "link_closed")).toEqual([]);
 
-  expect(browser.closed?.code).toBe(1013);
-  expect(daemon.attached[0]?.closes).toHaveLength(1);
+  // The refused upgrade half way is a frame, so the link is not idle at the minute.
+  daemon.timers.advance(30_000);
+  expect(await upgrade(gateway, cookie)).toMatchObject({ accepted: false });
+  daemon.timers.advance(30_000);
+  const second = await openBrowser(gateway, cookie);
+  browser.receive(JSON.stringify(HELLO));
+  second.receive(JSON.stringify(HELLO));
+  await until(() => browser.sent.length === 1 && second.sent.length === 1);
+  expect(daemon.refusals).toHaveLength(3);
+});
+
+test("connections that never say hello cannot keep the gateway out", async () => {
+  const daemon = createDaemon({ pendingLinks: 4 });
+  for (let silent = 0; silent < 4; silent++) rawLink(daemon.endpoint);
+
+  const gateway = await connectedGateway(daemon.endpoint);
+  expect(gateway.link.isUp()).toBe(true);
+  // The oldest silent connection made room; the gateway's own was never the one dropped.
+  const closed = () => daemon.events.filter((event) => event.kind === "link_closed");
+  expect(closed()).toMatchObject([{ reason: "too_many_pending", wasReady: false }]);
+
+  daemon.timers.advance(10_000);
+  expect(closed().map((event) => event.reason)).toEqual([
+    "too_many_pending",
+    "hello_timeout",
+    "hello_timeout",
+    "hello_timeout",
+  ]);
+  expect(gateway.link.isUp()).toBe(true);
 });
 
 test("frame by frame: oversized data, a duplicate channel, session end, ping and binary", async () => {
-  const daemon = createDaemon();
+  const daemon = createDaemon({ dataFramesPerChannel: 3 });
   const link = rawLink(daemon.endpoint);
   link.send({ type: "link.hello", protocolVersion: 1, credential: CREDENTIAL });
   await link.next("link.ready");
@@ -668,10 +718,18 @@ test("frame by frame: oversized data, a duplicate channel, session end, ping and
   expect(await link.next("channel.close")).toMatchObject({ channelId: "c2", reason: "limit" });
   expect(daemon.attached.map((socket) => socket.received)).toEqual([[], []]);
 
+  // One frame more than the rate allows ends that channel and leaves the link up.
   open("r6", "c3");
   expect((await link.next("channel.open.result")).status).toBe("open");
+  for (let sent = 0; sent < 4; sent++)
+    link.send({ type: "channel.data", channelId: "c3", data: `{"n":${sent}}` });
+  expect(await link.next("channel.close")).toMatchObject({ channelId: "c3", reason: "limit" });
+  expect(daemon.attached[2]?.received).toEqual(['{"n":0}', '{"n":1}', '{"n":2}']);
+
+  open("r6b", "c5");
+  expect((await link.next("channel.open.result")).status).toBe("open");
   link.send({ type: "session.end", sessionToken });
-  expect(await link.next("channel.close")).toMatchObject({ channelId: "c3", reason: "ended" });
+  expect(await link.next("channel.close")).toMatchObject({ channelId: "c5", reason: "ended" });
   open("r7", "c4");
   expect((await link.next("channel.open.result")).status).toBe("refused");
 

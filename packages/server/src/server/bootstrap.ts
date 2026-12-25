@@ -184,6 +184,7 @@ export async function fanOutReconciledWorkspaceUpdates(input: {
 }
 
 import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
+import { loadSharingConfig } from "./sharing/sharing-config.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import { createWorkspaceLabelService } from "./workspace-labels/index.js";
 import { createGitHubService, supportsGitHubChecklistWake } from "../services/github-service.js";
@@ -3339,6 +3340,8 @@ export async function createPaseoDaemon(
               logger.info("Daemon password authentication enabled");
             }
 
+            // Off unless the owner wrote a valid file; a bad one never stops the start.
+            const sharingConfig = await loadSharingConfig(config.paseoHome, logger);
             wsServer = new VoiceAssistantWebSocketServer(
               httpServer,
               logger,
@@ -3355,6 +3358,7 @@ export async function createPaseoDaemon(
                 workspaceLock,
                 maintenanceRestart: config.maintenanceRestart,
                 threadFolders: config.threadFolders,
+                sharing: sharingConfig,
                 getAllowedOrigins: () => allowedOrigins,
                 getHostnames: () => configuredHostnames,
                 daemonStatusRpc: dependencies.serverFeatureOverrides?.daemonStatusRpc,

@@ -59,6 +59,7 @@ import {
 import { OWNER_PERMISSIONS, type DaemonPermission } from "./authorization/index.js";
 import { SharingPolicy } from "./sharing/policy.js";
 import { SharingState } from "./sharing/person-session-wiring.js";
+import { SharingRuntime } from "./sharing/sharing-runtime.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
@@ -430,6 +431,7 @@ test("a person's listing is their own reach, and follows a revoked grant and a n
     });
     const messages: SessionOutboundMessage[] = [];
     const signedInAt = new Date();
+    const observeWorkspaces = vi.fn(() => () => {});
     const session = createSessionForTest({
       messages,
       principalId: `person:${person.id}`,
@@ -441,6 +443,7 @@ test("a person's listing is their own reach, and follows a revoked grant and a n
         list: vi.fn(async () => [...records.values()]),
       },
       workspaceRegistry: {
+        subscribeToMutations: observeWorkspaces,
         get: vi.fn(async (workspaceId: string) =>
           createPersistedWorkspaceRecord({
             workspaceId,
@@ -495,6 +498,40 @@ test("a person's listing is their own reach, and follows a revoked grant and a n
     const onePage = { nextCursor: null, prevCursor: null, hasMore: false };
     expect(threads.pageInfo).toEqual(onePage);
     expect(workspaces.pageInfo).toEqual(onePage);
+    // The guest's feeds start none of the owner's workspace observers.
+    expect(observeWorkspaces).not.toHaveBeenCalled();
+
+    // Asking again replaces a feed: 50 subscriptions of each kind leave one of each.
+    const tab = {};
+    session.updateClientCapabilities({ [CLIENT_CAPS.ownedSubscriptions]: true }, tab);
+    for (let asked = 0; asked < 50; asked += 1) {
+      const requestId = `again-${asked}`;
+      await session.handleMessage({ type: "fetch_agents_request", requestId, subscribe: {} }, tab);
+      await session.handleMessage(
+        { type: "fetch_workspaces_request", requestId, subscribe: {} },
+        tab,
+      );
+      await session.handleMessage(
+        {
+          type: "session.events.set_subscription.request",
+          requestId,
+          events: ["agent_attention_required"],
+        },
+        tab,
+      );
+    }
+    const { delivery } = session as unknown as {
+      delivery: {
+        sourceRegistrationCount(source: object): number;
+        detach(source: object): Promise<void>;
+      };
+    };
+    expect(delivery.sourceRegistrationCount(tab)).toBe(3);
+    expect(observeWorkspaces).not.toHaveBeenCalled();
+    await delivery.detach(tab);
+    messages.length = 0;
+    await session.handleMessage({ type: "ping", requestId: "settled" });
+    messages.length = 0;
     // A cursor, a filter or a sync counter is refused: there is only the whole list.
     await session.handleMessage({
       type: "fetch_agents_request",
@@ -535,6 +572,64 @@ test("a person's listing is their own reach, and follows a revoked grant and a n
         ["remove", "open"],
       ]),
     );
+  } finally {
+    state.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("sharing management answers the full owner and nobody else", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sharing-management-"));
+  const state = new SharingState({
+    paseoHome: home,
+    threads: { live: () => null, stored: () => null },
+  });
+  const management = new SharingRuntime(
+    {
+      googleClientId: "client.apps.googleusercontent.com",
+      gatewayCredentialHash: "0".repeat(64),
+      linkSocketPath: join(home, "link.sock"),
+      linkSocketMode: 0o600,
+    },
+    { paseoHome: home, state, attach: async () => {}, logger: { info() {}, warn() {} } },
+  );
+  const ask = async (options: SessionForTestOptions) => {
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({ messages, sharingManagement: management, ...options });
+    await session.handleMessage({ type: "sharing.get_overview.request", requestId: "r1" });
+    return messages;
+  };
+  const overviewOf = (messages: SessionOutboundMessage[]) =>
+    messages.flatMap((message) =>
+      message.type === "sharing.get_overview.response" ? [message.payload] : [],
+    );
+  try {
+    const [owner] = overviewOf(await ask({ principalId: "owner" }));
+    expect(owner.error).toBeNull();
+    expect(owner.overview).toMatchObject({ people: [], grants: [] });
+
+    // An owner session whose hello narrowed its permissions, and a service that holds
+    // every permission, never reach the operation.
+    const narrowed = OWNER_PERMISSIONS.filter((permission) => permission !== "access.manage");
+    const refused = [
+      await ask({ principalId: "owner", permissions: narrowed }),
+      await ask({ principalId: "service:svc_1", permissions: OWNER_PERMISSIONS }),
+    ];
+    for (const messages of refused) {
+      expect(overviewOf(messages)).toEqual([]);
+      expect(messages.map((message) => message.type)).toEqual(["rpc_error"]);
+    }
+    // A plugin session has no principal. It gets the one refusal and no data.
+    expect(overviewOf(await ask({ principalId: null }))).toEqual([
+      {
+        requestId: "r1",
+        error: { code: "access_denied", message: "access_denied" },
+        overview: null,
+      },
+    ]);
+    // With sharing off there is nothing to ask.
+    const off = await ask({ principalId: "owner", sharingManagement: undefined });
+    expect(off).toMatchObject([{ type: "rpc_error", payload: { code: "sharing_off" } }]);
   } finally {
     state.close();
     rmSync(home, { recursive: true, force: true });
@@ -854,6 +949,7 @@ interface SessionForTestOptions {
   ownerCommands?: SessionOptions["ownerCommands"];
   principalId?: SessionOptions["principalId"];
   personSessions?: SessionOptions["personSessions"];
+  sharingManagement?: SessionOptions["sharingManagement"];
   signedInAt?: Date;
   permissions?: readonly DaemonPermission[];
   agentManager?: { [K in keyof SessionOptions["agentManager"]]?: unknown };
@@ -959,6 +1055,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     clientId: options.clientId ?? "test-client",
     ...(options.principalId !== undefined ? { principalId: options.principalId } : {}),
     personSessions: options.personSessions,
+    sharingManagement: options.sharingManagement,
     signedInAt: options.signedInAt,
     onMessage: (message) => messages.push(message),
     ...(options.targetedMessages

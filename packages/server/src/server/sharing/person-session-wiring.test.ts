@@ -273,6 +273,14 @@ test("budgets are one per person across sockets, and bounded for everyone togeth
     ana[0].begin("fetch_agent_request"),
   );
   expect(reads.filter(Boolean)).toHaveLength(PERSON_LIMITS.inflight - PERSON_LIMITS.searchBurst);
+  // Listings have a bucket of their own: a burst, then refused until it refills.
+  for (let running = 0; running < PERSON_LIMITS.inflight; running += 1) ana[0].end();
+  const listings = Array.from({ length: PERSON_LIMITS.listingBurst + 3 }, (_, index) =>
+    ana[0].begin(index % 2 === 0 ? "fetch_agents_request" : "fetch_workspaces_request"),
+  );
+  expect(listings.filter(Boolean)).toHaveLength(PERSON_LIMITS.listingBurst);
+  for (let running = 0; running < PERSON_LIMITS.inflight - PERSON_LIMITS.listingBurst; running += 1)
+    ana[0].begin("fetch_agent_request");
 
   // Everyone together: other people fill what is left of the shared ceilings, and the
   // next person is dropped, never closed, while their own budget is untouched.

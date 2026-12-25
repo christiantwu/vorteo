@@ -73,9 +73,17 @@ export interface ShareLinkLimits {
   incomingMessageLength: number;
   channelsPerLink: number;
   channelsPerSession: number;
-  /** More refused `channel.open` frames than this in one window closes the link. */
+  /**
+   * After this many refused `channel.open` frames in one window, the rest of the
+   * window's opens are refused without asking the admission service.
+   */
   refusedOpensPerWindow: number;
   refusedOpenWindowMs: number;
+  /** More `channel.data` frames than this in one window closes the channel that sent them. */
+  dataFramesPerChannel: number;
+  /** Over this many on the whole link, each further frame closes its own channel. */
+  dataFramesPerLink: number;
+  dataFrameWindowMs: number;
   /** How often every open channel's session is resolved again. */
   revalidateIntervalMs: number;
   /** Frames held for a virtual socket nobody listens to yet. */
@@ -83,7 +91,8 @@ export interface ShareLinkLimits {
 }
 
 // The channel limits equal the gateway's own socket limits, so a gateway that keeps
-// its limits never has an open refused for room.
+// its limits never has an open refused for room. The gateway lets one browser send
+// 240 frames in 10 seconds; twice that per channel never touches an honest one.
 const DEFAULT_LIMITS: ShareLinkLimits = {
   pendingLinks: 4,
   helloTimeoutMs: 10_000,
@@ -93,6 +102,9 @@ const DEFAULT_LIMITS: ShareLinkLimits = {
   channelsPerSession: 8,
   refusedOpensPerWindow: 240,
   refusedOpenWindowMs: 60_000,
+  dataFramesPerChannel: 480,
+  dataFramesPerLink: 20_000,
+  dataFrameWindowMs: 10_000,
   revalidateIntervalMs: 5_000,
   framesBeforeAttach: 16,
 };
@@ -104,7 +116,6 @@ export type ShareLinkCloseReason =
   | "hello_timeout"
   | "idle"
   | "replaced"
-  | "refused_opens"
   | "send_failed"
   | "too_many_pending"
   | "endpoint_closed";
@@ -113,6 +124,8 @@ export type ShareLinkCloseReason =
 export type ShareLinkEvent =
   | { kind: "link_ready"; linkId: string }
   | { kind: "link_closed"; linkId: string; reason: ShareLinkCloseReason; wasReady: boolean }
+  /** Opens are refused unasked until the window passes. Reported once per window. */
+  | { kind: "opens_shed"; linkId: string }
   | { kind: "fault"; linkId: string; operation: ShareLinkOperation; error: unknown };
 
 export type ShareLinkOperation =
@@ -174,6 +187,13 @@ interface LinkHost {
  * link. Replacing ends every session of the older link (sessions are bound to their
  * link), so a second holder inherits nothing, and two holders show up as links that
  * keep replacing each other in the log.
+ *
+ * Sessions are not carried over to the replacement, on purpose. Every way a link ends
+ * signs its people out, and the gateway relies on that: it sends a sign-out only on a
+ * live link, because a link that went down has already ended its sessions. A session
+ * that outlived its link would also outlive a sign-out made in the gap. Signing in
+ * again costs one Google redirect, and only a holder of the credential or of the
+ * listener's socket can cause it.
  */
 export class ShareLinkEndpoint implements LinkHost {
   readonly limits: ShareLinkLimits;
@@ -198,8 +218,10 @@ export class ShareLinkEndpoint implements LinkHost {
       link.drop("endpoint_closed");
       return;
     }
-    const pending = this.links.size - (this.current === null ? 0 : 1);
-    if (pending > this.limits.pendingLinks) link.drop("too_many_pending");
+    // The oldest goes, never the newcomer: connections that say nothing must not be
+    // able to keep the gateway out. Each still ends at its own hello deadline.
+    const pending = [...this.links].filter((candidate) => !candidate.hasPassedHello);
+    if (pending.length > this.limits.pendingLinks) pending[0]?.drop("too_many_pending");
   }
 
   /** Ends every link and refuses new ones. For daemon shutdown. */
@@ -257,8 +279,8 @@ class GatewayLink {
   private cancelTimer: () => void;
   private cancelRevalidation: (() => void) | null = null;
   private isRevalidating = false;
-  private refusalWindowStartedAtMs = 0;
-  private refusalsInWindow = 0;
+  private readonly refusedOpens: FixedWindow;
+  private readonly dataFrames: FixedWindow;
 
   constructor(
     private readonly host: LinkHost,
@@ -266,6 +288,11 @@ class GatewayLink {
   ) {
     this.dependencies = host.dependencies;
     this.limits = host.limits;
+    this.refusedOpens = new FixedWindow(
+      this.limits.refusedOpensPerWindow,
+      this.limits.refusedOpenWindowMs,
+    );
+    this.dataFrames = new FixedWindow(this.limits.dataFramesPerLink, this.limits.dataFrameWindowMs);
     this.linkId = `gwl_${this.dependencies.randomBytes(LINK_ID_BYTES).toString("base64url")}`;
     this.lastSeenMs = this.dependencies.now();
     this.cancelTimer = this.dependencies.timers.set(
@@ -274,6 +301,10 @@ class GatewayLink {
     );
     transport.onMessage((text) => this.receive(text));
     transport.onClose(() => this.drop("transport_closed"));
+  }
+
+  get hasPassedHello(): boolean {
+    return this.isReady;
   }
 
   /** Ends the link: its nonces, its sessions and every channel go with it. */
@@ -415,8 +446,7 @@ class GatewayLink {
         void this.openChannel(frame);
         return;
       case "channel.data":
-        // Data can cross a close the daemon already sent; it is dropped.
-        this.channels.get(frame.channelId)?.deliver(frame.data);
+        this.deliverData(frame.channelId, frame.data);
         return;
       case "channel.close": {
         const channel = this.channels.get(frame.channelId);
@@ -424,6 +454,19 @@ class GatewayLink {
         return;
       }
     }
+  }
+
+  private deliverData(channelId: string, data: string): void {
+    const nowMs = this.dependencies.now();
+    // Counted for the link even when the channel is unknown, so data for channels that
+    // do not exist is bounded too.
+    const linkHasRoom = this.dataFrames.add(nowMs);
+    // Data can cross a close the daemon already sent; it is dropped.
+    const channel = this.channels.get(channelId);
+    if (!channel) return;
+    // Only this channel ends. Closing the link would sign every other person out.
+    if (linkHasRoom && channel.frames.add(nowMs)) channel.deliver(data);
+    else this.closeChannel(channel, "limit");
   }
 
   private watchIdle(delayMs: number): void {
@@ -473,7 +516,11 @@ class GatewayLink {
     const { requestId, channelId, sessionToken } = frame;
     const sessionKey = sessionKeyOf(sessionToken);
     let outcome: ChannelSocket | "refused" | "unavailable" = "refused";
-    if (this.hasRoomFor(channelId, sessionKey)) {
+    // Refused opens never end the link: that would let anyone who can make the gateway
+    // forward junk sign every person out. Past the count the daemon only stops doing
+    // work for opens, and honest ones succeed again when the window passes.
+    const isShedding = this.refusedOpens.isFull(this.dependencies.now());
+    if (!isShedding && this.hasRoomFor(channelId, sessionKey)) {
       const session = this.sessions.get(sessionKey) ?? newSession(sessionToken);
       this.sessions.set(sessionKey, session);
       // Counted before the admission service is asked, so opens in flight cannot
@@ -493,7 +540,7 @@ class GatewayLink {
     if (typeof outcome === "string") {
       this.write({ type: "channel.open.result", requestId, channelId, status: "refused" });
       // The daemon having no room for a valid session is not the gateway's doing.
-      if (outcome === "refused") this.countRefusedOpen();
+      if (outcome === "refused" && !isShedding) this.countRefusedOpen();
       return;
     }
     outcome.isAnnounced = true;
@@ -519,7 +566,13 @@ class GatewayLink {
       token: session.token,
     });
     if (this.isClosed || resolution.status !== "active") return "refused";
-    const channel = new ChannelSocket(this, channelId, sessionKey, this.limits.framesBeforeAttach);
+    const channel = new ChannelSocket(
+      this,
+      channelId,
+      sessionKey,
+      this.limits.framesBeforeAttach,
+      new FixedWindow(this.limits.dataFramesPerChannel, this.limits.dataFrameWindowMs),
+    );
     this.channels.set(channelId, channel);
     session.channels.add(channel);
     try {
@@ -551,12 +604,9 @@ class GatewayLink {
 
   private countRefusedOpen(): void {
     const nowMs = this.dependencies.now();
-    if (nowMs - this.refusalWindowStartedAtMs >= this.limits.refusedOpenWindowMs) {
-      this.refusalWindowStartedAtMs = nowMs;
-      this.refusalsInWindow = 0;
-    }
-    this.refusalsInWindow += 1;
-    if (this.refusalsInWindow > this.limits.refusedOpensPerWindow) this.drop("refused_opens");
+    this.refusedOpens.add(nowMs);
+    // Nothing is counted while shedding, so this is reached once per window.
+    if (this.refusedOpens.isFull(nowMs)) this.report({ kind: "opens_shed", linkId: this.linkId });
   }
 
   /** One timer per link, and none while the link has no channel. */
@@ -653,6 +703,8 @@ class ChannelSocket implements WebSocketLike {
     readonly channelId: string,
     readonly sessionKey: string,
     private readonly heldLimit: number,
+    /** Inbound `channel.data` frames, counted by the link. */
+    readonly frames: FixedWindow,
   ) {}
 
   /** The link's backlog, so the socket server's own high-water mark applies to it. */
@@ -767,6 +819,36 @@ class ChannelSocket implements WebSocketLike {
         this.link.closeChannel(this, "closed");
       }
     }
+  }
+}
+
+/** Counts events in windows of a fixed length. It holds two numbers, whatever the rate. */
+class FixedWindow {
+  private startedAtMs = 0;
+  private count = 0;
+
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number,
+  ) {}
+
+  /** Counts one event. False once the window holds more than the limit. */
+  add(nowMs: number): boolean {
+    this.roll(nowMs);
+    this.count += 1;
+    return this.count <= this.limit;
+  }
+
+  /** True when the window already holds as many events as the limit. */
+  isFull(nowMs: number): boolean {
+    this.roll(nowMs);
+    return this.count >= this.limit;
+  }
+
+  private roll(nowMs: number): void {
+    if (nowMs - this.startedAtMs < this.windowMs) return;
+    this.startedAtMs = nowMs;
+    this.count = 0;
   }
 }
 

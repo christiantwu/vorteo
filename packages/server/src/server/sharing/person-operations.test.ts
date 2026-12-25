@@ -157,6 +157,14 @@ describe("person operations", () => {
     }
   });
 
+  it("keeps sharing management from every person", () => {
+    expect(personOperationRule("sharing.create_invite.request")).toEqual({
+      access: "refused",
+      reason: "owner_only",
+    });
+    expect(PERSON_ALLOWED_OPERATIONS.has("sharing.get_overview.request")).toBe(false);
+  });
+
   it("marks every timeline read as passive only and refuses a history retry", () => {
     const passiveOnly = [...PERSON_ALLOWED_OPERATIONS].filter((operation) => {
       const rule = personOperationRule(operation);

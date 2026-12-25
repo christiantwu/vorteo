@@ -24,12 +24,18 @@ import {
 
 export const SESSION_COOKIE = "__Host-vorteo-share";
 export const SIGN_IN_STATE_COOKIE = "__Host-vorteo-share-signin";
+/** Holds an invitation token between the invitation page and the sign-in start. */
+export const INVITE_COOKIE = "__Host-vorteo-share-invite";
 
 // Confirm both against https://accounts.google.com/.well-known/openid-configuration
 // when deploying; they are configurable for that reason.
 const GOOGLE_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
 
+const JOIN_PATH = "/join";
+const JOIN_SCRIPT_PATH = "/join.js";
+const INVITE_PATH = "/auth/invite";
+const INVITE_HEADER = "x-vorteo-invite";
 const SIGN_IN_PATH = "/auth/start";
 const CALLBACK_PATH = "/auth/callback";
 const SIGN_OUT_PATH = "/auth/sign-out";
@@ -44,6 +50,9 @@ const SIGN_IN_STATE_SECONDS_LIMIT = 600;
 // The daemon's sessions last twelve hours. A longer answer is a daemon fault, and the
 // cookie is cut to a day rather than trusted.
 const SESSION_SECONDS_LIMIT = 24 * 60 * 60;
+// Long enough to press the button on the page that follows; the invitation itself
+// lives on at the daemon.
+const INVITE_SECONDS = 600;
 const AUTHORIZATION_CODE_LIMIT = 2048;
 const TOKEN_RESPONSE_LIMIT = 64 * 1024;
 const TOKEN_EXCHANGE_TIMEOUT_MS = 10_000;
@@ -56,6 +65,10 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const PING_INTERVAL_MS = 20_000;
 const RETRY_FLOOR_MS = 1_000;
 const RETRY_CEILING_MS = 30_000;
+// Everything browsers can make the gateway send the daemon, across all channels.
+// Normal use by a full house of readers is a small fraction of this.
+const LINK_FRAMES_PER_WINDOW = 2_000;
+const LINK_FRAME_WINDOW_MS = 10_000;
 
 // WebSocket close codes towards the browser.
 const CLOSE_UNSUPPORTED_DATA = 1003;
@@ -68,9 +81,13 @@ const BASE64URL_SECRET = /^[A-Za-z0-9_-]{43}$/;
 // Same shape the link accepts for a secret, so a cookie that cannot be one never
 // reaches the daemon.
 const SECRET = /^[A-Za-z0-9._-]{1,128}$/;
+// Exactly what the daemon mints. Anything else in the session cookie is not worth a
+// question to the daemon.
+const SESSION_TOKEN = /^pvss\.[A-Za-z0-9_-]{43}$/;
 const IPV4_MAPPED = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i;
 
-const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+/** On every response, the entrypoint's own pages included. */
+export const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
   ["Cache-Control", "no-store"],
   [
     "Content-Security-Policy",
@@ -112,10 +129,19 @@ export interface GatewayLinkOptions {
   credential: string;
   timers: GatewayTimers;
   now: () => number;
+  /**
+   * The most frames per window this client sends on behalf of browsers, whatever the
+   * number of channels. Defaults to 2,000 per 10 seconds.
+   */
+  framesPerWindow?: number;
+  frameWindowMs?: number;
 }
 
-/** Why a channel ended: the daemon's reason, or the link itself going away. */
-export type GatewayChannelEnd = GatewayChannelCloseReason | "link_down";
+/**
+ * Why a channel ended: the daemon's reason, the link going away, or the link's total
+ * frame allowance being spent.
+ */
+export type GatewayChannelEnd = GatewayChannelCloseReason | "link_down" | "link_busy";
 
 export interface GatewayChannelHandlers {
   onData(data: string): void;
@@ -133,7 +159,10 @@ export interface GatewaySignInCompletion {
   inviteToken: string | null;
 }
 
-/** The link is not ready, or a request on it got no usable answer. Every caller fails closed. */
+/**
+ * The link is not ready, its frame allowance is spent, or a request on it got no
+ * usable answer. Every caller fails closed.
+ */
 export class GatewayLinkDownError extends Error {
   constructor() {
     super("The gateway link to the daemon is down");
@@ -171,6 +200,8 @@ export class GatewayLinkClient {
   private lastId = 0;
   private retryDelayMs = RETRY_FLOOR_MS;
   private cancelRetry: () => void = doNothing;
+  private windowStartedAtMs = 0;
+  private framesInWindow = 0;
 
   constructor(private readonly options: GatewayLinkOptions) {}
 
@@ -231,15 +262,43 @@ export class GatewayLinkClient {
   /** Best effort. A link that is down has already ended every session it created. */
   endSession(sessionToken: string): void {
     const connection = this.connection;
-    if (connection?.isReady) this.write(connection, { type: "session.end", sessionToken });
+    if (connection?.isReady && this.takeFrame())
+      this.write(connection, { type: "session.end", sessionToken });
+  }
+
+  /**
+   * Counts one frame sent for a browser against the link's allowance. Hello, ping and
+   * channel closes are not counted: there is one close per open at most, so the total
+   * towards the daemon stays under twice the allowance plus pings.
+   */
+  private takeFrame(): boolean {
+    const nowMs = this.options.now();
+    const windowMs = this.options.frameWindowMs ?? LINK_FRAME_WINDOW_MS;
+    if (nowMs - this.windowStartedAtMs >= windowMs) {
+      this.windowStartedAtMs = nowMs;
+      this.framesInWindow = 0;
+    }
+    if (this.framesInWindow >= (this.options.framesPerWindow ?? LINK_FRAMES_PER_WINDOW))
+      return false;
+    this.framesInWindow += 1;
+    return true;
   }
 
   private channelOf(channelId: string): GatewayChannel {
     return {
       send: (data) => {
         const connection = this.connection;
-        if (connection?.isReady && this.channels.has(channelId))
+        const handlers = this.channels.get(channelId);
+        if (!connection?.isReady || !handlers) return;
+        if (this.takeFrame()) {
           this.write(connection, { type: "channel.data", channelId, data });
+          return;
+        }
+        // A session frame cannot be dropped unseen, so the channel that hit the link's
+        // total ends and its browser reconnects.
+        this.channels.delete(channelId);
+        this.write(connection, { type: "channel.close", channelId, reason: "limit" });
+        handlers.onClose("link_busy");
       },
       close: (reason) => {
         if (!this.channels.delete(channelId)) return;
@@ -255,7 +314,8 @@ export class GatewayLinkClient {
     read: (frame: ResultFrame) => Result | undefined,
   ): Promise<Result> {
     const connection = this.connection;
-    if (!connection?.isReady) return Promise.reject(new GatewayLinkDownError());
+    if (!connection?.isReady || !this.takeFrame())
+      return Promise.reject(new GatewayLinkDownError());
     const requestId = `r${++this.lastId}`;
     return new Promise<Result>((resolve, reject) => {
       const cancelTimeout = this.options.timers.set(() => {
@@ -501,6 +561,8 @@ export interface GoogleClientSettings {
 export interface GatewayLimits {
   signInStartsPerMinute: number;
   callbacksPerMinute: number;
+  /** WebSocket upgrade attempts per client network, whatever their outcome. */
+  upgradesPerMinute: number;
   connections: number;
   connectionsPerSession: number;
   browserFramesPerWindow: number;
@@ -515,6 +577,7 @@ export interface GatewayLimits {
 const DEFAULT_LIMITS: GatewayLimits = {
   signInStartsPerMinute: 10,
   callbacksPerMinute: 20,
+  upgradesPerMinute: 60,
   connections: 256,
   connectionsPerSession: 8,
   browserFramesPerWindow: 240,
@@ -587,11 +650,13 @@ export class GatewayServer {
   private readonly host: string;
   private readonly redirectUri: string;
   private readonly authorizationEndpoint: string;
+  private readonly signInPagePolicy: string;
   private readonly tokenEndpoint: string;
   private readonly limits: GatewayLimits;
   private readonly bucketSalt: string;
   private readonly signInStarts: WindowLimiter;
   private readonly callbacks: WindowLimiter;
+  private readonly upgrades: WindowLimiter;
   private readonly relays = new Set<BrowserRelay>();
   private readonly relaysPerSession = new Map<string, number>();
 
@@ -605,6 +670,9 @@ export class GatewayServer {
     this.redirectUri = `${this.origin}${CALLBACK_PATH}`;
     this.authorizationEndpoint =
       config.google.authorizationEndpoint ?? GOOGLE_AUTHORIZATION_ENDPOINT;
+    // Chrome applies form-action to the redirect that answers a form, so the sign-in
+    // form may post here and be sent on to Google, and nowhere else.
+    this.signInPagePolicy = `default-src 'none'; base-uri 'none'; form-action 'self' ${new URL(this.authorizationEndpoint).origin}; frame-ancestors 'none'`;
     this.tokenEndpoint = config.google.tokenEndpoint ?? GOOGLE_TOKEN_ENDPOINT;
     this.limits = { ...DEFAULT_LIMITS, ...config.limits };
     // Per process, so the daemon cannot turn a bucket back into an address by hashing
@@ -612,6 +680,7 @@ export class GatewayServer {
     this.bucketSalt = dependencies.randomBytes(BUCKET_SALT_BYTES).toString("hex");
     this.signInStarts = new WindowLimiter(this.limits.signInStartsPerMinute, MINUTE_MS);
     this.callbacks = new WindowLimiter(this.limits.callbacksPerMinute, MINUTE_MS);
+    this.upgrades = new WindowLimiter(this.limits.upgradesPerMinute, MINUTE_MS);
   }
 
   async handleRequest(request: GatewayRequest): Promise<GatewayResponse> {
@@ -620,8 +689,22 @@ export class GatewayServer {
     const url = this.urlOf(request);
     if (!url) return page(400, "Bad request", "This address is not valid.");
     try {
+      if (request.method === "GET" && url.pathname === JOIN_PATH)
+        return withPolicy(JOIN_CONTENT_SECURITY_POLICY, "text/html; charset=utf-8", JOIN_PAGE);
+      if (request.method === "GET" && url.pathname === JOIN_SCRIPT_PATH)
+        return withPolicy(
+          JOIN_CONTENT_SECURITY_POLICY,
+          "text/javascript; charset=utf-8",
+          JOIN_SCRIPT,
+        );
+      if (request.method === "POST" && url.pathname === INVITE_PATH)
+        return this.acceptInvite(request);
+      // Reading the sign-in page costs nothing and asks the daemon nothing. Only its
+      // button starts a sign-in.
       if (request.method === "GET" && url.pathname === SIGN_IN_PATH)
-        return await this.startSignIn(request, url);
+        return withPolicy(this.signInPagePolicy, "text/html; charset=utf-8", SIGN_IN_PAGE);
+      if (request.method === "POST" && url.pathname === SIGN_IN_PATH)
+        return await this.startSignIn(request);
       if (request.method === "GET" && url.pathname === CALLBACK_PATH)
         return await this.finishSignIn(request, url);
       if (request.method === "POST" && url.pathname === SIGN_OUT_PATH) return this.signOut(request);
@@ -637,11 +720,16 @@ export class GatewayServer {
     if (refusal) return { accepted: false, response: refusal };
     const url = this.urlOf(request);
     if (url?.pathname !== SOCKET_PATH) return { accepted: false, response: forbidden() };
+    // Every attempt counts, refused ones included, and before anything a client can
+    // forge is looked at: at most this many per network ever reach the daemon.
+    const network = networkOf(request.clientAddress);
+    if (!this.upgrades.admit(network, this.dependencies.now()))
+      return { accepted: false, response: tooManyRequests() };
     // Exact match, and a missing Origin is refused: only this site's own pages may
     // open a session socket with the person's cookie.
     if (single(request.headers, "origin") !== this.origin)
       return { accepted: false, response: forbidden() };
-    const sessionToken = readSecretCookie(request.headers, SESSION_COOKIE);
+    const sessionToken = readSessionCookie(request.headers);
     if (sessionToken === null) return { accepted: false, response: forbidden() };
 
     const sessionKey = sha256(sessionToken);
@@ -714,11 +802,51 @@ export class GatewayServer {
     return parseUrl(request.url, this.origin);
   }
 
-  private async startSignIn(request: GatewayRequest, url: URL): Promise<GatewayResponse> {
+  /**
+   * Takes an invitation token from the invitation page and parks it in a cookie for
+   * the sign-in start. The token arrives in a header: the page read it from the URL
+   * fragment, so it was never part of a request URL.
+   */
+  private acceptInvite(request: GatewayRequest): GatewayResponse {
+    // A custom header cannot be sent from another site without a preflight this
+    // server never answers; the Origin check says so explicitly.
+    if (single(request.headers, "origin") !== this.origin) return forbidden();
+    const inviteToken = single(request.headers, INVITE_HEADER);
+    if (inviteToken === null || !SECRET.test(inviteToken))
+      return page(400, "No access", "This invitation link did not work.");
+    return respond(204, "", [
+      ["Set-Cookie", setCookie(INVITE_COOKIE, inviteToken, INVITE_SECONDS)],
+    ]);
+  }
+
+  /**
+   * Whether this request is the sign-in page's own button being pressed. Starting a
+   * sign-in can push out an older one from the same network at the daemon, so no
+   * other site may cause it: not with an image, a frame, a script or a form of its own.
+   *
+   * Origin must be this site exactly. Browsers send it on every POST, and a client
+   * that omits it is refused. Where the browser also reports how the request was made,
+   * it must be a same-origin top-level navigation: `none` (typed or bookmarked) cannot
+   * be a POST from our page, and any destination but `document` is a subresource or a
+   * frame. Absent Sec-Fetch headers are allowed because older browsers do not send
+   * them and Origin already decides.
+   */
+  private isOwnSignInButton(request: GatewayRequest): boolean {
+    if (single(request.headers, "origin") !== this.origin) return false;
+    const site = single(request.headers, "sec-fetch-site");
+    if (site !== null && site !== "same-origin") return false;
+    const destination = single(request.headers, "sec-fetch-dest");
+    return destination === null || destination === "document";
+  }
+
+  private async startSignIn(request: GatewayRequest): Promise<GatewayResponse> {
+    // Before the limiter, so another site cannot spend its visitor's allowance either.
+    if (!this.isOwnSignInButton(request)) return forbidden();
     const network = networkOf(request.clientAddress);
     if (!this.signInStarts.admit(network, this.dependencies.now())) return tooManyRequests();
-    const inviteToken = url.searchParams.get("invite");
-    if (inviteToken !== null && !SECRET.test(inviteToken)) return signInRefused(400);
+    // Only from the cookie. An invitation in the query string is ignored, so no link
+    // format can put one back into a request URL.
+    const inviteToken = readSecretCookie(request.headers, INVITE_COOKIE);
 
     const bucket = sha256(`${this.bucketSalt}:${network}`);
     const begun = await this.dependencies.link.beginSignIn(bucket);
@@ -744,9 +872,12 @@ export class GatewayServer {
       SIGN_IN_STATE_SECONDS_LIMIT,
     );
     const cookie = writeSignInState({ state, verifier, nonce: begun.nonce, inviteToken });
-    return respond(302, "", [
+    // 303: the browser follows a POST with a GET.
+    return respond(303, "", [
       ["Location", location.toString()],
       ["Set-Cookie", setCookie(SIGN_IN_STATE_COOKIE, cookie, Math.max(lifetime, 1))],
+      // The invitation now travels in the state cookie alone.
+      ["Set-Cookie", clearCookie(INVITE_COOKIE)],
     ]);
   }
 
@@ -823,7 +954,7 @@ export class GatewayServer {
   private signOut(request: GatewayRequest): GatewayResponse {
     // Without this another site could sign the person out.
     if (single(request.headers, "origin") !== this.origin) return forbidden();
-    const sessionToken = readSecretCookie(request.headers, SESSION_COOKIE);
+    const sessionToken = readSessionCookie(request.headers);
     if (sessionToken !== null) this.dependencies.link.endSession(sessionToken);
     return respond(303, "", [
       ["Location", "/"],
@@ -949,7 +1080,8 @@ interface SocketClose {
 }
 
 function closeFor(reason: GatewayChannelEnd): SocketClose {
-  if (reason === "link_down") return { code: CLOSE_TRY_AGAIN, reason: "Try again shortly" };
+  if (reason === "link_down" || reason === "link_busy")
+    return { code: CLOSE_TRY_AGAIN, reason: "Try again shortly" };
   if (reason === "limit") return { code: CLOSE_POLICY, reason: "Closed" };
   return { code: CLOSE_SESSION_ENDED, reason: "Session ended" };
 }
@@ -971,7 +1103,17 @@ interface LimiterWindow {
   count: number;
 }
 
-/** A fixed window per key. When it cannot track another key it refuses, never forgets. */
+/**
+ * A fixed window per key, for a bounded number of keys. The map is kept in order of
+ * last use, and when it is full the key seen longest ago is forgotten to make room.
+ *
+ * A new network is therefore never refused for lack of room, which a refusing limiter
+ * let anyone holding 10,000 addresses do to everyone else. The price: a sender with
+ * more addresses than the map holds can cycle through them and return to each with a
+ * fresh window, so beyond that many addresses this limiter no longer paces them. The
+ * totals that do not depend on addresses still hold: the link's frame allowance here,
+ * and the daemon's own limits on nonces and channels.
+ */
 class WindowLimiter {
   private readonly windows = new Map<string, LimiterWindow>();
 
@@ -981,23 +1123,22 @@ class WindowLimiter {
   ) {}
 
   admit(key: string, nowMs: number): boolean {
-    const current = this.windows.get(key);
-    if (current && nowMs - current.startedAtMs < this.windowMs) {
-      if (current.count >= this.limit) return false;
-      current.count += 1;
-      return true;
-    }
-    if (!current && this.windows.size >= LIMITER_KEYS_LIMIT) {
-      this.removeEnded(nowMs);
-      if (this.windows.size >= LIMITER_KEYS_LIMIT) return false;
-    }
-    this.windows.set(key, { startedAtMs: nowMs, count: 1 });
+    const known = this.windows.get(key);
+    const isCurrent = known !== undefined && nowMs - known.startedAtMs < this.windowMs;
+    const window = isCurrent ? known : { startedAtMs: nowMs, count: 0 };
+    // Deleting first moves the key to the end: the most recently seen.
+    this.windows.delete(key);
+    if (this.windows.size >= LIMITER_KEYS_LIMIT) this.forgetOldest();
+    this.windows.set(key, window);
+    if (window.count >= this.limit) return false;
+    window.count += 1;
     return true;
   }
 
-  private removeEnded(nowMs: number): void {
-    for (const [key, window] of this.windows) {
-      if (nowMs - window.startedAtMs >= this.windowMs) this.windows.delete(key);
+  private forgetOldest(): void {
+    for (const key of this.windows.keys()) {
+      this.windows.delete(key);
+      return;
     }
   }
 }
@@ -1099,6 +1240,11 @@ function readSecretCookie(headers: GatewayHeaders, name: string): string | null 
   return value !== null && SECRET.test(value) ? value : null;
 }
 
+function readSessionCookie(headers: GatewayHeaders): string | null {
+  const value = readCookie(headers, SESSION_COOKIE);
+  return value !== null && SESSION_TOKEN.test(value) ? value : null;
+}
+
 /** A header sent exactly once. */
 function single(headers: GatewayHeaders, name: string): string | null {
   const value = headers[name];
@@ -1155,6 +1301,57 @@ function respond(
   headers: ReadonlyArray<readonly [string, string]> = [],
 ): GatewayResponse {
   return { status, headers: [...SECURITY_HEADERS, ...headers], body };
+}
+
+// The invitation page runs one script file from this origin, which may call back to
+// this origin. Still no inline script anywhere.
+const JOIN_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+const JOIN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Invitation</title><script src="${JOIN_SCRIPT_PATH}" defer></script></head><body><h1>Invitation</h1><p id="status">This page needs JavaScript to open your invitation.</p></body></html>`;
+
+/**
+ * Takes the invitation token out of the URL fragment, removes it from the address bar
+ * and this tab's history entry, hands it to the gateway in a header and moves on to
+ * sign-in. A fragment is never sent to a server, so the token reaches no request URL,
+ * proxy log or Referer.
+ */
+const JOIN_SCRIPT = `(function () {
+  "use strict";
+  var token = location.hash.slice(1);
+  history.replaceState(null, "", location.pathname);
+  var status = document.getElementById("status");
+  function failed() {
+    status.textContent = "This invitation link did not work. Ask for a new one.";
+  }
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(token)) {
+    failed();
+    return;
+  }
+  status.textContent = "Opening your invitation.";
+  fetch("${INVITE_PATH}", {
+    method: "POST",
+    headers: { "X-Vorteo-Invite": token },
+    credentials: "same-origin",
+    cache: "no-store",
+  })
+    .then(function (response) {
+      if (!response.ok) throw new Error("refused");
+      location.replace("${SIGN_IN_PATH}");
+    })
+    .catch(failed);
+})();
+`;
+
+const SIGN_IN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign in</title></head><body><h1>Sign in</h1><p>This page is shared with invited people only.</p><form method="post" action="${SIGN_IN_PATH}"><button type="submit">Sign in with Google</button></form></body></html>`;
+
+/** A fixed page or script that needs its own policy in place of the usual one. */
+function withPolicy(policy: string, contentType: string, body: string): GatewayResponse {
+  const headers = SECURITY_HEADERS.map(([name, value]): readonly [string, string] => [
+    name,
+    name === "Content-Security-Policy" ? policy : value,
+  ]);
+  return { status: 200, headers: [...headers, ["Content-Type", contentType]], body };
 }
 
 /** A page of fixed text. Nothing from a request is ever written into one. */

@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import {
   GatewayLinkClient,
   GatewayServer,
+  INVITE_COOKIE,
   networkOf,
   SESSION_COOKIE,
   SIGN_IN_STATE_COOKIE,
@@ -150,6 +151,7 @@ interface TokenCall {
 
 interface HarnessOptions {
   limits?: Partial<GatewayLimits>;
+  linkFramesPerWindow?: number;
   idToken?: string;
   access?: { verifier?: CloudflareAccessVerifier };
 }
@@ -173,6 +175,7 @@ async function createHarness(options: HarnessOptions = {}) {
     credential: CREDENTIAL,
     timers: idleTimers,
     now: () => START_MS,
+    framesPerWindow: options.linkFramesPerWindow,
   });
   link.start();
   await expect.poll(() => link.isUp()).toBe(true);
@@ -223,15 +226,24 @@ function cookiePair(setCookie: string | undefined): string {
   return setCookie?.split(";", 1)[0] ?? "";
 }
 
-async function startSignIn(harness: Harness, path = "/auth/start") {
-  const response = await harness.server.handleRequest(request("GET", path));
+/** The sign-in page's button being pressed. */
+function startRequest(
+  headers: Record<string, string | undefined> = {},
+  clientAddress: string | null = ADDRESS,
+  path = "/auth/start",
+): GatewayRequest {
+  return request("POST", path, { origin: ORIGIN, ...headers }, clientAddress);
+}
+
+async function startSignIn(harness: Harness, headers: Record<string, string> = {}) {
+  const response = await harness.server.handleRequest(startRequest(headers));
   const location = new URL(headerValues(response, "location")[0] ?? "about:blank");
   const cookie = cookiePair(setCookieFor(response, SIGN_IN_STATE_COOKIE));
   return { response, location, cookie, state: location.searchParams.get("state") ?? "" };
 }
 
-async function signIn(harness: Harness, startPath?: string): Promise<GatewayResponse> {
-  const started = await startSignIn(harness, startPath);
+async function signIn(harness: Harness): Promise<GatewayResponse> {
+  const started = await startSignIn(harness);
   return harness.server.handleRequest(
     request("GET", `/auth/callback?state=${started.state}&code=auth-code`, {
       cookie: started.cookie,
@@ -254,7 +266,7 @@ describe("sign-in start", () => {
     const harness = await createHarness();
     const { response, location, cookie } = await startSignIn(harness);
 
-    expect(response.status).toBe(302);
+    expect(response.status).toBe(303);
     expect(location.origin + location.pathname).toBe(
       "https://accounts.google.com/o/oauth2/v2/auth",
     );
@@ -296,14 +308,54 @@ describe("sign-in start", () => {
 
   test("limits starts per client network, counting an IPv6 /64 as one client", async () => {
     const harness = await createHarness({ limits: { signInStartsPerMinute: 2 } });
-    const from = (address: string) =>
-      harness.server.handleRequest(request("GET", "/auth/start", {}, address));
+    const from = (address: string) => harness.server.handleRequest(startRequest({}, address));
 
-    expect((await from("2001:db8:1:2::1")).status).toBe(302);
-    expect((await from("2001:db8:1:2:ffff::9")).status).toBe(302);
+    expect((await from("2001:db8:1:2::1")).status).toBe(303);
+    expect((await from("2001:db8:1:2:ffff::9")).status).toBe(303);
     expect((await from("2001:db8:1:2:aaaa:bbbb:cccc:dddd")).status).toBe(429);
-    expect((await from("2001:db8:1:3::1")).status).toBe(302);
+    expect((await from("2001:db8:1:3::1")).status).toBe(303);
     expect(harness.daemon.framesOf("sign_in.begin")).toHaveLength(3);
+  });
+
+  test.each([
+    { name: "a plain GET", method: "GET", headers: {}, status: 200 },
+    {
+      name: "a cross-site GET",
+      method: "GET",
+      headers: { "sec-fetch-site": "cross-site", "sec-fetch-dest": "image" },
+      status: 200,
+    },
+    {
+      name: "a cross-site POST",
+      method: "POST",
+      headers: { origin: "https://evil.example.com", "sec-fetch-site": "cross-site" },
+      status: 403,
+    },
+    { name: "a POST with no Origin", method: "POST", headers: {}, status: 403 },
+    {
+      name: "a POST claiming this origin from another site",
+      method: "POST",
+      headers: { origin: ORIGIN, "sec-fetch-site": "cross-site", "sec-fetch-dest": "document" },
+      status: 403,
+    },
+    {
+      name: "a same-origin POST that is not a navigation",
+      method: "POST",
+      headers: { origin: ORIGIN, "sec-fetch-site": "same-origin", "sec-fetch-dest": "empty" },
+      status: 403,
+    },
+  ])("starts no sign-in for $name", async ({ method, headers, status }) => {
+    // One allowed start per minute: a refusal that spent it would show below.
+    const harness = await createHarness({ limits: { signInStartsPerMinute: 1 } });
+    const response = await harness.server.handleRequest(request(method, "/auth/start", headers));
+    const own = await harness.server.handleRequest(
+      startRequest({ "sec-fetch-site": "same-origin", "sec-fetch-dest": "document" }),
+    );
+
+    expect(response.status).toBe(status);
+    expect(headerValues(response, "set-cookie")).toEqual([]);
+    expect(own.status).toBe(303);
+    expect(harness.daemon.framesOf("sign_in.begin")).toHaveLength(1);
   });
 });
 
@@ -337,20 +389,62 @@ describe("sign-in callback", () => {
     expect(JSON.stringify(harness.daemon.received)).not.toContain(CLIENT_SECRET);
   });
 
-  test("carries an invitation in the state cookie and in no redirect", async () => {
+  test("takes an invitation from the page's header and puts it in no URL", async () => {
     const harness = await createHarness();
-    const started = await startSignIn(harness, `/auth/start?invite=${INVITE}`);
+    const accepted = await harness.server.handleRequest(
+      request("POST", "/auth/invite", { origin: ORIGIN, "x-vorteo-invite": INVITE }),
+    );
+    const started = await startSignIn(harness, {
+      cookie: cookiePair(setCookieFor(accepted, INVITE_COOKIE)),
+    });
     const finished = await harness.server.handleRequest(
       request("GET", `/auth/callback?state=${started.state}&code=auth-code`, {
         cookie: started.cookie,
       }),
     );
 
-    for (const response of [started.response, finished]) {
+    expect(accepted.status).toBe(204);
+    expect(setCookieFor(accepted, INVITE_COOKIE)).toBe(
+      `${INVITE_COOKIE}=${INVITE}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax`,
+    );
+    for (const response of [accepted, started.response, finished]) {
       expect(headerValues(response, "location").join()).not.toContain("pvsi");
       expect(headerValues(response, "location").join()).not.toContain("i".repeat(43));
     }
+    expect(setCookieFor(started.response, INVITE_COOKIE)).toContain("Max-Age=0");
     expect(harness.daemon.framesOf("sign_in.complete")[0]?.inviteToken).toBe(INVITE);
+  });
+
+  test.each([
+    {
+      name: "the sign-in URL",
+      method: "POST",
+      path: `/auth/start?invite=${INVITE}`,
+      headers: { origin: ORIGIN },
+    },
+    {
+      name: "another site",
+      method: "POST",
+      path: "/auth/invite",
+      headers: { origin: "https://evil.example.com", "x-vorteo-invite": INVITE },
+    },
+  ])("takes no invitation from $name", async ({ method, path, headers }) => {
+    const harness = await createHarness();
+    const response = await harness.server.handleRequest(request(method, path, headers));
+
+    expect(headerValues(response, "set-cookie").join()).not.toContain(INVITE);
+  });
+
+  test("serves the invitation page with a script file and no inline script", async () => {
+    const harness = await createHarness();
+    const joinPage = await harness.server.handleRequest(request("GET", "/join"));
+    const script = await harness.server.handleRequest(request("GET", "/join.js"));
+
+    expect(joinPage.body).toContain('<script src="/join.js" defer></script>');
+    expect(joinPage.body.match(/<script/g)).toHaveLength(1);
+    expect(headerValues(joinPage, "content-security-policy").join()).toContain("script-src 'self'");
+    expect(headerValues(script, "content-type")).toEqual(["text/javascript; charset=utf-8"]);
+    expect(script.body).toContain("location.hash");
   });
 
   test.each([
@@ -477,6 +571,54 @@ describe("WebSocket upgrade", () => {
     expect(harness.daemon.framesOf("channel.close")).toMatchObject([{ reason: "limit" }]);
   });
 
+  test("lets a flood of upgrades from one network reach the daemon only up to the limit", async () => {
+    const harness = await createHarness({ limits: { upgradesPerMinute: 5 } });
+    const attempt = (cookie: string) =>
+      harness.server.handleUpgrade(
+        request("GET", "/ws", { origin: ORIGIN, cookie: `${SESSION_COOKIE}=${cookie}` }),
+      );
+    // Shaped like a secret, but not like a session token: never worth asking about.
+    const misshapen = await attempt("pvss.too-short");
+    const decisions = await Promise.all(
+      Array.from({ length: 2000 }, () => attempt(FORGED_SESSION)),
+    );
+
+    expect(misshapen).toMatchObject({ accepted: false, response: { status: 403 } });
+    expect(harness.daemon.framesOf("channel.open")).toHaveLength(4);
+    expect(decisions.filter((decision) => !decision.accepted)).toHaveLength(2000);
+    expect(decisions.at(-1)).toMatchObject({ response: { status: 429 } });
+  });
+
+  test("forgets the network seen longest ago instead of refusing a new one", async () => {
+    const harness = await createHarness({ limits: { upgradesPerMinute: 1 } });
+    const statusFrom = async (address: string) => {
+      const decision = await harness.server.handleUpgrade(request("GET", "/ws", {}, address));
+      return decision.accepted ? 101 : decision.response.status;
+    };
+
+    expect([await statusFrom("192.0.2.1"), await statusFrom("192.0.2.1")]).toEqual([403, 429]);
+    for (let network = 0; network < 10_000; network++)
+      await statusFrom(`10.${network >> 8}.${network & 255}.1`);
+    // The newest network is tracked, not turned away for lack of room.
+    expect(await statusFrom("10.39.15.1")).toBe(429);
+    // The cost: the first network was forgotten and starts a fresh window.
+    expect(await statusFrom("192.0.2.1")).toBe(403);
+  });
+
+  test("ends a channel, not the link, when browsers exceed the link's total frame rate", async () => {
+    const harness = await createHarness({ linkFramesPerWindow: 4 });
+    const socket = await openSocket(harness);
+    for (let sent = 0; sent < 5; sent++) socket.receive('{"type":"hello"}');
+    const start = await harness.server.handleRequest(startRequest());
+
+    // One frame went to opening the channel, three carried data.
+    expect(harness.daemon.framesOf("channel.data")).toHaveLength(3);
+    expect(harness.daemon.framesOf("channel.close")).toMatchObject([{ reason: "limit" }]);
+    expect(socket.closed?.code).toBe(1013);
+    expect(start.status).toBe(503);
+    expect(harness.daemon.framesOf("sign_in.begin")).toEqual([]);
+  });
+
   test("closes the browser socket when the daemon closes the channel", async () => {
     const harness = await createHarness();
     const socket = await openSocket(harness);
@@ -523,7 +665,7 @@ describe("failing closed", () => {
     const socket = await openSocket(harness);
     harness.daemon.disconnect();
 
-    const start = await harness.server.handleRequest(request("GET", "/auth/start"));
+    const start = await harness.server.handleRequest(startRequest());
     const callback = await harness.server.handleRequest(
       request("GET", `/auth/callback?state=${started.state}&code=auth-code`, {
         cookie: started.cookie,
@@ -557,15 +699,15 @@ describe("failing closed", () => {
       name: "the verifier accepts the assertion",
       verifier: { verify: async () => true },
       assertion: "a.b.c",
-      status: 302,
+      status: 303,
     },
   ])("with Cloudflare Access required and $name, answers $status", async (access) => {
     const harness = await createHarness({ access: { verifier: access.verifier } });
     const headers = access.assertion ? { "cf-access-jwt-assertion": access.assertion } : {};
-    const response = await harness.server.handleRequest(request("GET", "/auth/start", headers));
+    const response = await harness.server.handleRequest(startRequest(headers));
 
     expect(response.status).toBe(access.status);
-    expect(harness.daemon.framesOf("sign_in.begin")).toHaveLength(access.status === 302 ? 1 : 0);
+    expect(harness.daemon.framesOf("sign_in.begin")).toHaveLength(access.status === 303 ? 1 : 0);
   });
 
   test("refuses a request for another host", async () => {

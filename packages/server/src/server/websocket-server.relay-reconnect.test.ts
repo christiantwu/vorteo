@@ -1,7 +1,8 @@
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { SessionDelivery } from "./session/owned-subscriptions/index.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { loadSharingConfig } from "./sharing/sharing-config.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server as HTTPServer } from "http";
@@ -776,6 +777,65 @@ describe("relay external socket reconnect behavior", () => {
       expect(sockets[3].readyState).toBe(1);
     } finally {
       await dispose();
+    }
+  });
+
+  test("a person cycling client IDs holds at most eight sessions", async () => {
+    const { server, dispose } = sharingServer();
+    try {
+      const ana = await connectGuest(server, "ana");
+      // Each closed socket leaves its session waiting out the reconnect grace.
+      ana.socket.close();
+      for (let cycled = 1; cycled < 8; cycled += 1) {
+        const socket = await openGuestSocket(server, ana.person.id, `cycled-${cycled}`);
+        await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+        socket.close();
+      }
+      const ninth = await openGuestSocket(server, ana.person.id, "cycled-9");
+      await vi.waitFor(() => expect(ninth.readyState).toBe(3));
+      expect(ninth.sent).toHaveLength(0);
+      // Another person is not counted against it.
+      const ben = await connectGuest(server, "ben");
+      expect(ben.socket.readyState).toBe(1);
+    } finally {
+      await dispose();
+    }
+  });
+
+  test("without a usable sharing configuration nothing is built and no sharing flag is advertised", async () => {
+    const paseoHome = mkdtempSync(join(tmpdir(), "sharing-off-"));
+    const logger = createLogger();
+    const server = createServer({ paseoHome, logger });
+    try {
+      // No file: off, silently. The daemon then builds nothing and advertises nothing.
+      expect(await loadSharingConfig(paseoHome, logger)).toBeNull();
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(asInternals<{ sharingRuntime: unknown }>(server).sharingRuntime).toBeNull();
+      const info = await attachRelayAndHello({ server, socket: new MockSocket(), clientId: "c" });
+      expect((info as { features?: Record<string, unknown> }).features?.sharing).toBeUndefined();
+      expect(existsSync(join(paseoHome, "sharing", "gateway-link.sock"))).toBe(false);
+
+      // Enabled without a credential hash, then a complete file anyone in the group
+      // could rewrite: each is off, with one warning.
+      const file = join(paseoHome, "sharing", "config.json");
+      const complete = {
+        enabled: true,
+        googleClientId: "client.apps.googleusercontent.com",
+        gatewayCredentialHash: "0".repeat(64),
+      };
+      mkdirSync(join(paseoHome, "sharing"), { recursive: true });
+      writeFileSync(file, JSON.stringify({ ...complete, gatewayCredentialHash: undefined }));
+      chmodSync(file, 0o600);
+      expect(await loadSharingConfig(paseoHome, logger)).toBeNull();
+      writeFileSync(file, JSON.stringify(complete));
+      chmodSync(file, 0o660);
+      expect(await loadSharingConfig(paseoHome, logger)).toBeNull();
+      expect(logger.warn).toHaveBeenCalledTimes(2);
+      chmodSync(file, 0o600);
+      expect(await loadSharingConfig(paseoHome, logger)).toMatchObject({ linkSocketMode: 0o600 });
+    } finally {
+      await server.close();
+      rmSync(paseoHome, { recursive: true, force: true });
     }
   });
 

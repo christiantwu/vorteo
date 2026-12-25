@@ -279,7 +279,7 @@ describe("person session guard", () => {
     const guard = guardOf(state);
     const output = streamOf("t-open", { type: "turn_started", provider: "claude" });
     expect(guard.checkInbound(fetchAgent("t-open")).allowed).toBe(true);
-    expect(guard.projectOutbound(output)).toBe(output);
+    expect(guard.projectOutbound(output)).not.toBeNull();
 
     state.grants = [];
 
@@ -377,9 +377,78 @@ describe("person session guard", () => {
       },
     } as unknown as SessionOutboundMessage);
     expect(fetched).toMatchObject({
-      payload: { agent: { id: "t-open", title: "Thread", cwd: "" }, project: null },
+      payload: { agent: { id: "t-open", title: "Thread", cwd: "" } },
     });
     expect(JSON.stringify(fetched)).not.toContain("/Users/owner");
+  });
+
+  it("rebuilds stream events without provider, usage, session or error details", () => {
+    const guard = guardOf(world());
+    const completed = guard.projectOutbound({
+      type: "agent_stream",
+      payload: {
+        agentId: "t-open",
+        timestamp: LATER,
+        seq: 7,
+        futureSecret: "/Users/owner/later",
+        event: {
+          type: "turn_completed",
+          provider: "claude-owner-account",
+          turnId: "turn-1",
+          usage: { inputTokens: 10, totalCostUsd: 4.2 },
+        },
+      },
+    } as unknown as SessionOutboundMessage);
+    expect(completed).toEqual({
+      type: "agent_stream",
+      payload: {
+        agentId: "t-open",
+        timestamp: LATER,
+        seq: 7,
+        event: { type: "turn_completed", provider: "shared", turnId: "turn-1" },
+      },
+    });
+    // The wiring asks again about what the guard already projected.
+    expect(guard.projectOutbound(completed as SessionOutboundMessage)).toEqual(completed);
+
+    const failed = guard.projectOutbound(
+      streamOf("t-open", {
+        type: "turn_failed",
+        provider: "claude-owner-account",
+        error: "spawn /Users/owner/bin/claude ENOENT",
+        code: "usage_limit",
+        diagnostic: "stderr: /Users/owner/.claude/credentials",
+      }),
+    );
+    expect(failed).toMatchObject({ payload: { event: { error: PERSON_REQUEST_FAILED } } });
+    const sent = JSON.stringify(failed);
+    for (const text of ["/Users/owner", "claude-owner-account", "usage_limit"]) {
+      expect(sent, text).not.toContain(text);
+    }
+
+    const started = streamOf("t-open", {
+      type: "thread_started",
+      provider: "claude-owner-account",
+      sessionId: "provider-session-1",
+    });
+    expect(guard.projectOutbound(started)).toBeNull();
+  });
+
+  it("lists a thread shared on its own without naming its workspace", () => {
+    const state = world();
+    state.grants.push(viewerAt(ANA, { kind: "thread", id: "t-hidden" }, 2));
+    const guard = guardOf(state);
+    const threads = listed(guard.projectOutbound(allThreads)).entries as Array<{
+      agent: { id: string; workspaceId?: string };
+      project: { projectName: string; workspaceName: string | null };
+    }>;
+    expect(threads.map(({ agent }) => [agent.id, agent.workspaceId])).toEqual([
+      ["t-open", "open"],
+      ["t-hidden", undefined],
+    ]);
+    // Both sit under the one shared group; nothing else places the lone thread.
+    expect(new Set(threads.map(({ project }) => project.projectName)).size).toBe(1);
+    expect(JSON.stringify(threads)).not.toContain('"hidden"');
   });
   it("shows two people different lists from one response, without the owner's details", () => {
     const state = world();
@@ -436,6 +505,17 @@ describe("person session guard", () => {
     // removals are dropped below like any other unseen ID.
     const removals = visibilityRemovals(guard.visibilityDelta(before, after));
     expect(removals.map((message) => guard.projectOutbound(message))).toEqual(removals);
+    // Asked twice, and once per open listing, the answer holds until the next change.
+    expect(removals.map((message) => guard.projectOutbound(message))).toEqual(removals);
+
+    // The next change of policy has nothing left to announce about what already left.
+    state.grants = [];
+    const later = policyOf(state);
+    expect(guard.visibilityDelta(after, later)).toMatchObject({
+      removedThreadIds: [],
+      removedWorkspaceIds: [],
+    });
+    expect(removals.map((message) => guard.projectOutbound(message))).toEqual([null, null]);
     // A removal of a thread this session never saw would confirm that it existed.
     const unseen = {
       type: "agent_update",

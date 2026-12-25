@@ -417,6 +417,8 @@ import {
   type PersonSessionSource,
 } from "./sharing/person-session-wiring.js";
 import type { SharingPolicy } from "./sharing/policy.js";
+import type { SharingManagement } from "./sharing/sharing-runtime.js";
+import type { SharingManagementRequest } from "@getpaseo/protocol/sharing-management";
 import { AGENT_GRANT_OPERATIONS, AgentGrantGuard } from "./authorization/agent-grants.js";
 import { projectServiceDirectoryMessage } from "./authorization/service-projections.js";
 import type { AgentGrant } from "@getpaseo/protocol/messages";
@@ -783,6 +785,8 @@ export interface SessionOptions {
   personSessions?: PersonSessionSource;
   /** When a person session signed in, from admission. */
   signedInAt?: Date;
+  /** Present only when the owner switched sharing on; answers `sharing.*` requests. */
+  sharingManagement?: SharingManagement;
   /** Self-declared in hello; distinguishes owner interfaces from bridges and tools. */
   clientType?: "mobile" | "browser" | "cli" | "mcp" | "hub";
   permissions: readonly DaemonPermission[];
@@ -1173,6 +1177,7 @@ export class Session {
   private readonly sharingRestricted: boolean;
   private readonly personSessions: PersonSessionSource | null;
   private readonly personGuard: PersonSessionGuard | null;
+  private readonly sharingManagement: SharingManagement | null;
   // Messages the guard produced for this session; only these may reach its sockets.
   private readonly personProjected = new WeakSet<object>();
   private readonly personRefusals = new WeakSet<object>();
@@ -1400,6 +1405,7 @@ export class Session {
     this.sharingRestricted = sharing.restricted;
     this.personSessions = sharing.personSessions;
     this.personGuard = sharing.personGuard;
+    this.sharingManagement = sharing.management;
     this.readProfileRouteFacts = options.readProfileRouteFacts;
     this.clientType = options.clientType;
     this.ownerEvidence = new TaskOwnerEvidenceStore(paseoHome);
@@ -2349,8 +2355,14 @@ export class Session {
    */
   private refreshObservationProducers(): void {
     const legacy = this.delivery.hasLegacySources();
+    // The owner's project, workspace, terminal and git observers never start for a
+    // sharing session, whatever it subscribed to: its workspace feed has a family of
+    // its own and carries visibility changes only.
     const workspaces =
-      legacy || this.delivery.hasDemand("workspaces") || this.wantsEvent("checkout_status_update");
+      !this.sharingRestricted &&
+      (legacy ||
+        this.delivery.hasDemand("workspaces") ||
+        this.wantsEvent("checkout_status_update"));
     const agents =
       workspaces ||
       this.delivery.hasDemand("agents") ||
@@ -2997,6 +3009,17 @@ export class Session {
     return this.handleRequest(msg, source);
   }
 
+  /**
+   * A sharing session holds one subscription of a family per socket: asking again
+   * replaces the earlier one, as a legacy client's slot does. Without this a guest
+   * could pile up subscriptions, each fed every update, by repeating one request.
+   */
+  private async releasePersonSubscriptions(family: string): Promise<void> {
+    const source = this.delivery.currentSource;
+    if (!this.sharingRestricted || !source) return;
+    for (const id of this.delivery.subscriptionIds(source, family)) await this.delivery.release(id);
+  }
+
   /** The person's own listing, built once per session; null without a guard. */
   private personListing(): PersonDirectory | null {
     const personId = personIdOfPrincipal(this.principalId);
@@ -3050,6 +3073,7 @@ export class Session {
     listing: PersonDirectory,
     request: Extract<SessionInboundMessage, { type: "fetch_agents_request" }>,
   ): Promise<void> {
+    if (request.subscribe) await this.releasePersonSubscriptions("agents");
     const owner = request.subscribe
       ? this.delivery.begin("agents", request.subscribe.subscriptionId, (id) => {
           this.agentUpdates.clearSubscription(id);
@@ -3096,8 +3120,9 @@ export class Session {
     listing: PersonDirectory,
     request: Extract<SessionInboundMessage, { type: "fetch_workspaces_request" }>,
   ): Promise<void> {
+    if (request.subscribe) await this.releasePersonSubscriptions(PERSON_WORKSPACE_FEED);
     const owner = request.subscribe
-      ? this.delivery.begin("workspaces", request.subscribe.subscriptionId, (id) => {
+      ? this.delivery.begin(PERSON_WORKSPACE_FEED, request.subscribe.subscriptionId, (id) => {
           this.personWorkspaceFeeds.delete(id);
         })
       : null;
@@ -3446,6 +3471,30 @@ export class Session {
 
   public getPermissions(): DaemonPermission[] {
     return this.authorization.listPermissions();
+  }
+
+  /**
+   * The owner's sharing management (docs/sharing.md). The operation itself refuses every
+   * principal but the owner, so the principal goes in exactly as transport admission set
+   * it: no fallback to "owner" for a session without one.
+   */
+  private dispatchSharingManagementMessage(msg: SessionInboundMessage): Promise<void> | undefined {
+    if (!isSharingManagementRequest(msg)) return undefined;
+    const management = this.sharingManagement;
+    if (!management) {
+      // Sharing is off: nothing is constructed, so nothing can answer.
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId: msg.requestId,
+          requestType: msg.type,
+          error: "Sharing is not switched on for this daemon",
+          code: "sharing_off",
+        },
+      });
+      return Promise.resolve();
+    }
+    return management.answer(this.principalId, msg).then((response) => this.emit(response));
   }
 
   private dispatchServicePrincipalMessage(msg: SessionInboundMessage): Promise<void> | undefined {
@@ -3902,6 +3951,7 @@ export class Session {
       this.dispatchTerminalMessage(msg, source) ??
       this.dispatchScheduleMessage(msg) ??
       this.dispatchServicePrincipalMessage(msg) ??
+      this.dispatchSharingManagementMessage(msg) ??
       this.speechModelsSession.dispatch(msg)
     );
   }
@@ -4439,6 +4489,38 @@ export class Session {
     }
   }
 
+  private async setEventSubscription(
+    msg: Extract<SessionInboundMessage, { type: "session.events.set_subscription.request" }>,
+    source?: object,
+  ): Promise<void> {
+    await this.releasePersonSubscriptions("events");
+    // A sharing session never starts or stops the owner's git observers.
+    const observesGit = msg.events.includes("checkout_status_update") && !this.sharingRestricted;
+    const owner = this.delivery.begin("events", undefined, async (id) => {
+      this.eventSubscriptions.delete(id);
+      this.refreshObservationProducers();
+      if (observesGit) await this.reconcileWorkspaceGitObservers();
+    });
+    this.eventSubscriptions.set(owner.id, {
+      owner,
+      events: new Set(msg.events),
+      notifications: msg.notifications === true,
+    });
+    this.emitForSource(
+      {
+        type: "session.events.set_subscription.response",
+        payload: { requestId: msg.requestId, subscriptionId: owner.responseId },
+      },
+      source,
+    );
+    this.refreshObservationProducers();
+    if (!observesGit) return;
+    await this.reconcileWorkspaceGitObservers().catch(async (error) => {
+      await owner.release();
+      throw error;
+    });
+  }
+
   private dispatchAgentTimelineMessage(
     msg: SessionInboundMessage,
     source?: object,
@@ -4456,32 +4538,8 @@ export class Session {
         return this.handleProviderSubagentListRequest(msg);
       case "agent.provider_subagents.timeline.get.request":
         return this.handleProviderSubagentTimelineRequest(msg, source);
-      case "session.events.set_subscription.request": {
-        const owner = this.delivery.begin("events", undefined, async (id) => {
-          this.eventSubscriptions.delete(id);
-          this.refreshObservationProducers();
-          if (msg.events.includes("checkout_status_update"))
-            await this.reconcileWorkspaceGitObservers();
-        });
-        this.eventSubscriptions.set(owner.id, {
-          owner,
-          events: new Set(msg.events),
-          notifications: msg.notifications === true,
-        });
-        this.emitForSource(
-          {
-            type: "session.events.set_subscription.response",
-            payload: { requestId: msg.requestId, subscriptionId: owner.responseId },
-          },
-          source,
-        );
-        this.refreshObservationProducers();
-        if (!msg.events.includes("checkout_status_update")) return undefined;
-        return this.reconcileWorkspaceGitObservers().catch(async (error) => {
-          await owner.release();
-          throw error;
-        });
-      }
+      case "session.events.set_subscription.request":
+        return this.setEventSubscription(msg, source);
       case "agent.timeline.set_subscription.request": {
         const agentIds = [...new Set(msg.agentIds)].sort();
         const owner = this.subscribeAgentTimelines(agentIds);
@@ -15040,12 +15098,26 @@ class PersonAccessRefused extends Error {}
  * and a sign-in time there is no guard, and a sharing principal without a guard sends
  * and receives nothing.
  */
+/**
+ * The subscription family of a guest's workspace list. Not "workspaces": that family
+ * is what turns on the owner's workspace observers.
+ */
+const PERSON_WORKSPACE_FEED = "person_workspaces";
+
+function isSharingManagementRequest(msg: SessionInboundMessage): msg is SharingManagementRequest {
+  return msg.type.startsWith("sharing.");
+}
+
 function sharingSessionParts(
-  options: Pick<SessionOptions, "principalId" | "personSessions" | "signedInAt">,
+  options: Pick<
+    SessionOptions,
+    "principalId" | "personSessions" | "signedInAt" | "sharingManagement"
+  >,
 ): {
   restricted: boolean;
   personSessions: PersonSessionSource | null;
   personGuard: PersonSessionGuard | null;
+  management: SharingManagement | null;
 } {
   const personId = personIdOfPrincipal(options.principalId);
   const personSessions = options.personSessions ?? null;
@@ -15061,6 +15133,7 @@ function sharingSessionParts(
     restricted: isSharingRestrictedPrincipal(options.principalId),
     personSessions,
     personGuard,
+    management: options.sharingManagement ?? null,
   };
 }
 

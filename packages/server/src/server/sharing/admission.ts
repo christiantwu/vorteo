@@ -17,16 +17,18 @@ const NONCE_BYTES = 32;
 // abandoned sign-in stops being an open door.
 const NONCE_LIFETIME_MS = 10 * 60 * 1000;
 // A nonce is outstanding only between the redirect to Google and the return, ten
-// minutes at most, so these limits count sign-ins under way at once, not people. At a
-// limit a new sign-in is refused and no outstanding nonce is touched: a flood can make
-// others wait, but it cannot cancel a sign-in already in progress.
+// minutes at most, so these limits count sign-ins under way at once, not people.
 //
-// One client, as the gateway buckets it. A person needs one; four covers a retry, a
-// second tab and a household behind one address.
-const NONCES_PER_BUCKET_LIMIT = 4;
-// One gateway link carries every sign-in. Filling it takes 8,192 buckets each held at
-// its limit, about 55 requests a second sustained, where 512 and 16 took 32 buckets
-// and under one request a second.
+// One client network, as the gateway buckets it. At this limit the bucket's own oldest
+// nonce makes way for the new one, so a client can cancel only sign-ins from its own
+// network and can never be locked out by requests made in its name, such as image tags
+// on a page it visits. Eight lets a household or a small office start together, with
+// retries, before the oldest unfinished sign-in is the one given up.
+const NONCES_PER_BUCKET_LIMIT = 8;
+// One gateway link carries every sign-in. At this limit and the next a new sign-in is
+// refused and nothing is removed, so a flood can make others wait but cannot cancel
+// them. Filling a link takes 4,096 buckets each held at its limit, about 55 requests a
+// second sustained.
 const NONCES_PER_LINK_LIMIT = 32768;
 // Two links' worth. An entry with its index slots is a few hundred bytes, so the
 // ceiling is on the order of 20 MB, reached only under attack.
@@ -51,7 +53,6 @@ const LINK_ID_LIMIT = 128;
 /** Why a sign-in or a session was refused. For the audit callback only. */
 export type AdmissionRefusalReason =
   | "invalid_link"
-  | "nonce_limit_bucket"
   | "nonce_limit_link"
   | "nonce_limit_total"
   | "nonce_unknown"
@@ -94,9 +95,10 @@ export interface AdmissionRefused {
 export interface SignInBeginning {
   linkId: string;
   /**
-   * Groups requests from one client, such as a hash of its address, so one client
-   * cannot use up the link's allowance. Chosen by the gateway, so untrusted; without
-   * it only the link and overall limits apply.
+   * Groups requests from one client network, such as a hash of its address. A bucket
+   * holds a few sign-ins at once and gives up its own oldest for a new one, so one
+   * network cannot use up the link's allowance. Chosen by the gateway, so untrusted;
+   * without it only the link and overall limits apply.
    */
   bucket?: unknown;
 }
@@ -243,11 +245,14 @@ class Refusal extends Error {
  * and the daemon must call `dropLink` when that connection closes.
  *
  * The limits on outstanding nonces raise the cost of blocking sign-in; they do not
- * remove the attack. Someone who controls thousands of client addresses can still hold
+ * remove the attack. Someone who controls thousands of client networks can still hold
  * a link at its limit, and everyone else is told to try again for as long as they keep
- * it up. The other half belongs to the gateway: a rate limit per network, and one
- * bucket per IPv6 /64, since a single host can use every address in its /64. A gateway
- * that names no bucket leaves only the link and overall limits.
+ * it up. Anyone who can make a client's browser start sign-ins can also cancel the
+ * sign-ins under way on that client's own network, and only those. The other half
+ * belongs to the gateway: a rate limit per network, one bucket per IPv4 address or
+ * IPv6 /64, since a single host can use every address in its /64, and starting a
+ * sign-in only on a deliberate navigation from its own page. A gateway that names no
+ * bucket leaves only the link and overall limits.
  *
  * Nonces and sessions live in memory only, so a daemon restart signs everyone out.
  * That is the safe default: no session secret is ever written where a backup or
@@ -297,20 +302,15 @@ export function createAdmission(options: AdmissionOptions): Admission {
     }
   }
 
-  /** The narrowest limit a new nonce would exceed. */
-  function nonceLimitReached(
-    linkId: string,
-    bucketKey: string | null,
-  ): AdmissionRefusalReason | null {
-    const inBucket = bucketKey === null ? 0 : sizeIn(noncesByBucket, bucketKey);
-    if (inBucket >= NONCES_PER_BUCKET_LIMIT) return "nonce_limit_bucket";
+  function nonceLimitReached(linkId: string): AdmissionRefusalReason | null {
     if (sizeIn(noncesByLink, linkId) >= NONCES_PER_LINK_LIMIT) return "nonce_limit_link";
     return nonces.size >= NONCES_LIMIT ? "nonce_limit_total" : null;
   }
 
   /**
-   * A nonce leaves only by being spent, by expiring or with its link. Issuing one never
-   * removes another, so nobody can cancel a sign-in in progress by starting more.
+   * Besides being spent, expiring or leaving with its link, a nonce is removed only to
+   * make room for a newer one from its own bucket. Nobody can cancel a sign-in on
+   * another network by starting more.
    */
   function beginSignIn(request: SignInBeginning): SignInBeginResult {
     const { linkId } = request;
@@ -319,7 +319,10 @@ export function createAdmission(options: AdmissionOptions): Admission {
     const nowMs = now();
     removeExpired(nowMs);
     const bucketKey = bucketKeyOf(linkId, request.bucket);
-    const reason = nonceLimitReached(linkId, bucketKey);
+    // Room is made first, so a full bucket on a full link still replaces its own.
+    if (bucketKey !== null)
+      evictOldest(noncesByBucket.get(bucketKey), NONCES_PER_BUCKET_LIMIT - 1, removeNonce);
+    const reason = nonceLimitReached(linkId);
     if (reason !== null) {
       onRefusal({
         operation: "begin_sign_in",
