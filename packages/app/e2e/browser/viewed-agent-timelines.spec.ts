@@ -285,10 +285,9 @@ async function openSevenChats(page: Page, scenario: ViewedTimelineScenario) {
       title: `Additional chat ${index + 1}`,
     })),
   ];
-  const [first, ...others] = chats;
-  await openAgent(page, first, first.agentId);
-  // The sidebar opens the rest without loading the page again, each in a view of its own.
-  for (const chat of others) await selectAgent(page, chat.title);
+  await openAsTabs(page, chats);
+  // Each link loads the page again, so visit every tab to open all seven in one session.
+  for (const chat of chats) await selectAgent(page, chat.title);
   await subscriptions.waitForSubscribedAgents([
     scenario.firstAgentId,
     scenario.secondAgentId,
@@ -329,7 +328,8 @@ test.describe("Viewed agent timelines", () => {
   });
 
   test("open chats stay current after switching beyond five agents", async ({ page }) => {
-    test.setTimeout(120_000);
+    // Seven page loads, one for each chat's link.
+    test.setTimeout(240_000);
     await withViewedTimelineScenario(async (scenario) => {
       await openSevenChats(page, scenario);
       await commitMessage(scenario, scenario.firstAgentId, "Current after seven open chats.");

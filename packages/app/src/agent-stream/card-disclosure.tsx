@@ -167,6 +167,13 @@ const COMPACT_TILE_CHAR_WIDTH = 7.2;
 const FULL_TITLE_TRAILING_RESERVE = 60;
 /** Extra width required in a compact tile to show a trailing count chip beside the title. */
 const COMPACT_TILE_CHIP_RESERVE = 40;
+/** The same for a chip with a state mark and up to three characters, such as Goal's "14h". */
+const COMPACT_TILE_TRIAGE_RESERVE = 56;
+
+function compactMetadataReserve(triage: ReactNode, count: ReactNode): number {
+  if (triage) return COMPACT_TILE_TRIAGE_RESERVE;
+  return count ? COMPACT_TILE_CHIP_RESERVE : 0;
+}
 
 /** A docked frame hides a compact tile's title and arrow together, and keeps its count chip. */
 function dockedDisclosureLayout(
@@ -194,7 +201,7 @@ function disclosureLayout(
   metadataWidth: number,
   displayTitle: string,
   hasCompactIndicator: boolean,
-  hasMetadata: boolean,
+  metadataReserve: number,
 ) {
   const tileCompact = tile.compact && tile.width < 190;
   const minWidthForTitle =
@@ -202,11 +209,7 @@ function disclosureLayout(
   // In narrow collapsed tiles, a primary actionable number takes priority over the card word,
   // and icon + number stay side-by-side on one horizontal line (never stacked vertically).
   const showTileTitle =
-    tileCompact &&
-    !hasCompactIndicator &&
-    (hasMetadata
-      ? tile.width >= minWidthForTitle + COMPACT_TILE_CHIP_RESERVE
-      : tile.width >= minWidthForTitle);
+    tileCompact && !hasCompactIndicator && tile.width >= minWidthForTitle + metadataReserve;
   const hideTitle = tile.compact
     ? tileCompact && !showTileTitle
     : width < DISCLOSURE_TITLE_AND_CHROME_RESERVE + metadataWidth;
@@ -232,7 +235,7 @@ function resolveDisclosureLayout(input: {
   metadataWidth: number;
   displayTitle: string;
   hasCompactIndicator: boolean;
-  hasMetadata: boolean;
+  metadataReserve: number;
 }) {
   return input.docked
     ? dockedDisclosureLayout(input.tile, input.width, input.metadataWidth)
@@ -242,7 +245,7 @@ function resolveDisclosureLayout(input: {
         input.metadataWidth,
         input.displayTitle,
         input.hasCompactIndicator,
-        input.hasMetadata,
+        input.metadataReserve,
       );
 }
 
@@ -484,7 +487,7 @@ export function CardDisclosure({
     metadataWidth,
     displayTitle,
     hasCompactIndicator: Boolean(compactIndicator && !triage),
-    hasMetadata: Boolean(triage || count),
+    metadataReserve: compactMetadataReserve(triage, count),
   });
   const hideArrow = layoutHidesArrow || fixed;
   const measureMetadata = useCallback(
