@@ -63,6 +63,8 @@ describe("workspace bulk close helpers", () => {
   it("rechecks unsaved work and undoes a layout-only batch", () => {
     const workspace = { serverId: "test", workspaceId: "inactive", workspaceKey: "test:inactive" };
     const store = useWorkspaceLayoutStore.getState();
+    // Test files share this store, and the phone layout opens a file as a sheet instead of a tab.
+    store.setLayoutMode("split-panes");
     const terminal = store.openTab({
       workspaceKey: workspace.workspaceKey,
       target: { kind: "terminal", terminalId: "keep-process" },
