@@ -7,6 +7,7 @@ import path from "node:path";
 import { Script } from "node:vm";
 import { cooperativeCommandDigest } from "./host-supervisor-command-admission.js";
 import type { InstallationConfig } from "../config.js";
+import { hostWorkerArgumentDigests } from "../host-worker-command.js";
 import {
   enrollmentNativeIdentityDigest,
   type EnrollmentNativeIdentity,
@@ -480,7 +481,7 @@ test("Observation expires and stops issuing commands when its total budget is ex
   expect(f.calls).toEqual([]);
 });
 
-function executeDevProbe(failure?: string) {
+function executeDevProbe(failure?: string, workerOptions: string[] = []) {
   const input = {
     home: "/home/dev/.vorteo",
     releaseRoot: "/releases",
@@ -516,7 +517,12 @@ function executeDevProbe(failure?: string) {
         : "/releases/one/packages/server/dist/server/server/daemon-worker.js";
     files.set(
       `/proc/${pid}/cmdline`,
-      [input.node, failure === "argv" && pid === 102 ? "/other/worker.js" : entry, ""].join("\0"),
+      [
+        input.node,
+        ...(pid === 102 ? workerOptions : []),
+        failure === "argv" && pid === 102 ? "/other/worker.js" : entry,
+        "",
+      ].join("\0"),
     );
     const env =
       pid === 101
@@ -550,7 +556,10 @@ function executeDevProbe(failure?: string) {
   const modules: Record<string, unknown> = {
     "node:fs": fsPort,
     "node:path": path,
-    "node:os": { userInfo: () => ({ uid: 1000, gid: 1000, homedir: "/home/dev" }) },
+    "node:os": {
+      userInfo: () => ({ uid: 1000, gid: 1000, homedir: "/home/dev" }),
+      totalmem: () => 64 * 1024 ** 3,
+    },
     "node:crypto": { createHash },
   };
   new Script(DEV_DAEMON_INSPECTION_SCRIPT).runInNewContext(
@@ -559,7 +568,13 @@ function executeDevProbe(failure?: string) {
         if (!(name in modules)) throw new Error("Unexpected module");
         return modules[name];
       },
-      process: { argv: ["node", JSON.stringify(input)], getuid: () => 1000, getgid: () => 1000 },
+      process: {
+        argv: ["node", JSON.stringify(input)],
+        getuid: () => 1000,
+        getgid: () => 1000,
+        // The container's own limit, below the computer's memory.
+        constrainedMemory: () => 32 * 1024 ** 3,
+      },
       Buffer,
       console: {
         log(value: string) {
@@ -588,6 +603,19 @@ test("fixed Dev probe parses kernel start ticks, numeric credentials, parent and
   expect(result.worker).not.toHaveProperty("env");
 });
 
+test("fixed Dev probe accepts only the memory limit computed in its container", () => {
+  expect(executeDevProbe(undefined, ["--max-old-space-size=8192"]).worker.pid).toBe(102);
+  for (const options of [
+    // What the computer's memory would give, not the container's.
+    ["--max-old-space-size=12288"],
+    ["--inspect"],
+    ["--max-old-space-size=8192", "--inspect"],
+    [""],
+    ["--max-old-space-size=8192", ""],
+  ])
+    expect(() => executeDevProbe(undefined, options)).toThrow("Dev native identity differs");
+});
+
 test.each(["uid", "argv", "stopped"])("fixed Dev probe rejects %s evidence", (failure) => {
   expect(() => executeDevProbe(failure)).toThrow("Dev native identity differs");
 });
@@ -598,6 +626,21 @@ test("a changed daemon PID during observation cannot become fresh identity evide
   f.ports.daemon = async () => ({ serverId: "host-id", pid: ++connections === 1 ? 102 : 103 });
   await expect(inspectEnrollmentDaemonIdentity(f.config, f.expected, f.ports)).rejects.toThrow(
     "Daemon changed",
+  );
+});
+
+test("Host inspection accepts only the memory limit computed for this computer", async () => {
+  const f = await fixture();
+  const node = f.config.host.startupValidation!.node;
+  const entry = path.join(f.release, "packages/server/dist/server/server/daemon-worker.js");
+  const [bare, limited] = hostWorkerArgumentDigests(node, entry);
+  expect(f.worker.argumentsSha256).toBe(bare);
+  f.worker.argumentsSha256 = limited!;
+  const result = await inspectEnrollmentDaemonIdentity(f.config, f.expected, f.ports);
+  expect(result.worker.pid).toBe(102);
+  f.worker.argumentsSha256 = hash([node, "--inspect", entry]);
+  await expect(inspectEnrollmentDaemonIdentity(f.config, f.expected, f.ports)).rejects.toThrow(
+    "Host worker differs from selected source",
   );
 });
 
