@@ -9,6 +9,7 @@ import {
   expectComposerDraft,
   attachFileFromMenu,
 } from "../support/helpers/composer";
+import { expectAgentTabActive } from "../support/helpers/launcher";
 import {
   compactChanges,
   ensureExplorerSidebar,
@@ -188,6 +189,8 @@ async function tapFirstAddedDiffLine(
 async function openReviewDiff(page: Page, workspace: Awaited<ReturnType<typeof seedChangedAgent>>) {
   await page.setViewportSize({ width: 1400, height: 900 });
   await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: workspace.agentId });
+  // The linked thread comes to the front once it has loaded, over a diff chosen before then.
+  await expectAgentTabActive(page, workspace.agentId);
   // The diff counter sits in the supporting cards' toolbar, which shows only while they are open.
   await ensureExplorerSidebar(page);
   await expect(composerChangesPill(page)).toBeVisible({ timeout: 30000 });
@@ -515,6 +518,8 @@ test.describe("send review feedback", () => {
         await openReviewDiff(page, workspace);
         await closeAgentTab(page, historical.id);
         await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: second.id });
+        // The linked thread comes to the front once it has loaded, over a tab chosen before then.
+        await expectAgentTabActive(page, second.id);
         await selectDiffTab(page);
         await addSavedReview(page, "Review for second agent");
       });
