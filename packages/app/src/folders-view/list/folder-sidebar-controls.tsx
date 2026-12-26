@@ -437,11 +437,17 @@ function starterTitles(tree: FolderTree<FolderSidebarThread>): ReadonlyMap<strin
 }
 
 /** A thread's place among the threads drawn with it: what it holds and what it is under. */
-function threadFamily({ key, fold, starterTitle }: DrawnThreadRow): FolderThreadFamily | undefined {
+function threadFamily({
+  key,
+  fold,
+  count,
+  starterTitle,
+}: DrawnThreadRow): FolderThreadFamily | undefined {
   if (fold === null && starterTitle === null) return undefined;
   return {
     threadKey: key,
-    holdsThreads: fold !== null,
+    foldsOut: fold !== null,
+    startedNone: count === 0,
     starter: starterTitle === null ? undefined : { title: starterTitle },
   };
 }

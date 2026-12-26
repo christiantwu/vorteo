@@ -297,19 +297,28 @@ export function selectManagedWorkerFacts(
   };
 }
 
+/** The profile, model and effort a thread runs with, each null until its Host reports it. */
+export function describeAgentRuntime(agent: Agent, profiles: readonly AgentProfile[]) {
+  const definition = profiles.find((profile) => profile.id === agent.profile?.id);
+  return {
+    profile: agent.profile
+      ? presetNickname({ name: agent.profile.name, nickname: definition?.nickname })
+      : null,
+    model: agent.runtimeInfo?.model ?? agent.model ?? null,
+    effort: agent.runtimeInfo?.thinkingOptionId ?? agent.thinkingOptionId ?? null,
+  };
+}
+
 function toSubagentRow(
   state: SessionStoreSnapshot,
   agent: Agent,
   profiles: readonly AgentProfile[],
   index: ChildIndex,
 ): PaseoSubagentRow {
-  const definition = profiles.find((profile) => profile.id === agent.profile?.id);
-  const profileCode = agent.profile
-    ? presetNickname({ name: agent.profile.name, nickname: definition?.nickname })
-    : "No profile";
-  const model = agent.runtimeInfo?.model ?? agent.model ?? "Model not reported";
-  const effort = agent.runtimeInfo?.thinkingOptionId ?? agent.thinkingOptionId;
-  const subtitle = [profileCode, model, effort].filter(Boolean).join(" · ");
+  const { profile, model, effort } = describeAgentRuntime(agent, profiles);
+  const subtitle = [profile ?? "No profile", model ?? "Model not reported", effort]
+    .filter(Boolean)
+    .join(" · ");
   const own = ownWorkerFacts(agent);
   const below = inspectWorkersBelow(index, agent);
   return {

@@ -50,6 +50,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { reportsFinishedTerminals } from "@/workspace-status";
 import { useSidebarThreadFoldStore } from "@/stores/sidebar-thread-fold-store";
 import type { Theme } from "@/styles/theme";
+import { useHasSystemHelpers } from "@/subagents/system-helpers";
 import { useIsDockedChrome } from "@/appearance/shape";
 import { hoverSurface, rowSurface } from "@/styles/hover";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
@@ -69,6 +70,8 @@ import { SidebarDisclosureBody } from "./disclosure-body";
 import { sidebarIndentStyle } from "./indent";
 import { useQuotaHoldSummary } from "@/usage-limit/use-quota-hold-summary";
 import { SidebarLeadingSlot } from "./leading-slot";
+import { ClearSystemHelpersMenuItem } from "./system-helpers";
+import { ThreadDetailLines } from "./thread-detail-lines";
 import {
   ThreadOutlineRow,
   threadOutlineLineStyles,
@@ -78,7 +81,7 @@ import {
 } from "./thread-outline";
 
 /** A workspace folds its threads out only when it has more than one; one thread is its own row. */
-export const MIN_FOLDABLE_THREADS = 2;
+const MIN_FOLDABLE_THREADS = 2;
 
 const NO_ROWS: readonly WorkspaceThreadRow[] = [];
 
@@ -110,7 +113,7 @@ export function useWorkspaceThreadRows(
  * row and in its hover card subscribe to this number, not to the rows, so a thread changing title
  * or state leaves them alone.
  */
-export function useWorkspaceThreadCount(serverId: string, workspaceId: string): number {
+function useWorkspaceThreadCount(serverId: string, workspaceId: string): number {
   const pending = usePendingArchiveAgentIds(serverId);
   return useSessionStore((state) => {
     const agents = state.sessions[serverId]?.agents;
@@ -119,6 +122,21 @@ export function useWorkspaceThreadCount(serverId: string, workspaceId: string): 
     if (!agents || own === 0) return 0;
     return own + buildWorkspaceHelperRows(agents, workspaceId, pending).length;
   });
+}
+
+/**
+ * How many threads a workspace row folds out: none for a workspace with one thread, which is its
+ * own row, unless that thread has system sub-agents to show under it.
+ */
+export function useFoldableThreadCount(serverId: string, workspaceId: string): number {
+  const count = useWorkspaceThreadCount(serverId, workspaceId);
+  const pending = usePendingArchiveAgentIds(serverId);
+  const onlyThreadId = useSessionStore((state) => {
+    const agents = count === 1 ? state.sessions[serverId]?.agents : undefined;
+    return agents ? buildWorkspaceThreadRows(agents, workspaceId, pending)[0]?.agentId : undefined;
+  });
+  const hasSystemHelpers = useHasSystemHelpers(serverId, onlyThreadId ?? "");
+  return count >= MIN_FOLDABLE_THREADS || hasSystemHelpers ? count : 0;
 }
 
 const ThemedChevronDown = withUnistyles(ChevronDown);
@@ -138,7 +156,7 @@ const ARCHIVE_THREAD_ICON = <ThemedArchive size={14} uniProps={mutedColor} />;
  */
 export function WorkspaceThreadFoldToggle({ workspace }: { workspace: SidebarWorkspaceEntry }) {
   const { t } = useTranslation();
-  const count = useWorkspaceThreadCount(workspace.serverId, workspace.workspaceId);
+  const count = useFoldableThreadCount(workspace.serverId, workspace.workspaceId);
   const open = useSidebarThreadFoldStore((state) =>
     state.openWorkspaceKeys.has(workspace.workspaceKey),
   );
@@ -153,8 +171,11 @@ export function WorkspaceThreadFoldToggle({ workspace }: { workspace: SidebarWor
   );
   const handlePressIn = useCallback((event: GestureResponderEvent) => event.stopPropagation(), []);
   const accessibilityState = useMemo(() => ({ expanded: open }), [open]);
-  if (count < MIN_FOLDABLE_THREADS) return null;
-  const label = open ? t("sidebar.threads.hide") : t("sidebar.threads.show", { count });
+  if (count === 0) return null;
+  let label = open ? t("sidebar.threads.hide") : t("sidebar.threads.show", { count });
+  if (count === 1) {
+    label = t(open ? "sidebar.threadFamily.hideSystem" : "sidebar.threadFamily.showSystem");
+  }
   const Caret = open ? ThemedChevronDown : ThemedChevronRight;
   return (
     <Tooltip enabledOnMobile={false}>
@@ -200,14 +221,14 @@ export function WorkspaceThreadLines({
 }) {
   const threadRows = useWorkspaceThreadRows(workspace.serverId, workspace.workspaceId);
   const rows = useThreadRowsInOrder(workspace.serverId, threadRows);
-  const count = useWorkspaceThreadCount(workspace.serverId, workspace.workspaceId);
+  const count = useFoldableThreadCount(workspace.serverId, workspace.workspaceId);
   const open = useSidebarThreadFoldStore((state) =>
     state.openWorkspaceKeys.has(workspace.workspaceKey),
   );
   // Thread rows as marks: each line sits on a tree line, lit for the thread on screen, with its
   // state as a mark alone and its helpers as an outline below.
   const glyphs = useLayoutSetting("sidebarRows") === "mark";
-  if (count < MIN_FOLDABLE_THREADS) return null;
+  if (count === 0) return null;
   const Lines = glyphs ? OutlinedThreadLines : StockThreadLines;
   return (
     <SidebarDisclosureBody expanded={open}>
@@ -215,6 +236,7 @@ export function WorkspaceThreadLines({
         <Lines
           workspace={workspace}
           rows={rows}
+          unfolded={count === 1}
           indentLevel={indentLevel + 1}
           onBeforeNavigate={onBeforeNavigate}
         />
@@ -226,12 +248,20 @@ export function WorkspaceThreadLines({
 interface ThreadLinesProps {
   workspace: SidebarWorkspaceEntry;
   rows: readonly WorkspaceThreadRow[];
+  /** Each line starts unfolded: the workspace folds out only for what is under its one thread. */
+  unfolded: boolean;
   indentLevel: number;
   onBeforeNavigate?: () => void;
 }
 
 /** The lines with their state in words. They hang off no tree line. */
-function StockThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: ThreadLinesProps) {
+function StockThreadLines({
+  workspace,
+  rows,
+  unfolded,
+  indentLevel,
+  onBeforeNavigate,
+}: ThreadLinesProps) {
   const openThread = useOpenThread(workspace);
   return rows.map((row) => (
     <ThreadOutlineRow
@@ -241,6 +271,7 @@ function StockThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: Th
       agentId={row.agentId}
       indentLevel={indentLevel}
       open={openThread}
+      unfoldedAtFirst={unfolded}
       rail={false}
       onBeforeNavigate={onBeforeNavigate}
     >
@@ -262,7 +293,13 @@ function StockThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: Th
 }
 
 /** The lines as an outline, each on its tree line. */
-function OutlinedThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: ThreadLinesProps) {
+function OutlinedThreadLines({
+  workspace,
+  rows,
+  unfolded,
+  indentLevel,
+  onBeforeNavigate,
+}: ThreadLinesProps) {
   const openThread = useOpenThread(workspace);
   return rows.map((row) => (
     <ThreadOutlineRow
@@ -272,6 +309,7 @@ function OutlinedThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }:
       agentId={row.agentId}
       indentLevel={indentLevel}
       open={openThread}
+      unfoldedAtFirst={unfolded}
       onBeforeNavigate={onBeforeNavigate}
     >
       {({ lit, disclosure }) => (
@@ -583,6 +621,12 @@ export function WorkspaceThreadLine({
           contextMenu.content
         ) : (
           <>
+            <ClearSystemHelpersMenuItem
+              serverId={serverId}
+              agentId={row.agentId}
+              surface="context"
+              testID={`sidebar-thread-context-clear-system-helpers-${row.agentId}`}
+            />
             {canPin ? (
               <ContextMenuItem
                 leading={isPinned ? UNPIN_THREAD_ICON : PIN_THREAD_ICON}
@@ -851,6 +895,7 @@ function WorkspaceThreadLineBody({
                 <TooltipText label={tooltipLabel} description={description} />
               )}
             </View>
+            <ThreadDetailLines serverId={serverId} agentId={row.agentId} state={row.state} />
           </TooltipContent>
         </Tooltip>
       )}

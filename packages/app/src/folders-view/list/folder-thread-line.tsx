@@ -7,6 +7,7 @@ import { useIsDockedChrome } from "@/appearance/shape";
 import { SIDEBAR_LEADING_HOVER_GROUP } from "@/components/sidebar/leading-slot";
 import { ThreadOutlineRow, type ThreadRowDisclosure } from "@/components/sidebar/thread-outline";
 import type { OpenThread } from "@/components/sidebar/thread-outline-model";
+import { SystemHelpersMark } from "@/components/sidebar/system-helpers";
 import { SidebarCountBadge } from "@/components/sidebar/sidebar-count-badge";
 import {
   SidebarRowFullHeightActions,
@@ -48,7 +49,10 @@ import { useThreadRename } from "./thread-rename";
 /** Row hover group: the thread's ⋮ actions menu reveals while the row is hovered or focused. */
 const FOLDER_THREAD_ROW_HOVER_GROUP = "folder-thread-row";
 
-/** Set on a thread drawn with threads under it: it folds and focuses as a folder does. */
+/**
+ * Set on a thread with something to fold out: the threads it started, with which it also focuses as
+ * a folder does, or its system sub-agents alone, when it counts no threads.
+ */
 export interface FolderThreadParent {
   /** The thread's tree entry, which its fold and its focus are kept by. */
   threadKey: string;
@@ -68,14 +72,17 @@ function useThreadFold(parent: FolderThreadParent | undefined): ThreadRowDisclos
   const threadKey = parent?.threadKey ?? null;
   const folded = parent?.folded === true;
   const focused = parent?.focused === true;
+  const startedNone = parent?.count === 0;
   return useMemo(() => {
     if (threadKey === null || focused) return null;
+    const show = startedNone ? "sidebar.threadFamily.showSystem" : "sidebar.threadFamily.show";
+    const hide = startedNone ? "sidebar.threadFamily.hideSystem" : "sidebar.threadFamily.hide";
     return {
       chevron: folded ? "expand" : "collapse",
       onToggle: () => setFolded(threadKey, !folded),
-      label: folded ? t("sidebar.threadFamily.show") : t("sidebar.threadFamily.hide"),
+      label: t(folded ? show : hide),
     };
-  }, [focused, folded, setFolded, t, threadKey]);
+  }, [focused, folded, setFolded, startedNone, t, threadKey]);
 }
 
 const COUNT_HIT_SLOP = 12;
@@ -319,7 +326,7 @@ function DockedFolderThreadLine({
       {placeKey === null ? null : (
         <FolderPlaceIcon placeKey={placeKey} placeName={placeName} size={12} />
       )}
-      {parent ? (
+      {parent && parent.count > 0 ? (
         <ThreadFocusButton threadKey={parent.threadKey} agentId={row.agentId} name={title} />
       ) : null}
       {renderMenu?.(title, CLOSED_MENU) ?? null}
@@ -428,7 +435,8 @@ function FloatingFolderThreadLine({
   const { t } = useTranslation();
   const touch = useVortonTouch();
   const fold = useThreadFold(foldsOut ? parent : undefined);
-  const parentKey = parent?.threadKey ?? null;
+  const startedAny = parent !== undefined && parent.count > 0;
+  const focusKey = startedAny ? parent.threadKey : null;
   const compact = useIsCompactFormFactor();
   const [menuOpen, setMenuOpen] = useState(false);
   const title = resolveAgentLabel(row.title) ?? t("sidebar.threads.untitled");
@@ -446,14 +454,14 @@ function FloatingFolderThreadLine({
     const menu = renderMenu
       ? renderMenu(title, { open: menuOpen, onOpenChange: setMenuOpen })
       : null;
-    if (parentKey === null) return menu;
+    if (focusKey === null) return menu;
     return (
       <>
-        <ThreadFocusButton threadKey={parentKey} agentId={row.agentId} name={title} />
+        <ThreadFocusButton threadKey={focusKey} agentId={row.agentId} name={title} />
         {menu}
       </>
     );
-  }, [menuOpen, parentKey, renderMenu, row.agentId, title]);
+  }, [focusKey, menuOpen, renderMenu, row.agentId, title]);
   const contextMenu = useThreadContextMenu({ title, workspace, renderContextMenu });
   const inlineControls = useMemo(
     () => (
@@ -464,12 +472,15 @@ function FloatingFolderThreadLine({
           touch && sidebarTrailingActionStyles.railTouch,
         ]}
       >
-        {parent ? <ThreadFamilyCount parent={parent} agentId={row.agentId} fold={fold} /> : null}
+        {startedAny ? (
+          <ThreadFamilyCount parent={parent} agentId={row.agentId} fold={fold} />
+        ) : null}
+        <SystemHelpersMark serverId={serverId} agentId={row.agentId} fold={fold} />
         <ThreadChecklistMark serverId={serverId} agentId={row.agentId} />
         {inlineMenu ? menuNode : null}
       </View>
     ),
-    [fold, inlineMenu, menuNode, parent, row.agentId, serverId, touch],
+    [fold, inlineMenu, menuNode, parent, row.agentId, serverId, startedAny, touch],
   );
   const classic = useIsClassicTheme();
   const { ref: renameRef, dialog: renameDialog } = useThreadRename({

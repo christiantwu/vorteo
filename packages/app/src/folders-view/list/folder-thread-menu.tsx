@@ -14,6 +14,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { WorkspaceMenuItems } from "@/components/sidebar/sidebar-workspace-menu";
+import { ClearSystemHelpersMenuItem } from "@/components/sidebar/system-helpers";
 import {
   sidebarTrailingActionStyles,
   useSidebarRowActionFill,
@@ -76,8 +77,10 @@ type MenuSurface = "context" | "dropdown";
 export interface FolderThreadFamily {
   /** The thread's tree entry, which its fold is kept by. */
   threadKey: string;
-  /** Threads are drawn under this one. */
-  holdsThreads?: boolean;
+  /** Something folds out under this one: threads it started, or its system sub-agents. */
+  foldsOut?: boolean;
+  /** It started no thread, so only its system sub-agents fold out. */
+  startedNone?: boolean;
   /** The thread this one is drawn under, which it can be detached from. */
   starter?: { title: string };
 }
@@ -168,8 +171,30 @@ function useSortThreadItem(surface: MenuSurface, threadId: string, onSelect?: ()
   );
 }
 
+/** What a thread's menu offers for what is under it, and for its place under its starter. */
+function ThreadFamilyItems(props: {
+  serverId: string;
+  threadId: string;
+  family: FolderThreadFamily | undefined;
+  surface: MenuSurface;
+  testIDPrefix: string;
+}) {
+  const { serverId, threadId, surface, testIDPrefix } = props;
+  return (
+    <>
+      <ThreadFoldItems {...props} />
+      <ClearSystemHelpersMenuItem
+        serverId={serverId}
+        agentId={threadId}
+        surface={surface}
+        testID={`${testIDPrefix}-clear-system-helpers`}
+      />
+    </>
+  );
+}
+
 /** Folds or opens the threads a thread started, and detaches a thread from its starter. */
-function ThreadFamilyItems({
+function ThreadFoldItems({
   serverId,
   threadId,
   family,
@@ -200,15 +225,17 @@ function ThreadFamilyItems({
   if (!family) return null;
   const Item = surface === "context" ? ContextMenuItem : DropdownMenuItem;
   const starterTitle = family.starter?.title;
+  const show = family.startedNone ? "sidebar.threadFamily.showSystem" : "sidebar.threadFamily.show";
+  const hide = family.startedNone ? "sidebar.threadFamily.hideSystem" : "sidebar.threadFamily.hide";
   return (
     <>
-      {family.holdsThreads && !isFocusTop ? (
+      {family.foldsOut && !isFocusTop ? (
         <Item
           leading={expanded ? collapseLeadingIcon : expandLeadingIcon}
           onSelect={toggle}
           testID={`${testIDPrefix}-${expanded ? "collapse" : "expand"}`}
         >
-          {expanded ? t("sidebar.threadFamily.hide") : t("sidebar.threadFamily.show")}
+          {t(expanded ? hide : show)}
         </Item>
       ) : null}
       {family.starter ? (

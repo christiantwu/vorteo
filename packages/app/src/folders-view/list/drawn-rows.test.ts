@@ -2,6 +2,7 @@ import { THREAD_FOLDER_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { expect, it } from "vitest";
 import { NO_OPEN_THREAD, type OpenThread } from "@/components/sidebar/thread-outline-model";
 import {
+  addSystemHelperRows,
   buildFolderTree,
   finishedHelperFolds,
   flattenFolderTree,
@@ -67,9 +68,11 @@ function under(starterId: string, of: FolderSidebarThread, state = of.row.state)
 function mountedList({
   state,
   projectFolders = new Map(),
+  hasSystemHelpers = () => false,
 }: {
   state?: ReturnType<typeof readTreeState>;
   projectFolders?: ReadonlyMap<string, string>;
+  hasSystemHelpers?: (thread: FolderSidebarThread) => boolean;
 } = {}) {
   const keepThreads = createUnchangedKeeper({
     keyOf: folderViewThreadKey,
@@ -92,9 +95,13 @@ function mountedList({
       flattenFolderTree(tree),
       (key) => openedThreads[key] !== true,
     );
+    const threadRows = foldFinishedHelpers(shownRows, finished, () => false);
     return keepRows(
       drawFolderRows({
-        rows: foldFinishedHelpers(shownRows, finished, () => false),
+        rows: addSystemHelperRows(
+          threadRows,
+          ({ key, node }) => openedThreads[key] === true && hasSystemHelpers(node.thread),
+        ),
         levelOffset: 0,
         marks: { folders: new Map(), threads: new Set() },
         rollups: new Map([
@@ -109,6 +116,7 @@ function mountedList({
         isPlacedByHand: () => false,
         starterTitleOf: () => null,
         openedThreads,
+        hasSystemHelpers,
         focusedThread: null,
       }),
     );
@@ -206,4 +214,40 @@ it("keeps the line of finished threads while another thread works", () => {
   expect(before.map((row) => row.kind)).toEqual(["folder", "thread", "finished", "thread"]);
   const after = list(update("Wall tiles"), NO_OPEN_THREAD, opened);
   expect(changedRows(before, after)).toEqual(["thread:host:tiles"]);
+});
+
+it("folds out the system sub-agents of a thread that started no other", () => {
+  const list = mountedList({ hasSystemHelpers: ({ id }) => id !== "tiles" });
+  const threads = [
+    thread("sink"),
+    thread("paint"),
+    under("paint", thread("primer")),
+    thread("tiles"),
+  ];
+  const folded = list(threads);
+  expect(folded.map((row) => row.kind)).toEqual(["folder", "thread", "thread", "thread"]);
+  expect(folded.slice(1)).toMatchObject([
+    { fold: "folded", count: 0 },
+    { fold: "folded", count: 1 },
+    { fold: null, count: 0 },
+  ]);
+
+  const opened = list(threads, NO_OPEN_THREAD, {
+    "thread:host:sink": true,
+    "thread:host:paint": true,
+  });
+  expect(opened.map((row) => row.key)).toEqual([
+    "folder:kitchen",
+    "thread:host:sink",
+    "system:thread:host:sink",
+    "thread:host:paint",
+    "system:thread:host:paint",
+    "thread:host:primer",
+    "thread:host:tiles",
+  ]);
+  // A thread's own threads leave its system sub-agents folded into their line.
+  expect(opened.filter((row) => row.kind === "system")).toMatchObject([
+    { agentId: "sink", besideThreads: false },
+    { agentId: "paint", besideThreads: true },
+  ]);
 });
