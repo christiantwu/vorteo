@@ -328,6 +328,7 @@ export function useQuestionDraft(draftKey: string, recommended: string) {
     composerText: draft.composerText?.value ?? "",
     composerOpenedHere: draft.composerOpener === me,
     composerResetKey: `${composerKey(composer)}:${composerVersion}`,
+    composerTextResetKey: String(composerVersion),
     setComposerText,
     attachments: draft.attachments ?? EMPTY_ATTACHMENTS,
     addAttachments,

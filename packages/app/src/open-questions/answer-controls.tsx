@@ -838,8 +838,69 @@ function OptionAnswer({
     [recommended, setSelected],
   );
   // A picture question with one answer: the tile is a radio button, so tapping it replaces the
-  // selection, and an answer that needs words opens its box when it is sent.
-  const pick = useCallback((id: string) => setSelected(() => [id]), [setSelected]);
+  // selection. Selecting a `needsNote` option opens its note box immediately so the owner can type
+  // right away instead of seeing the note action vanish.
+  const pick = useCallback(
+    (id: string) => {
+      setSelected(() => [id]);
+      const option = options.find((item) => item.id === id);
+      if (option?.needsNote) {
+        setComposer(() => ({ kind: "note", optionId: id }));
+      } else {
+        setComposer((current) => {
+          if (current?.kind !== "note") return current;
+          return text.trim() || attachments.length > 0 ? { kind: "note", optionId: id } : null;
+        });
+      }
+    },
+    [attachments.length, options, setComposer, setSelected, text],
+  );
+  const handleGalleryNoteChange = useCallback(
+    (optionId: string, nextText: string) => {
+      setComposerText(nextText);
+      if (nextText.length > 0) {
+        if (grid && !multi) {
+          setSelected(() => [optionId]);
+        }
+        setComposer((current) => {
+          const target: DraftComposer = multi ? { kind: "selection" } : { kind: "note", optionId };
+          return sameComposer(current, target) ? current : target;
+        });
+      }
+    },
+    [grid, multi, setComposer, setComposerText, setSelected],
+  );
+  const chooseFromGallery = useCallback(
+    (id: string): boolean => {
+      if (photos.processing) return false;
+      const option = options.find((item) => item.id === id);
+      if (!option) return false;
+      const words = text.trim().slice(0, NOTE_MAX_LENGTH);
+      const attached = composer !== null ? attachments : [];
+      if (option.needsNote && !words && attached.length === 0) {
+        if (grid && !multi) {
+          setSelected(() => [id]);
+        }
+        setComposer(() => ({ kind: "note", optionId: id }));
+        return false;
+      }
+      onAnswer(composeOptionAnswer(question, [id], words, attached));
+      return true;
+    },
+    [
+      attachments,
+      composer,
+      grid,
+      multi,
+      onAnswer,
+      options,
+      photos.processing,
+      question,
+      setComposer,
+      setSelected,
+      text,
+    ],
+  );
   const picked =
     !multi && grid ? selected.find((id) => options.some((o) => o.id === id)) : undefined;
   const sendPicked = useCallback(() => {
@@ -891,9 +952,11 @@ function OptionAnswer({
   const composerState = useMemo<ComposerState>(
     () => ({
       composer,
-      autoFocus: draft.composerOpenedHere,
+      // Do not steal focus from the open media gallery when typing there opens the shared draft box.
+      autoFocus: draft.composerOpenedHere && galleryIndex === null,
       text,
-      resetKey: draft.composerResetKey,
+      // The gallery writes the same draft, so the box behind it re-reads the text when the gallery closes.
+      resetKey: `${draft.composerResetKey}:${galleryIndex === null ? "card" : "gallery"}`,
       canAnswer,
       onChangeText: setComposerText,
       onClose: closeComposer,
@@ -905,6 +968,7 @@ function OptionAnswer({
       composer,
       draft.composerOpenedHere,
       draft.composerResetKey,
+      galleryIndex,
       media,
       setComposerText,
       text,
@@ -951,7 +1015,10 @@ function OptionAnswer({
           httpBase={httpBase}
           canAnswer={canAnswer}
           selectedOptionIds={selected}
-          onSelectOption={choose}
+          note={text}
+          noteResetKey={draft.composerTextResetKey}
+          onChangeNote={handleGalleryNoteChange}
+          onSelectOption={chooseFromGallery}
           onToggleMultiOption={toggle}
           onClose={closeGallery}
         />

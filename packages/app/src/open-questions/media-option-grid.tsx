@@ -379,7 +379,7 @@ const styles = StyleSheet.create((theme) => ({
   caption: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: theme.spacing[2],
+    gap: theme.spacing[3],
   },
   captionText: { flex: 1, minWidth: 0, gap: 2 },
   label: {

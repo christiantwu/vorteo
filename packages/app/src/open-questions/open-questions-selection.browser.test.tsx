@@ -3,7 +3,7 @@ import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { useSessionStore } from "@/stores/session-store";
 import { AnsweredQuestions, OpenQuestion, OpenQuestionsCard } from "./card";
 import { useConversationTargetStore } from "./conversation-target";
@@ -809,6 +809,12 @@ const MEDIA_CRUMB_QUESTION: AgentQuestion = {
         label: "Option A",
         media: [{ id: "m-a", mimeType: "image/png" }],
       },
+      {
+        id: "b",
+        label: "Option B",
+        needsNote: true,
+        media: [{ id: "m-b", mimeType: "image/png" }],
+      },
     ],
   },
 };
@@ -872,9 +878,11 @@ describe("Questions media tiles and gallery breadcrumbs", () => {
     }
   });
 
-  it("closes QuestionMediaGalleryModal when pressing the Questions ghost-button breadcrumb", async () => {
+  it("shows 3-layer breadcrumbs with the highlighted preview title, accepts notes, and closes from Questions", async () => {
     await page.viewport(1280, 900);
     const onClose = vi.fn();
+    const onChangeNote = vi.fn();
+    const onSelectOption = vi.fn();
     const queryClient = new QueryClient();
     const container = document.createElement("div");
     document.body.appendChild(container);
@@ -891,6 +899,9 @@ describe("Questions media tiles and gallery breadcrumbs", () => {
               httpBase="http://127.0.0.1:6767"
               canAnswer
               selectedOptionIds={EMPTY_OPTION_IDS}
+              note=""
+              onChangeNote={onChangeNote}
+              onSelectOption={onSelectOption}
               onClose={onClose}
             />
           </QueryClientProvider>,
@@ -903,6 +914,24 @@ describe("Questions media tiles and gallery breadcrumbs", () => {
       expect(
         document.querySelector('[data-testid="question-gallery-breadcrumb-question"]'),
       ).not.toBeNull();
+      expect(
+        document.querySelector('[data-testid="question-gallery-breadcrumb-preview"]')?.textContent,
+      ).toContain("Option A");
+
+      await page.getByTestId("question-gallery-note-input").fill("Ship with wider spacing");
+      expect(onChangeNote).toHaveBeenLastCalledWith("a", "Ship with wider spacing");
+
+      // Navigating to slide 2 updates the 3rd breadcrumb layer to Option B.
+      act(() => {
+        document.querySelector<HTMLElement>('[data-testid="question-gallery-next"]')?.click();
+      });
+      await expect
+        .poll(
+          () =>
+            document.querySelector('[data-testid="question-gallery-breadcrumb-preview"]')
+              ?.textContent,
+        )
+        .toContain("Option B");
 
       act(() => {
         document
@@ -910,6 +939,163 @@ describe("Questions media tiles and gallery breadcrumbs", () => {
           ?.click();
       });
       expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("opens the note box immediately when picking a needsNote media tile and sends gallery notes with the answer", async () => {
+    await page.viewport(1280, 900);
+    const onAnswer = vi.fn();
+    const queryClient = new QueryClient();
+    const container = document.createElement("div");
+    container.style.width = "820px";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <OpenQuestion
+              serverId="srv-1"
+              question={MEDIA_CRUMB_QUESTION}
+              tasks={TASKS}
+              first
+              canAnswer
+              onAnswer={onAnswer}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await expect
+        .poll(() => container.querySelector('[data-testid="open-question-option-q-media-crumb-b"]'))
+        .not.toBeNull();
+
+      // Selecting a needsNote media tile immediately reveals its note box.
+      act(() => {
+        container
+          .querySelector<HTMLElement>('[data-testid="open-question-option-q-media-crumb-b"]')
+          ?.click();
+      });
+      await expect
+        .poll(() => container.querySelector('[data-testid="open-question-note-q-media-crumb-b"]'))
+        .not.toBeNull();
+
+      // Opening the gallery on Option B requires a note before closing, then sends option + note together.
+      act(() => {
+        container
+          .querySelector<HTMLElement>('[data-testid="open-question-option-media-q-media-crumb-b"]')
+          ?.click();
+      });
+      await expect
+        .poll(() => document.querySelector('[data-testid="question-gallery-select-option"]'))
+        .not.toBeNull();
+
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-select-option"]')
+          ?.click();
+      });
+      expect(onAnswer).not.toHaveBeenCalled();
+      expect(document.querySelector('[data-testid="question-gallery-note-input"]')).not.toBeNull();
+
+      await page.getByTestId("question-gallery-note-input").fill("Tighten the header padding");
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-select-option"]')
+          ?.click();
+      });
+      expect(onAnswer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          questionId: "q-media-crumb",
+          optionIds: ["b"],
+          note: "Tighten the header padding",
+        }),
+      );
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("keeps focus while typing character-by-character in the gallery note and syncs picked tile on close", async () => {
+    await page.viewport(1280, 900);
+    const onAnswer = vi.fn();
+    const queryClient = new QueryClient();
+    const container = document.createElement("div");
+    container.style.width = "820px";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <OpenQuestion
+              serverId="srv-1"
+              question={MEDIA_TILE_QUESTION}
+              tasks={TASKS}
+              first
+              canAnswer
+              onAnswer={onAnswer}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await expect
+        .poll(() =>
+          container.querySelector('[data-testid="open-question-option-media-q-media-tile-calm"]'),
+        )
+        .not.toBeNull();
+
+      // Open the already-picked recommended option ("calm") with NO note box open on the card behind.
+      act(() => {
+        container
+          .querySelector<HTMLElement>(
+            '[data-testid="open-question-option-media-q-media-tile-calm"]',
+          )
+          ?.click();
+      });
+      await expect
+        .poll(() => document.querySelector('[data-testid="question-gallery-note-input"]'))
+        .not.toBeNull();
+
+      // Real keystrokes must stay inside the gallery input without the background card stealing focus.
+      const input = page.getByTestId("question-gallery-note-input");
+      await input.click();
+      await userEvent.keyboard("Keep warm glow");
+      await expect.element(input).toHaveValue("Keep warm glow");
+
+      // Navigate to the non-picked tile ("orbital"), edit the note, and close without sending.
+      act(() => {
+        document.querySelector<HTMLElement>('[data-testid="question-gallery-next"]')?.click();
+      });
+      await input.click();
+      await userEvent.keyboard(" please");
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-breadcrumb-questions"]')
+          ?.click();
+      });
+
+      // Closing must leave "orbital" picked with its note box showing the full gallery text and Send usable.
+      await expect
+        .poll(() =>
+          container.querySelector('[data-testid="open-question-note-q-media-tile-orbital"]'),
+        )
+        .not.toBeNull();
+      await expect
+        .element(page.getByTestId("open-question-note-q-media-tile-orbital"))
+        .toHaveValue("Keep warm glow please");
+      await expect
+        .poll(() =>
+          container
+            .querySelector('[data-testid="open-question-option-q-media-tile-orbital"]')
+            ?.getAttribute("aria-checked"),
+        )
+        .toBe("true");
     } finally {
       act(() => root.unmount());
     }
