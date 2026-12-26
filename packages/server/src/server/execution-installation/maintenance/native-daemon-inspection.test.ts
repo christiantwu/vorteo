@@ -610,6 +610,8 @@ test("fixed Dev probe accepts only the memory limit computed in its container", 
     ["--max-old-space-size=12288"],
     ["--inspect"],
     ["--max-old-space-size=8192", "--inspect"],
+    [""],
+    ["--max-old-space-size=8192", ""],
   ])
     expect(() => executeDevProbe(undefined, options)).toThrow("Dev native identity differs");
 });

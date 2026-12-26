@@ -1036,7 +1036,8 @@ function proc(pid) {
  check(!['Z','T','t','X'].includes(fields[0]));
  const status = read('/proc/'+pid+'/status');
  const ids = name => { const line=status.match(new RegExp('^'+name+':\\s+([0-9]+)\\s+([0-9]+)\\s+([0-9]+)\\s+([0-9]+)','m')); check(line && line.slice(1).every(v=>v===line[1])); return Number(line[1]); };
- const argv=read('/proc/'+pid+'/cmdline').split('\0').filter(Boolean);
+ // Keep empty arguments: Node given one runs its standard input, not the worker.
+ const argv=read('/proc/'+pid+'/cmdline').split('\0'); check(argv.pop()==='');
  return { pid,parentPid:Number(fields[1]),uid:ids('Uid'),gid:ids('Gid'),bootId,startIdentity:fields[19],executable:fs.realpathSync('/proc/'+pid+'/exe'),argumentsSha256:hash(argv),argv,env:read('/proc/'+pid+'/environ').split('\0') };
 }
 const account=os.userInfo(); check(process.getuid()===account.uid && process.getgid()===account.gid);
