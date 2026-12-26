@@ -35,7 +35,7 @@
 
 ### Fixes
 
-- Host and Dev identity checks accept a healthy daemon that was started with its computed memory limit. Preview publishing does too once its broker is updated.
+- Host identity checks accept a healthy daemon that was started with its computed memory limit. The Dev check no longer refuses it for that reason, but it still can't confirm a Dev container. Preview publishing accepts it once its broker is updated.
 
 ## 26.12.2601 - 2026-12-26
 
