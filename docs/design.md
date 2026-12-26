@@ -204,6 +204,12 @@ Use one toggle mechanism per kind of surface, and never mix two on the same bar.
 - Settings and preference forms: `<Switch>`.
 - An explicit choice between three or more options: `<SegmentedControl>`.
 
+Every horizontal row of adjacent mode choices, in text or icons, uses `<SegmentedControl>`: `Active / All`, `Needs you / Working / All`, `Hour / Week`, the message field's Effort and feature selectors, and inline Settings or layout choices. Star ratings and color or icon swatches are the exceptions. A compact toggle that cannot use the component copies its look.
+
+- The standard themes draw two layers: a quiet outer track (`interactionHighlight`, full pill, 2px inset) around the whole row, and a bolder fill (`surface4`, `foreground` label, medium weight) on the selected option.
+- Never place adjacent choices on a bare background without the track.
+- The docked themes (Strata) keep their own treatment.
+
 ### Settings controls
 
 **What we use in one place, we use everywhere.** Start with the job a person wants to do. Use the platform standard that already solves it. Reuse the same control, wording and behavior wherever that job appears in Settings. Screen size changes where the detail opens. It does not change what a row does.
