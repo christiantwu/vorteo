@@ -67,6 +67,15 @@ const fgIcon = (theme: Theme) => ({ color: theme.colors.foreground });
 const GALLERY_SIDE_PANEL_WIDTH = 316;
 const GALLERY_BOTTOM_DOCK_HEIGHT_WITH_STRIP = 148;
 const GALLERY_BOTTOM_DOCK_HEIGHT_SINGLE = 96;
+/** Matches the protocol's `AnswerAgentQuestionParamsSchema.note` 2,000-character limit. */
+const GALLERY_NOTE_MAX_LENGTH = 2000;
+
+function galleryNoteOverLimitText(note: string | undefined): string | null {
+  const overBy = Math.max(0, (note ?? "").trim().length - GALLERY_NOTE_MAX_LENGTH);
+  if (overBy === 0) return null;
+  const unit = overBy === 1 ? "character" : "characters";
+  return `Note is ${overBy.toLocaleString()} ${unit} over the ${GALLERY_NOTE_MAX_LENGTH.toLocaleString()}-character limit.`;
+}
 
 export interface QuestionGallerySlide {
   key: string;
@@ -514,13 +523,43 @@ function GalleryNoteInput({
       onBlur={handleBlur}
       editable={canAnswer}
       placeholder={needsNote ? "Add a note (required)…" : "Add a note (optional)…"}
-      maxLength={2000}
       returnKeyType={onSubmit ? "send" : "done"}
       onSubmitEditing={onSubmit}
       style={compact ? styles.noteInputCompact : styles.noteInput}
       accessibilityLabel={needsNote ? "Required note for answer" : "Optional note for answer"}
       testID="question-gallery-note-input"
     />
+  );
+}
+
+function GalleryActionButton({
+  isMulti,
+  isCurrentSelected,
+  disabled,
+  optionLabel,
+  onPress,
+  side,
+}: {
+  isMulti: boolean;
+  isCurrentSelected: boolean;
+  disabled: boolean;
+  optionLabel: string;
+  onPress: () => void;
+  side?: boolean;
+}) {
+  const checked = isMulti && isCurrentSelected;
+  return (
+    <Button
+      variant={checked ? "secondary" : "default"}
+      size="md"
+      leftIcon={checked ? Check : undefined}
+      disabled={disabled}
+      onPress={onPress}
+      style={side ? styles.sideSelectButton : styles.selectButton}
+      testID="question-gallery-select-option"
+    >
+      {selectActionLabel(isMulti, isCurrentSelected, optionLabel)}
+    </Button>
   );
 }
 
@@ -544,6 +583,9 @@ function GallerySideInspector({
   onChooseSlide,
 }: GalleryChromeProps) {
   const detail = current.caption ?? current.optionDescription;
+  const showActions = isOpen && hasAction;
+  const overLimitText = showActions ? galleryNoteOverLimitText(note) : null;
+  const actionDisabled = !canAnswer || (!isMulti && overLimitText !== null);
   return (
     <View style={styles.sideInspector} testID="question-gallery-chrome-side">
       <View style={styles.sideMetaSection}>
@@ -560,7 +602,7 @@ function GallerySideInspector({
             <LinkedText style={styles.footerOptionDesc}>{detail}</LinkedText>
           </ScrollView>
         ) : null}
-        {isOpen && hasAction && onChangeNote ? (
+        {showActions && onChangeNote ? (
           <GalleryNoteInput
             note={note ?? ""}
             noteResetKey={noteResetKey}
@@ -572,18 +614,24 @@ function GallerySideInspector({
             inputRef={noteInputRef}
           />
         ) : null}
-        {isOpen && hasAction ? (
-          <Button
-            variant={isMulti && isCurrentSelected ? "secondary" : "default"}
-            size="md"
-            leftIcon={isMulti && isCurrentSelected ? Check : undefined}
-            disabled={!canAnswer}
-            onPress={onPrimaryAction}
-            style={styles.sideSelectButton}
-            testID="question-gallery-select-option"
+        {overLimitText ? (
+          <Text
+            style={styles.noteLimitError}
+            aria-live="polite"
+            testID="question-gallery-note-limit-error"
           >
-            {selectActionLabel(isMulti, isCurrentSelected, current.optionLabel)}
-          </Button>
+            {overLimitText}
+          </Text>
+        ) : null}
+        {showActions ? (
+          <GalleryActionButton
+            isMulti={isMulti}
+            isCurrentSelected={isCurrentSelected}
+            disabled={actionDisabled}
+            optionLabel={current.optionLabel}
+            onPress={onPrimaryAction}
+            side
+          />
         ) : null}
       </View>
 
@@ -634,6 +682,9 @@ function GalleryBottomDock({
   onChooseSlide,
 }: GalleryChromeProps & { isCompact: boolean }) {
   const detail = current.caption ?? current.optionDescription;
+  const showActions = isOpen && hasAction;
+  const overLimitText = showActions ? galleryNoteOverLimitText(note) : null;
+  const actionDisabled = !canAnswer || (!isMulti && overLimitText !== null);
   return (
     <View style={styles.footer} testID="question-gallery-chrome-bottom">
       <View style={styles.footerRow}>
@@ -652,7 +703,7 @@ function GalleryBottomDock({
             </LinkedText>
           ) : null}
         </View>
-        {isOpen && hasAction ? (
+        {showActions ? (
           <View style={isCompact ? styles.footerActionsCompact : styles.footerActions}>
             {onChangeNote ? (
               <GalleryNoteInput
@@ -667,20 +718,25 @@ function GalleryBottomDock({
                 compact
               />
             ) : null}
-            <Button
-              variant={isMulti && isCurrentSelected ? "secondary" : "default"}
-              size="md"
-              leftIcon={isMulti && isCurrentSelected ? Check : undefined}
-              disabled={!canAnswer}
+            <GalleryActionButton
+              isMulti={isMulti}
+              isCurrentSelected={isCurrentSelected}
+              disabled={actionDisabled}
+              optionLabel={current.optionLabel}
               onPress={onPrimaryAction}
-              style={styles.selectButton}
-              testID="question-gallery-select-option"
-            >
-              {selectActionLabel(isMulti, isCurrentSelected, current.optionLabel)}
-            </Button>
+            />
           </View>
         ) : null}
       </View>
+      {overLimitText ? (
+        <Text
+          style={styles.noteLimitError}
+          aria-live="polite"
+          testID="question-gallery-note-limit-error"
+        >
+          {overLimitText}
+        </Text>
+      ) : null}
 
       {slides.length > 1 ? (
         <ScrollView
@@ -1464,6 +1520,10 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     minWidth: 180,
     maxWidth: 340,
+  },
+  noteLimitError: {
+    color: theme.colors.statusDanger,
+    fontSize: theme.fontSize.sm,
   },
   iconButton: {
     borderRadius: theme.borderRadius.md,

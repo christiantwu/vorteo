@@ -391,6 +391,27 @@ describe("OpenQuestion answers carry their own words", () => {
           source: "other",
         }),
       );
+
+      // Text over 2,000 chars under Other is never silently truncated when switching to a normal option.
+      const longAnswer = "a".repeat(2050);
+      await noteBox.fill(longAnswer);
+      await expect.element(sendBtn).not.toHaveAttribute("aria-disabled", "true");
+      await page.getByRole("radio", { name: "Keep, recommended", exact: true }).click();
+      await expect.element(sendBtn).toHaveAttribute("aria-disabled", "true");
+      await expect
+        .element(page.getByTestId("open-question-hint-q-review-3"))
+        .toHaveTextContent("50");
+      // Switching back to Other keeps every character and sends the full 2,050-character answer.
+      await page.getByRole("radio", { name: "Other answer" }).click();
+      await expect.element(sendBtn).not.toHaveAttribute("aria-disabled", "true");
+      await sendBtn.click();
+      expect(onAnswer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          questionId: "q-review-3",
+          answer: longAnswer,
+          source: "other",
+        }),
+      );
     } finally {
       act(() => root.unmount());
     }

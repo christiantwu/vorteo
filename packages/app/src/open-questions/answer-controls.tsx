@@ -555,10 +555,15 @@ interface UnifiedAnswerState {
   isOtherOnly: boolean;
   notePlaceholder: string;
   noteLabel: string;
-  maxLength: number;
   canSend: boolean;
   sendLabel: string;
   hint: string | null;
+  hintTone: "muted" | "error";
+}
+
+function overLimitHint(kind: "Answer" | "Note", overBy: number, limit: number): string {
+  const unit = overBy === 1 ? "character" : "characters";
+  return `${kind} is ${overBy.toLocaleString()} ${unit} over the ${limit.toLocaleString()}-character limit.`;
 }
 
 function resolveUnifiedNoteCopy(input: {
@@ -600,21 +605,42 @@ function resolveUnifiedSendState(input: {
   pickedId: string | undefined;
   pickedOption: QuestionOption | undefined;
   hasNoteContent: boolean;
+  overBy: number;
+  maxLength: number;
   fits: boolean;
   range: { min: number; max: number };
-}): { canSend: boolean; hint: string | null } {
-  const { multi, isOtherOnly, otherSelected, pickedId, pickedOption, hasNoteContent, fits, range } =
-    input;
-  if (isOtherOnly) return { canSend: hasNoteContent, hint: null };
+}): { canSend: boolean; hint: string | null; hintTone: "muted" | "error" } {
+  const {
+    multi,
+    isOtherOnly,
+    otherSelected,
+    pickedId,
+    pickedOption,
+    hasNoteContent,
+    overBy,
+    maxLength,
+    fits,
+    range,
+  } = input;
+  if (overBy > 0) {
+    return {
+      canSend: false,
+      hint: overLimitHint(isOtherOnly ? "Answer" : "Note", overBy, maxLength),
+      hintTone: "error",
+    };
+  }
+  if (isOtherOnly) return { canSend: hasNoteContent, hint: null, hintTone: "muted" };
   if (multi) {
     return {
       canSend: fits && (!otherSelected || hasNoteContent),
       hint: fits ? null : rangeHint(range),
+      hintTone: "muted",
     };
   }
   return {
     canSend: Boolean(pickedOption) && (!pickedOption?.needsNote || hasNoteContent),
     hint: pickedId ? null : "Choose one.",
+    hintTone: "muted",
   };
 }
 
@@ -626,8 +652,18 @@ function resolveUnifiedAnswerState(input: {
   allowsOther: boolean;
   otherOptionId: string;
   hasNoteContent: boolean;
+  trimmedLength: number;
 }): UnifiedAnswerState {
-  const { question, options, selected, multi, allowsOther, otherOptionId, hasNoteContent } = input;
+  const {
+    question,
+    options,
+    selected,
+    multi,
+    allowsOther,
+    otherOptionId,
+    hasNoteContent,
+    trimmedLength,
+  } = input;
   const realOptionIds = new Set(options.map((option) => option.id));
   const realSelected = selected.filter((id) => realOptionIds.has(id));
   const otherSelected = allowsOther && selected.includes(otherOptionId);
@@ -640,6 +676,8 @@ function resolveUnifiedAnswerState(input: {
       : undefined;
   const isOtherOnly =
     (!multi && pickedId === otherOptionId) || (multi && otherSelected && realSelected.length === 0);
+  const maxLength = isOtherOnly ? ANSWER_MAX_LENGTH : NOTE_MAX_LENGTH;
+  const overBy = Math.max(0, trimmedLength - maxLength);
   const range = multiRange(question.input, options.length);
   const fits = realSelected.length >= range.min && realSelected.length <= range.max;
   const { notePlaceholder, noteLabel } = resolveUnifiedNoteCopy({
@@ -649,13 +687,15 @@ function resolveUnifiedAnswerState(input: {
     otherSelected,
     pickedOption,
   });
-  const { canSend, hint } = resolveUnifiedSendState({
+  const { canSend, hint, hintTone } = resolveUnifiedSendState({
     multi,
     isOtherOnly,
     otherSelected,
     pickedId,
     pickedOption,
     hasNoteContent,
+    overBy,
+    maxLength,
     fits,
     range,
   });
@@ -668,10 +708,10 @@ function resolveUnifiedAnswerState(input: {
     isOtherOnly,
     notePlaceholder,
     noteLabel,
-    maxLength: isOtherOnly ? ANSWER_MAX_LENGTH : NOTE_MAX_LENGTH,
     canSend,
     sendLabel: multi && !isOtherOnly ? "Send selection" : "Send answer",
     hint,
+    hintTone,
   };
 }
 
@@ -732,7 +772,8 @@ function OptionAnswer({
   });
   const selected = useMemo(() => draft.selected ?? [...recommended], [draft.selected, recommended]);
   const text = draft.composerText;
-  const hasNoteContent = text.trim().length > 0 || attachments.length > 0;
+  const trimmedLength = text.trim().length;
+  const hasNoteContent = trimmedLength > 0 || attachments.length > 0;
   const answerState = useMemo(
     () =>
       resolveUnifiedAnswerState({
@@ -743,8 +784,9 @@ function OptionAnswer({
         allowsOther,
         otherOptionId,
         hasNoteContent,
+        trimmedLength,
       }),
-    [allowsOther, hasNoteContent, multi, options, otherOptionId, question, selected],
+    [allowsOther, hasNoteContent, multi, options, otherOptionId, question, selected, trimmedLength],
   );
 
   const pick = useCallback(
@@ -793,7 +835,13 @@ function OptionAnswer({
       if (photos.processing) return false;
       const option = options.find((item) => item.id === id);
       if (!option) return false;
-      const words = text.trim().slice(0, NOTE_MAX_LENGTH);
+      const words = text.trim();
+      if (words.length > NOTE_MAX_LENGTH) {
+        if (!multi) {
+          setSelected(() => [id]);
+        }
+        return false;
+      }
       if (option.needsNote && !words && attachments.length === 0) {
         if (!multi) {
           setSelected(() => [id]);
@@ -812,7 +860,8 @@ function OptionAnswer({
       if (composed.answer) onAnswer(composed);
       return;
     }
-    const words = text.trim().slice(0, NOTE_MAX_LENGTH);
+    const words = text.trim();
+    if (words.length > NOTE_MAX_LENGTH) return;
     if (multi) {
       onAnswer(composeOptionAnswer(question, answerState.realSelected, words, attachments));
       return;
@@ -912,9 +961,9 @@ function OptionAnswer({
         resetKey={cardResetKey}
         placeholder={answerState.notePlaceholder}
         label={answerState.noteLabel}
-        maxLength={answerState.maxLength}
         sendLabel={answerState.sendLabel}
         hint={answerState.hint}
+        hintTone={answerState.hintTone}
         canSend={answerState.canSend}
         canAnswer={canAnswer}
         disabled={disabled}
@@ -937,9 +986,9 @@ function OptionAnswerComposer({
   resetKey,
   placeholder,
   label,
-  maxLength,
   sendLabel,
   hint,
+  hintTone,
   canSend,
   canAnswer,
   disabled,
@@ -956,9 +1005,9 @@ function OptionAnswerComposer({
   resetKey: string;
   placeholder: string;
   label: string;
-  maxLength: number;
   sendLabel: string;
   hint: string | null;
+  hintTone: "muted" | "error";
   canSend: boolean;
   canAnswer: boolean;
   disabled: boolean;
@@ -988,7 +1037,6 @@ function OptionAnswerComposer({
           onPasteImages={media.supported ? media.onPasteNative : undefined}
           onPasteError={media.supported ? media.onError : undefined}
           editable={canAnswer}
-          maxLength={maxLength}
           placeholder={placeholder}
           accessibilityLabel={label}
           testID={`${testIDPrefix}-note-${questionId}`}
@@ -1018,7 +1066,15 @@ function OptionAnswerComposer({
               testID={`${testIDPrefix}-attach-photo-${questionId}`}
             />
           ) : null}
-          {hint ? <Text style={styles.hint}>{hint}</Text> : null}
+          {hint ? (
+            <Text
+              style={hintTone === "error" ? styles.hintError : styles.hint}
+              aria-live={hintTone === "error" ? "polite" : undefined}
+              testID={`${testIDPrefix}-hint-${questionId}`}
+            >
+              {hint}
+            </Text>
+          ) : null}
           {onRequestDismiss ? (
             <DeleteQuestionButton
               questionId={questionId}
@@ -1348,6 +1404,10 @@ const styles = StyleSheet.create((theme) => ({
   recommendedTag: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
   hint: {
     color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+  },
+  hintError: {
+    color: theme.colors.statusDanger,
     fontSize: theme.fontSize.sm,
   },
   description: {
