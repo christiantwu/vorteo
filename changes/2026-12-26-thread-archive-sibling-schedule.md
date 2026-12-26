@@ -1,7 +1,7 @@
 ### Fixes
 
-- Allow archiving an unscheduled thread in a workspace where another sibling thread has an active standing schedule, while still refusing to archive the scheduled thread itself, any parent that would cascade-archive a scheduled (or running Vorteo System) child, or the workspace as a whole.
-- Preserve the combined "Unprotect and remove schedules to archive" reason when a workspace is both protected and scheduled.
+- You can archive a thread when another thread in the same workspace has a schedule. Before, one scheduled thread kept every thread around it from being archived. A scheduled thread, a thread that started one, and the whole workspace still can't be archived until the schedule is removed.
+- When a workspace is both protected and scheduled, the message again names both things to remove first.
 
 ## Maintenance review
 
