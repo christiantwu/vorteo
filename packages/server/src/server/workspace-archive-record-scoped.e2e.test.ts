@@ -89,6 +89,13 @@ async function runCli(args: string[], cwd: string): Promise<string> {
   return result.stdout;
 }
 
+function expectedCliCwd(fullPath: string): string {
+  const home = process.env.HOME;
+  return home && (fullPath === home || fullPath.startsWith(`${home}${path.sep}`))
+    ? `~${fullPath.slice(home.length)}`
+    : fullPath;
+}
+
 async function createLocalWorkspace(cwd: string, title: string): Promise<string> {
   const result = await ctx.client.createWorkspace({
     source: { kind: "directory", path: cwd },
@@ -342,7 +349,7 @@ test.each(["worktree", "workspace"] as const)(
     const worktreePath = workspace.workspaceDirectory;
     const name = path.basename(worktreePath);
     const before = JSON.parse(await runCli(["worktree", "ls", "--json"], repoDir));
-    expect(before).toEqual([expect.objectContaining({ name, cwd: worktreePath })]);
+    expect(before).toEqual([expect.objectContaining({ name, cwd: expectedCliCwd(worktreePath) })]);
 
     await runCli(
       [command, "archive", command === "worktree" ? name : workspace.id, "--json"],
@@ -381,7 +388,7 @@ test("archiving an unregistered worktree in a bare repo clears the main checkout
   expect(await activeWorkspaceIds()).toEqual(new Set());
   const name = path.basename(worktreePath);
   const before = JSON.parse(await runCli(["worktree", "ls", "--json"], mainCheckout));
-  expect(before).toEqual([expect.objectContaining({ name, cwd: worktreePath })]);
+  expect(before).toEqual([expect.objectContaining({ name, cwd: expectedCliCwd(worktreePath) })]);
 
   await runCli(["worktree", "archive", name, "--json"], mainCheckout);
   expect(existsSync(worktreePath)).toBe(false);
@@ -453,6 +460,7 @@ test.skipIf(process.platform === "win32")(
     const repoDir = createGitRepo();
     const setupStartedPath = path.join(repoDir, "setup-started");
     const stopSetupPath = path.join(repoDir, "stop-setup");
+    writeFileSync(path.join(repoDir, ".gitignore"), "node_modules/\n");
     writeFileSync(
       path.join(repoDir, "paseo.json"),
       JSON.stringify({
@@ -463,7 +471,7 @@ test.skipIf(process.platform === "win32")(
         },
       }),
     );
-    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["add", ".gitignore", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
     execFileSync(
       "git",
       ["-c", "commit.gpgsign=false", "commit", "-m", "add active worktree setup"],
@@ -489,9 +497,14 @@ test.skipIf(process.platform === "win32")(
       const archive = await ctx.client.archiveWorkspace(workspace.id);
       const retry = await ctx.client.archiveWorkspace(workspace.id);
 
-      expect({ archiveError: archive.error, retryError: retry.error }).toEqual({
+      expect({
+        archiveError: archive.error,
+        retryError: retry.error,
+        retryLeftBehind: retry.directoryLeftBehind,
+      }).toEqual({
         archiveError: null,
         retryError: null,
+        retryLeftBehind: undefined,
       });
       expect((await activeWorkspaceIds()).has(workspace.id)).toBe(false);
       expect(existsSync(workspace.workspaceDirectory)).toBe(false);
@@ -506,6 +519,12 @@ test.skipIf(process.platform === "win32")(
   "repeating archive removes a residual worktree for an already-archived workspace",
   async () => {
     const repoDir = createGitRepo();
+    writeFileSync(path.join(repoDir, ".gitignore"), "node_modules/\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "ignore node_modules"], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
     const result = await ctx.client.createWorkspace({
       source: {
         kind: "worktree",
@@ -543,6 +562,9 @@ test.skipIf(process.platform === "win32")(
       expect(firstArchive.error).toBeNull();
       expect((await activeWorkspaceIds()).has(workspace.id)).toBe(false);
       expect(existsSync(workspace.workspaceDirectory)).toBe(true);
+      expect(
+        execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir }).toString(),
+      ).not.toContain(workspace.workspaceDirectory);
 
       writeFileSync(stopWriterPath, "stop\n");
       await writerExit;
@@ -550,6 +572,7 @@ test.skipIf(process.platform === "win32")(
       const retry = await ctx.client.archiveWorkspace(workspace.id);
 
       expect(retry.error).toBeNull();
+      expect(retry.directoryLeftBehind).toBeUndefined();
       expect(existsSync(workspace.workspaceDirectory)).toBe(false);
     } finally {
       writeFileSync(stopWriterPath, "stop\n");
