@@ -18,6 +18,7 @@ import { usePaneContext } from "@/panels/pane-context";
 import { PluginComposerPills } from "@/plugins";
 import { useSessionStore } from "@/stores/session-store";
 import { ParentAgentPill, useParentAgentId } from "@/subagents/parent";
+import { useProviderSubagentsRefresh } from "@/subagents/select";
 import type { TodoEntry } from "@/types/stream";
 
 export const AgentTracks = memo(function AgentTracks({
@@ -96,6 +97,8 @@ export function AgentHistoryTracks({
     // COMPAT (2026-10): older daemons expose checklists only through loaded timeline events.
     return session?.agentTasks.get(agentId);
   });
+  // The sidebar lists this thread's system sub-agents under it, the finished ones included.
+  useProviderSubagentsRefresh(serverId, agentId);
   // With a composer the parent is a pill that leads the cards; a sheet shows its callout instead.
   const showsComposer = usePaneContext().host !== "sheet";
   const parentAgentId = useParentAgentId(serverId, agentId);

@@ -37,6 +37,7 @@ import {
   type SidebarStatusKeyState,
 } from "@/utils/sidebar-agent-state";
 import { selectStartedThreadStates } from "./select";
+import { useSystemHelpers, useWorkingSystemHelpers } from "./system-helpers";
 
 const ThemedChevronRight = withUnistyles(ChevronRight);
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
@@ -91,7 +92,12 @@ function unfoldInOlderList(serverId: string, agentId: string): void {
   }
 }
 
-/** Opens the phone's sidebar drawer at a thread, with the threads it started folded out. */
+function systemHelpersState(failed: number, working: number): SidebarStatusKeyState {
+  if (failed > 0) return "failed";
+  return working > 0 ? "running" : "done";
+}
+
+/** Opens the phone's sidebar drawer at a thread, with what is under it folded out. */
 export function showStartedThreads(serverId: string, agentId: string): void {
   const threadKey = treeThreadEntry(serverId, agentId);
   useFolderThreadFoldStore.getState().setFolded(threadKey, false);
@@ -103,9 +109,9 @@ export function showStartedThreads(serverId: string, agentId: string): void {
 }
 
 /**
- * One line for the threads this thread started, for layouts where the sidebar that lists them is a
- * closed drawer. It counts them as the thread's own sidebar row does, apart from the runs of graphs
- * that row also holds, and opens the drawer there.
+ * One line for the threads this thread started and its system sub-agents, for layouts where the
+ * sidebar that lists them is a closed drawer. It counts the threads as the thread's own sidebar row
+ * does, apart from the runs of graphs that row also holds, and opens the drawer there.
  */
 export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId: string }) {
   const { t } = useTranslation();
@@ -119,17 +125,36 @@ export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId:
   );
   const family = useStoreWithEqualityFn(useSessionStore, selectFamily, equal);
   const open = useCallback(() => showStartedThreads(serverId, agentId), [agentId, serverId]);
-  const { count, needYou, working, state } = family;
-  if (count === 0) return null;
+  const system = useSystemHelpers(serverId, agentId);
+  // The Host reports how many work before it has listed them.
+  const systemWorking = Math.max(system.working, useWorkingSystemHelpers(serverId, agentId));
+  const systemCount = Math.max(system.rows.length, systemWorking);
+  const { count, needYou, working } = family;
+  if (count + systemCount === 0) return null;
 
   const needs: string[] = [];
   if (needYou > 0) needs.push(t("sidebar.threadFamily.needYou", { count: needYou }));
   if (working > 0) needs.push(t("sidebar.threadFamily.working", { count: working }));
-  const started = [t("sidebar.threadFamily.started", { count }), ...needs].join(", ");
+  const systemLabel = t("subagents.providerCount", { count: systemCount });
+  let state = family.state;
+  let total = count === 1 ? t("subagents.pillLabelOne") : t("subagents.pillLabelMany", { count });
+  let started = t("sidebar.threadFamily.started", { count });
+  if (count === 0) {
+    total = systemLabel;
+    started = systemLabel;
+    if (system.failed > 0) needs.push(t("subagents.pillLabelFailed", { count: system.failed }));
+    if (systemWorking > 0) {
+      needs.push(t("subagents.pillLabelWorking", { count: systemWorking }));
+    }
+    state = systemHelpersState(system.failed, systemWorking);
+  } else if (systemCount > 0) {
+    needs.push(systemLabel);
+  }
+  const show = count === 0 ? "sidebar.threadFamily.showSystem" : "sidebar.threadFamily.show";
   return (
     <PressHighlight
       accessibilityRole="button"
-      accessibilityLabel={`${started}. ${t("sidebar.threadFamily.show")}`}
+      accessibilityLabel={`${[started, ...needs].join(", ")}. ${t(show)}`}
       onPress={open}
       style={[
         taskCardStyles.surface,
@@ -143,9 +168,7 @@ export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId:
         <StatusMark state={state} surface="surface1" />
       </TaskCardRowIcon>
       <Text style={styles.counts} numberOfLines={1}>
-        <Text style={styles.total}>
-          {count === 1 ? t("subagents.pillLabelOne") : t("subagents.pillLabelMany", { count })}
-        </Text>
+        <Text style={styles.total}>{total}</Text>
         {needs.map((need) => ` · ${need}`).join("")}
       </Text>
       <ThemedChevronRight size={14} uniProps={mutedColorMapping} />
