@@ -80,7 +80,7 @@ async function fetchAgentStatus(seeded: SeededWorkspace, agentId: string): Promi
 
 async function switchSidebarToStatusGrouping(page: import("@playwright/test").Page) {
   await selectSidebarStatusGrouping(page);
-  await expect(page.locator('[data-testid^="sidebar-status-group-"]').first()).toBeVisible({
+  await expect(page.getByTestId("sidebar-status-list-scroll")).toBeVisible({
     timeout: 30_000,
   });
 }
@@ -402,14 +402,9 @@ test.describe("Workspace model regressions", () => {
         rowTestId: firstRowTestId,
         bucket: "running",
       });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: secondRowTestId,
-        bucket: "done",
-      });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: createdRowTestId,
-        bucket: "done",
-      });
+      await expect(page.getByTestId("sidebar-status-group-done")).toHaveCount(0);
+      await expect(page.getByTestId(secondRowTestId)).toHaveCount(0);
+      await expect(page.getByTestId(createdRowTestId)).toHaveCount(0);
       await expectWorkspaceRowNotInStatusBuckets(page, {
         rowTestId: secondRowTestId,
         buckets: ["running", "needs_input", "attention"],
@@ -514,14 +509,9 @@ test.describe("Workspace model regressions", () => {
         rowTestId: firstRowTestId,
         bucket: "needs_input",
       });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: secondRowTestId,
-        bucket: "done",
-      });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: createdRowTestId,
-        bucket: "done",
-      });
+      await expect(page.getByTestId("sidebar-status-group-done")).toHaveCount(0);
+      await expect(page.getByTestId(secondRowTestId)).toHaveCount(0);
+      await expect(page.getByTestId(createdRowTestId)).toHaveCount(0);
       await expectWorkspaceRowNotInStatusBuckets(page, {
         rowTestId: secondRowTestId,
         buckets: ["running", "needs_input", "attention"],

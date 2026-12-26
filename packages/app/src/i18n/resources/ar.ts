@@ -1278,7 +1278,7 @@ export const ar: TranslationResources = {
       actions: {
         exitFocusMode: "إنهاء وضع التركيز",
         newTab: "علامة تبويب جديدة",
-        newAgent: "محادثة جديدة",
+        newAgent: "محادثة جديدة في علامة تبويب",
         newTerminal: "محطة جديدة",
         preparingTerminal: "إعداد علامة التبويب المحطة الطرفية",
         preparingTerminalTooltip: "جارٍ تحضير المحطة...",
@@ -2530,6 +2530,7 @@ export const ar: TranslationResources = {
       initialPromptRequired: "مطلوب موجه الأولي",
       noProviders: "لا يوجد موفري خدمة متاحين على المضيف المحدد",
       modelDefaultsLoading: "لا يزال يتم تحميل الإعدادات الافتراضية للنموذج",
+      waitingForModels: "ستُرسل رسالتك عند انتهاء تحميل النماذج.",
       noModelAvailable: "لا يوجد نموذج متاح للموفر المحدد",
       workspaceDirectoryNotFound: "لم يتم العثور على دليل Workspace",
       hostDisconnected: "Host غير متصل",
@@ -2970,6 +2971,8 @@ export const ar: TranslationResources = {
   },
   staleInterface: {
     title: "هذا التبويب قديم",
+    description:
+      "تغيّر Vorteo منذ تحميل هذا التبويب، لذا قد لا تعمل بعض الأزرار. أعد التحميل عندما تكون جاهزًا.",
     reload: "إعادة التحميل",
   },
   buildQueue: {

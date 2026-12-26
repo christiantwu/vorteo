@@ -1,6 +1,6 @@
 ### Improvements
 
-- Conversations no longer show a Threads card. Threads a thread started are in the sidebar's All list under it, where you open, archive or detach them. Active lists Spaces. To open one of a Space's threads, switch to All. Finished ones fold into one line with one archive button, and leave the list by themselves after 24 quiet hours. Archiving all failed or all stopped threads at once is no longer offered.
+- Conversations no longer show a Threads card. Threads a thread started are in the sidebar's All list under it, where you open, archive or detach them. Active lists Spaces. To open one of a Space's threads, switch to All. Finished ones fold into one line with one archive button, and leave the list by themselves 24 quiet hours after the thread that started them handled the result. Archiving all failed or all stopped threads at once is no longer offered.
 - On a Host without folders, the All list now shows the threads a thread started. Unfold a Space, then the thread. Before, they showed there only while the sidebar was focused on one Project. To archive one there, open it and type `/exit`; detaching needs folders.
 
 ## Maintenance review
