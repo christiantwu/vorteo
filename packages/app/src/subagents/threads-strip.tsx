@@ -101,9 +101,10 @@ function systemHelpersState(failed: number, working: number): SidebarStatusKeySt
 export function showStartedThreads(serverId: string, agentId: string): void {
   const threadKey = treeThreadEntry(serverId, agentId);
   useFolderThreadFoldStore.getState().setFolded(threadKey, false);
-  useThreadFamilyRequest.setState({ key: threadKey });
-  // Active and By directory do not list started threads.
+  // Active and By directory do not list started threads. The request comes after, for Active also
+  // follows the opened thread and would use it up.
   showFolderList();
+  useThreadFamilyRequest.setState({ key: threadKey });
   unfoldInOlderList(serverId, agentId);
   usePanelStore.getState().openAgentListForLayout({ isCompact: true });
 }
