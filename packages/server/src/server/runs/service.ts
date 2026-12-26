@@ -96,6 +96,7 @@ export type RunReport = Pick<RunDriver, "finish" | "trouble" | "briefReceived" |
 /** What a port may ask about a run. */
 export interface RunFacts {
   loadGraph(id: string, version: number): Promise<SavedGraph>;
+  readRunRecord: RunRecordStore["read"];
   isOpen(runId: string, ticket: Ticket): Promise<boolean>;
   /** The thread that last did the step of that name. Null when none did. */
   threadOfStep(runId: string, stepName: string): Promise<string | null>;
@@ -113,6 +114,8 @@ export interface RunFacts {
 
 export interface RunOutside {
   doers: Record<DoerName, DoerPort>;
+  /** Optional built-in action doer. Omitted by `openGraphRuns`, so ordinary runs refuse actions. */
+  action?: DoerPort;
   questions: RunQuestions;
   /** Left out, a run shows what its record says and no more. */
   live?: RunLive;
@@ -221,6 +224,11 @@ export interface StartServiceRunInput {
   allowedRootDirectory?: string;
   /** Explicit authority to run check/wait commands. Defaults to false. */
   runsCommandsFreely?: boolean;
+  /**
+   * Explicit authority to run built-in actions when the service has an action doer wired.
+   * Defaults to false; ordinary daemon runs omit the action doer and always refuse actions.
+   */
+  allowBuiltInActions?: boolean;
   /** Optional existing thread on this Host where owner questions for this run are asked. */
   questionAgentId?: string;
   workItem?: WorkItem;
@@ -350,6 +358,7 @@ interface StartAuthority {
   hasStarterThread: boolean;
   runsCommandsFreely: boolean;
   maySendMessages: boolean;
+  allowBuiltInActions?: boolean;
   workItem?: WorkItem;
   expectedFiles?: string[];
 }
@@ -381,7 +390,9 @@ function whyNotStart(graph: SavedGraph, input: StartAuthority): string | null {
       return `An existing thread does these steps, and this thread may not send messages to other threads: ${borrowing.join(", ")}.`;
     }
   }
-  const undoable = stepsWithoutDoer(graph);
+  const undoable = stepsWithoutDoer(graph, {
+    hasActionDoer: input.allowBuiltInActions === true,
+  });
   if (undoable.length) return `This Vorteo cannot yet do these steps: ${undoable.join(", ")}.`;
   return null;
 }
@@ -563,6 +574,7 @@ export function createRunService(options: RunServiceOptions): RunService {
   };
   const facts: RunFacts = {
     loadGraph: (id, version) => graphs.load(id, version),
+    readRunRecord: (runId) => records.read(runId),
     async isOpen(runId, ticket) {
       const { start, moves } = await records.read(runId);
       const { open } = decide(await graphs.load(start.graph.id, start.graph.version), moves);
@@ -649,6 +661,7 @@ export function createRunService(options: RunServiceOptions): RunService {
   const ports = createRunPorts({
     loadGraph: (id, version) => graphs.load(id, version),
     doers: outside.doers,
+    action: outside.action,
     questions: outside.questions,
   });
   driver = createRunDriver({
@@ -1121,6 +1134,7 @@ export function createRunService(options: RunServiceOptions): RunService {
         hasStarterThread: false,
         runsCommandsFreely: input.runsCommandsFreely === true,
         maySendMessages: false,
+        allowBuiltInActions: input.allowBuiltInActions === true && outside.action !== undefined,
         workItem,
         expectedFiles,
       });

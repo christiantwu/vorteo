@@ -329,7 +329,7 @@ $PASEO_HOME/graph-practice/<projectId>/runs/<runId>/       one run for each issu
 
 ## Factory's own steps
 
-**Status: built and tested with made-up issues, and connected to nothing.** `factory/lean/graph-live/` can do the six action steps of `factory-one-issue`. No run uses it, Factory works as before, and `start_graph_run` still refuses the graph.
+**Status: actions and live runner bridge built and tested in memory, and still disconnected from `bootstrap.ts` and `runs/daemon/open.ts`.** `factory/lean/graph-live/` can do the six action steps of `factory-one-issue` and now also provides the live runner bridge (`clear-to-build-go.ts`, `evidence-bridge.ts`, `build-thread.ts`, `live-runner.ts`). Ordinary daemon runs (`openGraphRuns` and `start_graph_run`) still have no action doer and refuse all six actions, Factory works as before, and live cutover stays off until the seven scratch-repo drills pass and the owner explicitly opts in.
 
 | Step                | What it asks Factory                                                                                                      |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -349,8 +349,10 @@ $PASEO_HOME/graph-practice/<projectId>/runs/<runId>/       one run for each issu
 
 What the live path still needs:
 
-- **"Clear" reserves nothing.** Whoever starts the build must write Factory's go, and check for overlap again in the same change.
-- **The gate believes only Factory's record.** The plan, its approval, the review, the security review and the acceptance must be written there, as Factory's own passes do.
+- **Atomic "Clear to build" go-write (`clear-to-build-go.ts`)** now serializes overlap rechecking and Factory's `runtimeGo` write in one change so concurrent overlapping issues cannot both enter Build.
+- **Evidence bridge (`evidence-bridge.ts`)** records completed Plan, Judge the plan, Build, Review, Security review, Test-change review, and Accept outcomes into Factory's ledger with exact commit pinning and runner/reviewer separation, and constructs `MergeEvidence` for untouched `merge-gate.ts` fail-closed.
+- **Same-thread Build reuse (`build-thread.ts`)** tracks an issue's Build thread in Factory's ledger so repairs after Checks, Review, Security, Test-change, Accept, or `"out of date"` loop-backs reuse the existing Build thread across restarts.
+- **Live runner bridge (`live-runner.ts`)** composes `RunService.startServiceRun`, `createHostWorkClaims`, `createFactoryActions`, and Factory hold/project-pause synchronization strictly behind verified `mode: "live"` qualification (still disconnected from `bootstrap.ts` and `runs/daemon/open.ts` until the scratch-repo drills and explicit owner opt-in).
 - **"Sensitive files" and "Existing tests" now carry `"out of date"`** (sending the step back to Build when a newer commit arrives before they finish), in both `ONE_ISSUE_GRAPH` and the app's `FACTORY_ONE_ISSUE` starter.
 - **A merge conflict asks you.** The gate refuses it, the step fails, and version 1 has no way back to Build from there.
 - **A clean rebase is "out of date".** Factory carries the approvals over to the new commit; the graph builds and reviews again.
