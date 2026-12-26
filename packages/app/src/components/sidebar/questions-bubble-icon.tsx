@@ -4,6 +4,7 @@ import { StyleSheet } from "react-native-unistyles";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
 import { followRowSurface } from "@/styles/hover";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { SIDEBAR_UNIFIED_BUBBLE_STROKE } from "./icon-metrics";
 
 // Squared-off speech bubble with a crisp bottom-left tail leaving a 15x13 interior for counts.
 const BUBBLE_PATH =
@@ -27,6 +28,7 @@ function countStyleFor(label: string) {
 export function QuestionsBubbleIcon({
   count,
   size = 20,
+  strokeWidth = SIDEBAR_UNIFIED_BUBBLE_STROKE,
   color,
   strokeColor,
   state = null,
@@ -34,6 +36,7 @@ export function QuestionsBubbleIcon({
 }: {
   count: number;
   size?: number;
+  strokeWidth?: number;
   /** Count (and default stroke) color; optional so `withUnistyles` `uniProps` can supply it cleanly. */
   color?: string;
   /** Optional outline color when the border should be softer than the count text. */
@@ -56,7 +59,7 @@ export function QuestionsBubbleIcon({
         <Path
           d={BUBBLE_PATH}
           stroke={resolvedStrokeColor}
-          strokeWidth={1.3}
+          strokeWidth={strokeWidth}
           strokeLinecap="round"
           strokeLinejoin="round"
         />

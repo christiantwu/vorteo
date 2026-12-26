@@ -181,6 +181,7 @@ import { openHostOverview } from "@/navigation/settings-navigation";
 import { isDemoSession } from "@/demo/mode";
 import { isIsolatedDemoPreview } from "@/demo/preview";
 import { SidebarBottomFooter } from "@/components/sidebar/sidebar-bottom-footer";
+import { SIDEBAR_UNIFIED_ICON_STROKE } from "@/components/sidebar/icon-metrics";
 import { SidebarHeightContext } from "@/components/sidebar/global-card-shell";
 import { SidebarSkeletonReveal } from "@/components/sidebar/sidebar-skeleton-reveal";
 import { IconButtonChromeProvider } from "@/components/ui/icon-button-chrome";
@@ -572,7 +573,11 @@ function FooterIconButton({
           accessibilityState={accessibilityState}
           onPress={onPress}
         >
-          <Icon size={iconSize + iconSizeAdjustment} color={iconColor} />
+          <Icon
+            size={iconSize + iconSizeAdjustment}
+            strokeWidth={theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+            color={iconColor}
+          />
         </Pressable>
       </TooltipTrigger>
       <TooltipContent side="top" align="center" offset={8} testID={`${testID}-tooltip`}>
@@ -1209,7 +1214,11 @@ function SidebarToolbar({
                 accessibilityRole="button"
                 testID="sidebar-footer-overflow"
               >
-                <MoreVertical size={theme.iconSize.md} color={theme.colors.foregroundMuted} />
+                <MoreVertical
+                  size={theme.iconSize.md}
+                  strokeWidth={theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+                  color={theme.colors.foregroundMuted}
+                />
               </DropdownMenuTrigger>
             </TooltipTrigger>
             <TooltipContent side={rail ? "right" : "bottom"}>
@@ -1395,7 +1404,11 @@ function SidebarToolbar({
               accessibilityRole="button"
               testID="folder-sidebar-new-top"
             >
-              <Plus size={theme.iconSize.md} color={theme.colors.foregroundMuted} />
+              <Plus
+                size={theme.iconSize.md}
+                strokeWidth={theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+                color={theme.colors.foregroundMuted}
+              />
             </DropdownMenuTrigger>
           </TooltipTrigger>
           <TooltipContent side={rail ? "right" : "bottom"}>

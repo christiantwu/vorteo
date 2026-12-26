@@ -8,17 +8,18 @@ import { CardTriageStrip } from "@/agent-stream/card-triage-strip";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { useIsDockedChrome } from "@/appearance/shape";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import {
+  sidebarNavCalmIconProps,
+  sidebarNavSelectedIconProps,
+} from "@/components/sidebar/icon-metrics";
 import { SidebarPageRow } from "@/components/sidebar/sidebar-page-row";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
-import type { Theme } from "@/styles/theme";
 import { buildQueueCountSummary, currentJobCounts } from "./count-summary";
 import { useBuildQueue } from "./use-build-queue";
 
 const ThemedQueue = withUnistyles(ChartGantt);
-const calmIconColor = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
-const selectedIconColor = (theme: Theme) => ({ color: theme.colors.foreground });
-const calmIcon = <ThemedQueue size={14} uniProps={calmIconColor} />;
-const selectedIcon = <ThemedQueue size={14} uniProps={selectedIconColor} />;
+const calmIcon = <ThemedQueue uniProps={sidebarNavCalmIconProps} />;
+const selectedIcon = <ThemedQueue uniProps={sidebarNavSelectedIconProps} />;
 const SECTION_ICON = <TaskCardIcon kind="buildQueue" size={14} calm />;
 const TEST_ID = "sidebar-build-queue";
 

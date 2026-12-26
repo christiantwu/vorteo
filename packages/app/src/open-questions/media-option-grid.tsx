@@ -1,21 +1,12 @@
 import type { AgentQuestion, QuestionOption } from "@getpaseo/protocol/agent-questions";
-import {
-  Check,
-  CheckSquare,
-  Circle,
-  CircleDot,
-  Image as ImageIcon,
-  Maximize2,
-  Sparkles,
-  Square,
-} from "lucide-react-native";
+import { Check, Image as ImageIcon, Maximize2, Sparkles } from "lucide-react-native";
 import { useCallback, useMemo, useState } from "react";
 import { Image, Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { ClipPlayer } from "@/components/clip-player";
 import { LinkedText } from "@/components/ui/linked-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
-import { isNative, isWeb } from "@/constants/platform";
+import { isWeb } from "@/constants/platform";
 import type { ForgeShorthand } from "@/git/forge-shorthand";
 import { hoverStyle } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
@@ -65,10 +56,19 @@ function isClip(mimeType: string | undefined): boolean {
   return /^(audio|video)\//.test(mimeType ?? "");
 }
 
-function SelectionMark({ multi, selected }: { multi: boolean; selected: boolean }) {
-  let Icon = selected ? CircleDot : Circle;
-  if (multi) Icon = selected ? CheckSquare : Square;
-  return <Icon size={18} color={selected ? styles.markSelected.color : styles.markIdle.color} />;
+function SelectionCheck({ multi, selected }: { multi: boolean; selected: boolean }) {
+  return (
+    <View
+      style={[
+        styles.checkMark,
+        multi ? styles.checkMarkMulti : styles.checkMarkSingle,
+        selected ? styles.checkMarkSelected : styles.checkMarkIdle,
+      ]}
+      pointerEvents="none"
+    >
+      {selected ? <ThemedCheck size={13} strokeWidth={3} uniProps={accentForegroundIcon} /> : null}
+    </View>
+  );
 }
 
 function OptionTile({
@@ -129,38 +129,51 @@ function OptionTile({
           ))}
         </View>
       ) : null}
+      {picture ? (
+        <PressHighlight
+          onPress={open}
+          style={[styles.picture, !source && styles.pictureFallback]}
+          accessibilityRole="button"
+          accessibilityLabel={
+            pictureCount > 1
+              ? `View ${option.label} full size (${pictureCount} images)`
+              : `View ${option.label} full size`
+          }
+          testID={mediaTestID}
+        >
+          {source ? (
+            <Image
+              source={source}
+              style={styles.pictureImage}
+              resizeMode="cover"
+              accessibilityIgnoresInvertColors
+            />
+          ) : (
+            <ThemedImageIcon size={28} uniProps={mutedIcon} />
+          )}
+          <View style={styles.expandOverlay} pointerEvents="none">
+            <View style={styles.expandChip}>
+              {pictureCount > 1 ? <Text style={styles.expandCount}>{pictureCount}</Text> : null}
+              <ThemedMaximize size={14} uniProps={OVERLAY_ICON_PROPS} />
+            </View>
+          </View>
+        </PressHighlight>
+      ) : null}
       <PressHighlight
         accessibilityRole={multi ? "checkbox" : "radio"}
         accessibilityLabel={recommended ? `${option.label}, recommended` : option.label}
+        accessibilityHint={option.description}
         accessibilityState={accessibilityState}
         aria-checked={selected}
+        {...(isWeb && option.description ? { "aria-description": option.description } : null)}
         disabled={disabled}
         onPress={press}
         style={[styles.select, !selected && !disabled && styles.selectHoverable]}
         dataSet={dataSet}
         testID={testID}
       >
-        {picture ? (
-          <View style={styles.picture}>
-            {source ? (
-              <Image
-                source={source}
-                style={styles.pictureImage}
-                resizeMode="contain"
-                accessibilityIgnoresInvertColors
-              />
-            ) : (
-              <ThemedImageIcon size={28} uniProps={mutedIcon} />
-            )}
-            {selected ? (
-              <View style={styles.pictureCheck} pointerEvents="none">
-                <ThemedCheck size={14} strokeWidth={3} uniProps={accentForegroundIcon} />
-              </View>
-            ) : null}
-          </View>
-        ) : null}
         <View style={styles.caption}>
-          <SelectionMark multi={multi} selected={selected} />
+          <SelectionCheck multi={multi} selected={selected} />
           <View style={styles.captionText}>
             <Text style={styles.label}>{option.label}</Text>
             {recommended ? (
@@ -171,34 +184,12 @@ function OptionTile({
             ) : null}
           </View>
         </View>
+        {option.description ? (
+          <LinkedText style={styles.description} shorthand={shorthand}>
+            {option.description}
+          </LinkedText>
+        ) : null}
       </PressHighlight>
-      {option.description ? (
-        <LinkedText
-          selectable={isNative || undefined}
-          style={styles.description}
-          shorthand={shorthand}
-        >
-          {option.description}
-        </LinkedText>
-      ) : null}
-      {picture ? (
-        <PressHighlight
-          onPress={open}
-          style={styles.expand}
-          accessibilityRole="button"
-          accessibilityLabel={
-            pictureCount > 1
-              ? `View ${option.label} full size (${pictureCount} images)`
-              : `View ${option.label} full size`
-          }
-          testID={mediaTestID}
-        >
-          <View style={styles.expandChip}>
-            {pictureCount > 1 ? <Text style={styles.expandCount}>{pictureCount}</Text> : null}
-            <ThemedMaximize size={14} uniProps={OVERLAY_ICON_PROPS} />
-          </View>
-        </PressHighlight>
-      ) : null}
     </View>
   );
 }
@@ -242,9 +233,9 @@ function useGridKeys(columns: number, onToggle: (id: string) => void, disabled: 
 
 /**
  * A choice or tick-box question whose answers carry pictures, as a grid of tiles big enough to
- * judge each picture at a glance. Tapping a tile selects its answer and nothing else: the answer
- * is sent by the button under the grid, so a finger landing on a large picture never commits one.
- * The corner button opens the picture full size. Answers without a picture follow as full rows.
+ * judge each picture at a glance. Pressing a tile's picture opens it full size in the gallery;
+ * pressing the caption and description below selects the option, and the button under the grid
+ * sends the answer. Answers without a picture follow as full rows.
  */
 export function MediaOptionGrid({
   question,
@@ -333,7 +324,7 @@ const styles = StyleSheet.create((theme) => ({
   // The built-in appearances mark a tile by its fill; plugin themes keep their outline.
   tile: {
     borderRadius: theme.borderRadius.lg,
-    borderWidth: 1,
+    borderWidth: theme.appearance ? 0 : 1,
     overflow: "hidden",
     position: "relative",
   },
@@ -345,36 +336,50 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.accentSubtle,
     borderColor: theme.appearance ? "transparent" : theme.colors.accent,
   },
-  select: { _web: { userSelect: "none" } },
+  select: {
+    flexGrow: 1,
+    paddingHorizontal: theme.spacing[3],
+    paddingVertical: theme.spacing[3],
+    gap: theme.spacing[1.5],
+    minHeight: 44,
+    _web: { userSelect: "none" },
+  },
   selectHoverable: hoverStyle({ backgroundColor: theme.colors.hoverFill }),
   clips: { width: "100%" },
-  // One shape for every tile keeps the rows level; the picture is fitted inside it, never cropped.
+  // Flush top media tile with no shaded letterbox border below; full image opens on press.
   picture: {
     width: "100%",
-    aspectRatio: 4 / 3,
+    aspectRatio: 16 / 10,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: theme.colors.surface0,
+    position: "relative",
+    overflow: "hidden",
+  },
+  pictureFallback: {
+    backgroundColor: theme.colors.surface1,
   },
   pictureImage: { width: "100%", height: "100%" },
-  pictureCheck: {
-    position: "absolute",
-    top: theme.spacing[2],
-    left: theme.spacing[2],
-    width: 24,
-    height: 24,
-    borderRadius: theme.borderRadius.full,
+  checkMark: {
+    width: 20,
+    height: 20,
+    marginTop: 1,
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
+  },
+  checkMarkSingle: { borderRadius: theme.borderRadius.full },
+  checkMarkMulti: { borderRadius: theme.borderRadius.sm },
+  checkMarkSelected: {
     backgroundColor: theme.colors.accent,
+  },
+  checkMarkIdle: {
+    borderWidth: 1.5,
+    borderColor: theme.colors.foregroundExtraMuted,
   },
   caption: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[2],
-    minHeight: 44,
+    gap: theme.spacing[3],
   },
   captionText: { flex: 1, minWidth: 0, gap: 2 },
   label: {
@@ -389,22 +394,11 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
     lineHeight: 18,
-    paddingHorizontal: theme.spacing[3],
-    paddingBottom: theme.spacing[2],
-    ...(isWeb ? { userSelect: "text" as const } : {}),
   },
-  markSelected: { color: theme.colors.accent },
-  markIdle: { color: theme.colors.foregroundMuted },
-  // A 44px target in the picture's corner; the visible chip inside it is smaller.
-  expand: {
+  expandOverlay: {
     position: "absolute",
-    top: 0,
-    right: 0,
-    width: 44,
-    height: 44,
-    alignItems: "flex-end",
-    justifyContent: "flex-start",
-    padding: theme.spacing[2],
+    top: theme.spacing[2],
+    right: theme.spacing[2],
   },
   expandChip: {
     flexDirection: "row",

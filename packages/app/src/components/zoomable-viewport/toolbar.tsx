@@ -6,10 +6,6 @@ import { StyleSheet } from "react-native-unistyles";
 import { isWeb } from "@/constants/platform";
 import { CAN_HOVER, hoverStyle, revealOnGroupHover } from "@/styles/hover";
 import { useVortonTouch } from "@/vorton-touch";
-import {
-  iconButtonChromeGlyphSize,
-  iconButtonChromeStyle,
-} from "@/components/ui/icon-button-chrome";
 import type { ZoomableViewportAction } from "./types";
 
 interface ViewportToolbarProps {
@@ -85,22 +81,17 @@ function ViewportToolbarButton({
 }) {
   const Icon = action.icon;
   const isCompact = useVortonTouch();
-  const size = visible ? "large" : "small";
-  const iconSize = iconButtonChromeGlyphSize(size, isCompact);
+  const iconSize = isCompact ? 22 : 20;
   const buttonStyle = React.useCallback(
-    ({ pressed }: { pressed: boolean }) =>
-      iconButtonChromeStyle({
-        size,
-        compact: isCompact,
-        state: { pressed },
-        disabled,
-        style: [
-          visible ? styles.button : styles.buttonReveal,
-          disabled ? styles.iconTintDisabled : styles.iconTint,
-          isCompact ? styles.touchButton : null,
-        ],
-      }),
-    [disabled, isCompact, size, visible],
+    ({ pressed }: { pressed: boolean }) => [
+      styles.toolbarButton,
+      isCompact ? styles.touchButton : styles.desktopButton,
+      visible ? styles.button : styles.buttonReveal,
+      !disabled && styles.buttonHover,
+      pressed && !disabled && styles.buttonPressed,
+      disabled ? styles.iconTintDisabled : styles.iconTint,
+    ],
+    [disabled, isCompact, visible],
   );
   return (
     <Pressable
@@ -112,8 +103,11 @@ function ViewportToolbarButton({
       style={buttonStyle}
       testID={action.testID}
     >
-      {/* Web tints through the button's CSS `color`, which follows `:hover`. */}
-      <Icon size={iconSize} color={isWeb ? "currentColor" : styles.icon.color} />
+      {/* Web tints through the button's CSS `color`, which follows `:hover`. Apply disabled
+          opacity on the icon wrapper so `buttonReveal`'s 0 resting opacity is never overridden. */}
+      <View style={disabled ? styles.disabled : undefined} pointerEvents="none">
+        <Icon size={iconSize} color={isWeb ? "currentColor" : styles.icon.color} />
+      </View>
     </Pressable>
   );
 }
@@ -121,15 +115,26 @@ function ViewportToolbarButton({
 const styles = StyleSheet.create((theme) => ({
   cluster: {
     position: "absolute",
-    top: theme.spacing[2],
-    right: theme.spacing[2],
+    top: theme.spacing[3],
+    right: theme.spacing[3],
     zIndex: 1,
     flexDirection: "row",
     maxWidth: "94%",
     flexWrap: "wrap",
     justifyContent: "flex-end",
-    gap: theme.spacing[1],
+    gap: theme.spacing[1.5],
   },
+  toolbarButton: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+    borderRadius: theme.shape.controlRadius,
+    borderWidth: theme.borderWidth[1],
+    borderColor: theme.colors.controlBorder,
+    outlineWidth: 0,
+    outlineColor: "transparent",
+  },
+  desktopButton: { width: 38, height: 38 },
   touchButton: { width: 44, height: 44 },
   button: {
     backgroundColor: theme.colors.surface2,
@@ -145,6 +150,9 @@ const styles = StyleSheet.create((theme) => ({
     _web: { userSelect: "none" },
     ...(CAN_HOVER ? revealOnGroupHover("zoom-viewport") : { opacity: 1, pointerEvents: "auto" }),
   },
+  buttonHover: hoverStyle({ backgroundColor: theme.colors.surface3 }),
+  buttonPressed: { backgroundColor: theme.colors.surface3 },
+  disabled: { opacity: theme.opacity[50] },
   iconTint: hoverStyle({ color: theme.colors.foreground }, { color: theme.colors.foregroundMuted }),
   // Disabled buttons never reported hover, so they keep the muted tint.
   iconTintDisabled: { _web: { color: theme.colors.foregroundMuted } },

@@ -1,9 +1,11 @@
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { SIDEBAR_ROW_INSET, sidebarIndentStyle } from "@/components/sidebar/indent";
 import { PressHighlight } from "@/components/ui/press-highlight";
+import { SegmentedControl, type SegmentedControlOption } from "@/components/ui/segmented-control";
 import type { StartedThreadFilter } from "@/folders-view/model/rows";
 import { useFolderThreadFoldStore } from "@/folders-view/state/thread-fold-store";
 import { framedHoverSurface } from "@/styles/hover";
@@ -105,17 +107,53 @@ export function ThreadFilterLine({
   counts: Readonly<Record<StartedThreadFilter, number>>;
   indentLevel: number;
 }) {
+  const { t } = useTranslation();
+  const docked = useIsDockedChrome();
+  const setFilter = useFolderThreadFoldStore((state) => state.setFilter);
+  const onChange = useCallback(
+    (next: StartedThreadFilter) => setFilter(starterKey, next),
+    [setFilter, starterKey],
+  );
+  const options = useMemo<SegmentedControlOption<StartedThreadFilter>[]>(
+    () =>
+      FILTERS.map((choice) => {
+        const label = t(FILTER_LABELS[choice]);
+        return {
+          value: choice,
+          label,
+          count: counts[choice],
+          accessibilityLabel: `${label}, ${counts[choice]}`,
+          testID: `folder-thread-filter-${choice}-${starterKey}`,
+        };
+      }),
+    [counts, starterKey, t],
+  );
+
+  if (docked) {
+    return (
+      <View style={[styles.filters, sidebarIndentStyle(indentLevel, 0)]}>
+        {FILTERS.map((choice) => (
+          <FilterChoice
+            key={choice}
+            starterKey={starterKey}
+            filter={choice}
+            count={counts[choice]}
+            selected={choice === filter}
+          />
+        ))}
+      </View>
+    );
+  }
+
   return (
     <View style={[styles.filters, sidebarIndentStyle(indentLevel, 0)]}>
-      {FILTERS.map((choice) => (
-        <FilterChoice
-          key={choice}
-          starterKey={starterKey}
-          filter={choice}
-          count={counts[choice]}
-          selected={choice === filter}
-        />
-      ))}
+      <SegmentedControl
+        options={options}
+        value={filter}
+        onValueChange={onChange}
+        size="sm"
+        accessibilityLabel={t("sidebar.threadFamily.filterLabel")}
+      />
     </View>
   );
 }

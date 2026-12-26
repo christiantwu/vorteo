@@ -21,7 +21,10 @@ import {
 } from "lucide-react-native";
 import { View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-
+import {
+  SIDEBAR_UNIFIED_LEADING_SLOT,
+  sidebarNavCalmIconProps,
+} from "@/components/sidebar/icon-metrics";
 import type { Theme } from "@/styles/theme";
 
 const palette = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
@@ -49,25 +52,36 @@ const icons = {
   buildQueue: withUnistyles(ChartGantt),
 };
 
-/** Decorative heading marks share the task progress chart's footprint, or the 14px sidebar slot. */
+/**
+ * Decorative heading marks share the task progress chart's footprint, or the sidebar leading slot.
+ * Passing `sidebar` aligns standard-theme sidebar headings with the unified 16px / 1.65 stroke
+ * sidebar icon scale while leaving docked (Strata) themes at 14px calm.
+ */
 export function TaskCardIcon({
   kind,
   size = 18,
   calm = false,
+  sidebar = false,
 }: {
   kind: keyof typeof icons;
   size?: number;
   calm?: boolean;
+  sidebar?: boolean;
 }) {
   const Icon = icons[kind];
+  const frameStyle = sidebar || size <= 14 ? styles.sidebarFrame : styles.frame;
   return (
     <View
-      style={size <= 14 ? styles.sidebarFrame : styles.frame}
+      style={frameStyle}
       testID={`task-card-icon-${kind}`}
       aria-hidden
       importantForAccessibility="no-hide-descendants"
     >
-      <Icon size={size} uniProps={calm ? calmPalette : palette} />
+      {sidebar ? (
+        <Icon uniProps={sidebarNavCalmIconProps} />
+      ) : (
+        <Icon size={size} uniProps={calm ? calmPalette : palette} />
+      )}
     </View>
   );
 }
@@ -82,7 +96,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   // Matches SidebarLeadingSlot (Dashboard, Folders, Pinned, Factory) in the left sidebar.
   sidebarFrame: {
-    width: theme.iconSize.md,
+    width: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_LEADING_SLOT,
     height: 20,
     flexShrink: 0,
     alignItems: "center",

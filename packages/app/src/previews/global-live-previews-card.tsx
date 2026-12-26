@@ -59,7 +59,7 @@ import {
   useGlobalLivePreviews,
 } from "./use-previews";
 
-const HEADING_ICON = <TaskCardIcon kind="livePreviews" size={14} calm />;
+const HEADING_ICON = <TaskCardIcon kind="livePreviews" sidebar />;
 const ThemedBrushCleaning = withUnistyles(BrushCleaning);
 const ThemedListFilter = withUnistyles(ListFilter);
 const ThemedTrash = withUnistyles(Trash2);

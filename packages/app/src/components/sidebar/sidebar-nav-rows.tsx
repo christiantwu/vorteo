@@ -20,6 +20,12 @@ import {
   type CollapsedGridCardEntry,
 } from "@/components/sidebar/global-card-shell";
 import { SidebarHeaderRow } from "@/components/sidebar/sidebar-header-row";
+import {
+  SIDEBAR_UNIFIED_ICON_STROKE,
+  SIDEBAR_UNIFIED_TRAILING_SIZE,
+  sidebarNavCalmIconProps,
+  sidebarNavSelectedIconProps,
+} from "@/components/sidebar/icon-metrics";
 import { SidebarDashboardIcon } from "@/components/sidebar/leading-slot";
 import {
   DASHBOARD_TITLE,
@@ -46,8 +52,6 @@ import { buildSchedulesRoute, buildSessionsRoute } from "@/utils/host-routes";
 
 const ThemedHistory = withUnistyles(History);
 const ThemedCalendarClock = withUnistyles(CalendarClock);
-const calmIconColor = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
-const selectedIconColor = (theme: Theme) => ({ color: theme.colors.foreground });
 
 interface SidebarNavRowProps {
   onBeforeNavigate?: () => void;
@@ -140,6 +144,7 @@ export function SidebarNavRows({ style, onBeforeNavigate }: SidebarNavRowsProps)
 }
 
 function DashboardSidebarRow({ onBeforeNavigate }: SidebarNavRowProps) {
+  const docked = useIsDockedChrome();
   const selected = usePathname() === "/dashboard";
   const navigate = useCallback(() => {
     onBeforeNavigate?.();
@@ -151,7 +156,7 @@ function DashboardSidebarRow({ onBeforeNavigate }: SidebarNavRowProps) {
       selected={selected}
       onPress={navigate}
       testID="sidebar-dashboard"
-      icon={dashboardIcon}
+      icon={selected && !docked ? dashboardSelectedIcon : dashboardIcon}
     />
   );
 }
@@ -194,7 +199,22 @@ function SchedulesPageRow({ onBeforeNavigate }: SidebarNavRowProps) {
 
 const ThemedChevronRight = withUnistyles(ChevronRight);
 const ThemedMaximize = withUnistyles(Maximize2);
-const mutedIconColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const chevronIconProps = (theme: Theme) =>
+  theme.docked
+    ? { size: 15, color: theme.colors.foregroundExtraMuted }
+    : {
+        size: SIDEBAR_UNIFIED_TRAILING_SIZE,
+        strokeWidth: SIDEBAR_UNIFIED_ICON_STROKE,
+        color: theme.colors.foregroundMuted,
+      };
+const expandIconProps = (theme: Theme) =>
+  theme.docked
+    ? { size: 14, color: theme.colors.foregroundMuted }
+    : {
+        size: SIDEBAR_UNIFIED_TRAILING_SIZE,
+        strokeWidth: SIDEBAR_UNIFIED_ICON_STROKE,
+        color: theme.colors.foregroundMuted,
+      };
 const COLLAPSED_A11Y_STATE = { expanded: false } as const;
 
 function CollapsedGridCards() {
@@ -211,6 +231,7 @@ function CollapsedGridCards() {
 
 function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
   const touch = useVortonTouch();
+  const docked = useIsDockedChrome();
   const questionsFitsCell = useSidebarQuestionsFitsCell();
   const handleExpandInline = useCallback(
     (event: GestureResponderEvent) => {
@@ -258,9 +279,13 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
               testID={`${entry.testID}-toggle`}
             >
               {isWeb ? (
-                <ChevronRight size={15} color="currentColor" />
+                <ChevronRight
+                  size={docked ? 15 : SIDEBAR_UNIFIED_TRAILING_SIZE}
+                  strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+                  color="currentColor"
+                />
               ) : (
-                <ThemedChevronRight size={15} uniProps={calmIconColor} />
+                <ThemedChevronRight uniProps={chevronIconProps} />
               )}
             </PressHighlight>
           </TooltipTrigger>
@@ -269,7 +294,7 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
           </TooltipContent>
         </Tooltip>
       ) : null,
-    [chevronStyle, entry.testID, entry.title, handleExpandInline, isQuestions],
+    [chevronStyle, docked, entry.testID, entry.title, handleExpandInline, isQuestions],
   );
   const expandAllButton = useMemo(
     () =>
@@ -284,9 +309,13 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
               testID={`${entry.testID}-expand-grid`}
             >
               {isWeb ? (
-                <Maximize2 size={14} color="currentColor" />
+                <Maximize2
+                  size={docked ? 14 : SIDEBAR_UNIFIED_TRAILING_SIZE}
+                  strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+                  color="currentColor"
+                />
               ) : (
-                <ThemedMaximize size={14} uniProps={mutedIconColor} />
+                <ThemedMaximize uniProps={expandIconProps} />
               )}
             </PressHighlight>
           </TooltipTrigger>
@@ -298,7 +327,7 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
           </TooltipContent>
         </Tooltip>
       ) : null,
-    [entry.testID, expandStyle, handleOpenAll, isQuestions],
+    [docked, entry.testID, expandStyle, handleOpenAll, isQuestions],
   );
   // Counts drop when a 1-column row is too narrow; discrete chevron (after title) + Expand-all stay.
   const fullRowCounts = useMemo(
@@ -361,7 +390,7 @@ const gridCardStyles = StyleSheet.create((theme) => ({
     height: LIST_ROW_TOUCH_HEIGHT,
   },
   discreteChevronHoverable: hoverGroup(QUESTIONS_DISCRETE_HOVER_GROUP, {
-    color: theme.colors.foregroundExtraMuted,
+    color: theme.docked ? theme.colors.foregroundExtraMuted : theme.colors.foregroundMuted,
     ...(CAN_HOVER
       ? {
           _hover: {
@@ -375,10 +404,11 @@ const gridCardStyles = StyleSheet.create((theme) => ({
 }));
 
 const dashboardIcon = <SidebarDashboardIcon calm cssHover />;
-const historyCalmIcon = <ThemedHistory size={14} uniProps={calmIconColor} />;
-const historySelectedIcon = <ThemedHistory size={14} uniProps={selectedIconColor} />;
-const schedulesCalmIcon = <ThemedCalendarClock size={14} uniProps={calmIconColor} />;
-const schedulesSelectedIcon = <ThemedCalendarClock size={14} uniProps={selectedIconColor} />;
+const dashboardSelectedIcon = <SidebarDashboardIcon selected cssHover />;
+const historyCalmIcon = <ThemedHistory uniProps={sidebarNavCalmIconProps} />;
+const historySelectedIcon = <ThemedHistory uniProps={sidebarNavSelectedIconProps} />;
+const schedulesCalmIcon = <ThemedCalendarClock uniProps={sidebarNavCalmIconProps} />;
+const schedulesSelectedIcon = <ThemedCalendarClock uniProps={sidebarNavSelectedIconProps} />;
 
 const SidebarNewWorkspaceRow = memo(function SidebarNewWorkspaceRow({
   onBeforeNavigate,

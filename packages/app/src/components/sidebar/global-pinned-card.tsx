@@ -17,7 +17,7 @@ import { PinnedGroups } from "./pinned-rows";
 import { useOptionalSidebarModel } from "./sidebar-model";
 import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
 
-const HEADING_ICON = <TaskCardIcon kind="pin" size={14} calm />;
+const HEADING_ICON = <TaskCardIcon kind="pin" sidebar />;
 const EMPTY_WORKSPACE_ENTRIES: ReadonlyMap<string, SidebarWorkspaceEntry> = new Map();
 
 function usePinnedSidebarFolders(): TreeFolder[] {
