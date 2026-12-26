@@ -16,8 +16,13 @@ export const GraphRunSummarySchema = z.object({
   graphId: z.string().optional(),
   graphVersion: z.number().optional(),
   startedAt: z.string().optional(),
-  /** The thread that started the run. The run's questions are asked there. */
+  /** The thread that started the run. Absent for service-owned threadless runs. */
   startedByAgentId: z.string().optional(),
+  /**
+   * The thread where owner questions for this run are asked, when distinct from `startedByAgentId`
+   * (such as a service-owned threadless run with a configured question thread).
+   */
+  questionAgentId: z.string().optional(),
   /** "working", "needs-input", "paused", "stopping", "ended" or "damaged". */
   state: z.string(),
   /** The name of the end the run reached. */

@@ -16,12 +16,17 @@ export interface RunPlace {
 
 const NO_PROFILES: readonly NamedProfile[] = [];
 
+/** The thread holding owner questions for a run: explicit question thread first, then starter. */
+export function questionThreadOf(
+  run: Pick<GraphRunDetail, "questionAgentId" | "startedByAgentId">,
+): string | undefined {
+  return run.questionAgentId ?? run.startedByAgentId;
+}
+
 export function useRunPlace(serverId: string, run: GraphRunDetail): RunPlace {
   const profiles = useAgentProfiles(serverId).profiles ?? NO_PROFILES;
-  return useMemo(
-    () => ({ serverId, askedIn: run.startedByAgentId, profiles }),
-    [profiles, run.startedByAgentId, serverId],
-  );
+  const askedIn = questionThreadOf(run);
+  return useMemo(() => ({ serverId, askedIn, profiles }), [askedIn, profiles, serverId]);
 }
 
 export type StepPress =
