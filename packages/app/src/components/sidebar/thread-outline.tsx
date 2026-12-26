@@ -53,8 +53,7 @@ const dangerColor = (theme: Theme) => ({ color: theme.colors.statusDanger });
 const SELECTED = { selected: true } as const;
 
 /**
- * Which of a workspace's threads is on screen. Only outlined thread lines call this; the stock
- * lines mark nothing as open and do not follow the route.
+ * Which of a workspace's threads is on screen.
  */
 export function useOpenThread(workspace: { serverId: string; workspaceId: string }): OpenThread {
   const selection = useActiveWorkspaceSelection();

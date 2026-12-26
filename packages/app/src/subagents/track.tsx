@@ -118,8 +118,8 @@ function hideRows(serverId: string, rows: readonly ProviderSubagentRow[]): void 
 }
 
 /**
- * The helpers a provider helper started, shown in that helper's own activity: they are not threads,
- * so the sidebar has no row for them, and a helper's activity has no launch row that opens them.
+ * The helpers a provider helper started, and the others its own call started, shown in that helper's
+ * activity: they are not threads, so the sidebar has no row for them, and no launch row opens them.
  */
 export function SubagentsTrack({
   serverId,

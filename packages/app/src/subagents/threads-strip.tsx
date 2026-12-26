@@ -27,10 +27,10 @@ import { useFolderThreadFoldStore } from "@/folders-view/state/thread-fold-store
 import { usePendingArchiveAgentKeys } from "@/hooks/use-archive-agent";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
+import { selectWorkspaceStructureProjects } from "@/stores/session-store-hooks/selectors";
 import { useSidebarCollapsedSectionsStore } from "@/stores/sidebar-collapsed-sections-store";
 import { useSidebarThreadFoldStore } from "@/stores/sidebar-thread-fold-store";
 import { hoverStyle } from "@/styles/hover";
-import { resolveWorkspaceProjectViewKey } from "@/styles/project-colors";
 import type { Theme } from "@/styles/theme";
 import {
   aggregateSidebarStatusKeyStates,
@@ -78,14 +78,16 @@ function createThreadFamilySelector(
  */
 function unfoldInOlderList(serverId: string, agentId: string): void {
   useSidebarSubagentFoldStore.getState().setParentExpanded(agentId, true);
-  const session = useSessionStore.getState().sessions[serverId];
-  const workspaceId = session?.agents.get(agentId)?.workspaceId;
-  const workspace = workspaceId ? session?.workspaces.get(workspaceId) : undefined;
-  if (!workspace) return;
-  useSidebarThreadFoldStore.getState().openWorkspaceThreads(`${serverId}:${workspaceId}`);
-  const projectKey = resolveWorkspaceProjectViewKey(serverId, workspace);
-  if (projectKey) {
-    useSidebarCollapsedSectionsStore.getState().setProjectCollapsed(projectKey, false);
+  const state = useSessionStore.getState();
+  const workspaceId = state.sessions[serverId]?.agents.get(agentId)?.workspaceId;
+  if (!workspaceId) return;
+  const workspaceKey = `${serverId}:${workspaceId}`;
+  useSidebarThreadFoldStore.getState().openWorkspaceThreads(workspaceKey);
+  const projects = selectWorkspaceStructureProjects(state, Object.keys(state.sessions));
+  const project = projects.find((item) => item.workspaceKeys.includes(workspaceKey));
+  const folds = useSidebarCollapsedSectionsStore.getState();
+  if (project && folds.collapsedProjectKeys.has(project.viewKey)) {
+    folds.setProjectCollapsed(project.viewKey, false);
   }
 }
 

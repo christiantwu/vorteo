@@ -6,6 +6,8 @@ import {
   countActiveSubagentsForParent,
   isActiveSubagent,
   createSubagentsForParentSelector,
+  launchesHelper,
+  selectLaunchedHelper,
   selectManagedSubagentLookup,
   selectProviderSubagentsForParent,
   selectStartedThreadStates,
@@ -254,6 +256,29 @@ describe("selectSubagentsForParent", () => {
         parentSubagentId: "direct",
       },
     });
+    // One call started both of these. Its launch row opens one, whose activity lists the other.
+    for (const id of ["pair-1", "pair-2"]) {
+      store.applyUpdate(SERVER_ID, {
+        kind: "upsert",
+        subagent: { ...base, id, description: id, parentSubagentId: null, toolCallId: "call-pair" },
+      });
+    }
+    const pairOf = (nesting: boolean) =>
+      selectProviderSubagentsForParent(
+        useProviderSubagentStore.getState(),
+        { serverId: SERVER_ID, parentAgentId: "parent-a", providerParentSubagentId: "pair-1" },
+        true,
+        nesting,
+      ).map((row) => row.id);
+    expect([pairOf(true), pairOf(false)]).toEqual([["pair-2"], ["pair-2"]]);
+    // A Claude workflow's row has a plain detail, and nothing else in the app opens the run.
+    const launchedBy = (toolName: string) => {
+      const detail = { type: "unknown", input: null, output: null } as const;
+      const call = { serverId: SERVER_ID, agentId: "parent-a", callId: "call-pair", detail };
+      if (!launchesHelper(toolName, detail)) return null;
+      return selectLaunchedHelper(useProviderSubagentStore.getState(), call)?.id;
+    };
+    expect([launchedBy("Workflow"), launchedBy("Bash")]).toEqual(["pair-1", null]);
 
     expect(
       selectProviderSubagentsForParent(
@@ -262,7 +287,7 @@ describe("selectSubagentsForParent", () => {
         true,
         true,
       ).map((row) => row.id),
-    ).toEqual(["direct"]);
+    ).toEqual(["direct", "pair-1", "pair-2"]);
     expect(
       selectProviderSubagentsForParent(
         useProviderSubagentStore.getState(),

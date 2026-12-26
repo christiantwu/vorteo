@@ -12,6 +12,7 @@ import { refreshProviderSubagents, useProviderSubagentStore } from "./provider-s
 import { managedWorkerGroup, managedWorkerHold, type ManagedWorkerFacts } from "./row-group";
 import type { ManagedSubagentLookup } from "./archive-finished";
 import { taskState, type TaskState } from "@/task-checklist/review-wait";
+import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import type { AgentProfile, ProviderSubagentDescriptorPayload } from "@getpaseo/protocol/messages";
 import { presetNickname } from "@/agent-profiles/nickname";
 import { useAgentProfiles } from "@/agent-profiles/internal/use-agent-profiles";
@@ -101,7 +102,10 @@ type ProviderSubagentStoreSnapshot = ReturnType<typeof useProviderSubagentStore.
 interface SelectSubagentsParams {
   serverId: string;
   parentAgentId: string;
-  /** Select children of this provider subagent instead of children of the managed agent. */
+  /**
+   * Select children of this provider subagent instead of children of the managed agent, with the
+   * others its call started.
+   */
   providerParentSubagentId?: string;
   /** Also list the other threads of the parent's workspace (the Threads card). */
   includeWorkspaceThreads?: boolean;
@@ -579,17 +583,20 @@ export function selectProviderSubagentsForParent(
   nestingSupported = false,
 ): ProviderSubagentRow[] {
   if (!supported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
-  if (params.providerParentSubagentId && !nestingSupported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
   const rows: ProviderSubagentRow[] = [];
   const prefix = `${params.serverId}\0${params.parentAgentId}\0`;
+  const helperId = params.providerParentSubagentId ?? null;
+  // One call can start several helpers and its launch row opens only one, so that one's activity
+  // lists the rest.
+  const callId = helperId ? (state.descriptors.get(prefix + helperId)?.toolCallId ?? null) : null;
   for (const [key, subagent] of state.descriptors) {
     if (!key.startsWith(prefix) || state.hiddenFromTrack.has(key)) continue;
-    if (
-      nestingSupported &&
-      (subagent.parentSubagentId ?? null) !== (params.providerParentSubagentId ?? null)
-    ) {
-      continue;
-    }
+    const sameCall = callId !== null && subagent.toolCallId === callId && subagent.id !== helperId;
+    // A host without nesting lists every helper under the managed agent.
+    const isChild = nestingSupported
+      ? (subagent.parentSubagentId ?? null) === helperId
+      : helperId === null;
+    if (!isChild && !sameCall) continue;
     rows.push({
       kind: "provider",
       id: subagent.id,
@@ -606,6 +613,33 @@ export function selectProviderSubagentsForParent(
   }
   rows.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime());
   return rows;
+}
+
+/**
+ * Whether a tool call can start a provider helper. A Claude workflow is known by its call's name:
+ * its row keeps the call's own detail, while the host lists the run as a helper.
+ */
+export function launchesHelper(toolName: string, detail: ToolCallDetail | undefined): boolean {
+  return detail?.type === "sub_agent" || toolName === "Workflow";
+}
+
+/** The first helper a tool call started, or null when this host has not listed one. */
+export function selectLaunchedHelper(
+  state: ProviderSubagentStoreSnapshot,
+  call: {
+    serverId: string;
+    agentId: string;
+    callId: string;
+    detail: ToolCallDetail | undefined;
+  },
+): ProviderSubagentDescriptorPayload | null {
+  const childSessionId = call.detail?.type === "sub_agent" ? call.detail.childSessionId : undefined;
+  const prefix = `${call.serverId}\0${call.agentId}\0`;
+  for (const [key, candidate] of state.descriptors) {
+    if (!key.startsWith(prefix)) continue;
+    if (candidate.toolCallId === call.callId || candidate.id === childSessionId) return candidate;
+  }
+  return null;
 }
 
 type ProviderActiveCounts = ReadonlyMap<string, number>;

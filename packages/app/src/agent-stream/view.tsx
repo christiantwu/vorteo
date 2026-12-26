@@ -108,6 +108,7 @@ import {
   useExpandedToolCallGroups,
 } from "@/tool-calls/expansion-context";
 import { ToolCallSheetProvider } from "@/components/tool-call-sheet";
+import { launchesHelper } from "@/subagents/select";
 import { useToolCallHelper } from "@/subagents/tool-call-helper";
 import { createStreamPresentation } from "./presentation";
 import { OverviewToolCallGroupView } from "@/tool-calls/detail-level/overview/view";
@@ -1301,7 +1302,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
             data.name,
             data.detail.type === "unknown" ? data.detail.input : null,
           );
-          const Slot = data.detail.type === "sub_agent" ? HelperToolCallSlot : ToolCallSlot;
+          const Slot = launchesHelper(data.name, data.detail) ? HelperToolCallSlot : ToolCallSlot;
           const slot = (
             <Slot
               agentId={agentId}
@@ -2134,6 +2135,7 @@ function HelperToolCallSlot(props: ToolCallSlotProps) {
     serverId: props.serverId,
     agentId: props.agentId ?? "",
     callId: props.callId ?? "",
+    toolName: props.toolName,
     detail: props.detail,
   });
   return <ToolCallSlot {...props} helper={helper} />;

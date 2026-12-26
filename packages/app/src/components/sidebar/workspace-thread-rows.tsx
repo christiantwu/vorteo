@@ -114,11 +114,10 @@ export function useWorkspaceThreadCount(serverId: string, workspaceId: string): 
   const pending = usePendingArchiveAgentIds(serverId);
   return useSessionStore((state) => {
     const agents = state.sessions[serverId]?.agents;
-    if (!agents) return 0;
-    return (
-      buildWorkspaceThreadRows(agents, workspaceId, pending).length +
-      buildWorkspaceHelperRows(agents, workspaceId, pending).length
-    );
+    const own = agents ? buildWorkspaceThreadRows(agents, workspaceId, pending).length : 0;
+    // Started threads are drawn under the workspace's own threads, so without those none show.
+    if (!agents || own === 0) return 0;
+    return own + buildWorkspaceHelperRows(agents, workspaceId, pending).length;
   });
 }
 
@@ -246,21 +245,23 @@ function StockThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: Th
       onBeforeNavigate={onBeforeNavigate}
     >
       {({ lit, disclosure }) => (
-        <WorkspaceThreadLine
-          serverId={workspace.serverId}
-          row={row}
-          indentLevel={indentLevel}
-          selected={lit}
-          disclosure={disclosure}
-          rowOwnsSurface
-          onBeforeNavigate={onBeforeNavigate}
-        />
+        <View style={styles.stockLine}>
+          <WorkspaceThreadLine
+            serverId={workspace.serverId}
+            row={row}
+            indentLevel={indentLevel}
+            selected={lit}
+            disclosure={disclosure}
+            rowOwnsSurface
+            onBeforeNavigate={onBeforeNavigate}
+          />
+        </View>
       )}
     </ThreadOutlineRow>
   ));
 }
 
-/** The lines as an outline; only these follow which thread is on screen. */
+/** The lines as an outline, each on its tree line. */
 function OutlinedThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: ThreadLinesProps) {
   const openThread = useOpenThread(workspace);
   return rows.map((row) => (
@@ -928,6 +929,8 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foreground,
   },
   outlinedTrigger: { flex: 1, minWidth: 0 },
+  // Takes the row's width beside the helper count, so a long title shortens and its state stays.
+  stockLine: { flex: 1, minWidth: 0 },
   titleClip: {
     flex: 1,
     minWidth: 0,
