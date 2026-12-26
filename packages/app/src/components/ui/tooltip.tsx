@@ -435,6 +435,9 @@ export function TooltipTrigger({
   // After a tap, a browser whose mouse rests elsewhere sends a mouse-out of its own, without a
   // pointer type. Only a real mouse or pen leaving may close what a finger opened.
   const touchPressedRef = useRef(false);
+  useEffect(() => {
+    if (!ctx.open) touchPressedRef.current = false;
+  }, [ctx.open]);
   const handleHoverIn = useCallback(
     (e?: unknown) => {
       if (isCallable(onHoverIn)) onHoverIn(e);
@@ -487,10 +490,14 @@ export function TooltipTrigger({
       }
       if (ctx.openOnPress) {
         clearOpenTimer();
-        touchPressedRef.current = isTouchPress(e);
+        const tapped = isTouchPress(e);
+        // With a mouse resting elsewhere, every tap brings a mouse-over just before its click, so
+        // that alone does not mean a mouse opened what this tap should close.
+        const closesTap = tapped && touchPressedRef.current && ctx.open;
+        touchPressedRef.current = tapped;
         const hoverOpened = openedByHoverRef.current;
         openedByHoverRef.current = false;
-        ctx.setOpen(ctx.touch && !hoverOpened ? !ctx.open : true);
+        ctx.setOpen(ctx.touch && (closesTap || !hoverOpened) ? !ctx.open : true);
         return;
       }
       close();

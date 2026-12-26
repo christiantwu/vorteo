@@ -200,6 +200,21 @@ describe("TooltipTrigger", () => {
     send("click", "touch");
     send("mouseout");
     expect(changed).toHaveBeenLastCalledWith(true);
+    // The next tap brings a mouse-over again, and still closes it.
+    send("mouseover");
+    send("click", "touch");
+    expect(changed).toHaveBeenLastCalledWith(false);
+    send("mouseout");
+    // Closed by a tap elsewhere, it opens again on the next tap.
+    send("mouseover");
+    send("click", "touch");
+    expect(changed).toHaveBeenLastCalledWith(true);
+    act(() => document.body.dispatchEvent(new window.MouseEvent("pointerdown", { bubbles: true })));
+    expect(changed).toHaveBeenLastCalledWith(false);
+    send("mouseout");
+    send("mouseover");
+    send("click", "touch");
+    expect(changed).toHaveBeenLastCalledWith(true);
     // A mouse that was on the trigger and leaves still closes it, before and after a click.
     send("pointerout", "mouse");
     expect(changed).toHaveBeenLastCalledWith(false);
