@@ -188,6 +188,26 @@ describe("TooltipTrigger", () => {
     expect(changed).toHaveBeenLastCalledWith(true);
     pressTrigger();
     expect(changed).toHaveBeenLastCalledWith(false);
+
+    // With a mouse resting elsewhere, the browser follows a tap with a mouse-out of its own.
+    const trigger = container?.querySelector('[data-testid="trigger"]');
+    const send = (type: string, pointerType?: string) => {
+      const event = new window.MouseEvent(type, { bubbles: true });
+      if (pointerType) Object.defineProperty(event, "pointerType", { value: pointerType });
+      act(() => trigger?.dispatchEvent(event));
+    };
+    send("mouseover");
+    send("click", "touch");
+    send("mouseout");
+    expect(changed).toHaveBeenLastCalledWith(true);
+    // A mouse that was on the trigger and leaves still closes it, before and after a click.
+    send("pointerout", "mouse");
+    expect(changed).toHaveBeenLastCalledWith(false);
+    send("pointerover", "mouse");
+    send("click", "mouse");
+    expect(changed).toHaveBeenLastCalledWith(true);
+    send("mouseout");
+    expect(changed).toHaveBeenLastCalledWith(false);
   });
   it.each(["wide touch", "compact"])("shows pointer hover labels on a %s screen", (mode) => {
     touchState.enabled = mode === "wide touch";

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
+import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { SettingsStatusLine } from "@/components/settings/settings-status-line";
@@ -150,8 +151,8 @@ export function HostRestartControls({ host }: { host: HostProfile }) {
         </Button>
       </View>
       {terminalsSurviveRestart ? (
-        <View style={settingsStyles.row}>
-          <View style={settingsStyles.rowContent}>
+        <View style={[settingsStyles.row, styles.wrappingRow]}>
+          <View style={styles.wrappingRowContent}>
             <Text style={settingsStyles.rowHint}>
               {t("settings.host.daemon.restart.closeTerminalsHint")}
             </Text>
@@ -170,3 +171,15 @@ export function HostRestartControls({ host }: { host: HostProfile }) {
     </View>
   );
 }
+
+const styles = StyleSheet.create((theme) => ({
+  // The button is about as wide as a phone's row, so it moves below the text there.
+  wrappingRow: { flexWrap: "wrap", rowGap: theme.spacing[3] },
+  wrappingRowContent: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 200,
+    minWidth: 0,
+    marginRight: theme.spacing[3],
+  },
+}));

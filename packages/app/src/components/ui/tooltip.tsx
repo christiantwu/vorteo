@@ -115,6 +115,13 @@ function isHoverPointer(event: unknown): boolean {
   return typeof type === "string" && type.startsWith("mouse");
 }
 
+function isTouchPress(event: unknown): boolean {
+  if (!event || typeof event !== "object") return false;
+  const native = Reflect.get(event, "nativeEvent");
+  const source = native && typeof native === "object" ? native : event;
+  return Reflect.get(source, "pointerType") === "touch";
+}
+
 function isCallable(fn: unknown): fn is (...args: unknown[]) => void {
   return typeof fn === "function";
 }
@@ -425,6 +432,9 @@ export function TooltipTrigger({
   // On a narrow window with a mouse, hover opens the tooltip just before the click that should
   // show it; that click must not toggle it shut. Only a press-opened tooltip toggles closed.
   const openedByHoverRef = useRef(false);
+  // After a tap, a browser whose mouse rests elsewhere sends a mouse-out of its own, without a
+  // pointer type. Only a real mouse or pen leaving may close what a finger opened.
+  const touchPressedRef = useRef(false);
   const handleHoverIn = useCallback(
     (e?: unknown) => {
       if (isCallable(onHoverIn)) onHoverIn(e);
@@ -441,7 +451,8 @@ export function TooltipTrigger({
     (e?: unknown) => {
       if (isCallable(onHoverOut)) onHoverOut(e);
       openedByHoverRef.current = false;
-      if (!ctx.touch || isHoverPointer(e)) close();
+      const left = touchPressedRef.current ? isMousePointer(e) : isHoverPointer(e);
+      if (!ctx.touch || left) close();
     },
     [onHoverOut, close, ctx.touch],
   );
@@ -476,6 +487,7 @@ export function TooltipTrigger({
       }
       if (ctx.openOnPress) {
         clearOpenTimer();
+        touchPressedRef.current = isTouchPress(e);
         const hoverOpened = openedByHoverRef.current;
         openedByHoverRef.current = false;
         ctx.setOpen(ctx.touch && !hoverOpened ? !ctx.open : true);
