@@ -4,6 +4,7 @@ import type { ProviderSubagentDescriptorPayload } from "@getpaseo/protocol/messa
 import { useOptionalPaneContext } from "@/panels/pane-context";
 import { useSessionStore } from "@/stores/session-store";
 import { refreshProviderSubagents, useProviderSubagentStore } from "./provider-store";
+import { launchesHelper, selectLaunchedHelper } from "./select";
 
 export interface ToolCallHelper {
   status: ProviderSubagentDescriptorPayload["status"];
@@ -20,11 +21,11 @@ export function useToolCallHelper(input: {
   serverId: string | undefined;
   agentId: string;
   callId: string;
+  toolName: string;
   detail: ToolCallDetail | undefined;
 }): ToolCallHelper | null {
-  const { serverId, agentId, callId, detail } = input;
-  const launches = detail?.type === "sub_agent" && serverId !== undefined;
-  const childSessionId = detail?.type === "sub_agent" ? detail.childSessionId : undefined;
+  const { serverId, agentId, callId, toolName, detail } = input;
+  const launches = launchesHelper(toolName, detail) && serverId !== undefined;
   const pane = useOptionalPaneContext();
   const openPreferredTarget = pane?.openPreferredTarget;
   const client = useSessionStore((state) =>
@@ -38,15 +39,9 @@ export function useToolCallHelper(input: {
     void refreshProviderSubagents(client, serverId, agentId).catch(() => undefined);
   }, [agentId, client, serverId]);
 
-  const descriptor = useProviderSubagentStore((state) => {
-    if (!launches) return null;
-    const prefix = `${serverId}\0${agentId}\0`;
-    for (const [key, candidate] of state.descriptors) {
-      if (!key.startsWith(prefix)) continue;
-      if (candidate.toolCallId === callId || candidate.id === childSessionId) return candidate;
-    }
-    return null;
-  });
+  const descriptor = useProviderSubagentStore((state) =>
+    launches ? selectLaunchedHelper(state, { serverId, agentId, callId, detail }) : null,
+  );
 
   const subagentId = descriptor?.id;
   const open = useCallback(() => {

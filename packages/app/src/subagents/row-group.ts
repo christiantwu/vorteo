@@ -88,6 +88,9 @@ export function managedWorkerBucket(worker: ManagedWorkerFacts): SidebarStatusKe
   });
 }
 
+/** The wait reason a task in review gives (`describeOwnWaitReason`). */
+export const REVIEW_WAIT_REASON = "waiting for review";
+
 /** The wait reason a blocked task alone gives (`describeOwnWaitReason`); a Review item waits. */
 function isTaskOnlyWait(reason: string | null | undefined): boolean {
   return reason === "blocked task";

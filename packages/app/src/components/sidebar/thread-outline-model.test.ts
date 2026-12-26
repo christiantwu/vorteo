@@ -108,12 +108,14 @@ describe("a thread line in an outline", () => {
     expect(resolveThreadLineOutline({ ...base, open: helperOpen })).toEqual({
       lit: false,
       pill: true,
+      foldsOut: true,
       expanded: true,
     });
     // Outlines not offered: the thread that owns the helper is lit, so the place is never lost.
     expect(resolveThreadLineOutline({ ...base, outlines: false, open: helperOpen })).toEqual({
       lit: true,
       pill: false,
+      foldsOut: false,
       expanded: false,
     });
   });
@@ -123,6 +125,7 @@ describe("a thread line in an outline", () => {
     expect(resolveThreadLineOutline({ ...base, unfolded: false, open: helperOpen })).toEqual({
       lit: true,
       pill: true,
+      foldsOut: true,
       expanded: false,
     });
   });
@@ -135,5 +138,18 @@ describe("a thread line in an outline", () => {
     expect(resolveThreadLineOutline({ ...base, unfolded: true, open: nothingOpen }).expanded).toBe(
       true,
     );
+  });
+
+  it("folds out a thread that has system sub-agents alone, without a count of threads", () => {
+    const alone = { ...base, helperCount: 0, hasSystemHelpers: true, open: nothingOpen };
+    expect(resolveThreadLineOutline(alone)).toEqual({
+      lit: false,
+      pill: false,
+      foldsOut: true,
+      expanded: false,
+    });
+    expect(resolveThreadLineOutline({ ...alone, unfolded: true }).expanded).toBe(true);
+    // The folder list has rows of its own for these, so nothing folds out here.
+    expect(resolveThreadLineOutline({ ...alone, outlines: false }).foldsOut).toBe(false);
   });
 });

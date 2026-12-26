@@ -57,6 +57,10 @@ describe("what opening a thread does to the folder sidebar", () => {
     const again = open(foldedNow, QUOTE, 2);
     expect(folded(again)).toEqual(["roof"]);
     expect(again.toShow?.key).toBe(QUOTE.key);
+    // Asking for the threads it started shows it the same way.
+    const family = openThread(foldedNow, { ...QUOTE, requestId: null, familyAsked: true });
+    expect(folded(family)).toEqual(["roof"]);
+    expect(family.toShow?.key).toBe(QUOTE.key);
   });
 
   test("R4 folding a folder the thread is not in leaves the thread shown", () => {

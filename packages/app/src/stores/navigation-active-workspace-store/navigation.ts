@@ -129,6 +129,22 @@ function resolveWorkspaceInput(
 }
 
 /**
+ * The workspace that keeps a tab, by its layout key, and the tab as that workspace names it. Null
+ * while the workspace or the saved layout is still loading.
+ */
+export function findWorkspaceTabHome(
+  requested: { serverId: string; workspaceId: string; target: WorkspaceTabTarget },
+  deps: ResolveWorkspaceDeps,
+): { workspaceKey: string; target: WorkspaceTabTarget } | null {
+  const { input, resolvedWorkspaceId, shouldDeferOpen } = resolveWorkspaceInput(requested, deps);
+  if (shouldDeferOpen || !resolvedWorkspaceId) return null;
+  return {
+    workspaceKey: `${input.serverId}:${resolvedWorkspaceId}`,
+    target: input.target ?? requested.target,
+  };
+}
+
+/**
  * Opens a tab in a workspace the user is not looking at, for work that finished after they moved
  * on. The workspace shows it on their next visit; the route and the phone's panels stay put.
  */

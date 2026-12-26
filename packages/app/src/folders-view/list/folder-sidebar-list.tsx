@@ -22,6 +22,7 @@ import {
   useSidebarScrollTopController,
 } from "@/components/sidebar/list-reach";
 import { useSidebarModel } from "@/components/sidebar/sidebar-model";
+import { SystemHelpersSection } from "@/components/sidebar/system-helpers";
 import { useOpenThread } from "@/components/sidebar/thread-outline";
 import { NO_OPEN_THREAD } from "@/components/sidebar/thread-outline-model";
 import { useThreadOrder } from "@/components/sidebar/thread-order";
@@ -35,6 +36,7 @@ import type { FolderCollapseInput } from "@/folders-view/model/actions";
 import { collectFocusedSpaceKeys } from "@/folders-view/model/focus-world";
 import { buildDemoFolderTree } from "@/folders-view/model/demo";
 import {
+  addSystemHelperRows,
   buildFolderTree,
   foldFinishedHelpers,
   limitStartedThreads,
@@ -52,6 +54,7 @@ import { SidebarFocusProvider } from "@/sidebar-focus/context";
 import { useThreadFoldersSupported } from "@/sidebar-folders/actions";
 import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import type { Agent } from "@/stores/session-store";
+import { systemHelperParentKey, useSystemHelperParents } from "@/subagents/system-helpers";
 import type { FolderSidebarThread } from "../state/folder-view-threads";
 import { useFolderThreadFoldStore } from "../state/thread-fold-store";
 import { useDrawnTreeState } from "../state/use-drawn-tree-state";
@@ -90,8 +93,6 @@ type SidebarRow = SidebarListRow<FolderSidebarThread>;
 
 /** How many rows one group under a starter shows before the rest go behind a line. */
 const STARTED_GROUP_LIMIT = 8;
-/** A starter with fewer threads than this has no line of choices: its rows fit as they are. */
-const STARTED_FILTER_MINIMUM = 9;
 
 function needsYou(thread: FolderSidebarThread): boolean {
   return threadNeedGroup(thread) <= 1;
@@ -101,24 +102,43 @@ function isWorking(thread: FolderSidebarThread): boolean {
   return thread.row.state === "running";
 }
 
+function allStartedThreads(): "all" {
+  return "all";
+}
+
 /** A run of a graph that is going, or that went wrong and was not looked at, is never kept back. */
 function isAlwaysShown({ isRun, row }: FolderSidebarThread): boolean {
   return isRun === true && row.state !== "done";
 }
 
+/** Whether a thread has system sub-agents to list: some at work, or some this app knows of. */
+function useHasSystemHelpers(): (thread: FolderSidebarThread) => boolean {
+  const listed = useSystemHelperParents();
+  return useCallback(
+    ({ serverId, id, isRun, systemHelpersWork }) =>
+      !isRun && (systemHelpersWork === true || listed.has(systemHelperParentKey(serverId, id))),
+    [listed],
+  );
+}
+
 /**
  * The rows as drawn: each starter's finished threads behind their one line and, on the standard
- * themes, each group under an open starter cut to its newest few and narrowed to the owner's choice.
+ * themes, each group under an open starter cut to its newest few. The per-starter Needs you /
+ * Working / All filter row is omitted on standard themes (the top Active / All switch serves that
+ * role), so persisted per-starter filters never hide rows here.
+ * An open thread's system sub-agents come first under it.
  */
 function useListRows(
   focus: FolderFocus<FolderSidebarThread>,
   finished: ReturnType<typeof presentFolderSidebar>["finished"],
+  hasSystemHelpers: (thread: FolderSidebarThread) => boolean,
 ): SidebarRow[] {
+  const opened = useFolderThreadFoldStore((state) => state.opened);
+  const focusedKey = focus.thread?.key ?? null;
   const finishedShown = useFolderThreadFoldStore((state) => state.finishedShown);
   const groupsShown = useFolderThreadFoldStore((state) => state.groupsShown);
-  const filters = useFolderThreadFoldStore((state) => state.filters);
   const limits = !useIsDockedChrome();
-  return useMemo(() => {
+  const threads = useMemo(() => {
     const rows = foldFinishedHelpers(focus.rows, finished, (key) => finishedShown[key] === true);
     if (!limits) return rows;
     return limitStartedThreads(rows, {
@@ -127,11 +147,20 @@ function useListRows(
       isWorking,
       isAlwaysShown,
       limit: STARTED_GROUP_LIMIT,
-      filterMinimum: STARTED_FILTER_MINIMUM,
-      filterOf: (starterKey) => filters[starterKey] ?? "all",
+      filterMinimum: Number.POSITIVE_INFINITY,
+      filterOf: allStartedThreads,
       showsAll: (starterKey, group) => groupsShown[moreRowKey(starterKey, group)] === true,
     });
-  }, [filters, finished, finishedShown, focus.rows, groupsShown, limits]);
+  }, [finished, finishedShown, focus.rows, groupsShown, limits]);
+  return useMemo(
+    () =>
+      addSystemHelperRows(
+        threads,
+        ({ key, node }) =>
+          (opened[key] === true || key === focusedKey) && hasSystemHelpers(node.thread),
+      ),
+    [focusedKey, hasSystemHelpers, opened, threads],
+  );
 }
 
 interface FolderSidebarRenderers {
@@ -169,6 +198,7 @@ interface FolderSidebarRowsProps extends FolderSidebarRenderers {
   focus: FolderFocus<FolderSidebarThread>;
   /** The rows to draw (`useListRows`). */
   rows: SidebarRow[];
+  hasSystemHelpers: (thread: FolderSidebarThread) => boolean;
   /** Drop by position on the web; without it the rows are a plain list (native, the Demo). */
   treeDrop?: DraggableListTreeDrop<{ depth: number }, SidebarDropPlacement>;
   projectNames: ReadonlyMap<string, string>;
@@ -293,6 +323,15 @@ const FolderListRow = memo(function FolderListRow({
       indentLevel: row.level,
     });
   }
+  if (row.kind === "system") {
+    return createElement(SystemHelpersSection, {
+      serverId: row.serverId,
+      agentId: row.agentId,
+      indentLevel: row.level,
+      openByDefault: !row.besideThreads,
+      onBeforeNavigate,
+    });
+  }
   const own = row.thread.row;
   // Folded, a thread's row also counts what waits for the owner in the threads under it.
   const openQuestions = own.openQuestions + (row.fold === "folded" ? row.questionsBelow : 0);
@@ -342,6 +381,7 @@ function FolderSidebarRows({
   summaries,
   focus,
   rows,
+  hasSystemHelpers,
   projectNames,
   workspaceEntries,
   listTopComponent,
@@ -387,6 +427,7 @@ function FolderSidebarRows({
           isPlacedByHand,
           starterTitleOf,
           openedThreads,
+          hasSystemHelpers,
           focusedThread: focus.thread,
         }),
       ),
@@ -394,6 +435,7 @@ function FolderSidebarRows({
       focus.projectFolders,
       focus.thread,
       openedThreads,
+      hasSystemHelpers,
       folderMenuFacts,
       isPlacedByHand,
       starterTitleOf,
@@ -707,7 +749,8 @@ export function FolderSidebarList({
   });
   const dragOpen = useFoldersOpenedByDrag(focus.rows);
   const shownFocus = useMemo(() => ({ ...focus, rows: dragOpen.rows }), [dragOpen.rows, focus]);
-  const rows = useListRows(shownFocus, sidebar.finished);
+  const hasSystemHelpers = useHasSystemHelpers();
+  const rows = useListRows(shownFocus, sidebar.finished, hasSystemHelpers);
   const openSpace = useSpaceTap({
     tree: sidebar.everyFolder,
     spaces: allWorkspaceEntriesByKey,
@@ -748,6 +791,7 @@ export function FolderSidebarList({
           summaries={sidebar.summaries}
           focus={shownFocus}
           rows={rows}
+          hasSystemHelpers={hasSystemHelpers}
           // A focused thread's rows are its own threads, which have no place to be dropped into.
           treeDrop={focus.thread ? undefined : treeDrop}
           projectNames={projectNames}
@@ -841,7 +885,8 @@ export function FolderSidebarListForDemo({
     projectFolders: focus.projectFolders,
     leaveFocus: () => focus.controller.focusOn(null),
   });
-  const rows = useListRows(focus, presentation.finished);
+  const hasSystemHelpers = useHasSystemHelpers();
+  const rows = useListRows(focus, presentation.finished, hasSystemHelpers);
   const openSpace = useSpaceTap({
     tree,
     spaces: workspaceEntries,
@@ -871,6 +916,7 @@ export function FolderSidebarListForDemo({
           summaries={summaries}
           focus={focus}
           rows={rows}
+          hasSystemHelpers={hasSystemHelpers}
           projectNames={projectNames}
           workspaceEntries={workspaceEntries}
           folderMenuFacts={folderMenuFacts}

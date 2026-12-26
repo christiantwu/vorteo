@@ -9,7 +9,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { expect, test, type Page } from "../support/fixtures";
 import { seedMockAgentWorkspace, openAgentRoute } from "../support/helpers/mock-agent";
 import { expectAgentTabActive } from "../support/helpers/launcher";
@@ -287,19 +286,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
   const previous = await client.getDaemonConfig();
   let heavyJob: { stop(): Promise<void> } | null = null;
   try {
-    const childIds: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const child = await agent.client.createAgent({
-        provider: "mock",
-        cwd: agent.cwd,
-        workspaceId: agent.workspaceId,
-        title: `Card child ${i}`,
-        modeId: "load-test",
-        model: "e2e-fast-stream",
-        labels: { [PARENT_AGENT_ID_LABEL]: agent.agentId },
-      });
-      childIds.push(child.id);
-    }
     await client.mutateMessageQueue(agent.agentId, {
       kind: "pause",
       paused: true,
@@ -422,7 +408,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
       "agent-task-progress-card",
       "agent-journal-card",
       "build-queue-card",
-      "subagents-card",
       "shared-message-queue",
     ];
     for (const id of ids) await expect(stack.getByTestId(id)).toBeAttached();
@@ -498,12 +483,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
       await expect(entries).toHaveCount(2);
 
       await checkDisclosures(stack);
-      const toggle = stack.getByTestId("subagents-group-paseo-toggle");
-      await expect(stack.getByTestId("subagents-track-archive-finished")).toBeVisible();
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-expanded", "false");
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-expanded", "true");
     }
     await page.reload();
     await expect(entries).toHaveCount(2);
@@ -549,7 +528,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
     await expect(entries).toHaveCount(3);
     await page.setViewportSize({ width: 1400, height: 900 });
     await revealSupportingCards(page, 1400);
-    await expect(stack.getByTestId("subagents-card")).toBeAttached();
     const resizeHandle = page.getByTestId("workspace-explorer-sidebar-resize-handle");
     const resizeCards = async (offset: number) => {
       const handle = (await resizeHandle.boundingBox())!;
@@ -575,15 +553,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
     await expect(narrowGoal.getByTestId("agent-goal-toggle-metadata")).toBeVisible();
     await pill.click();
     await expect(pill).toHaveCount(0);
-    // Finished threads fold into one row.
-    const finished = stack.getByTestId("subagents-track-finished-fold");
-    await finished.click();
-    await expect(finished).toHaveAttribute("aria-expanded", "true");
-    await stack.getByTestId(`subagents-track-row-${childIds[0]}`).click();
-    await expectAgentTabActive(page, childIds[0]);
-    await expect(
-      page.getByText("Queued after progress", { exact: true }).filter({ visible: true }),
-    ).toHaveCount(0);
   } catch (error) {
     console.error(String(error));
     await page.screenshot({
@@ -641,7 +610,6 @@ async function checkCollapsedGrid(page: Page) {
     "checklist-toggle",
     "agent-journal-toggle",
     "build-queue-toggle",
-    "subagents-group-paseo-toggle",
   ];
   for (const width of [1800, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });
@@ -1229,17 +1197,6 @@ test("shared card group and thread resize independently and preserve saved width
         attachments: [],
       });
     }
-    for (let i = 0; i < 5; i++) {
-      await agent.client.createAgent({
-        provider: "mock",
-        cwd: agent.cwd,
-        workspaceId: agent.workspaceId,
-        title: `Column worker ${i}`,
-        modeId: "load-test",
-        model: "e2e-fast-stream",
-        labels: { [PARENT_AGENT_ID_LABEL]: agent.agentId },
-      });
-    }
     await openAgentRoute(page, agent);
     const cards = page.getByTestId("workspace-supporting-cards");
     const text = page.getByTestId("thread-text-column");
@@ -1313,7 +1270,7 @@ test("shared card group and thread resize independently and preserve saved width
     // The queue stays in the conversation whether or not the sidebar is open (b5ee41fb8).
     await expect(cards.getByTestId("shared-message-queue")).toHaveCount(0);
     await expect(text.getByTestId("shared-message-queue")).toBeVisible();
-    const movedToggles = ["checklist-toggle", "subagents-group-paseo-toggle"];
+    const movedToggles = ["checklist-toggle"];
     const queueToggle = text.getByTestId("message-queue-toggle");
     if ((await queueToggle.getAttribute("aria-expanded")) === "true") await queueToggle.click();
     for (const id of movedToggles) {
@@ -1342,7 +1299,7 @@ test("shared card group and thread resize independently and preserve saved width
     await text.getByTestId("message-queue-toggle").click();
     await expect
       .poll(async () => (await box(text.getByTestId("shared-message-queue"))).height)
-      .toBeCloseTo((await box(text.getByTestId("subagents-card"))).height, 0);
+      .toBeCloseTo((await box(text.getByTestId("agent-task-progress-card"))).height, 0);
     await page.getByTestId("agent-chat-scroll").evaluate((node) => {
       node.scrollTop = node.scrollHeight;
     });

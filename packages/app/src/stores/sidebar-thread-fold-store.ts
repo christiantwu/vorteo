@@ -13,6 +13,7 @@ interface SidebarThreadFoldState {
   /** Workspaces whose threads are folded out under their sidebar row. */
   openWorkspaceKeys: ReadonlySet<string>;
   toggleWorkspaceThreads: (workspaceKey: string) => void;
+  openWorkspaceThreads: (workspaceKey: string) => void;
   clearAllWorkspaceThreads: () => void;
 }
 
@@ -32,6 +33,12 @@ export const useSidebarThreadFoldStore = create<SidebarThreadFoldState>()(
           else next.add(workspaceKey);
           return { openWorkspaceKeys: next };
         }),
+      openWorkspaceThreads: (workspaceKey) =>
+        set((state) =>
+          state.openWorkspaceKeys.has(workspaceKey)
+            ? state
+            : { openWorkspaceKeys: new Set(state.openWorkspaceKeys).add(workspaceKey) },
+        ),
       clearAllWorkspaceThreads: () =>
         set((state) =>
           state.openWorkspaceKeys.size === 0 ? state : { openWorkspaceKeys: new Set() },

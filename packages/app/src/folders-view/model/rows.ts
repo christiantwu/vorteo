@@ -573,11 +573,22 @@ export interface FolderViewMoreRow {
   hidden: number;
 }
 
+/** Where an open thread lists its system sub-agents, which are not threads. */
+export interface FolderViewSystemRow<T extends FolderViewThread> {
+  kind: "system";
+  key: string;
+  depth: number;
+  thread: T;
+  /** The thread also has threads under it, so its sub-agents wait behind their line. */
+  besideThreads: boolean;
+}
+
 export type FolderListRow<T extends FolderViewThread> =
   | FolderViewRow<T>
   | FolderViewFinishedRow<T>
   | FolderViewFilterRow
-  | FolderViewMoreRow;
+  | FolderViewMoreRow
+  | FolderViewSystemRow<T>;
 
 /** Whether a list row is a folder or a thread: a row of the tree, not a line the list adds. */
 export function isTreeRow<T extends FolderViewThread>(
@@ -588,6 +599,26 @@ export function isTreeRow<T extends FolderViewThread>(
 
 export function moreRowKey(starterKey: FolderViewThreadKey, group: number): string {
   return `more:${group}:${starterKey}`;
+}
+
+/** The rows with a place for system sub-agents right under each open thread that has them. */
+export function addSystemHelperRows<T extends FolderViewThread>(
+  rows: readonly FolderListRow<T>[],
+  listsThem: (row: FolderViewThreadRow<T>) => boolean,
+): FolderListRow<T>[] {
+  return rows.flatMap((row) => {
+    if (row.kind !== "thread" || !listsThem(row)) return [row];
+    return [
+      row,
+      {
+        kind: "system" as const,
+        key: `system:${row.key}`,
+        depth: row.depth + 1,
+        thread: row.node.thread,
+        besideThreads: row.node.helpers.length > 0,
+      },
+    ];
+  });
 }
 
 export function finishedRowKey(starterKey: FolderViewThreadKey): string {
