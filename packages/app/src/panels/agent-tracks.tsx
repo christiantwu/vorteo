@@ -41,9 +41,7 @@ export const AgentTracks = memo(function AgentTracks({
     <>
       {parentAgentId ? (
         <CardColumnAccessory>
-          <View style={styles.pills}>
-            <ParentAgentPill serverId={serverId} parentAgentId={parentAgentId} />
-          </View>
+          <ParentAgentPill serverId={serverId} parentAgentId={parentAgentId} />
         </CardColumnAccessory>
       ) : null}
       <OpenQuestionsCard key={`questions:${agentId}`} serverId={serverId} agentId={agentId} />
