@@ -77,9 +77,10 @@ export function SegmentedControl<T extends string>({
   const labelSizeStyle = sizeStyles.label;
   const iconSize = controlIconSize[size];
 
+  const outerStyle = useMemo(() => (style ? [styles.outer, style] : styles.outer), [style]);
   const containerStyle = useMemo(
-    () => [styles.container, containerSizeStyle, style],
-    [containerSizeStyle, style],
+    () => [styles.container, containerSizeStyle],
+    [containerSizeStyle],
   );
 
   const containerRef = useRef<View>(null);
@@ -90,32 +91,34 @@ export function SegmentedControl<T extends string>({
     options.find((option) => !option.disabled)?.value;
 
   return (
-    <View
-      ref={containerRef}
-      style={containerStyle}
-      testID={testID}
-      role="radiogroup"
-      accessibilityLabel={accessibilityLabel}
-      aria-describedby={describedBy}
-    >
-      {options.map((option) => {
-        const isSelected = option.value === value;
+    <View style={outerStyle}>
+      <View
+        ref={containerRef}
+        style={containerStyle}
+        testID={testID}
+        role="radiogroup"
+        accessibilityLabel={accessibilityLabel}
+        aria-describedby={describedBy}
+      >
+        {options.map((option) => {
+          const isSelected = option.value === value;
 
-        return (
-          <SegmentItem
-            key={option.value}
-            option={option}
-            isSelected={isSelected}
-            isTabStop={option.value === tabStop}
-            iconSize={iconSize}
-            hideLabels={hideLabels}
-            segmentSizeStyle={segmentSizeStyle}
-            labelSizeStyle={labelSizeStyle}
-            currentValue={value}
-            onValueChange={onValueChange}
-          />
-        );
-      })}
+          return (
+            <SegmentItem
+              key={option.value}
+              option={option}
+              isSelected={isSelected}
+              isTabStop={option.value === tabStop}
+              iconSize={iconSize}
+              hideLabels={hideLabels}
+              segmentSizeStyle={segmentSizeStyle}
+              labelSizeStyle={labelSizeStyle}
+              currentValue={value}
+              onValueChange={onValueChange}
+            />
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -277,11 +280,21 @@ const styles = StyleSheet.create((theme) => {
   const geometry = createControlGeometry(theme);
 
   return {
+    // Transparent row wrapper keeps the visible outer pill track sized to its segments even inside
+    // column parents (which default to stretch), without overriding vertical centering in row parents.
+    outer: {
+      flexDirection: "row",
+      alignItems: "center",
+    },
+    // Standard themes wrap the full selector in a subtle outer highlight capsule so adjacent
+    // radio options clearly read as one grouped control; docked (Strata) themes keep their own
+    // hairline-framed layout untouched.
     container: {
       flexDirection: "row",
       alignItems: "center",
-      backgroundColor: "transparent",
-      gap: theme.spacing[1],
+      backgroundColor: theme.docked ? "transparent" : theme.colors.interactionHighlight,
+      borderRadius: theme.docked ? 0 : theme.borderRadius.full,
+      gap: theme.docked ? theme.spacing[1] : theme.spacing[0.5],
     },
     containerSm: {
       ...geometry.segmentedContainerSm,
@@ -304,9 +317,9 @@ const styles = StyleSheet.create((theme) => {
     segmentMd: {
       ...geometry.segmentedSegmentMd,
     },
-    // The standard themes mark the selected segment with a fill and its brighter label, never an
-    // outline. Themes that frame their controls keep the outline over the quieter fill. Every
-    // segment reserves the same border, so nothing shifts when the choice moves.
+    // The standard themes mark the selected segment with a bolder inner highlight over the outer
+    // track and a medium-weight label, never an outline. Themes that frame their controls keep the
+    // outline over the quieter fill. Every segment reserves the same border thickness.
     segmentSelected: {
       backgroundColor:
         theme.affordance === "hairline" ? theme.colors.surface3 : theme.colors.surface4,
@@ -335,6 +348,7 @@ const styles = StyleSheet.create((theme) => {
     },
     labelSelected: {
       color: theme.colors.foreground,
+      fontWeight: theme.docked ? theme.fontWeight.normal : theme.fontWeight.medium,
     },
     count: {
       fontVariant: ["tabular-nums"],
