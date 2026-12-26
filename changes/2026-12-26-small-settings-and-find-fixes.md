@@ -1,7 +1,7 @@
 ### Fixes
 
 - On a phone, the text under "Move threads on at" in an account's environment access keeps a readable width.
-- A refused "Remove from Host" shows its reason inside the card instead of running past the edge.
+- A refused "Remove from Host" shows its whole reason inside the card instead of running past the edge.
 - Switching a plugin on or off, or removing it, no longer fails the first time because the plugin had just added its own provider.
 - Escape closes Find the first time, even with the mouse resting on "Toggle replace".
 - If an account is switched off elsewhere while its sign-in window is open, the window says so instead of reporting a lost connection.

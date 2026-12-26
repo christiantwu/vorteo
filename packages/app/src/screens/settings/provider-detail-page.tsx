@@ -1792,6 +1792,7 @@ function ProviderConnectionActions({
   return (
     <View style={styles.connectionActions}>
       <SettingsStatusLine
+        unclipped
         testID={`shared-provider-remove-error-${provider.id}-${environment.serverId}`}
         message={error ? toErrorMessage(error) : null}
       />
