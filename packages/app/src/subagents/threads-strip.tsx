@@ -125,36 +125,37 @@ export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId:
   );
   const family = useStoreWithEqualityFn(useSessionStore, selectFamily, equal);
   const open = useCallback(() => showStartedThreads(serverId, agentId), [agentId, serverId]);
-  const system = useSystemHelpers(serverId, agentId);
+  const helpers = useSystemHelpers(serverId, agentId);
   // The Host reports how many work before it has listed them.
-  const systemWorking = Math.max(system.working, useWorkingSystemHelpers(serverId, agentId));
-  const systemCount = Math.max(system.rows.length, systemWorking);
+  const systemWorking = Math.max(helpers.working, useWorkingSystemHelpers(serverId, agentId));
+  const systemCount = Math.max(helpers.rows.length, systemWorking);
   const { count, needYou, working } = family;
   if (count + systemCount === 0) return null;
 
   const needs: string[] = [];
   if (needYou > 0) needs.push(t("sidebar.threadFamily.needYou", { count: needYou }));
   if (working > 0) needs.push(t("sidebar.threadFamily.working", { count: working }));
-  const systemLabel = t("subagents.providerCount", { count: systemCount });
+  // The line has room for the short name; a screen reader hears the full one.
+  const system = t("subagents.providerShort", { count: systemCount });
+  const systemName = t("subagents.providerCount", { count: systemCount });
   let state = family.state;
   let total = count === 1 ? t("subagents.pillLabelOne") : t("subagents.pillLabelMany", { count });
   let started = t("sidebar.threadFamily.started", { count });
   if (count === 0) {
-    total = systemLabel;
-    started = systemLabel;
-    if (system.failed > 0) needs.push(t("subagents.pillLabelFailed", { count: system.failed }));
-    if (systemWorking > 0) {
-      needs.push(t("subagents.pillLabelWorking", { count: systemWorking }));
-    }
-    state = systemHelpersState(system.failed, systemWorking);
-  } else if (systemCount > 0) {
-    needs.push(systemLabel);
+    total = system;
+    started = systemName;
+    if (helpers.failed > 0) needs.push(t("subagents.pillLabelFailed", { count: helpers.failed }));
+    if (systemWorking > 0) needs.push(t("subagents.pillLabelWorking", { count: systemWorking }));
+    state = systemHelpersState(helpers.failed, systemWorking);
   }
+  const listsBoth = count > 0 && systemCount > 0;
+  const shownNeeds = listsBoth ? [...needs, system] : needs;
+  const spokenNeeds = listsBoth ? [...needs, systemName] : needs;
   const show = count === 0 ? "sidebar.threadFamily.showSystem" : "sidebar.threadFamily.show";
   return (
     <PressHighlight
       accessibilityRole="button"
-      accessibilityLabel={`${[started, ...needs].join(", ")}. ${t(show)}`}
+      accessibilityLabel={`${[started, ...spokenNeeds].join(", ")}. ${t(show)}`}
       onPress={open}
       style={[
         taskCardStyles.surface,
@@ -169,7 +170,7 @@ export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId:
       </TaskCardRowIcon>
       <Text style={styles.counts} numberOfLines={1}>
         <Text style={styles.total}>{total}</Text>
-        {needs.map((need) => ` · ${need}`).join("")}
+        {shownNeeds.map((need) => ` · ${need}`).join("")}
       </Text>
       <ThemedChevronRight size={14} uniProps={mutedColorMapping} />
     </PressHighlight>

@@ -36,18 +36,20 @@ export function MoreThreadsLine({
       ? t("sidebar.threadFamily.showMore", { count: hidden })
       : t("sidebar.threadFamily.showFewer");
   return (
-    <PressHighlight
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={toggle}
-      style={[styles.more, sidebarIndentStyle(indentLevel, 0)]}
-      highlightStyle={styles.pressed}
-      testID={`folder-more-threads-${lineKey}`}
-    >
-      <Text style={styles.label} numberOfLines={1}>
-        {label}
-      </Text>
-    </PressHighlight>
+    <View style={sidebarIndentStyle(indentLevel, 0)}>
+      <PressHighlight
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        onPress={toggle}
+        style={styles.more}
+        highlightStyle={styles.pressed}
+        testID={`folder-more-threads-${lineKey}`}
+      >
+        <Text style={styles.label} numberOfLines={1}>
+          {label}
+        </Text>
+      </PressHighlight>
+    </View>
   );
 }
 

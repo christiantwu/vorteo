@@ -3453,10 +3453,12 @@ export const en = {
     pillLabelReadyToReview: "{{count}} ready to review",
     archiveFinishedAction: "Clear finished",
     providerTitle: "System sub-agents",
+    providerShort_one: "{{count}} sub-agent",
+    providerShort_other: "{{count}} sub-agents",
     providerCount: "System sub-agents ({{count}})",
     providerWorking_one: "{{count}} system sub-agent working",
     providerWorking_other: "{{count}} system sub-agents working",
-    clearFinishedProvider: "Clear finished system sub-agents",
+    clearFinishedProvider: "Clear finished sub-agents",
     providerInfo:
       "Created inside the coding provider’s session, outside Vorteo’s worker profile and concurrency controls. Model not reported means model metadata is missing. Dismiss hides finished children until this app reloads; it does not archive their sessions. Clear finished dismisses finished children in this section.",
     dismissAction: "Dismiss {{label}}",
