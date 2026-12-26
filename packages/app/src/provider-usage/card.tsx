@@ -1,4 +1,5 @@
 import { ProviderReconnectControl } from "./reconnect-control";
+import { providerConnectionAction } from "./connection-action";
 import { useMemo } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -40,6 +41,10 @@ function footerText(usage: ProviderUsage): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+/**
+ * `compact` is the card in a thread's context details. It offers a connection only when the usage
+ * itself asks for one, and no reset: accounts are managed in Settings.
+ */
 export function ProviderUsageCard({
   usage,
   compact = false,
@@ -89,13 +94,21 @@ export function ProviderUsageCard({
         usage={usage}
         serverId={serverId ?? null}
         name={usage.displayName}
+        offered={
+          !compact ||
+          providerConnectionAction({
+            providerId: usage.providerId,
+            providers: undefined,
+            usage,
+          }) !== null
+        }
       />
       {usage.error ? (
         <Text style={styles.error} accessibilityRole="alert">
           {toErrorMessage(usage.error)}
         </Text>
       ) : null}
-      {serverId && !disconnected ? (
+      {serverId && !disconnected && !compact ? (
         <ProviderResetControl
           serverId={serverId}
           providerId={usage.providerId}

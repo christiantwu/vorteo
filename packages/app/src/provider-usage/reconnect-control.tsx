@@ -64,7 +64,10 @@ export function ProviderReconnectControl({
   onOpenChange,
   renderTrigger,
   withdrawn,
+  offered,
 }: {
+  /** False leaves the button out until the caller has a reason to offer a connection. */
+  offered?: boolean;
   /**
    * The account is switched off, perhaps from another window while the dialog is open. The Host is
    * still there, so the dialog must not report a lost connection.
@@ -171,6 +174,7 @@ export function ProviderReconnectControl({
         renderTrigger(trigger)
       ) : (
         <ConnectionButton
+          offered={offered}
           claude={claude}
           serverId={serverId}
           action={action}
@@ -599,6 +603,7 @@ function useConnectionAction(
 }
 
 function ConnectionButton({
+  offered,
   claude,
   serverId,
   action,
@@ -609,6 +614,7 @@ function ConnectionButton({
   keep,
   onPress,
 }: {
+  offered: boolean | undefined;
   keep: boolean;
   claude: boolean;
   serverId: string | null;
@@ -619,6 +625,8 @@ function ConnectionButton({
   providerId: string;
   onPress(event: GestureResponderEvent): void;
 }) {
+  // A used button stays, so signing in from an open dialog does not remove it.
+  if (offered === false && !keep) return null;
   if (claude && shared && serverId && !claudeProviderConnectsToInstallation(providerId))
     return <AddClaudeAccountButton serverId={serverId} label="Add account" />;
   if (!action && !shared && !keep && !genericAccount) return null;

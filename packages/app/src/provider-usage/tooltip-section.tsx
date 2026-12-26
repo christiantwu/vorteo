@@ -11,7 +11,9 @@ export function VortonAgentUsage({ serverId, agentId }: { serverId: string; agen
     (state) => state.sessions[serverId]?.agents.get(agentId)?.provider,
   );
   const { view } = useProviderUsage(serverId, { refreshOnMount: true });
-  return <ProviderUsageTooltipSection view={view} activeProviderId={provider} />;
+  return (
+    <ProviderUsageTooltipSection serverId={serverId} view={view} activeProviderId={provider} />
+  );
 }
 
 function matchProvider(
@@ -27,9 +29,12 @@ function matchProvider(
 // Returns nothing when the active provider has no usage entry, so the meter's
 // own context section stays the whole tooltip.
 export function ProviderUsageTooltipSection({
+  serverId,
   view,
   activeProviderId,
 }: {
+  /** The Host the usage is from, where a reconnect started here signs in. */
+  serverId: string;
   view: ProviderUsageView;
   activeProviderId: string | null | undefined;
 }) {
@@ -57,7 +62,7 @@ export function ProviderUsageTooltipSection({
   return (
     <>
       <View style={styles.divider} />
-      <ProviderUsageCard usage={usage} compact />
+      <ProviderUsageCard usage={usage} serverId={serverId} compact />
     </>
   );
 }
