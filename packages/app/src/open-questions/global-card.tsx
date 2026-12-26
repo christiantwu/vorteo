@@ -84,6 +84,7 @@ import { isSystemFaultRow, systemRowLine, type SystemRow } from "./system-rows";
 import { useOpenSystemRow, useSystemRows } from "./use-system-rows";
 
 const HEADING_ICON = <TaskCardIcon kind="question" size={14} />;
+const ANSWERED_ICON = <TaskCardIcon kind="questionsAnswered" size={14} calm />;
 const FAULT_ICON = <TaskCardIcon kind="systemAttention" size={14} />;
 const ThemedMaximize = withUnistyles(Maximize2);
 const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
@@ -832,21 +833,19 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
   let gridState: "error" | "warning" | null = null;
   if (fault) gridState = "error";
   else if (count > 0) gridState = "warning";
-  const leadingIcon = useMemo(
-    () =>
-      docked ? (
-        HEADING_ICON
-      ) : (
-        <ThemedQuestionsBubble
-          count={count}
-          size={19}
-          state={gridState}
-          countTestID="global-open-questions-card-count"
-          uniProps={questionsBubbleIconProps}
-        />
-      ),
-    [count, docked, gridState],
-  );
+  const leadingIcon = useMemo(() => {
+    if (docked) return HEADING_ICON;
+    if (count <= 0) return ANSWERED_ICON;
+    return (
+      <ThemedQuestionsBubble
+        count={count}
+        size={19}
+        state={gridState}
+        countTestID="global-open-questions-card-count"
+        uniProps={questionsBubbleIconProps}
+      />
+    );
+  }, [count, docked, gridState]);
   if (!hasMembers) return null;
   return (
     <>

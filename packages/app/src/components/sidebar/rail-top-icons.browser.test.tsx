@@ -139,6 +139,18 @@ describe("SidebarRailTopIcons", () => {
       // Very short window keeps Questions under Search while leaving room for projects.
       await page.viewport(1280, 500);
       await expect.poll(ids).toEqual(["sidebar-rail-questions"]);
+
+      // Zero open questions swaps the count bubble for the rounder checkmark icon.
+      mocks.questions = { count: 0, fault: false, postponed: 2, state: null };
+      act(() => {
+        root.render(<SidebarRailTopIcons onExpand={onExpand} />);
+      });
+      expect(container.querySelector('[data-testid="questions-bubble-count"]')).toBeNull();
+      expect(
+        container
+          .querySelector('[data-testid="sidebar-rail-questions"]')
+          ?.getAttribute("aria-label"),
+      ).toBe("Questions · 2 postponed");
     } finally {
       act(() => root.unmount());
     }

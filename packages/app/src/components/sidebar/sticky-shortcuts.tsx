@@ -5,6 +5,7 @@ import {
   Globe,
   History,
   LayoutDashboard,
+  MessageCircleCheck,
   MessageCircleQuestion,
   Pin,
   Workflow,
@@ -67,6 +68,7 @@ const THEMED_ICONS = new Map(
     ...Object.values(PAGE_ICONS),
     GRAPHS_ICON,
     BUILD_QUEUE_ICON,
+    MessageCircleCheck,
     ...Object.values(SECTION_ICONS),
   ].map((icon) => [icon, withUnistyles(icon)] as const),
 );
@@ -283,31 +285,33 @@ function SectionShortcut({
     expandGlobalCard(kind, useGlobalCardsPresence.getState().exclusive);
   }, [kind, toTop]);
   const bubbleSize = metrics.iconSize + 2;
+  const openCount = count ?? 0;
+  const useCheckmarkIcon = kind === "globalQuestions" && !docked && openCount <= 0;
   const customIcon = useMemo(() => {
-    if (kind !== "globalQuestions" || docked) return undefined;
+    if (kind !== "globalQuestions" || docked || openCount <= 0) return undefined;
     return isWeb ? (
       <QuestionsBubbleIcon
-        count={count ?? 0}
+        count={openCount}
         size={bubbleSize}
         color="currentColor"
         countTestID="sidebar-shortcut-globalQuestions-count"
       />
     ) : (
       <ThemedQuestionsBubble
-        count={count ?? 0}
+        count={openCount}
         size={bubbleSize}
         uniProps={mutedColor}
         countTestID="sidebar-shortcut-globalQuestions-count"
       />
     );
-  }, [bubbleSize, count, docked, kind]);
+  }, [bubbleSize, docked, kind, openCount]);
   let baseLabel = t("sidebar.pinned.title");
   if (kind === "globalPreviews") baseLabel = "Live previews";
   else if (kind === "globalQuestions") baseLabel = "Questions";
   const label = state && detailLabel ? `${baseLabel} · ${detailLabel}` : baseLabel;
   return (
     <ShortcutButton
-      icon={icon}
+      icon={useCheckmarkIcon ? MessageCircleCheck : icon}
       customIcon={customIcon}
       customIconSize={customIcon ? bubbleSize : undefined}
       label={label}

@@ -1,5 +1,12 @@
 import { router, usePathname } from "expo-router";
-import { ChartGantt, Globe, LayoutDashboard, Workflow, type LucideIcon } from "lucide-react-native";
+import {
+  ChartGantt,
+  Globe,
+  LayoutDashboard,
+  MessageCircleCheck,
+  Workflow,
+  type LucideIcon,
+} from "lucide-react-native";
 import { useCallback, useContext, useMemo, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -29,6 +36,7 @@ const RAIL_BASE_HEIGHT = 472;
 const RAIL_BUTTON_HEIGHT = 44;
 
 const ThemedQuestionsBubble = withUnistyles(QuestionsBubbleIcon);
+const ThemedQuestionsClear = withUnistyles(MessageCircleCheck);
 const THEMED_ICONS = new Map(
   [Workflow, ChartGantt, Globe, LayoutDashboard].map(
     (icon) => [icon, withUnistyles(icon)] as const,
@@ -158,9 +166,26 @@ interface OptionalRailIcon {
   testID: string;
 }
 
+function QuestionsRailGlyph({ count, active }: { count: number; active: boolean }) {
+  const iconColor = active ? selectedColor : mutedColor;
+  if (count <= 0) {
+    return isWeb ? (
+      <MessageCircleCheck size={RAIL_ICON_SIZE} color="currentColor" />
+    ) : (
+      <ThemedQuestionsClear size={RAIL_ICON_SIZE} uniProps={iconColor} />
+    );
+  }
+  return isWeb ? (
+    <QuestionsBubbleIcon count={count} size={QUESTIONS_BUBBLE_SIZE} color="currentColor" />
+  ) : (
+    <ThemedQuestionsBubble count={count} size={QUESTIONS_BUBBLE_SIZE} uniProps={iconColor} />
+  );
+}
+
 /**
  * Top navigation icons in the minimized compact sidebar between Search and Schedules:
- * Questions (always immediately under Search, using the squared speech-bubble count icon),
+ * Questions (always immediately under Search, using the squared speech-bubble count icon when
+ * questions are waiting and the rounder checkmark icon at zero),
  * then Graphs, then Build queue, Live previews, and Dashboard, each carrying its subtle
  * colored state circle when attention or active status applies.
  */
@@ -261,19 +286,7 @@ export function SidebarRailTopIcons({
         onPress={openQuestions}
         testID="sidebar-rail-questions"
       >
-        {isWeb ? (
-          <QuestionsBubbleIcon
-            count={questions.count}
-            size={QUESTIONS_BUBBLE_SIZE}
-            color="currentColor"
-          />
-        ) : (
-          <ThemedQuestionsBubble
-            count={questions.count}
-            size={QUESTIONS_BUBBLE_SIZE}
-            uniProps={questionsActive ? selectedColor : mutedColor}
-          />
-        )}
+        <QuestionsRailGlyph count={questions.count} active={questionsActive} />
       </RailTopIconButton>
       {optionalIcons.slice(0, optionalSlots).map(({ key, ...item }) => (
         <LucideRailIconButton key={key} {...item} />
