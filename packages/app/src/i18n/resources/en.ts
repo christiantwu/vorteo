@@ -2524,6 +2524,7 @@ export const en = {
       filterNeedYou: "Needs you",
       filterWorking: "Working",
       filterAll: "All",
+      filterLabel: "Filter started threads",
       showFinished: "Show finished threads",
       hideFinished: "Hide finished threads",
       archiveFinished: "Archive finished threads",

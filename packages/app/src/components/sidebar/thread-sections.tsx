@@ -23,7 +23,7 @@ import { useSidebarModel } from "./sidebar-model";
 import { SIDEBAR_COUNTS_WIDTH, useSidebarWidth } from "./sidebar-width";
 
 export const THREAD_SECTION_HEADING_ID = "thread-section-heading";
-const HEADING_ICON = <TaskCardIcon kind="messages" size={14} calm />;
+const HEADING_ICON = <TaskCardIcon kind="messages" sidebar />;
 
 /** The lists' full names, for where the choice stands without its heading. */
 export const THREAD_SECTION_TITLES: Record<ThreadSection, string> = {

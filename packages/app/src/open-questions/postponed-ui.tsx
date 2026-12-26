@@ -2,6 +2,10 @@ import { CalendarClock, ChevronDown, ChevronRight, Undo2 } from "lucide-react-na
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { Text, View, type GestureResponderEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import {
+  SIDEBAR_UNIFIED_POSTPONED_SIZE,
+  SIDEBAR_UNIFIED_POSTPONED_STROKE,
+} from "@/components/sidebar/icon-metrics";
 import { useSidebarActionSize } from "@/components/sidebar/use-sidebar-action-size";
 import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
@@ -16,6 +20,14 @@ const ThemedChevronDown = withUnistyles(ChevronDown);
 const ThemedChevronRight = withUnistyles(ChevronRight);
 const QUESTION_ROW_HOVER_GROUP = "question-row";
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const postponedCountIconProps = (theme: Theme) =>
+  theme.docked
+    ? { size: 11, color: theme.colors.foregroundMuted }
+    : {
+        size: SIDEBAR_UNIFIED_POSTPONED_SIZE,
+        strokeWidth: SIDEBAR_UNIFIED_POSTPONED_STROKE,
+        color: theme.colors.foregroundMuted,
+      };
 
 function toggleLabel(postponed: boolean): string {
   return i18n.t(postponed ? "sidebar.questions.bringBack" : "sidebar.questions.postpone");
@@ -126,7 +138,7 @@ export function PostponedCount({ count }: { count: number }) {
           accessibilityLabel={label}
           testID="global-questions-postponed-count"
         >
-          <ThemedPostpone size={11} uniProps={mutedIcon} />
+          <ThemedPostpone uniProps={postponedCountIconProps} />
           <Text style={styles.countText}>{String(count)}</Text>
         </View>
       </TooltipTrigger>

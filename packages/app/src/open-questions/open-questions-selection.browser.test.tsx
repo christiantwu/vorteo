@@ -3,10 +3,12 @@ import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { useSessionStore } from "@/stores/session-store";
 import { AnsweredQuestions, OpenQuestion, OpenQuestionsCard } from "./card";
 import { useConversationTargetStore } from "./conversation-target";
+import { collectQuestionGallerySlides, QuestionMediaGalleryModal } from "./media-gallery";
+import { MediaOptionGrid } from "./media-option-grid";
 import { WHY_NESTED } from "./question-why.fixtures";
 
 vi.mock("expo-router", () => ({
@@ -228,8 +230,8 @@ describe("OpenQuestion text selection inside primary content region", () => {
       const controlIds = [
         "open-question-task-task-380",
         "open-question-option-q-choice-1-flush",
-        "open-question-add-note-q-choice-1-flush",
-        "open-question-other-q-choice-1",
+        "open-question-option-q-choice-1-__vorteo_other__",
+        "open-question-submit-q-choice-1",
         "open-question-delete-q-choice-1",
         "open-question-option-q-multi-1-headlights",
       ];
@@ -298,7 +300,7 @@ describe("OpenQuestion answers carry their own words", () => {
     }
   });
 
-  it("opens a box under the answer that needs words or gets a note, and sends both together", async () => {
+  it("uses the always-visible note field for needsNote, optional notes, and Other answer as an option", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -317,15 +319,17 @@ describe("OpenQuestion answers carry their own words", () => {
         );
       });
 
-      await page.getByRole("button", { name: "Change…" }).click();
+      const noteBox = page.getByTestId("open-question-note-q-review-3");
+      const sendBtn = page.getByTestId("open-question-submit-q-review-3");
+
+      // The note field is always present before any click; selecting Change requires words before sending.
+      await expect.element(noteBox).toBeVisible();
+      await page.getByRole("radio", { name: "Change" }).click();
       expect(onAnswer).not.toHaveBeenCalled();
-      await expect
-        .element(page.getByRole("button", { name: "Send Change" }))
-        .toHaveAttribute("aria-disabled", "true");
-      await page
-        .getByRole("textbox", { name: "Note for Change" })
-        .fill("Say Done, but keep the key");
-      await page.getByRole("button", { name: "Send Change" }).click();
+      await expect.element(sendBtn).toHaveAttribute("aria-disabled", "true");
+      await noteBox.fill("Say Done, but keep the key");
+      await expect.element(sendBtn).not.toHaveAttribute("aria-disabled", "true");
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({
           questionId: "q-review-3",
@@ -336,16 +340,16 @@ describe("OpenQuestion answers carry their own words", () => {
         }),
       );
 
-      // Review H1: tapping the answer itself, the habit the old Add note taught, keeps the words.
-      await page.getByRole("button", { name: "Add a note to Keep" }).click();
-      await page.getByRole("textbox", { name: "Note for Keep" }).fill("Looks right");
-      await page.getByRole("button", { name: "Keep, recommended", exact: true }).click();
+      // Switching between options preserves typed words and sends them with the chosen option.
+      await page.getByRole("radio", { name: "Keep, recommended", exact: true }).click();
+      await noteBox.fill("Looks right");
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({ optionIds: ["keep"], note: "Looks right" }),
       );
 
-      // Typed words are never dropped by a tap: tapping another one-tap answer takes them along.
-      await page.getByRole("button", { name: "Drop", exact: true }).click();
+      await page.getByRole("radio", { name: "Drop", exact: true }).click();
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({
           questionId: "q-review-3",
@@ -356,15 +360,35 @@ describe("OpenQuestion answers carry their own words", () => {
         }),
       );
 
-      // With the box closed, a one-tap answer still sends alone.
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await page.getByRole("button", { name: "Drop", exact: true }).click();
+      // Clearing the note lets an ordinary choice send alone; Space also picks a focused radio row.
+      await noteBox.fill("");
+      const keepRadio = container.querySelector<HTMLElement>(
+        '[data-testid="open-question-option-q-review-3-keep"]',
+      );
+      keepRadio?.focus();
+      await userEvent.keyboard(" ");
+      expect(keepRadio?.getAttribute("aria-checked")).toBe("true");
+      await page.getByRole("radio", { name: "Drop", exact: true }).click();
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({
           questionId: "q-review-3",
           answer: "Drop",
           optionIds: ["drop"],
           source: "option",
+        }),
+      );
+
+      // "Other answer" appears as the extra selectable option and sends a custom text answer.
+      await page.getByRole("radio", { name: "Other answer" }).click();
+      await expect.element(sendBtn).toHaveAttribute("aria-disabled", "true");
+      await noteBox.fill("Use five statuses instead");
+      await sendBtn.click();
+      expect(onAnswer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          questionId: "q-review-3",
+          answer: "Use five statuses instead",
+          source: "other",
         }),
       );
     } finally {
@@ -401,10 +425,10 @@ describe("OpenQuestion answers carry their own words", () => {
           </>,
         );
       });
-      await page.getByTestId("open-question-add-note-q-review-3-drop").click();
+      await page.getByTestId("open-question-option-q-review-3-change").click();
       await expect
         .poll(() => document.activeElement?.getAttribute("data-testid"))
-        .toBe("open-question-note-q-review-3-drop");
+        .toBe("open-question-note-q-review-3");
     } finally {
       act(() => root.unmount());
     }
@@ -753,6 +777,350 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       expect(
         container.querySelector('[data-testid="mock-expanded-questions-modal"]'),
       ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+});
+
+const MEDIA_TILE_QUESTION: AgentQuestion = {
+  id: "q-media-tile",
+  question: "Which look should we ship?",
+  why: "Compare both options.",
+  status: "open",
+  askedBy: "agent-1",
+  askedAt: "2026-04-12T10:00:00.000Z",
+  recommendedDefault: "Calm Horizon",
+  recommendedOptionIds: ["calm"],
+  input: {
+    kind: "choice",
+    options: [
+      {
+        id: "calm",
+        label: "Calm Horizon",
+        description: "Quiet horizon with warm reflections.",
+        media: [{ id: "m-1", mimeType: "image/png", caption: "Horizon preview" }],
+      },
+      {
+        id: "orbital",
+        label: "Orbital Alignment",
+        description: "Balanced celestial orbits.",
+        media: [{ id: "m-2", mimeType: "image/png", caption: "Orbital preview" }],
+      },
+    ],
+  },
+};
+const MEDIA_TILE_OPTIONS =
+  MEDIA_TILE_QUESTION.input?.kind === "choice" ? MEDIA_TILE_QUESTION.input.options : [];
+const MEDIA_TILE_RECOMMENDED = new Set(["calm"]);
+const MEDIA_TILE_SELECTED = ["calm"];
+
+const MEDIA_CRUMB_QUESTION: AgentQuestion = {
+  id: "q-media-crumb",
+  question: "Pick a header layout",
+  why: "Check breadcrumb close.",
+  status: "open",
+  askedBy: "agent-1",
+  askedAt: "2026-04-12T10:00:00.000Z",
+  recommendedDefault: "Option A",
+  input: {
+    kind: "choice",
+    options: [
+      {
+        id: "a",
+        label: "Option A",
+        media: [{ id: "m-a", mimeType: "image/png" }],
+      },
+      {
+        id: "b",
+        label: "Option B",
+        needsNote: true,
+        media: [{ id: "m-b", mimeType: "image/png" }],
+      },
+    ],
+  },
+};
+const MEDIA_CRUMB_SLIDES = collectQuestionGallerySlides(MEDIA_CRUMB_QUESTION);
+const EMPTY_OPTION_IDS: string[] = [];
+
+describe("Questions media tiles and gallery breadcrumbs", () => {
+  it("opens preview when clicking a media thumbnail and selects when clicking the text block below", async () => {
+    const onToggle = vi.fn();
+    const onOpenMedia = vi.fn();
+    const container = document.createElement("div");
+    container.style.width = "820px";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <MediaOptionGrid
+            question={MEDIA_TILE_QUESTION}
+            options={MEDIA_TILE_OPTIONS}
+            multi={false}
+            recommended={MEDIA_TILE_RECOMMENDED}
+            selected={MEDIA_TILE_SELECTED}
+            disabled={false}
+            httpBase="http://127.0.0.1:6767"
+            onToggle={onToggle}
+            onOpenMedia={onOpenMedia}
+            testIDPrefix="test-q"
+          />,
+        );
+      });
+
+      await expect
+        .poll(() =>
+          container.querySelector('[data-testid="test-q-option-media-q-media-tile-orbital"]'),
+        )
+        .not.toBeNull();
+
+      // Clicking the preview media tile opens the expanded preview without toggling selection.
+      act(() => {
+        container
+          .querySelector<HTMLElement>('[data-testid="test-q-option-media-q-media-tile-orbital"]')
+          ?.click();
+      });
+      expect(onOpenMedia).toHaveBeenCalledWith("orbital");
+      expect(onToggle).not.toHaveBeenCalled();
+
+      // Clicking the lower option area (including its description) selects the option.
+      const lower = container.querySelector<HTMLElement>(
+        '[data-testid="test-q-option-q-media-tile-orbital"]',
+      );
+      expect(lower).not.toBeNull();
+      expect(lower?.textContent).toContain("Balanced celestial orbits.");
+      act(() => {
+        lower?.click();
+      });
+      expect(onToggle).toHaveBeenCalledWith("orbital");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("shows 3-layer breadcrumbs with the highlighted preview title, accepts notes, and closes from Questions", async () => {
+    await page.viewport(1280, 900);
+    const onClose = vi.fn();
+    const onChangeNote = vi.fn();
+    const onSelectOption = vi.fn();
+    const queryClient = new QueryClient();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <QuestionMediaGalleryModal
+              question={MEDIA_CRUMB_QUESTION}
+              slides={MEDIA_CRUMB_SLIDES}
+              initialIndex={0}
+              httpBase="http://127.0.0.1:6767"
+              canAnswer
+              selectedOptionIds={EMPTY_OPTION_IDS}
+              note=""
+              onChangeNote={onChangeNote}
+              onSelectOption={onSelectOption}
+              onClose={onClose}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await expect
+        .poll(() => document.querySelector('[data-testid="question-gallery-breadcrumb-questions"]'))
+        .not.toBeNull();
+      expect(
+        document.querySelector('[data-testid="question-gallery-breadcrumb-question"]'),
+      ).not.toBeNull();
+      expect(
+        document.querySelector('[data-testid="question-gallery-breadcrumb-preview"]')?.textContent,
+      ).toContain("Option A");
+
+      await page.getByTestId("question-gallery-note-input").fill("Ship with wider spacing");
+      expect(onChangeNote).toHaveBeenLastCalledWith("a", "Ship with wider spacing");
+
+      // Navigating to slide 2 updates the 3rd breadcrumb layer to Option B.
+      act(() => {
+        document.querySelector<HTMLElement>('[data-testid="question-gallery-next"]')?.click();
+      });
+      await expect
+        .poll(
+          () =>
+            document.querySelector('[data-testid="question-gallery-breadcrumb-preview"]')
+              ?.textContent,
+        )
+        .toContain("Option B");
+
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-breadcrumb-questions"]')
+          ?.click();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("opens the note box immediately when picking a needsNote media tile and sends gallery notes with the answer", async () => {
+    await page.viewport(1280, 900);
+    const onAnswer = vi.fn();
+    const queryClient = new QueryClient();
+    const container = document.createElement("div");
+    container.style.width = "820px";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <OpenQuestion
+              serverId="srv-1"
+              question={MEDIA_CRUMB_QUESTION}
+              tasks={TASKS}
+              first
+              canAnswer
+              onAnswer={onAnswer}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await expect
+        .poll(() => container.querySelector('[data-testid="open-question-option-q-media-crumb-b"]'))
+        .not.toBeNull();
+
+      // Selecting a needsNote media tile focuses the always-visible note box and includes Other answer in the list.
+      expect(
+        container.querySelector(
+          '[data-testid="open-question-option-q-media-crumb-__vorteo_other__"]',
+        ),
+      ).not.toBeNull();
+      act(() => {
+        container
+          .querySelector<HTMLElement>('[data-testid="open-question-option-q-media-crumb-b"]')
+          ?.click();
+      });
+      await expect
+        .poll(() => container.querySelector('[data-testid="open-question-note-q-media-crumb"]'))
+        .not.toBeNull();
+
+      // Opening the gallery on Option B requires a note before closing, then sends option + note together.
+      act(() => {
+        container
+          .querySelector<HTMLElement>('[data-testid="open-question-option-media-q-media-crumb-b"]')
+          ?.click();
+      });
+      await expect
+        .poll(() => document.querySelector('[data-testid="question-gallery-select-option"]'))
+        .not.toBeNull();
+
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-select-option"]')
+          ?.click();
+      });
+      expect(onAnswer).not.toHaveBeenCalled();
+      expect(document.querySelector('[data-testid="question-gallery-note-input"]')).not.toBeNull();
+
+      await page.getByTestId("question-gallery-note-input").fill("Tighten the header padding");
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-select-option"]')
+          ?.click();
+      });
+      expect(onAnswer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          questionId: "q-media-crumb",
+          optionIds: ["b"],
+          note: "Tighten the header padding",
+        }),
+      );
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("keeps focus while typing character-by-character in the gallery note and syncs picked tile on close", async () => {
+    await page.viewport(1280, 900);
+    const onAnswer = vi.fn();
+    const queryClient = new QueryClient();
+    const container = document.createElement("div");
+    container.style.width = "820px";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <OpenQuestion
+              serverId="srv-1"
+              question={MEDIA_TILE_QUESTION}
+              tasks={TASKS}
+              first
+              canAnswer
+              onAnswer={onAnswer}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await expect
+        .poll(() =>
+          container.querySelector('[data-testid="open-question-option-media-q-media-tile-calm"]'),
+        )
+        .not.toBeNull();
+
+      // Open the already-picked recommended option ("calm") with NO note box open on the card behind.
+      act(() => {
+        container
+          .querySelector<HTMLElement>(
+            '[data-testid="open-question-option-media-q-media-tile-calm"]',
+          )
+          ?.click();
+      });
+      await expect
+        .poll(() => document.querySelector('[data-testid="question-gallery-note-input"]'))
+        .not.toBeNull();
+
+      // Real keystrokes must stay inside the gallery input without the background card stealing focus.
+      const input = page.getByTestId("question-gallery-note-input");
+      await input.click();
+      await userEvent.keyboard("Keep warm glow");
+      await expect.element(input).toHaveValue("Keep warm glow");
+
+      // Navigate to the non-picked tile ("orbital"), edit the note, and close without sending.
+      act(() => {
+        document.querySelector<HTMLElement>('[data-testid="question-gallery-next"]')?.click();
+      });
+      await input.click();
+      await userEvent.keyboard(" please");
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-breadcrumb-questions"]')
+          ?.click();
+      });
+
+      // Closing must leave "orbital" picked with the always-visible note box showing the full gallery text.
+      await expect
+        .poll(() => container.querySelector('[data-testid="open-question-note-q-media-tile"]'))
+        .not.toBeNull();
+      await expect
+        .element(page.getByTestId("open-question-note-q-media-tile"))
+        .toHaveValue("Keep warm glow please");
+      await expect
+        .poll(() =>
+          container
+            .querySelector('[data-testid="open-question-option-q-media-tile-orbital"]')
+            ?.getAttribute("aria-checked"),
+        )
+        .toBe("true");
     } finally {
       act(() => root.unmount());
     }

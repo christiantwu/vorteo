@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { SidebarFactoryIcon, SidebarLeadingSlot } from "./leading-slot";
+import { SIDEBAR_UNIFIED_LEADING_SLOT } from "./icon-metrics";
 import { sidebarContainerRowStyles } from "./container-row";
 import { sidebarIndentStyle } from "./indent";
 import { useSidebarRowDensity } from "./use-sidebar-row-density";
@@ -289,7 +290,11 @@ const styles = StyleSheet.create((theme) => ({
   heading: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
   title: { flex: 1 },
   // Lines start under the title: the leading slot plus the heading's gap.
-  details: { marginLeft: theme.iconSize.md + theme.spacing[2], gap: theme.spacing[0.5] },
+  details: {
+    marginLeft:
+      (theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_LEADING_SLOT) + theme.spacing[2],
+    gap: theme.spacing[0.5],
+  },
   counts: {
     color: theme.colors.foregroundExtraMuted,
     fontSize: theme.fontSize.sm,

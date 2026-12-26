@@ -72,6 +72,7 @@ import { getAgentFeatureIcon } from "@/agent-controls/icons";
 import type { AgentModeEntry } from "./delete-check-entry";
 import { formatAgentModeLabel } from "@/agent-controls/labels";
 import { groupHoverStyle, hoverGroup, hoverStyle } from "@/styles/hover";
+import type { Theme } from "@/styles/theme";
 import type { ProviderSelectorProvider } from "@/provider-selection/provider-selection";
 import { findThreadChromeFeature, THREAD_CHROME_FEATURE_ID } from "./thread-chrome-switch";
 import {
@@ -2507,6 +2508,64 @@ export function UnifiedComposerSelector(props: UnifiedComposerSelectorProps) {
   );
 }
 
+function composerSegmentedStyles(theme: Theme) {
+  if (theme.docked) {
+    return {
+      segmentedControl: {
+        flexDirection: "row" as const,
+        flexWrap: "wrap" as const,
+        flexShrink: 1,
+        justifyContent: "flex-end" as const,
+        alignItems: "center" as const,
+        borderWidth: 1,
+        borderColor: theme.colors.controlBorder,
+        borderRadius: theme.borderRadius.md,
+        overflow: "hidden" as const,
+        backgroundColor: theme.colors.surface0,
+      },
+      segmentItem: {
+        paddingVertical: 4,
+        paddingHorizontal: 8,
+        borderRightWidth: 1,
+        borderRightColor: theme.colors.border,
+      },
+      segmentItemSelected: {
+        backgroundColor: theme.colors.accent,
+      },
+      segmentTextSelected: {
+        color: theme.colors.accentForeground,
+        fontWeight: theme.fontWeight.semibold,
+      },
+    };
+  }
+  return {
+    segmentedControl: {
+      flexDirection: "row" as const,
+      flexWrap: "wrap" as const,
+      flexShrink: 1,
+      justifyContent: "flex-end" as const,
+      alignItems: "center" as const,
+      borderRadius: 14,
+      padding: 2,
+      gap: 2,
+      overflow: "hidden" as const,
+      backgroundColor: theme.colors.interactionHighlight,
+    },
+    segmentItem: {
+      paddingVertical: 4,
+      paddingHorizontal: 8,
+      borderRadius: theme.borderRadius.full,
+    },
+    segmentItemSelected: {
+      backgroundColor: theme.colors.surface4,
+    },
+    segmentTextSelected: {
+      color: theme.colors.foreground,
+      fontWeight: theme.fontWeight.medium,
+    },
+  };
+}
+
 const styles = StyleSheet.create((theme) => ({
   root: {
     minWidth: 0,
@@ -2787,41 +2846,20 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundMuted,
     flexShrink: 1,
   },
-  segmentedControl: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    flexShrink: 1,
-    justifyContent: "flex-end",
-    alignItems: "center",
-    borderWidth: 1,
-    borderColor: theme.colors.controlBorder,
-    borderRadius: theme.borderRadius.md,
-    overflow: "hidden",
-    backgroundColor: theme.colors.surface0,
-  },
-  segmentItem: {
-    paddingVertical: 4,
-    paddingHorizontal: 8,
-    borderRightWidth: 1,
-    borderRightColor: theme.colors.border,
-  },
+  segmentedControl: { ...composerSegmentedStyles(theme).segmentedControl },
+  segmentItem: { ...composerSegmentedStyles(theme).segmentItem },
+  segmentItemSelected: { ...composerSegmentedStyles(theme).segmentItemSelected },
+  segmentTextSelected: { ...composerSegmentedStyles(theme).segmentTextSelected },
   segmentItemHoverable: hoverGroup(
     "unified-segment",
     hoverStyle({ backgroundColor: theme.colors.interactionHighlight })._web,
   ),
-  segmentItemSelected: {
-    backgroundColor: theme.colors.accent,
-  },
   segmentText: {
     fontSize: 11,
     color: theme.colors.foregroundMuted,
     fontWeight: theme.fontWeight.medium,
   },
   segmentTextHoverable: groupHoverStyle("unified-segment", { color: theme.colors.foreground }),
-  segmentTextSelected: {
-    color: theme.colors.accentForeground,
-    fontWeight: theme.fontWeight.semibold,
-  },
   toggleTrack: {
     width: 34,
     height: 20,

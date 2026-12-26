@@ -4,17 +4,18 @@ import { Workflow } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
 import { withUnistyles } from "react-native-unistyles";
 import { useAllFactoriesLink } from "@/components/sidebar/factory-page-row";
+import {
+  sidebarNavCalmIconProps,
+  sidebarNavSelectedIconProps,
+} from "@/components/sidebar/icon-metrics";
 import { SidebarPageRow } from "@/components/sidebar/sidebar-page-row";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
-import type { Theme } from "@/styles/theme";
 import { useGraphFlowsServerId } from "./availability";
 import { flowsRoute } from "./routes";
 
 const ThemedGraphs = withUnistyles(Workflow);
-const calmIconColor = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
-const selectedIconColor = (theme: Theme) => ({ color: theme.colors.foreground });
-const calmIcon = <ThemedGraphs size={14} uniProps={calmIconColor} />;
-const selectedIcon = <ThemedGraphs size={14} uniProps={selectedIconColor} />;
+const calmIcon = <ThemedGraphs uniProps={sidebarNavCalmIconProps} />;
+const selectedIcon = <ThemedGraphs uniProps={sidebarNavSelectedIconProps} />;
 
 /**
  * The unified Graphs + Factories link, for its sidebar grid cell and sticky icon. Shows whenever

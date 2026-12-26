@@ -10,15 +10,17 @@ import Animated, {
   withTiming,
 } from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
 
 const WOBBLE_DEGREES = 1.05;
 
 export function LiftedDragCard({ active, children }: { active: boolean; children: ReactNode }) {
+  const docked = useIsDockedChrome();
   const reducedMotion = useReducedMotion();
   const rotation = useSharedValue(0);
 
   useEffect(() => {
-    if (!active || reducedMotion) {
+    if (!active || !docked || reducedMotion) {
       rotation.value = 0;
       return;
     }
@@ -29,7 +31,7 @@ export function LiftedDragCard({ active, children }: { active: boolean; children
       true,
     );
     return () => cancelAnimation(rotation);
-  }, [active, reducedMotion, rotation]);
+  }, [active, docked, reducedMotion, rotation]);
 
   const wobble = useAnimatedStyle(() => ({
     transform: [{ scale: active ? 1.02 : 1 }, { rotate: `${rotation.value}deg` }],
