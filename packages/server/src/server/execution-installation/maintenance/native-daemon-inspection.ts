@@ -17,6 +17,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { z } from "zod";
 import { hostLaunchdService, type InstallationConfig } from "../config.js";
 import { connectInstallationDaemon } from "../daemon.js";
+import { hostWorkerArgumentDigests } from "../host-worker-command.js";
 import {
   BootstrapAdmissionSetupSchema,
   bootstrapWritableMountRoots,
@@ -753,11 +754,10 @@ function verifyHostProcesses(input: HostProcessCustody): void {
       worker.parentPid === input.supervisorPid &&
       worker.bootId === supervisor.bootId &&
       worker.executable === input.node &&
-      worker.argumentsSha256 ===
-        sha([
-          input.node,
-          path.join(input.selectedRelease, "packages/server/dist/server/server/daemon-worker.js"),
-        ]),
+      hostWorkerArgumentDigests(
+        input.node,
+        path.join(input.selectedRelease, "packages/server/dist/server/server/daemon-worker.js"),
+      ).includes(worker.argumentsSha256),
     "Host worker differs from selected source",
   );
 }
@@ -1048,7 +1048,10 @@ const env = name => { const entries=sup.env.filter(s=>s.startsWith(name+'=')); c
 const selection=env('PASEO_MANAGED_RELEASE_LINK'); check(selection===marker.link && canonical(path.dirname(selection))===root && env('PASEO_MANAGED_RELEASE_ROOT')===root && env('PASEO_HOME')===state);
 const release=fs.realpathSync(selection); check(release.startsWith(root+'/'));
 check(sup.uid===account.uid && sup.gid===account.gid && worker.uid===account.uid && worker.gid===account.gid && worker.parentPid===sup.pid && sup.executable===fs.realpathSync(input.node) && worker.executable===sup.executable);
-check(sup.argv.length===2 && worker.argv.length===2 && sup.argv[0]===input.node && worker.argv[0]===input.node && worker.argv[1]===path.join(release,'packages/server/dist/server/server/daemon-worker.js'));
+// The supervisor starts its worker bare, or with the one memory limit it computes in this container.
+const heapLimit='--max-old-space-size='+Math.min(12288,Math.floor(Math.min(os.totalmem(),process.constrainedMemory?.()||Infinity)/4/1048576));
+const command=worker.argv.length===3 && worker.argv[1]===heapLimit ? [worker.argv[0],worker.argv[2]] : worker.argv;
+check(sup.argv.length===2 && command.length===2 && sup.argv[0]===input.node && command[0]===input.node && command[1]===path.join(release,'packages/server/dist/server/server/daemon-worker.js'));
 const supervisorEntrypoint=canonical(sup.argv[1]); check(supervisorEntrypoint.endsWith('/packages/server/dist/scripts/supervisor-entrypoint.js'));
 check(worker.env.includes('PASEO_HOME='+state) && worker.env.includes('PASEO_MANAGED_WORKER=1'));
 const receipt=JSON.parse(read(path.join(release,'.installation-source.json')));
