@@ -5,7 +5,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -89,8 +89,8 @@ async function runCli(args: string[], cwd: string): Promise<string> {
 }
 
 function expectedCliCwd(fullPath: string): string {
-  const home = homedir();
-  return fullPath === home || fullPath.startsWith(`${home}${path.sep}`)
+  const home = process.env.HOME;
+  return home && (fullPath === home || fullPath.startsWith(`${home}${path.sep}`))
     ? `~${fullPath.slice(home.length)}`
     : fullPath;
 }
@@ -559,9 +559,11 @@ test.skipIf(process.platform === "win32")(
       const firstArchive = await ctx.client.archiveWorkspace(workspace.id);
 
       expect(firstArchive.error).toBeNull();
-      expect(firstArchive.directoryLeftBehind).toBeUndefined();
       expect((await activeWorkspaceIds()).has(workspace.id)).toBe(false);
       expect(existsSync(workspace.workspaceDirectory)).toBe(true);
+      expect(
+        execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir }).toString(),
+      ).not.toContain(workspace.workspaceDirectory);
 
       writeFileSync(stopWriterPath, "stop\n");
       await writerExit;
