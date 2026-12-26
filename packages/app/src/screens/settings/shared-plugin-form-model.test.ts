@@ -4,7 +4,9 @@ import type { ResolvedPluginSource } from "@getpaseo/protocol/plugin-installatio
 import { OwnerAccessExpired } from "@/execution-installation/client";
 import {
   closeSharedPluginForm,
+  enablePluginsAsShown,
   openSharedPluginForm,
+  pluginsAsShown,
   retainedSharedPluginForm,
   startSharedPluginForm,
 } from "./shared-plugin-form-model";
@@ -217,4 +219,22 @@ test("a reviewed draft survives the owner gate and saves only through the next s
   expect(denied).toHaveBeenCalledOnce();
   closeSharedPluginForm(form);
   expect(retainedSharedPluginForm()).toBeNull();
+});
+
+test("switching on refuses a plugin added or changed after it was shown", () => {
+  const shown = { id: "example", enabled: true, source: resolved };
+  const settings = { ...snapshot().settings!, plugins: [shown] };
+  const changed = {
+    ...shown,
+    source: { ...resolved, target: { kind: "git" as const, commit: "b".repeat(40) } },
+  };
+  const added = { ...shown, id: "other" };
+
+  expect(pluginsAsShown({ ...settings, plugins: [added, shown] }, shown)).toEqual([added, shown]);
+  expect(() => pluginsAsShown({ ...settings, plugins: [changed] }, shown)).toThrow("changed");
+  expect(() => pluginsAsShown({ ...settings, plugins: [] }, shown)).toThrow("changed");
+
+  expect(enablePluginsAsShown(settings, [shown])).toEqual({ pluginsEnabled: true });
+  for (const plugins of [[changed], [shown, added], [{ ...shown, enabled: false }]])
+    expect(() => enablePluginsAsShown({ ...settings, plugins }, [shown])).toThrow("changed");
 });

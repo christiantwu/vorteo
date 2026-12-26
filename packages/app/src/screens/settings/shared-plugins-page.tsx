@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { Text, View } from "react-native";
 import { router } from "expo-router";
 import { StyleSheet } from "react-native-unistyles";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { InstallationPlugin } from "@getpaseo/protocol/plugin-installation";
 import type {
   InstallationSettings,
@@ -24,6 +24,7 @@ import { useIsCompactFormFactor } from "@/constants/layout";
 import { useFetchQuery } from "@/data/query";
 import {
   requestInstallationSettings,
+  syncInstallationSettingsCache,
   useInstallationSettings,
 } from "@/execution-installation/settings";
 import { resolveInstallationPluginSource } from "@/execution-installation/plugins";
@@ -37,6 +38,8 @@ import { useReportActionError } from "@/hooks/use-action-error";
 import { PluginLogsSheet } from "./plugins-page";
 import {
   closeSharedPluginForm,
+  enablePluginsAsShown,
+  pluginsAsShown,
   retainedSharedPluginForm,
   startSharedPluginForm,
   type OpenSharedPluginForm,
@@ -264,14 +267,6 @@ function environmentStatus(input: EnvironmentStatusInput): string {
 /** Works out a change from the shared settings as they are when it is saved. */
 type SettingsChange = (settings: InstallationSettings) => InstallationSettingsUpdate["settings"];
 
-/** The current definition, unless it is no longer the one the owner was looking at. */
-function currentPlugins(settings: InstallationSettings, shown: InstallationPlugin) {
-  const current = settings.plugins?.find((entry) => entry.id === shown.id);
-  if (!current || JSON.stringify(current.source) !== JSON.stringify(shown.source))
-    throw new Error(`${shown.id} changed elsewhere. Review it before you try again.`);
-  return settings.plugins ?? [];
-}
-
 interface SharedPluginCardProps {
   plugin: InstallationPlugin;
   snapshot: NonNullable<ReturnType<typeof useInstallationSettings>["data"]>;
@@ -291,7 +286,7 @@ function SharedPluginCard({
   const toggle = useCallback(
     (enabled: boolean) =>
       change((settings) => ({
-        plugins: currentPlugins(settings, plugin).map((entry) =>
+        plugins: pluginsAsShown(settings, plugin).map((entry) =>
           entry.id === plugin.id ? Object.assign({}, entry, { enabled }) : entry,
         ),
       })),
@@ -317,7 +312,7 @@ function SharedPluginCard({
     });
     if (!confirmed) return;
     change((settings) => {
-      const plugins = currentPlugins(settings, plugin).filter((entry) => entry.id !== plugin.id);
+      const plugins = pluginsAsShown(settings, plugin).filter((entry) => entry.id !== plugin.id);
       const exclusions = structuredClone(settings.resourceExclusions);
       for (const environment of Object.values(exclusions)) {
         if (environment.pluginIds)
@@ -397,11 +392,14 @@ export function SharedPluginsPage() {
   useEffect(() => {
     form?.updatePorts(ports);
   }, [form, ports]);
+  const queryClient = useQueryClient();
   // A plugin can add its own provider to the shared settings, up to a minute before this page reads
   // them again. Reading them first keeps the owner's first click from being refused for that.
   const mutation = useMutation({
     mutationFn: async (change: SettingsChange) => {
       const latest = await requestInstallationSettings();
+      // Shown before the change is worked out, so a refusal leaves the current plugins to review.
+      syncInstallationSettingsCache(queryClient, installation?.installationId, latest);
       if (!latest.settings) throw new Error("Shared settings are not ready yet. Try again.");
       return save({ expectedRevision: latest.revision, settings: change(latest.settings) });
     },
@@ -421,8 +419,13 @@ export function SharedPluginsPage() {
   }, [form]);
   const { mutate: change } = mutation;
   const toggle = useCallback(
-    (pluginsEnabled: boolean) => change(() => ({ pluginsEnabled })),
-    [change],
+    (pluginsEnabled: boolean) => {
+      const shown = data?.settings?.plugins ?? [];
+      change((settings) =>
+        pluginsEnabled ? enablePluginsAsShown(settings, shown) : { pluginsEnabled },
+      );
+    },
+    [change, data],
   );
   const addButton = useMemo(
     () => (

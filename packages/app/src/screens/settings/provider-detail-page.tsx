@@ -965,6 +965,7 @@ function ConnectionRow({
               would close a menu the owner has just opened. */}
           <ProviderReconnectControl
             serverId={signInServerId}
+            withdrawn={!account.enabled}
             providerId={signInId}
             name={name}
             usage={connection.signInUsage}

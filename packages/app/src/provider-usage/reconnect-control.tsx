@@ -63,7 +63,13 @@ export function ProviderReconnectControl({
   open: openProp,
   onOpenChange,
   renderTrigger,
+  withdrawn,
 }: {
+  /**
+   * The account is switched off, perhaps from another window while the dialog is open. The Host is
+   * still there, so the dialog must not report a lost connection.
+   */
+  withdrawn?: boolean;
   /**
    * Draws the caller's own control in place of the button, such as a row menu holding the
    * action. Receives null when there is no connection dialog to offer.
@@ -190,6 +196,7 @@ export function ProviderReconnectControl({
         >
           <View style={styles.body}>
             <ReconnectDialogBody
+              withdrawn={withdrawn}
               accountKind={accountKind}
               opened={opened}
               claude={claude}
@@ -215,12 +222,13 @@ export function ProviderReconnectControl({
 
 const ACCOUNT_WITHDRAWN: ConnectionStatus = {
   tone: "error",
-  text: "This account was switched off or removed. Switch it on to sign in.",
+  text: "This account was switched off. Switch it on to sign in.",
 };
 
 type SnapshotEntry = NonNullable<ReturnType<typeof useProvidersSnapshot>["entries"]>[number];
 
 function ReconnectDialogBody({
+  withdrawn,
   accountKind,
   opened,
   claude,
@@ -237,6 +245,7 @@ function ReconnectDialogBody({
   outcome,
   statusId,
 }: {
+  withdrawn: boolean | undefined;
   accountKind: "codex" | "claude" | null;
   opened: {
     recovery: NonNullable<ProviderUsage["authRecovery"]>;
@@ -257,9 +266,7 @@ function ReconnectDialogBody({
   outcome: { current: Exclude<ConnectionOutcome, "cancelled"> | null };
   statusId: string;
 }) {
-  // The caller withdraws its environment when the account is switched off, perhaps from another
-  // window. The Host is still there, so this is not a lost connection.
-  if (serverId === null) return <StatusLine status={ACCOUNT_WITHDRAWN} nativeID={statusId} />;
+  if (withdrawn) return <StatusLine status={ACCOUNT_WITHDRAWN} nativeID={statusId} />;
   if (accountKind !== null && (opened.recovery.method === "device_code" || claude || shared)) {
     return (
       <ProviderLoginPanel
