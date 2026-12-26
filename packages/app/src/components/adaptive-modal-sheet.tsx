@@ -90,6 +90,8 @@ export interface SheetHeader {
    * icon that swaps the title for the field while it is open.
    */
   layout?: "default" | "compact";
+  /** Compact layout only: custom title/breadcrumb node replacing the plain title + subtitle. */
+  titleContent?: ReactNode;
   /** Compact layout only: content between the title and the trailing actions, such as filters. */
   inline?: ReactNode;
 }
@@ -616,18 +618,22 @@ function CompactSheetHeaderView({
         ) : (
           <>
             {header.leading ? <View style={styles.headerLeadingSlot}>{header.leading}</View> : null}
-            <View style={styles.compactTitleGroup}>
-              <Text style={titleStyle} numberOfLines={1}>
-                {header.title}
-              </Text>
-              {typeof header.subtitle === "string" || typeof header.subtitle === "number" ? (
-                <Text style={[styles.subtitle, styles.compactSubtitle]} numberOfLines={1}>
-                  {header.subtitle}
+            {header.titleContent ? (
+              <View style={styles.compactTitleGroup}>{header.titleContent}</View>
+            ) : (
+              <View style={styles.compactTitleGroup}>
+                <Text style={titleStyle} numberOfLines={1}>
+                  {header.title}
                 </Text>
-              ) : (
-                header.subtitle
-              )}
-            </View>
+                {typeof header.subtitle === "string" || typeof header.subtitle === "number" ? (
+                  <Text style={[styles.subtitle, styles.compactSubtitle]} numberOfLines={1}>
+                    {header.subtitle}
+                  </Text>
+                ) : (
+                  header.subtitle
+                )}
+              </View>
+            )}
             {/* Always there: it takes the free width, so the actions stay at the row's end. */}
             <View style={styles.compactInline}>{header.inline}</View>
             {search ? (

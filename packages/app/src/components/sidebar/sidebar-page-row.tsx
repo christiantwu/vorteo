@@ -5,6 +5,10 @@ import { MarkHint } from "@/components/ui/mark-hint";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
 import { sidebarContainerRowStyles } from "@/components/sidebar/container-row";
+import {
+  SIDEBAR_UNIFIED_COUNT_BOX,
+  SIDEBAR_UNIFIED_LEADING_SLOT,
+} from "@/components/sidebar/icon-metrics";
 import { sidebarIndentStyle } from "@/components/sidebar/indent";
 import { SidebarLeadingSlot } from "@/components/sidebar/leading-slot";
 import { SIDEBAR_PAGE_CELL_END } from "@/components/sidebar/sidebar-page-columns";
@@ -412,8 +416,8 @@ const styles = StyleSheet.create((theme) => ({
     minWidth: 0,
   },
   markedIcon: {
-    width: theme.iconSize.md,
-    height: theme.iconSize.md,
+    width: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_LEADING_SLOT,
+    height: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_LEADING_SLOT,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -425,25 +429,29 @@ const styles = StyleSheet.create((theme) => ({
   },
   // Replaces the icon in multi-column grid cells: single quiet outline + shaded count at icon size.
   countIcon: {
-    minWidth: theme.iconSize.md,
-    height: theme.iconSize.md,
+    minWidth: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_COUNT_BOX,
+    height: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_COUNT_BOX,
     borderRadius: theme.borderRadius.md,
     borderWidth: 1,
-    borderColor: theme.colors.foregroundExtraMuted,
+    borderColor: theme.docked ? theme.colors.foregroundExtraMuted : theme.colors.foregroundMuted,
     backgroundColor: theme.colors.countBadgeBackground,
     alignItems: "center",
     justifyContent: "center",
   },
   countIconWide: {
-    paddingHorizontal: 2,
+    paddingHorizontal: theme.docked ? 2 : 3,
   },
   countIconSelected: {
     borderColor: theme.colors.foreground,
   },
   countText: {
     color: theme.colors.foregroundMuted,
-    fontSize: Math.min(10, Math.round(theme.fontSize.sm * 0.78)),
-    lineHeight: Math.min(11, Math.round(theme.fontSize.sm * 0.9)),
+    fontSize: theme.docked
+      ? Math.min(10, Math.round(theme.fontSize.sm * 0.78))
+      : Math.min(11, Math.round(theme.fontSize.sm * 0.82)),
+    lineHeight: theme.docked
+      ? Math.min(11, Math.round(theme.fontSize.sm * 0.9))
+      : Math.min(12, Math.round(theme.fontSize.sm * 0.94)),
     fontWeight: theme.fontWeight.medium,
     fontVariant: ["tabular-nums"],
     textAlign: "center",

@@ -1,6 +1,7 @@
 import { useLayoutEffect, type ReactNode } from "react";
 import { View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
 
 const STYLE_ID = "sidebar-drag-wobble";
 const WOBBLE_CLASS = "sidebar-drag-lifted-card";
@@ -17,18 +18,22 @@ const WOBBLE_CSS = `
 `;
 
 export function LiftedDragCard({ active, children }: { active: boolean; children: ReactNode }) {
+  const docked = useIsDockedChrome();
+  const wobble = active && docked;
+
   useLayoutEffect(() => {
-    if (!active || document.getElementById(STYLE_ID)) return;
+    if (!wobble || document.getElementById(STYLE_ID)) return;
     const style = document.createElement("style");
     style.id = STYLE_ID;
     style.textContent = WOBBLE_CSS;
     document.head.appendChild(style);
-  }, [active]);
+  }, [wobble]);
 
   // Keep the original row mounted as it lifts so focus and menu state stay with it.
+  // Only docked (Strata) themes rock the lifted card; standard themes stay level.
   return (
     <div
-      className={active ? WOBBLE_CLASS : undefined}
+      className={wobble ? WOBBLE_CLASS : undefined}
       data-testid={active ? WOBBLE_CLASS : undefined}
     >
       <View style={active ? styles.card : undefined}>

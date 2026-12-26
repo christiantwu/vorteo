@@ -5,6 +5,7 @@ import {
   Globe,
   History,
   LayoutDashboard,
+  MessageCircleCheck,
   MessageCircleQuestion,
   Pin,
   Workflow,
@@ -42,6 +43,7 @@ import {
   useGlobalCardsPresence,
   type GlobalCardKind,
 } from "./global-card-shell";
+import { SIDEBAR_UNIFIED_ICON_SIZE, SIDEBAR_UNIFIED_ICON_STROKE } from "./icon-metrics";
 import { useSidebarScrollTop } from "./list-reach";
 import { QuestionsBubbleIcon } from "./questions-bubble-icon";
 import { useSidebarPageRows, type SidebarPageId } from "./sidebar-nav-rows";
@@ -67,12 +69,20 @@ const THEMED_ICONS = new Map(
     ...Object.values(PAGE_ICONS),
     GRAPHS_ICON,
     BUILD_QUEUE_ICON,
+    MessageCircleCheck,
     ...Object.values(SECTION_ICONS),
   ].map((icon) => [icon, withUnistyles(icon)] as const),
 );
 const SELECTED = { selected: true } as const;
-const mutedColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-const selectedColor = (theme: Theme) => ({ color: theme.colors.foreground });
+const bubbleMutedColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const mutedColor = (theme: Theme) => ({
+  color: theme.colors.foregroundMuted,
+  strokeWidth: theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE,
+});
+const selectedColor = (theme: Theme) => ({
+  color: theme.colors.foreground,
+  strokeWidth: theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE,
+});
 
 interface ButtonMetrics {
   size: number;
@@ -101,7 +111,7 @@ function resolveButtonMetrics(input: {
     // Shrink only as needed, keeping outer icon glyphs aligned with the upper toolbar buttons.
     let candidate = Math.max(minSize, Math.floor(rowWidth / itemCount));
     for (let step = 0; step < 3; step += 1) {
-      const iconSize = candidate >= 40 ? 16 : 14;
+      const iconSize = candidate >= 32 ? SIDEBAR_UNIFIED_ICON_SIZE : 15;
       const inset = edgeInsetFor(maxSize, candidate, iconSize);
       const next = Math.max(minSize, Math.floor((rowWidth - 2 * inset) / itemCount));
       if (next >= candidate) break;
@@ -109,7 +119,7 @@ function resolveButtonMetrics(input: {
     }
     size = Math.min(maxSize, candidate);
   }
-  const iconSize = size >= 40 ? 16 : 14;
+  const iconSize = size >= 32 ? SIDEBAR_UNIFIED_ICON_SIZE : 15;
   // Keep a rounded-rectangle silhouette like the upper toolbar even when shrunk on narrow sidebars.
   const radius = Math.min(controlRadius, Math.round(size * 0.36));
   const wraps = rowWidth > 0 && itemCount > 0 && size * itemCount > rowWidth;
@@ -167,12 +177,17 @@ function ShortcutButton({
     [metrics.hairline, selected, sizeStyle],
   );
   // On web the glyph strokes with the button's CSS color, which brightens on hover.
+  const docked = useIsDockedChrome();
   const Icon = icon;
   const Themed = THEMED_ICONS.get(icon);
   const glyph =
     customIcon ??
     (isWeb || !Themed ? (
-      <Icon size={metrics.iconSize} color="currentColor" />
+      <Icon
+        size={metrics.iconSize}
+        strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+        color="currentColor"
+      />
     ) : (
       <Themed size={metrics.iconSize} uniProps={selected ? selectedColor : mutedColor} />
     ));
@@ -283,31 +298,33 @@ function SectionShortcut({
     expandGlobalCard(kind, useGlobalCardsPresence.getState().exclusive);
   }, [kind, toTop]);
   const bubbleSize = metrics.iconSize + 2;
+  const openCount = count ?? 0;
+  const useCheckmarkIcon = kind === "globalQuestions" && !docked && openCount <= 0;
   const customIcon = useMemo(() => {
-    if (kind !== "globalQuestions" || docked) return undefined;
+    if (kind !== "globalQuestions" || docked || openCount <= 0) return undefined;
     return isWeb ? (
       <QuestionsBubbleIcon
-        count={count ?? 0}
+        count={openCount}
         size={bubbleSize}
         color="currentColor"
         countTestID="sidebar-shortcut-globalQuestions-count"
       />
     ) : (
       <ThemedQuestionsBubble
-        count={count ?? 0}
+        count={openCount}
         size={bubbleSize}
-        uniProps={mutedColor}
+        uniProps={bubbleMutedColor}
         countTestID="sidebar-shortcut-globalQuestions-count"
       />
     );
-  }, [bubbleSize, count, docked, kind]);
+  }, [bubbleSize, docked, kind, openCount]);
   let baseLabel = t("sidebar.pinned.title");
   if (kind === "globalPreviews") baseLabel = "Live previews";
   else if (kind === "globalQuestions") baseLabel = "Questions";
   const label = state && detailLabel ? `${baseLabel} · ${detailLabel}` : baseLabel;
   return (
     <ShortcutButton
-      icon={icon}
+      icon={useCheckmarkIcon ? MessageCircleCheck : icon}
       customIcon={customIcon}
       customIconSize={customIcon ? bubbleSize : undefined}
       label={label}

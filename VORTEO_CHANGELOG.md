@@ -1,5 +1,42 @@
 # Vorteo changelog
 
+## 26.12.2602 - 2026-12-26
+
+### Maintenance
+
+- The control size test expects the small inset that view selectors now have.
+- Four installation tests end owner access at the moment a save is sent, so a slow computer no longer makes them fail.
+- The update review test checks the message that stays in the Restart Host window, not the short notice.
+- Added service-owned (threadless) graph run starts (`RunService.startServiceRun`) for internal daemon services with explicit capability flags, strict thread/service/owner control boundaries, backward-compatible run summaries, and safe owner-question handling (routing to an optional target thread or stopping cleanly if unreachable). Graph runs stay off unless a Host turns them on.
+- Tightened Milestone 6 Slice 6A invariants across dynamic signal waits, Host work-item claim serialization, and service-owned run confinement following independent review. Graph runs stay off unless a Host turns them on.
+- Connected Host work-item claim caching and serialized Lean Factory mutual exclusion (`whyRunMayNotClaim` / `whyLeanMayNotTurnOn`) into `runs/service.ts`, `runs/daemon/open.ts`, `factory/project/service.ts`, and `bootstrap.ts` via `runs/locks/host-claims.ts`. Runs without a work item are unchanged, and Graph runs stay off unless a Host turns them on.
+- Signal wait steps can now reference named values from earlier steps or enclosing For each entries (`{name}`), including explicit commit SHAs (`@<sha>` / `@{name}`), with save-time checks for unknown references, runtime out-of-repo guards, and restart-safe persistence of the resolved target. Graph runs stay off unless a Host turns them on.
+- A new test shows that no graph run started by a thread can do one of Factory's own actions, such as its merge.
+- A practice mode test that failed now and then is repaired.
+- Factory's own steps in the one-issue flow, such as its checks and its merge, are written and tested. Nothing uses them yet, and Factory works as before.
+- Factory's own steps in the one-issue flow keep to their time also when answers come late or in another order. Nothing uses them yet, and Factory works as before.
+- Factory's own steps in the one-issue flow now stop, run out of time and shut down safely around a merge. Nothing uses them yet, and Factory works as before.
+- Factory's own steps in the one-issue flow go by the newest time limit, and none is done after its time. Nothing uses them yet, and Factory works as before.
+- The test for closing inactive tabs no longer fails when a phone layout test runs before it.
+
+### Improvements
+
+- When your note or your own answer is too long to send, the question says by how many characters. Your words stay as you typed them.
+- The sidebar's icons now share one size, line weight and brightness, from the toolbar down to the section headings and the compact sidebar. The Strata themes look the same as before.
+- Answers with options now work the same way everywhere: pick an option, add a note if you like in the field that is always there, and press Send. **Other answer** is the last option in the list, and the field below then takes your own words. Your typed words stay when you switch options.
+- A sidebar row you drag now stays level. In the Strata themes it still rocks slowly.
+- With no questions waiting, Questions in the sidebar shows a check mark instead of a zero, and the empty Questions page shows a new calm picture.
+- For options with pictures, pressing the picture opens it large, and pressing the title or description below picks the option. The check mark sits beside the title.
+- The picture view matches the size of the Questions window, has larger zoom buttons, and keeps the option's name in view when its details are hidden.
+- **Postpone** sits on the same line as the question's details.
+- Buttons that switch between views, such as Active and All or Hour and Week, now sit in one rounded frame with the chosen one clearly marked. The Strata themes look the same as before.
+- You can write a note while looking at a question's pictures at full size. It is the same note as in the question, so nothing is lost when you close the picture.
+- The path at the top of the picture view shows where you are and takes you back to the question or to all questions.
+
+### Fixes
+
+- Host and Dev identity checks accept a healthy daemon that was started with its computed memory limit. Preview publishing does too once its broker is updated.
+
 ## 26.12.2601 - 2026-12-26
 
 ### Maintenance

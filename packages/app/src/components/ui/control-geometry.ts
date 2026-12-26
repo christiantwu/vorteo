@@ -315,11 +315,11 @@ export function createControlGeometry(theme: Theme) {
     },
     segmentedContainerSm: {
       minHeight: CONTROL_HEIGHTS.sm,
-      padding: 0,
+      padding: theme.docked ? 0 : SEGMENTED_INSET,
     },
     segmentedContainerMd: {
       minHeight: CONTROL_HEIGHTS.md,
-      padding: 0,
+      padding: theme.docked ? 0 : SEGMENTED_INSET,
     },
     segmentedSegmentSm: {
       minHeight: CONTROL_HEIGHTS.sm - SEGMENTED_INSET * 2,

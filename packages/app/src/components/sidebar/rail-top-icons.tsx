@@ -1,9 +1,17 @@
 import { router, usePathname } from "expo-router";
-import { ChartGantt, Globe, LayoutDashboard, Workflow, type LucideIcon } from "lucide-react-native";
+import {
+  ChartGantt,
+  Globe,
+  LayoutDashboard,
+  MessageCircleCheck,
+  Workflow,
+  type LucideIcon,
+} from "lucide-react-native";
 import { useCallback, useContext, useMemo, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useWindowDimensions } from "@/appearance/interface-geometry";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { useBuildQueueLink } from "@/build-queue/sidebar-row";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
@@ -16,6 +24,7 @@ import { followRowSurface, hoverStyle, rowSurface } from "@/styles/hover";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { sidebarContainerRowStyles } from "./container-row";
 import { expandGlobalCard, globalCardLayout, SidebarHeightContext } from "./global-card-shell";
+import { SIDEBAR_UNIFIED_BUBBLE_STROKE, SIDEBAR_UNIFIED_ICON_STROKE } from "./icon-metrics";
 import { QuestionsBubbleIcon } from "./questions-bubble-icon";
 import { DASHBOARD_TITLE } from "./sidebar-page-grid";
 
@@ -29,13 +38,22 @@ const RAIL_BASE_HEIGHT = 472;
 const RAIL_BUTTON_HEIGHT = 44;
 
 const ThemedQuestionsBubble = withUnistyles(QuestionsBubbleIcon);
+const ThemedQuestionsClear = withUnistyles(MessageCircleCheck);
 const THEMED_ICONS = new Map(
   [Workflow, ChartGantt, Globe, LayoutDashboard].map(
     (icon) => [icon, withUnistyles(icon)] as const,
   ),
 );
-const mutedColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-const selectedColor = (theme: Theme) => ({ color: theme.colors.foreground });
+const bubbleMutedColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const bubbleSelectedColor = (theme: Theme) => ({ color: theme.colors.foreground });
+const mutedColor = (theme: Theme) => ({
+  color: theme.colors.foregroundMuted,
+  strokeWidth: theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE,
+});
+const selectedColor = (theme: Theme) => ({
+  color: theme.colors.foreground,
+  strokeWidth: theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE,
+});
 const NO_OPEN_ARG = {};
 
 function RailStateDot({ state, testID }: { state: StatusBadgeVariant | null; testID: string }) {
@@ -122,6 +140,7 @@ function LucideRailIconButton({
   onPress: () => void;
   testID: string;
 }) {
+  const docked = useIsDockedChrome();
   const Themed = THEMED_ICONS.get(Icon);
   return (
     <RailTopIconButton
@@ -132,7 +151,11 @@ function LucideRailIconButton({
       testID={testID}
     >
       {isWeb || !Themed ? (
-        <Icon size={RAIL_ICON_SIZE} color="currentColor" />
+        <Icon
+          size={RAIL_ICON_SIZE}
+          strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+          color="currentColor"
+        />
       ) : (
         <Themed size={RAIL_ICON_SIZE} uniProps={active ? selectedColor : mutedColor} />
       )}
@@ -158,9 +181,42 @@ interface OptionalRailIcon {
   testID: string;
 }
 
+function QuestionsRailGlyph({ count, active }: { count: number; active: boolean }) {
+  const docked = useIsDockedChrome();
+  const iconColor = active ? selectedColor : mutedColor;
+  if (count <= 0) {
+    return isWeb ? (
+      <MessageCircleCheck
+        size={RAIL_ICON_SIZE}
+        strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+        color="currentColor"
+      />
+    ) : (
+      <ThemedQuestionsClear size={RAIL_ICON_SIZE} uniProps={iconColor} />
+    );
+  }
+  const bubbleStroke = docked ? 1.3 : SIDEBAR_UNIFIED_BUBBLE_STROKE;
+  return isWeb ? (
+    <QuestionsBubbleIcon
+      count={count}
+      size={QUESTIONS_BUBBLE_SIZE}
+      strokeWidth={bubbleStroke}
+      color="currentColor"
+    />
+  ) : (
+    <ThemedQuestionsBubble
+      count={count}
+      size={QUESTIONS_BUBBLE_SIZE}
+      strokeWidth={bubbleStroke}
+      uniProps={active ? bubbleSelectedColor : bubbleMutedColor}
+    />
+  );
+}
+
 /**
  * Top navigation icons in the minimized compact sidebar between Search and Schedules:
- * Questions (always immediately under Search, using the squared speech-bubble count icon),
+ * Questions (always immediately under Search, using the squared speech-bubble count icon when
+ * questions are waiting and the rounder checkmark icon at zero),
  * then Graphs, then Build queue, Live previews, and Dashboard, each carrying its subtle
  * colored state circle when attention or active status applies.
  */
@@ -261,19 +317,7 @@ export function SidebarRailTopIcons({
         onPress={openQuestions}
         testID="sidebar-rail-questions"
       >
-        {isWeb ? (
-          <QuestionsBubbleIcon
-            count={questions.count}
-            size={QUESTIONS_BUBBLE_SIZE}
-            color="currentColor"
-          />
-        ) : (
-          <ThemedQuestionsBubble
-            count={questions.count}
-            size={QUESTIONS_BUBBLE_SIZE}
-            uniProps={questionsActive ? selectedColor : mutedColor}
-          />
-        )}
+        <QuestionsRailGlyph count={questions.count} active={questionsActive} />
       </RailTopIconButton>
       {optionalIcons.slice(0, optionalSlots).map(({ key, ...item }) => (
         <LucideRailIconButton key={key} {...item} />

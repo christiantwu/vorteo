@@ -768,7 +768,7 @@ function EmptyQuestionsState({
   if (answersLead && answeredCount > 0 && !hasEntries && !hasSearchFilter) return null;
   if (hasEntries || hasSearchFilter) {
     return (
-      <View style={styles.emptyBox} testID="open-questions-empty">
+      <View style={styles.filterEmptyBox} testID="open-questions-empty">
         <FilterEmptyIllustration />
         <View style={styles.emptyCopy}>
           <Text style={styles.emptyTitle}>No matching questions</Text>
@@ -1995,7 +1995,7 @@ const styles = StyleSheet.create((theme) => ({
   decisionCardActive: {
     borderColor: theme.appearance ? "transparent" : theme.colors.accent,
   },
-  emptyBox: {
+  filterEmptyBox: {
     width: "100%",
     maxWidth: 460,
     alignSelf: "center",
@@ -2004,9 +2004,19 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[4],
   },
+  emptyBox: {
+    width: "100%",
+    maxWidth: 520,
+    alignSelf: "center",
+    paddingTop: { xs: theme.spacing[12], md: theme.spacing[24] },
+    paddingBottom: { xs: theme.spacing[12], md: theme.spacing[20] },
+    paddingHorizontal: theme.spacing[4],
+    alignItems: "center",
+    gap: theme.spacing[6],
+  },
   emptyCopy: {
     alignItems: "center",
-    gap: theme.spacing[1.5],
+    gap: theme.spacing[2],
   },
   emptyTitle: {
     color: theme.colors.foreground,
