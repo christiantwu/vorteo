@@ -323,7 +323,6 @@ const FolderListRow = memo(function FolderListRow({
   if (row.kind === "system") {
     return createElement(SystemHelpersSection, {
       serverId: row.serverId,
-      workspaceId: row.workspaceId,
       agentId: row.agentId,
       indentLevel: row.level,
       openByDefault: !row.besideThreads,

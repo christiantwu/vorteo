@@ -243,7 +243,6 @@ function HelperBranch({
             {hasSystemHelpers ? (
               <SystemHelpersSection
                 serverId={context.serverId}
-                workspaceId={context.workspaceId}
                 agentId={node.agentId}
                 indentLevel={1}
                 openByDefault={!hasChildren}
@@ -529,7 +528,6 @@ export function ThreadOutlineRow({
           {hasSystemHelpers ? (
             <SystemHelpersSection
               serverId={serverId}
-              workspaceId={workspaceId}
               agentId={agentId}
               indentLevel={indentLevel + 1}
               openByDefault={!pill}

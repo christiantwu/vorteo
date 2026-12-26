@@ -129,7 +129,6 @@ export interface DrawnMoreRow extends DrawnRow {
 export interface DrawnSystemRow extends DrawnRow {
   kind: "system";
   serverId: string;
-  workspaceId: string;
   agentId: string;
   besideThreads: boolean;
 }
@@ -269,9 +268,9 @@ export function drawFolderRows(input: DrawFolderRowsInput): DrawnFolderListRow[]
     }
     if (row.kind === "more") return { kind: "more", key, depth, level, hidden: row.hidden };
     if (row.kind === "system") {
-      const { serverId, workspaceId, id: agentId } = row.thread;
+      const { serverId, id: agentId } = row.thread;
       const { besideThreads } = row;
-      return { kind: "system", key, depth, level, serverId, workspaceId, agentId, besideThreads };
+      return { kind: "system", key, depth, level, serverId, agentId, besideThreads };
     }
     const { thread, pinned } = row.node;
     const placeKey = marks.threads.has(key) ? thread.directoryKey : null;

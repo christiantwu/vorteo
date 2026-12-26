@@ -1,4 +1,5 @@
 import { useStoreWithEqualityFn } from "zustand/traditional";
+import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import {
   collectAllPanes,
@@ -88,15 +89,17 @@ export function useActiveWorkspaceThreadId(
   );
 }
 
-/** The thread's system sub-agent on screen, or null while the thread itself or another shows. */
-export function useOpenSystemHelperId(
-  thread: { serverId: string; workspaceId: string; agentId: string },
-  workspaceSelected: boolean,
-): string | null {
-  const workspaceKey = workspaceSelected ? buildWorkspaceTabPersistenceKey(thread) : null;
+/**
+ * The thread's system sub-agent on screen, or null while the thread itself or another shows. It
+ * looks in the selected workspace, because a thread can be shown in another than the one it runs in.
+ */
+export function useOpenSystemHelperId(serverId: string, agentId: string): string | null {
+  const selection = useActiveWorkspaceSelection();
+  const workspaceKey =
+    selection?.serverId === serverId ? buildWorkspaceTabPersistenceKey(selection) : null;
   return useWorkspaceLayoutStore((state) => {
     const target = activeThreadTarget(state, workspaceKey);
-    return target?.kind === "provider_subagent" && target.parentAgentId === thread.agentId
+    return target?.kind === "provider_subagent" && target.parentAgentId === agentId
       ? target.subagentId
       : null;
   });

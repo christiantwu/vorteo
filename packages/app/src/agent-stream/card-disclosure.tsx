@@ -168,11 +168,11 @@ const FULL_TITLE_TRAILING_RESERVE = 60;
 /** Extra width required in a compact tile to show a trailing count chip beside the title. */
 const COMPACT_TILE_CHIP_RESERVE = 40;
 /** The same for a chip with a state mark and up to three characters, such as Goal's "14h". */
-const COMPACT_TILE_TRIAGE_RESERVE = 56;
+const COMPACT_TILE_WIDE_CHIP_RESERVE = 56;
 
-function compactMetadataReserve(triage: ReactNode, count: ReactNode): number {
-  if (triage) return COMPACT_TILE_TRIAGE_RESERVE;
-  return count ? COMPACT_TILE_CHIP_RESERVE : 0;
+function compactMetadataReserve(hasMetadata: boolean, wide: boolean | undefined): number {
+  if (!hasMetadata) return 0;
+  return wide ? COMPACT_TILE_WIDE_CHIP_RESERVE : COMPACT_TILE_CHIP_RESERVE;
 }
 
 /** A docked frame hides a compact tile's title and arrow together, and keeps its count chip. */
@@ -444,6 +444,7 @@ export function CardDisclosure({
   onPress,
   count,
   triage,
+  wideTriage,
   countPlacement = "trailing",
   testID,
   icon,
@@ -468,6 +469,8 @@ export function CardDisclosure({
   count?: ReactNode;
   /** Shared semantic triage strip rendered identically in expanded headers and compact tiles. */
   triage?: ReactNode;
+  /** The strip usually shows a mark with two or three characters, so a closed tile keeps more room. */
+  wideTriage?: boolean;
   /** Places the count badge at the trailing edge (default) or immediately left of the chevron. */
   countPlacement?: "trailing" | "beforeArrow";
   testID: string;
@@ -508,7 +511,7 @@ export function CardDisclosure({
     metadataWidth,
     displayTitle,
     hasCompactIndicator: Boolean(compactIndicator && !triage),
-    metadataReserve: compactMetadataReserve(triage, count),
+    metadataReserve: compactMetadataReserve(Boolean(triage || count), wideTriage),
   });
   const { pressProps, hidesArrow } = useMemo(
     () => disclosurePressConfig(expanded, fixed, actionOnly),

@@ -12,7 +12,6 @@ import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/componen
 import { MoreThreadsLine } from "@/folders-view/list/started-thread-lines";
 import { useFolderThreadFoldStore } from "@/folders-view/state/thread-fold-store";
 import { useAppSettings } from "@/hooks/use-settings";
-import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import { framedHoverSurface, hoverGroup, revealOnGroupHover, rowSurface } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
 import { openSystemHelper } from "@/subagents/open-system-helper";
@@ -154,15 +153,12 @@ function StateCount({ state, count }: { state: "failed" | "running"; count: numb
  */
 export function SystemHelpersSection({
   serverId,
-  workspaceId,
   agentId,
   indentLevel,
   openByDefault,
   onBeforeNavigate,
 }: {
   serverId: string;
-  /** The workspace the thread runs in. */
-  workspaceId: string;
   agentId: string;
   indentLevel: number;
   /** True where nothing else is folded out under the thread, so the rows need no second press. */
@@ -229,7 +225,6 @@ export function SystemHelpersSection({
           {open ? (
             <SystemHelperRows
               serverId={serverId}
-              workspaceId={workspaceId}
               agentId={agentId}
               rows={rows}
               indentLevel={indentLevel + 1}
@@ -244,24 +239,18 @@ export function SystemHelpersSection({
 
 function SystemHelperRows({
   serverId,
-  workspaceId,
   agentId,
   rows,
   indentLevel,
   onBeforeNavigate,
 }: {
   serverId: string;
-  workspaceId: string;
   agentId: string;
   rows: readonly ProviderSubagentRow[];
   indentLevel: number;
   onBeforeNavigate?: () => void;
 }) {
-  const selection = useActiveWorkspaceSelection();
-  const onScreenId = useOpenSystemHelperId(
-    { serverId, workspaceId, agentId },
-    selection?.serverId === serverId && selection.workspaceId === workspaceId,
-  );
+  const onScreenId = useOpenSystemHelperId(serverId, agentId);
   const lineKey = `more:system:${systemHelperParentKey(serverId, agentId)}`;
   const showsAll = useFolderThreadFoldStore((state) => state.groupsShown[lineKey] === true);
   const shown = showsAll ? rows : rows.slice(0, SHOWN_ROWS);
