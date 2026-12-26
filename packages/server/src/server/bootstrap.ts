@@ -52,9 +52,9 @@ import { mountInstallationAccountConsumers } from "./execution-installation/acco
 import { ScheduleStore } from "./schedule/store.js";
 import {
   assertSystemThreadArchiveAllowed,
+  assertThreadArchiveAllowed,
   assertWorkspaceArchiveAllowed,
 } from "./workspace-lifecycle/policy.js";
-import { assertWorkspaceUnprotected } from "./workspace-lifecycle/policy.js";
 import { createWorkspaceLifecycleLock } from "./workspace-lifecycle/lock.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
 import { openFinishedHelpers, tellFinishedHelpers } from "./finished-helpers/open.js";
@@ -1446,8 +1446,6 @@ export async function createPaseoDaemon(
   );
   const archiveScheduleStore = new ScheduleStore(path.join(config.paseoHome, "schedules"), logger);
   const assertArchiveAllowed = async (workspaceId: string): Promise<void> => {
-    const workspace = await archiveWorkspaceRegistry.get(workspaceId);
-    if (workspace) assertWorkspaceUnprotected(workspace);
     await assertWorkspaceArchiveAllowed(
       {
         workspaces: archiveWorkspaceRegistry,
@@ -1456,8 +1454,6 @@ export async function createPaseoDaemon(
       },
       workspaceId,
     );
-    const current = await archiveWorkspaceRegistry.get(workspaceId);
-    if (current) assertWorkspaceUnprotected(current);
   };
   const archiveWorkspaceRegistry = new FileBackedWorkspaceRegistry(
     path.join(config.paseoHome, "projects", "workspaces.json"),
@@ -1595,12 +1591,20 @@ export async function createPaseoDaemon(
     workspaceLock,
     assertThreadArchiveAllowed: async ({ workspaceId, agentId, running }) => {
       const workspace = await archiveWorkspaceRegistry.get(workspaceId);
-      // Only a Vorteo System workspace narrows to per-thread rules; every other
-      // workspace keeps refusing thread archive exactly as it refuses its own.
-      if (!workspace?.systemMembership) return assertArchiveAllowed(workspaceId);
-      await assertSystemThreadArchiveAllowed(
-        { schedules: archiveScheduleStore },
-        { workspace, agentId, running },
+      if (workspace?.systemMembership) {
+        await assertSystemThreadArchiveAllowed(
+          { schedules: archiveScheduleStore },
+          { workspace, agentId, running },
+        );
+        return;
+      }
+      await assertThreadArchiveAllowed(
+        {
+          workspaces: archiveWorkspaceRegistry,
+          schedules: archiveScheduleStore,
+        },
+        workspaceId,
+        agentId,
       );
     },
     pluginLifecycle: pluginRuntime,

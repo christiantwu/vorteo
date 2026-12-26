@@ -16502,6 +16502,51 @@ test("a thread archive guard replaces the workspace guard for thread archives", 
   }
 });
 
+test("a thread archive guard judges cascaded child running state only during assertAgentArchiveAllowed", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-thread-archive-child-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const checks: { workspaceId: string; agentId: string; running: boolean }[] = [];
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+    assertThreadArchiveAllowed: async (input) => {
+      checks.push(input);
+    },
+  });
+  try {
+    const parent = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: "system",
+    });
+    const child = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: "system",
+      labels: { [PARENT_AGENT_ID_LABEL]: parent.id },
+    });
+    const internalChild = (
+      Reflect.get(manager, "agents") as Map<string, { lifecycle: string }>
+    ).get(child.id);
+    if (!internalChild) throw new Error("Expected live child");
+    internalChild.lifecycle = "running";
+
+    await manager.assertAgentArchiveAllowed(parent.id);
+    expect(checks).toEqual([
+      { workspaceId: "system", agentId: parent.id, running: false },
+      { workspaceId: "system", agentId: child.id, running: true },
+    ]);
+
+    checks.length = 0;
+    await manager.archiveAgent(parent.id);
+    expect(checks.length).toBeGreaterThan(0);
+    expect(checks.every((check) => check.running === false)).toBe(true);
+    expect((await storage.get(parent.id))?.archivedAt).toEqual(expect.any(String));
+    expect((await storage.get(child.id))?.archivedAt).toEqual(expect.any(String));
+  } finally {
+    await manager.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("archiveAgent persists archivedAt and updatedAt before emitting closed state", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-archive-"));
   const storagePath = join(workdir, "agents");
