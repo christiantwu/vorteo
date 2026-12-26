@@ -213,6 +213,11 @@ export function ProviderReconnectControl({
   );
 }
 
+const ACCOUNT_WITHDRAWN: ConnectionStatus = {
+  tone: "error",
+  text: "This account was switched off or removed. Switch it on to sign in.",
+};
+
 type SnapshotEntry = NonNullable<ReturnType<typeof useProvidersSnapshot>["entries"]>[number];
 
 function ReconnectDialogBody({
@@ -252,6 +257,9 @@ function ReconnectDialogBody({
   outcome: { current: Exclude<ConnectionOutcome, "cancelled"> | null };
   statusId: string;
 }) {
+  // The caller withdraws its environment when the account is switched off, perhaps from another
+  // window. The Host is still there, so this is not a lost connection.
+  if (serverId === null) return <StatusLine status={ACCOUNT_WITHDRAWN} nativeID={statusId} />;
   if (accountKind !== null && (opened.recovery.method === "device_code" || claude || shared)) {
     return (
       <ProviderLoginPanel

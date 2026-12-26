@@ -115,22 +115,25 @@ export function AccountOrderFloorRow({
             <Text style={settingsStyles.rowError}>{t("accountOrderFloor.refused")}</Text>
           ) : null}
         </View>
-        <FormTextInput
-          // A floor saved elsewhere replaces what the field shows.
-          key={storedText}
-          initialValue={storedText}
-          onChangeText={setText}
-          // Saved once, on leaving the field: Enter on the web leaves it too.
-          onBlur={commit}
-          editable={!busy}
-          keyboardType="number-pad"
-          inputMode="numeric"
-          maxLength={2}
-          selectTextOnFocus
-          style={styles.field}
-          accessibilityLabel={t("accountOrderFloor.fieldLabel")}
-          testID={`provider-order-floor-${account.id}`}
-        />
+        {/* The field ignores a width of its own on the web, and then squeezes the text beside it. */}
+        <View style={styles.field}>
+          <FormTextInput
+            // A floor saved elsewhere replaces what the field shows.
+            key={storedText}
+            initialValue={storedText}
+            onChangeText={setText}
+            // Saved once, on leaving the field: Enter on the web leaves it too.
+            onBlur={commit}
+            editable={!busy}
+            keyboardType="number-pad"
+            inputMode="numeric"
+            maxLength={2}
+            selectTextOnFocus
+            style={styles.fieldText}
+            accessibilityLabel={t("accountOrderFloor.fieldLabel")}
+            testID={`provider-order-floor-${account.id}`}
+          />
+        </View>
         <Text style={styles.unit}>{t("accountOrderFloor.unit")}</Text>
       </View>
     </View>
@@ -139,6 +142,7 @@ export function AccountOrderFloorRow({
 
 const styles = StyleSheet.create((theme) => ({
   row: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
-  field: { width: 64, textAlign: "right" },
+  field: { width: 64 },
+  fieldText: { textAlign: "right" },
   unit: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.base },
 }));
