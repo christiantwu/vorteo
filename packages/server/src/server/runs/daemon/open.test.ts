@@ -134,11 +134,12 @@ describe.each([
     await runs.saveGraph(graphWith(WAIT));
     const verdict = await start(runs, "one-step");
     if (verdict.kind !== "started") throw new Error(verdict.kind);
-    expect((await runs.listRuns(10)).runs).toHaveLength(1);
     // A run is on record before its step begins. The step's tie is written down once it has.
     await expect
       .poll(() => startedSteps(verdict.runId), { timeout: 10_000 })
       .toMatchObject([{ ticket: { place: "0" }, link: { kind: "command" } }]);
+    // The list waits its turn behind that write, so the daemon is done with the folder after it.
+    expect((await runs.listRuns(10)).runs).toHaveLength(1);
   });
 });
 
