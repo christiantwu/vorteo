@@ -886,10 +886,21 @@ describe("one step", () => {
     expect(said).toEqual([]);
   });
 
-  it("fails where the graph has no way on from a newer commit", async () => {
+  it("finishes Sensitive files as out of date on a newer commit, and fails when a graph omits out of date", async () => {
+    const sensitive = await begun("Sensitive files");
     const { actions, said } = alone(liveIssue(...ready, builds(NEXT)));
-    actions.start(await begun("Sensitive files"));
-    await soon(() => expect(said).toEqual([expect.stringMatching(`^failed: .*${NEXT}.*${HEAD}`)]));
+    actions.start(sensitive);
+    await soon(() => expect(said).toEqual(["out of date"]));
+
+    const withoutOutOfDate = {
+      ...sensitive,
+      step: { ...sensitive.step, outcomes: ["none", "some"], again: [] },
+    };
+    const fallback = alone(liveIssue(...ready, builds(NEXT)));
+    fallback.actions.start(withoutOutOfDate);
+    await soon(() =>
+      expect(fallback.said).toEqual([expect.stringMatching(`^failed: .*${NEXT}.*${HEAD}`)]),
+    );
   });
 
   it.each<[name: keyof typeof PLACES, commit: string | null]>([

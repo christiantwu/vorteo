@@ -291,7 +291,7 @@ Open the flow under **Graphs**, or its task board, and find **Practice mode**. I
 }
 ```
 
-- **`practice` is the only mode.** Any other mode, an unknown field, another repository, a version nobody saved or a graph that lacks a step or an outcome Factory has leaves practice mode off, with the reason.
+- **`practice` is the only mode offered through the owner UI.** `binding.ts` now also defines a gated `live` binding (`canBindLive` / `bindLive`) that refuses unless the graph is followable, the caller explicitly requests live mode, and the project's replayed `comparisons.jsonl` proves 20 consecutive distinct matched issues on that exact `(graphId, version)` and rules version. Any other mode, an unknown field, another repository, a version nobody saved, a corrupt log or fewer than 20 matches fails closed and leaves it refused.
 - **The graph may be changed and must keep Factory's step names and outcomes**, since they are how Factory's work is recognized in it.
 
 - **It needs the graph engine** (`daemon.graphRuns`), which holds the saved graphs, and is looked up when a project's Factory starts. Turned on or off through the app, it takes effect at Factory's next pass, with no restart. A binding written into the file by hand takes effect at the next start of that Factory, or once your app asks for the report. One taken away by hand takes effect at once.
@@ -351,7 +351,7 @@ What the live path still needs:
 
 - **"Clear" reserves nothing.** Whoever starts the build must write Factory's go, and check for overlap again in the same change.
 - **The gate believes only Factory's record.** The plan, its approval, the review, the security review and the acceptance must be written there, as Factory's own passes do.
-- **"Sensitive files" and "Existing tests" have no "out of date"** in version 1 of the graph. A commit that arrives just then asks you. A second version should send both back to Build.
+- **"Sensitive files" and "Existing tests" now carry `"out of date"`** (sending the step back to Build when a newer commit arrives before they finish), in both `ONE_ISSUE_GRAPH` and the app's `FACTORY_ONE_ISSUE` starter.
 - **A merge conflict asks you.** The gate refuses it, the step fails, and version 1 has no way back to Build from there.
 - **A clean rebase is "out of date".** Factory carries the approvals over to the new commit; the graph builds and reviews again.
 - **One of the owner's commands that failed looks like one still at work**, as it does to Factory's passes, so the step waits. Give the step a time limit, or let the runtime tell the two apart.

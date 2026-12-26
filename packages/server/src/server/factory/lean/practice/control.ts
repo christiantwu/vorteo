@@ -133,6 +133,7 @@ export function createPracticeControl({
   ): Promise<string | null> {
     const now = await practice.binding(project);
     if (now.kind === "none") return null;
+    if (now.kind === "live") return "The project runs this graph live and is not in practice mode.";
     if (now.kind === "refused" && !now.binding) return now.reason;
     // The page that asks may be old, and the project may have been given another graph since.
     if (now.binding?.graph.id !== graphId) return "The project does not practice with this graph.";
