@@ -93,8 +93,6 @@ type SidebarRow = SidebarListRow<FolderSidebarThread>;
 
 /** How many rows one group under a starter shows before the rest go behind a line. */
 const STARTED_GROUP_LIMIT = 8;
-/** A starter with fewer threads than this has no line of choices: its rows fit as they are. */
-const STARTED_FILTER_MINIMUM = 9;
 
 function needsYou(thread: FolderSidebarThread): boolean {
   return threadNeedGroup(thread) <= 1;
@@ -102,6 +100,10 @@ function needsYou(thread: FolderSidebarThread): boolean {
 
 function isWorking(thread: FolderSidebarThread): boolean {
   return thread.row.state === "running";
+}
+
+function allStartedThreads(): "all" {
+  return "all";
 }
 
 /** A run of a graph that is going, or that went wrong and was not looked at, is never kept back. */
@@ -121,7 +123,9 @@ function useHasSystemHelpers(): (thread: FolderSidebarThread) => boolean {
 
 /**
  * The rows as drawn: each starter's finished threads behind their one line and, on the standard
- * themes, each group under an open starter cut to its newest few and narrowed to the owner's choice.
+ * themes, each group under an open starter cut to its newest few. The per-starter Needs you /
+ * Working / All filter row is omitted on standard themes (the top Active / All switch serves that
+ * role), so persisted per-starter filters never hide rows here.
  * An open thread's system sub-agents come first under it.
  */
 function useListRows(
@@ -133,7 +137,6 @@ function useListRows(
   const focusedKey = focus.thread?.key ?? null;
   const finishedShown = useFolderThreadFoldStore((state) => state.finishedShown);
   const groupsShown = useFolderThreadFoldStore((state) => state.groupsShown);
-  const filters = useFolderThreadFoldStore((state) => state.filters);
   const limits = !useIsDockedChrome();
   const threads = useMemo(() => {
     const rows = foldFinishedHelpers(focus.rows, finished, (key) => finishedShown[key] === true);
@@ -144,11 +147,11 @@ function useListRows(
       isWorking,
       isAlwaysShown,
       limit: STARTED_GROUP_LIMIT,
-      filterMinimum: STARTED_FILTER_MINIMUM,
-      filterOf: (starterKey) => filters[starterKey] ?? "all",
+      filterMinimum: Number.POSITIVE_INFINITY,
+      filterOf: allStartedThreads,
       showsAll: (starterKey, group) => groupsShown[moreRowKey(starterKey, group)] === true,
     });
-  }, [filters, finished, finishedShown, focus.rows, groupsShown, limits]);
+  }, [finished, finishedShown, focus.rows, groupsShown, limits]);
   return useMemo(
     () =>
       addSystemHelperRows(
