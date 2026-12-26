@@ -1,5 +1,43 @@
 # Vorteo changelog
 
+## 26.12.2603 - 2026-12-26
+
+### Maintenance
+
+- Repair five test assertions in `workspace-archive-record-scoped.e2e.test.ts`: ignore `node_modules/` in the background-setup and residual-worktree archive tests so `node_modules/` counts as rebuildable instead of tripping the untracked-file safety check, and expect `~`-shortened paths in the three CLI listing tests when the temp directory lives under `HOME`.
+- A test now also shows that no graph run started by Vorteo itself can do one of Factory's own actions, such as its merge.
+- The rule for grouped view selectors is one line in the app instructions, and the design guide has the details.
+- Corrected the 26.12.2602 note on the memory limit: the identity check of a Dev container still can't confirm the container.
+
+### Fixes
+
+- You can archive a thread when another thread in the same workspace has a schedule. Before, one scheduled thread kept every thread around it from being archived. A scheduled thread, a thread that started one, and the whole workspace still can't be archived until the schedule is removed.
+- When a workspace is both protected and scheduled, the message again names both things to remove first.
+- An explanation opened with a tap stays open when a mouse is also connected. It used to close after about a tenth of a second.
+- In the Restart Host window on a phone, the text beside "Restart and close terminals" keeps a readable width. The button moves below it.
+
+### Internal
+
+- The Threads card removal is combined with beta 26.12.2504 and releases 26.12.2600, 26.12.2601 and 26.12.2602.
+- The Threads card removal is combined with everything in the next beta.
+- The Threads card removal is combined with the changes waiting for the next beta.
+
+### Improvements
+
+- The row of **Needs you**, **Working** and **All** under a thread that started many others is gone. **Active** at the top of the sidebar does that job, and no thread stays hidden by an old choice.
+- Hovering a thread in the sidebar now names its profile, model and effort, its latest tokens, context and cost, and why it waits: a blocked task, a review, a usage limit or unfinished threads under it.
+- Folding something out deep in the sidebar opens at once. Each level around it used to add its own animation, so a thread's rows could take over half a second to appear.
+- Conversations no longer show a Threads card. Threads a thread started are in the sidebar's All list under it, where you open, archive or detach them. Active lists Spaces. To open one of a Space's threads, switch to All. Finished ones fold into one line with one archive button, and leave the list by themselves 24 quiet hours after the thread that started them handled the result. Archiving all failed or all stopped threads at once is no longer offered.
+- System sub-agents, the helpers the coding tool itself starts, are listed under their thread in the sidebar instead of in the conversation. Each also opens from its row in the conversation. When one step started several, the one that opens lists the others.
+- On phones, the closed Goal card no longer cuts off both its name and its time when three cards share a row. It shows the time.
+- On a Host without folders, the All list now shows the threads a thread started. Unfold a Space, then the thread. One started in another Space is listed under that Space. Before, they showed there only while the sidebar was focused on one Project. To archive one there, open it and type `/exit`; detaching needs folders.
+- On a phone, a thread that started other threads shows one line with how many there are, how many need you and how many are working. Tap it to open the sidebar at those threads.
+
+### New features
+
+- The sidebar lists a thread's system sub-agents, the helpers its coding tool runs inside it. Fold the thread out to see a "System sub-agents" line with how many failed and how many work, over a row for each. Press a row to open what that sub-agent did. "Clear finished" on the line, and in the thread's menu, takes the finished ones off the list until the app reloads. "Clear failed" in the menu does the same for the failed ones. After a reload, a thread whose system sub-agents all finished or failed shows them once you have opened that thread.
+- A thread's own row now shows how many of its system sub-agents work, as "A2".
+
 ## 26.12.2602 - 2026-12-26
 
 ### Maintenance
