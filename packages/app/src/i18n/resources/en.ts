@@ -3460,6 +3460,7 @@ export const en = {
     providerWorking_one: "{{count}} system sub-agent working",
     providerWorking_other: "{{count}} system sub-agents working",
     clearFinishedProvider: "Clear finished sub-agents",
+    clearFailedProvider: "Clear failed sub-agents",
     providerInfo:
       "Created inside the coding provider’s session, outside Vorteo’s worker profile and concurrency controls. Model not reported means model metadata is missing. Dismiss hides finished children until this app reloads; it does not archive their sessions. Clear finished dismisses finished children in this section.",
     dismissAction: "Dismiss {{label}}",

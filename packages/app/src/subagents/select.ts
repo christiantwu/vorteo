@@ -9,7 +9,12 @@ import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { refreshProviderSubagents, useProviderSubagentStore } from "./provider-store";
-import { managedWorkerGroup, managedWorkerHold, type ManagedWorkerFacts } from "./row-group";
+import {
+  managedWorkerGroup,
+  managedWorkerHold,
+  REVIEW_WAIT_REASON,
+  type ManagedWorkerFacts,
+} from "./row-group";
 import type { ManagedSubagentLookup } from "./archive-finished";
 import { taskState, type TaskState } from "@/task-checklist/review-wait";
 import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
@@ -148,7 +153,7 @@ function describeOwnWaitReason(agent: Agent): string | null {
   const blocked = (agent.tasks ?? []).some((task) => !task.completed && task.status === "blocked");
   if (blocked) return "blocked task";
   const inReview = (agent.tasks ?? []).some((task) => !task.completed && task.status === "review");
-  if (inReview) return "waiting for review";
+  if (inReview) return REVIEW_WAIT_REASON;
   const undeliveredAnswer = !agent.isSummary
     ? (agent.questions ?? []).some(
         (question) => question.status === "answered" && !question.answerDeliveredAt,

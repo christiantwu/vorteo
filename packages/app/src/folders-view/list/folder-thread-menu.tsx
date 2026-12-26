@@ -14,7 +14,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { WorkspaceMenuItems } from "@/components/sidebar/sidebar-workspace-menu";
-import { ClearSystemHelpersMenuItem } from "@/components/sidebar/system-helpers";
+import { ClearSystemHelpersMenuItems } from "@/components/sidebar/system-helpers";
 import {
   sidebarTrailingActionStyles,
   useSidebarRowActionFill,
@@ -183,7 +183,7 @@ function ThreadFamilyItems(props: {
   return (
     <>
       <ThreadFoldItems {...props} />
-      <ClearSystemHelpersMenuItem
+      <ClearSystemHelpersMenuItems
         serverId={serverId}
         agentId={threadId}
         surface={surface}

@@ -101,7 +101,7 @@ test("compact opens files in a sheet and started threads from the sidebar", asyn
       await showFinishedThread(page, workspace.agentId, row);
       await expect(row).toBeInViewport();
       await row.click();
-      await expect(page.getByText(child.title, { exact: true }).first()).toBeVisible();
+      await expect(sheet(page, child.title)).toBeVisible();
       await expectComposerVisible(page);
     });
   } finally {

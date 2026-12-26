@@ -472,8 +472,14 @@ test.describe("Viewed agent timelines", () => {
       await gate.waitForBlockedConnection();
       await expectReconnectingToastVisible(page);
 
+      // The first switch after the drop draws the notice again, some frames after the page.
       await selectAgent(page, "Second viewed chat");
-      await expectReconnectingToastVisible(page, { timeout: 500 });
+      await expectReconnectingToastVisible(page, { timeout: 2_000 });
+      // From then on it stays through every switch.
+      for (const title of ["First viewed chat", "Second viewed chat"]) {
+        await selectAgent(page, title);
+        await expectReconnectingToastVisible(page, { timeout: 500 });
+      }
     } finally {
       gate.restore();
       await scenario.cleanup();

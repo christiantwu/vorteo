@@ -70,7 +70,7 @@ import { SidebarDisclosureBody } from "./disclosure-body";
 import { sidebarIndentStyle } from "./indent";
 import { useQuotaHoldSummary } from "@/usage-limit/use-quota-hold-summary";
 import { SidebarLeadingSlot } from "./leading-slot";
-import { ClearSystemHelpersMenuItem } from "./system-helpers";
+import { ClearSystemHelpersMenuItems } from "./system-helpers";
 import { ThreadDetailLines } from "./thread-detail-lines";
 import {
   ThreadOutlineRow,
@@ -621,7 +621,7 @@ export function WorkspaceThreadLine({
           contextMenu.content
         ) : (
           <>
-            <ClearSystemHelpersMenuItem
+            <ClearSystemHelpersMenuItems
               serverId={serverId}
               agentId={row.agentId}
               surface="context"

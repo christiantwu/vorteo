@@ -99,8 +99,8 @@ export function SystemHelpersMark({
   );
 }
 
-/** Clear finished in a thread's menu; absent while the thread has no finished sub-agent listed. */
-export function ClearSystemHelpersMenuItem({
+/** Clear finished and Clear failed in a thread's menu, each while it has something to clear. */
+export function ClearSystemHelpersMenuItems({
   serverId,
   agentId,
   surface,
@@ -112,17 +112,29 @@ export function ClearSystemHelpersMenuItem({
   testID: string;
 }) {
   const { t } = useTranslation();
-  const { finishedIds } = useSystemHelpers(serverId, agentId);
-  const clear = useCallback(
+  const { finishedIds, failedIds } = useSystemHelpers(serverId, agentId);
+  const clearFinished = useCallback(
     () => clearSystemHelpers(serverId, agentId, finishedIds),
     [agentId, finishedIds, serverId],
   );
-  if (finishedIds.length === 0) return null;
+  const clearFailed = useCallback(
+    () => clearSystemHelpers(serverId, agentId, failedIds),
+    [agentId, failedIds, serverId],
+  );
   const Item = surface === "context" ? ContextMenuItem : DropdownMenuItem;
   return (
-    <Item leading={CLEAR_ICON} onSelect={clear} testID={testID}>
-      {t("subagents.clearFinishedProvider")}
-    </Item>
+    <>
+      {finishedIds.length > 0 ? (
+        <Item leading={CLEAR_ICON} onSelect={clearFinished} testID={testID}>
+          {t("subagents.clearFinishedProvider")}
+        </Item>
+      ) : null}
+      {failedIds.length > 0 ? (
+        <Item leading={CLEAR_ICON} onSelect={clearFailed} testID={`${testID}-failed`}>
+          {t("subagents.clearFailedProvider")}
+        </Item>
+      ) : null}
+    </>
   );
 }
 
@@ -163,7 +175,9 @@ export function SystemHelpersSection({
   const open = useSystemHelperFoldStore((state) => state.opened[key]) ?? openByDefault;
   const setOpened = useSystemHelperFoldStore((state) => state.setOpened);
   const toggle = useCallback(() => setOpened(key, !open), [key, open, setOpened]);
-  const { rows, failed, finishedIds, working: listedWorking } = useSystemHelpers(serverId, agentId);
+  const helpers = useSystemHelpers(serverId, agentId);
+  const { rows, finishedIds, working: listedWorking } = helpers;
+  const failed = helpers.failedIds.length;
   // The Host reports how many work before it has listed them.
   const working = Math.max(listedWorking, useWorkingSystemHelpers(serverId, agentId));
   const count = Math.max(rows.length, working);

@@ -43,6 +43,7 @@ import {
   useWorkspaceOldestQuestion,
   useWorkspaceOpenQuestionCount,
 } from "@/open-questions/workspace-count";
+import { REVIEW_WAIT_REASON } from "@/subagents/row-group";
 import { useWorkingSystemHelpers } from "@/subagents/system-helpers";
 import { useThreadDetails } from "@/subagents/thread-details";
 import { useWorkspaceSubagentCount } from "@/subagents/workspace-count";
@@ -144,10 +145,12 @@ function ThreadWaitRow({
 }) {
   const { waitReason } = useThreadDetails(serverId, agentId);
   const reason = waitReason ? `${label} · ${waitReason}` : label;
+  // A named review already says why, unless something else holds the thread first.
+  const besideReview = waitReason && waitReason !== REVIEW_WAIT_REASON ? reason : undefined;
   return (
     <IconLegendRow
       label={reviewLabel ?? reason}
-      description={reviewLabel ? reason : STATUS_EXPLANATION.waiting}
+      description={reviewLabel ? besideReview : STATUS_EXPLANATION.waiting}
       testID="hover-card-icon-status-review"
     >
       <StatusMark state="waiting" surface="popover" />

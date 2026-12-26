@@ -21,14 +21,15 @@ export interface SystemHelpers {
   /** Failed first, then working, then finished, the newest first in each. */
   rows: readonly ProviderSubagentRow[];
   working: number;
-  failed: number;
   /** What Clear finished takes off the list. */
   finishedIds: readonly string[];
+  /** These stay until dismissed, one by one or together from the thread's menu. */
+  failedIds: readonly string[];
 }
 
 type ProviderSubagentSnapshot = ReturnType<typeof useProviderSubagentStore.getState>;
 
-const NO_HELPERS: SystemHelpers = { rows: [], working: 0, failed: 0, finishedIds: [] };
+const NO_HELPERS: SystemHelpers = { rows: [], working: 0, finishedIds: [], failedIds: [] };
 
 function readSystemHelpers(
   state: ProviderSubagentSnapshot,
@@ -44,8 +45,8 @@ function readSystemHelpers(
   return {
     rows,
     working: rows.filter((row) => row.status === "running").length,
-    failed: rows.filter((row) => row.status === "failed").length,
     finishedIds: rows.filter(isClearableSubagent).map((row) => row.id),
+    failedIds: rows.filter((row) => row.status === "failed").map((row) => row.id),
   };
 }
 

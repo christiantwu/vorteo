@@ -144,9 +144,10 @@ export function ThreadsStrip({ serverId, agentId }: { serverId: string; agentId:
   if (count === 0) {
     total = system;
     started = systemName;
-    if (helpers.failed > 0) needs.push(t("subagents.pillLabelFailed", { count: helpers.failed }));
+    const failed = helpers.failedIds.length;
+    if (failed > 0) needs.push(t("subagents.pillLabelFailed", { count: failed }));
     if (systemWorking > 0) needs.push(t("subagents.pillLabelWorking", { count: systemWorking }));
-    state = systemHelpersState(helpers.failed, systemWorking);
+    state = systemHelpersState(failed, systemWorking);
   }
   const listsBoth = count > 0 && systemCount > 0;
   const shownNeeds = listsBoth ? [...needs, system] : needs;
