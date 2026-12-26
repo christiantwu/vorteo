@@ -12,6 +12,10 @@ import {
   QUESTIONS_DISCRETE_HOVER_GROUP,
   questionsDefaultExpandHoverStyle,
 } from "@/components/sidebar/global-card-shell";
+import {
+  SIDEBAR_UNIFIED_ICON_STROKE,
+  SIDEBAR_UNIFIED_TRAILING_SIZE,
+} from "@/components/sidebar/icon-metrics";
 import { QuestionsBubbleIcon } from "@/components/sidebar/questions-bubble-icon";
 import { Button } from "@/components/ui/button";
 import { FadeText } from "@/components/ui/fade-text";
@@ -84,15 +88,23 @@ import { isSystemFaultRow, systemRowLine, type SystemRow } from "./system-rows";
 import { useOpenSystemRow, useSystemRows } from "./use-system-rows";
 
 const HEADING_ICON = <TaskCardIcon kind="question" size={14} />;
-const ANSWERED_ICON = <TaskCardIcon kind="questionsAnswered" size={14} calm />;
-const FAULT_ICON = <TaskCardIcon kind="systemAttention" size={14} />;
+const ANSWERED_ICON = <TaskCardIcon kind="questionsAnswered" sidebar />;
+const FAULT_ICON = <TaskCardIcon kind="systemAttention" sidebar />;
 const ThemedMaximize = withUnistyles(Maximize2);
 const ThemedArrowUpRight = withUnistyles(ArrowUpRight);
 const ThemedQuestionsBubble = withUnistyles(QuestionsBubbleIcon);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const expandQuestionsIconProps = (theme: Theme) =>
+  theme.docked
+    ? { size: 14, color: theme.colors.foregroundMuted }
+    : {
+        size: SIDEBAR_UNIFIED_TRAILING_SIZE,
+        strokeWidth: SIDEBAR_UNIFIED_ICON_STROKE,
+        color: theme.colors.foregroundMuted,
+      };
 const questionsBubbleIconProps = (theme: Theme) => ({
   color: theme.colors.foregroundMuted,
-  strokeColor: theme.colors.foregroundExtraMuted,
+  strokeColor: theme.docked ? theme.colors.foregroundExtraMuted : theme.colors.foregroundMuted,
 });
 const ThemedSpinner = withUnistyles(LoadingSpinner);
 
@@ -143,6 +155,7 @@ function SidebarNextQuestionPill({ target, onPress }: { target: NextTarget; onPr
 /** Full-height sidebar-row icon action for opening all questions in focus view. */
 function SidebarExpandQuestionsButton({ onPress }: { onPress: () => void }) {
   const touch = useVortonTouch();
+  const docked = useIsDockedChrome();
   const handlePress = useCallback(
     (event: GestureResponderEvent) => {
       event.stopPropagation?.();
@@ -169,9 +182,13 @@ function SidebarExpandQuestionsButton({ onPress }: { onPress: () => void }) {
           testID="global-open-questions-expand"
         >
           {isWeb ? (
-            <Maximize2 size={14} color="currentColor" />
+            <Maximize2
+              size={docked ? 14 : SIDEBAR_UNIFIED_TRAILING_SIZE}
+              strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+              color="currentColor"
+            />
           ) : (
-            <ThemedMaximize size={14} uniProps={mutedIcon} />
+            <ThemedMaximize uniProps={expandQuestionsIconProps} />
           )}
         </PressHighlight>
       </TooltipTrigger>

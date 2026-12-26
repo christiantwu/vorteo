@@ -13,6 +13,11 @@ import { selectIsAgentListOpen, usePanelStore } from "@/stores/panel-store";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { getShortcutOs } from "@/utils/shortcut-platform";
 import { useHasWindowChromeObstruction, useOwnsWindowChromeCorner } from "@/utils/desktop-window";
+import { useIsDockedChrome } from "@/appearance/shape";
+import {
+  SIDEBAR_UNIFIED_TOGGLE_SIZE,
+  SIDEBAR_UNIFIED_TOGGLE_STROKE,
+} from "@/components/sidebar/icon-metrics";
 import {
   extraMutedIconColorMapping,
   iconButtonChromeGlyphSize,
@@ -122,6 +127,7 @@ function MobileMenuIcon({
 
 function SidebarMenuToggleButton({
   isMobile,
+  insideSidebar = false,
   extraMutedIdleIcon = false,
   resolvedStyle,
   tooltipSide = "right",
@@ -129,10 +135,12 @@ function SidebarMenuToggleButton({
   nativeID = "menu-button",
 }: Omit<SidebarMenuToggleProps, "style"> & {
   isMobile: boolean;
+  insideSidebar?: boolean;
   extraMutedIdleIcon?: boolean;
   resolvedStyle: StyleProp<ViewStyle>;
 }) {
   const { t } = useTranslation();
+  const docked = useIsDockedChrome();
   const isOpen = usePanelStore((state) => selectIsAgentListOpen(state, { isCompact: isMobile }));
   const hasSafetyStop = useHasPendingSafetyStop(isMobile && !isOpen);
   const { sidebarCompact } = useResponsiveSidebar();
@@ -150,19 +158,24 @@ function SidebarMenuToggleButton({
   let toggleLabel = sidebarCompact ? "Expand sidebar" : "Use compact sidebar";
   if (isMobile) toggleLabel = isOpen ? t("shell.menu.close") : t("shell.menu.open");
   const accessibilityState = useMemo(() => ({ expanded }), [expanded]);
+  const unifiedSidebarToggle = insideSidebar && !docked;
+  const toggleSize = unifiedSidebarToggle
+    ? SIDEBAR_UNIFIED_TOGGLE_SIZE
+    : iconButtonChromeGlyphSize("large");
+  const toggleStroke = unifiedSidebarToggle ? SIDEBAR_UNIFIED_TOGGLE_STROKE : 1.5;
 
   let icon = (
     <ThemedPanelLeft
-      size={iconButtonChromeGlyphSize("large")}
-      strokeWidth={1.5}
+      size={toggleSize}
+      strokeWidth={toggleStroke}
       uniProps={extraMutedIdleIcon ? extraMutedIconColorMapping : mutedIconColorMapping}
     />
   );
   if (isMobile) {
     icon = isOpen ? (
       <ThemedPanelLeftClose
-        size={iconButtonChromeGlyphSize("large")}
-        strokeWidth={1.5}
+        size={toggleSize}
+        strokeWidth={toggleStroke}
         uniProps={mutedIconColorMapping}
       />
     ) : (
@@ -206,7 +219,9 @@ export function SidebarMenuToggle({
 
   const isOpen = usePanelStore((state) => selectIsAgentListOpen(state, { isCompact: isMobile }));
   if (insideSidebar)
-    return <SidebarMenuToggleButton {...props} isMobile={isMobile} resolvedStyle={style} />;
+    return (
+      <SidebarMenuToggleButton {...props} insideSidebar isMobile={isMobile} resolvedStyle={style} />
+    );
   if (!isMobile && isOpen) return null;
   if (!isMobile && !ownsTopLeft && !belowTabs) {
     return null;
