@@ -9,13 +9,15 @@ import { seedWorkspace } from "../support/helpers/seed-client";
 import {
   delegateFleetThroughMcp,
   expectManagedSubagentArchived,
-  openSubagentsTrack,
   seedParentWithSubagent,
+  showStartedThread,
 } from "../support/helpers/subagents";
 
-test.use({ e2eInjectPaseoTools: true });
-
-const SETTINGS_KEY = "@paseo:app-settings";
+// The folder sidebar lists the threads a thread started; test hosts turn it off by default.
+test.use({
+  e2eInjectPaseoTools: true,
+  e2eDaemonConfig: { version: 1, daemon: { threadFolders: true } },
+});
 
 async function openParentInRightPane(page: Page, parentId: string, workspaceId: string) {
   await page.setViewportSize({ width: 1400, height: 900 });
@@ -46,86 +48,6 @@ test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
   });
-});
-
-// Product regression, reported to Builds on 2026-10-25: opening a subagent from a parent in the
-// right pane now opens it in the main pane instead of beside its parent (7bb7d4ed0 behaviour; the
-// commit that broke it is not identified). Remove the fixme once it opens beside the parent.
-test.fixme("a subagent opened from a right-pane parent stays with its parent when left has focus", async ({
-  page,
-}) => {
-  const workspace = await seedWorkspace({ repoPrefix: "subagent-origin-pane-" });
-  try {
-    const pair = await seedParentWithSubagent(workspace, {
-      parentTitle: "Right parent",
-      childTitle: "Child agent",
-    });
-    const { left, right } = await openParentInRightPane(page, pair.parent.id, pair.workspaceId);
-    await openSubagentsTrack(page);
-    await subagentRow(page, pair.child.id).click();
-
-    await expect(right.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toBeVisible();
-    await expect(left.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toHaveCount(0);
-  } finally {
-    await workspace.cleanup();
-  }
-});
-
-test.fixme("the side preference opens a right-pane parent's subagent in the side pane", async ({
-  page,
-}) => {
-  await page.addInitScript((key) => {
-    localStorage.setItem(key, JSON.stringify({ openInSidePane: { subagents: true } }));
-  }, SETTINGS_KEY);
-  const workspace = await seedWorkspace({ repoPrefix: "subagent-side-preference-" });
-  try {
-    const pair = await seedParentWithSubagent(workspace, {
-      parentTitle: "Right parent",
-      childTitle: "Child agent",
-    });
-    const { left, right } = await openParentInRightPane(page, pair.parent.id, pair.workspaceId);
-    await openSubagentsTrack(page);
-    await subagentRow(page, pair.child.id).click();
-
-    const childPane = page
-      .locator('[data-testid^="workspace-pane-"]')
-      .filter({ has: page.getByTestId(`workspace-tab-agent_${pair.child.id}`) });
-    await expect(childPane).toBeVisible();
-    expect(await childPane.getAttribute("data-testid")).not.toBe(
-      await right.getAttribute("data-testid"),
-    );
-    await expect(childPane).not.toHaveAttribute("data-testid", "workspace-pane-main");
-    await expect(left.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toHaveCount(0);
-  } finally {
-    await workspace.cleanup();
-  }
-});
-
-test.fixme("opening an already-tabbed subagent reveals its left tab without a duplicate", async ({
-  page,
-}) => {
-  const workspace = await seedWorkspace({ repoPrefix: "subagent-existing-tab-" });
-  try {
-    const pair = await seedParentWithSubagent(workspace, {
-      parentTitle: "Right parent",
-      childTitle: "Child agent",
-    });
-    const { left, right } = await openParentInRightPane(page, pair.parent.id, pair.workspaceId);
-    await openSubagentsTrack(page);
-    await subagentRow(page, pair.child.id).click();
-    await expect(right.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toBeVisible();
-    await page.keyboard.press("Meta+Alt+Shift+ArrowLeft");
-    await expect(left.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toBeVisible();
-    await right.getByTestId(`workspace-tab-agent_${pair.parent.id}`).click();
-    await openSubagentsTrack(page);
-    await subagentRow(page, pair.child.id).click();
-
-    await expect(left.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toBeVisible();
-    await expect(right.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toHaveCount(0);
-    await expect(page.getByTestId(`workspace-tab-agent_${pair.child.id}`)).toHaveCount(1);
-  } finally {
-    await workspace.cleanup();
-  }
 });
 
 test("a subagent's parent pill returns to its parent", async ({ page }) => {
@@ -183,10 +105,16 @@ test("a preferred chat file link still opens beside its right-pane agent", async
   }
 });
 
-/** A subagent row can render in more than one card copy; use the visible one. */
-function subagentRow(page: Page, childId: string) {
-  return page.getByTestId(`subagents-track-row-${childId}`).filter({ visible: true }).first();
+type Fleet = Awaited<ReturnType<typeof delegateFleetThroughMcp>>;
+
+/** A child's row in the sidebar. The other host has an unrelated thread with the same ID. */
+function fleetRow(page: Page, child: Fleet["local"]) {
+  return page
+    .getByTestId(`folder-thread-row-${child.agentId}`)
+    .filter({ hasText: child.title, visible: true })
+    .first();
 }
+
 test("MCP delegates to self and B and opens both qualified children in ordinary conversations", async ({
   page,
 }) => {
@@ -220,18 +148,17 @@ test("MCP delegates to self and B and opens both qualified children in ordinary 
       workspaceId: fleet.workspace.workspaceId,
       agentId: fleet.parent.id,
     });
-    await openSubagentsTrack(page);
-    await expect(subagentRow(page, fleet.local.agentId)).toContainText("MCP child on A");
-    await expect(subagentRow(page, fleet.remote.agentId)).toContainText("MCP child on B");
-    await expect(subagentRow(page, fleet.remote.agentId)).toContainText("Fleet B");
-    await subagentRow(page, fleet.local.agentId).click();
+    // A child that finishes moves behind its parent's finished line, so let it finish first.
+    await fleet.expectCompletion(fleet.local);
+    // A child on the parent's host is under it; one on another host is a row of its own there.
+    await showStartedThread(page, fleet.parent.id, fleetRow(page, fleet.local));
+    await expect(fleetRow(page, fleet.remote)).toBeVisible();
+    await fleetRow(page, fleet.local).click();
     await expect(page.getByTestId(`workspace-tab-agent_${fleet.local.agentId}`)).toBeVisible();
     await submitMessage(page, "LOCAL_UI_TARGET");
     await expect(page.getByText("LOCAL_UI_TARGET", { exact: true })).toBeVisible();
     expect((await fleet.b.fetchAgent(fleet.local.agentId))?.agent.lastUserMessageAt).toBeNull();
-    await page.getByTestId(`workspace-tab-agent_${fleet.parent.id}`).click();
-    await openSubagentsTrack(page);
-    await subagentRow(page, fleet.remote.agentId).click();
+    await fleetRow(page, fleet.remote).click();
     await expect(page).toHaveURL((url) =>
       url.pathname.includes(`/h/${fleet.remote.serverId}/workspace/`),
     );
@@ -278,10 +205,7 @@ test("MCP delegates to self and B and opens both qualified children in ordinary 
   }
 });
 
-async function openFleetParentWithDirectB(
-  page: Page,
-  fleet: Awaited<ReturnType<typeof delegateFleetThroughMcp>>,
-) {
+async function openFleetParentWithDirectB(page: Page, fleet: Fleet) {
   await page.goto("/", { waitUntil: "commit" });
   const host = buildSeededHost({
     serverId: fleet.remote.serverId,
@@ -296,21 +220,19 @@ async function openFleetParentWithDirectB(
     workspaceId: fleet.workspace.workspaceId,
     agentId: fleet.parent.id,
   });
-  await openSubagentsTrack(page);
-  await expect(subagentRow(page, fleet.remote.agentId)).toContainText("MCP child on B");
+  await expect(fleetRow(page, fleet.remote)).toBeVisible();
 }
 
-async function openFleetChild(
-  page: Page,
-  fleet: Awaited<ReturnType<typeof delegateFleetThroughMcp>>,
-) {
-  await subagentRow(page, fleet.remote.agentId).click();
+async function openFleetChild(page: Page, fleet: Fleet) {
+  await fleetRow(page, fleet.remote).click();
   await expect(page).toHaveURL(
     (url) => url.pathname === `/h/${fleet.remote.serverId}/workspace/${fleet.remote.workspaceId}`,
   );
 }
 
-test("a directly connected B opens and archives its MCP child from A's track", async ({ page }) => {
+test("a directly connected B opens and archives its MCP child from the sidebar", async ({
+  page,
+}) => {
   const fleet = await delegateFleetThroughMcp();
   try {
     await openFleetParentWithDirectB(page, fleet);
@@ -324,18 +246,12 @@ test("a directly connected B opens and archives its MCP child from A's track", a
     await expect(page.getByText("DIRECT_B_TARGET", { exact: true })).toBeVisible();
     expect((await fleet.a.fetchAgent(fleet.remote.agentId))?.agent.lastUserMessageAt).toBeNull();
     await openFleetParentWithDirectB(page, fleet);
-    await subagentRow(page, fleet.remote.agentId).hover();
-    page.once("dialog", (dialog) => {
-      void dialog.accept();
-    });
-    await page.getByRole("button", { name: "Archive MCP child on B", exact: true }).click();
+    const menu = `folder-sidebar-thread-menu-${fleet.remote.agentId}`;
+    await fleetRow(page, fleet.remote).hover();
+    await fleetRow(page, fleet.remote).getByTestId(menu).click();
+    await page.getByTestId(`${menu}-archive`).click();
     await expectManagedSubagentArchived({ client: fleet.b }, fleet.remote.agentId);
-    // A's own unrelated thread shares the child's ID, and the Threads card lists it too.
-    await expect(
-      page
-        .getByTestId(`subagents-track-row-${fleet.remote.agentId}`)
-        .filter({ hasText: "MCP child on B", visible: true }),
-    ).toHaveCount(0);
+    await expect(fleetRow(page, fleet.remote)).toHaveCount(0);
     expect((await fleet.a.fetchAgent(fleet.remote.agentId))?.agent.archivedAt).toBeNull();
     await expect(page.getByText(/already connected through another route/)).toHaveCount(0);
   } finally {
@@ -364,13 +280,7 @@ test("an unavailable B child opens its cached workspace with existing reconnecti
         connectionStatus: expect.stringMatching(/^(offline|connecting|error)$/),
       });
     await openFleetChild(page, fleet);
-    // Desktop workspaces have no title header in Vorteo; the sidebar names the cached workspace.
-    await expect(
-      page
-        .getByTestId(`sidebar-workspace-row-${fleet.remote.serverId}:${fleet.remote.workspaceId}`)
-        .filter({ visible: true })
-        .first(),
-    ).toContainText("B workspace");
+    await expect(fleetRow(page, fleet.remote)).toBeVisible();
     await expect(
       page
         .getByTestId("workspace-tabs-row")

@@ -10,7 +10,7 @@ export function sheetHeader(page: Page, label: string): Locator {
   return page.getByTestId("sheet-tab-header").filter({ hasText: label });
 }
 
-/** Where `tapSheetBackdrop` taps: beside a drawer, above its top edge. */
+/** Beside a drawer, above its top edge: where a tap would dismiss one. */
 const BESIDE_DRAWER = { x: 10, y: 10 };
 
 /** The sheet covers the page behind it: the tap that dismisses a drawer lands on this sheet. */
@@ -36,19 +36,6 @@ export async function closeSheet(page: Page, label: string): Promise<void> {
   await expect(sheet(page, label)).toHaveCount(0);
 }
 
-/** Standalone subagent sheets dismiss onto the fork supporting card, without a Back header. */
-export async function dismissSheetToCard(page: Page, label: string): Promise<void> {
-  await expect(
-    sheetHeader(page, label).getByRole("button", { name: "Back", exact: true }),
-  ).toHaveCount(0);
-  await closeSheet(page, label);
-}
-
-export async function openSheetAsTab(page: Page, label: string): Promise<void> {
-  await sheetHeader(page, label).getByRole("button", { name: "Open as tab" }).click();
-  await expect(sheet(page, label)).toHaveCount(0);
-}
-
 export async function replaceSheetFileText(
   page: Page,
   label: string,
@@ -58,35 +45,6 @@ export async function replaceSheetFileText(
   await editor.click();
   await editor.press("ControlOrMeta+A");
   await editor.pressSequentially(content);
-}
-
-export async function selectTabFromSwitcher(page: Page, label: string): Promise<void> {
-  await page
-    .getByRole("button", { name: /Switch tabs/ })
-    .filter({ visible: true })
-    .click();
-  await expect(page.getByText("Thread tabs", { exact: true })).toBeVisible();
-  const option = page.getByText(label, { exact: true }).filter({ visible: true }).last();
-  await expect(option).toBeVisible();
-  await option.click();
-  await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
-}
-
-/** Each open sheet renders its own backdrop, so counting them counts the sheets. */
-export async function expectOneSheetOpen(page: Page): Promise<void> {
-  await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(1);
-}
-
-export async function expectNoSheetOpen(page: Page): Promise<void> {
-  await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
-}
-
-/** Taps the top sheet's backdrop; each stacked sheet renders its own, top last. */
-export async function tapSheetBackdrop(page: Page): Promise<void> {
-  await page
-    .getByRole("button", { name: "Bottom sheet backdrop" })
-    .last()
-    .click({ position: BESIDE_DRAWER });
 }
 
 /** Runs a close that hits the unsaved-changes guard, and declines the discard. */

@@ -6,8 +6,11 @@ import {
   countActiveSubagentsForParent,
   isActiveSubagent,
   createSubagentsForParentSelector,
+  launchesHelper,
+  selectLaunchedHelper,
   selectManagedSubagentLookup,
   selectProviderSubagentsForParent,
+  selectStartedThreadStates,
   selectSubagentsForParent,
 } from "./select";
 import { createWorkspaceAgentVisibilitySelector } from "@/workspace-tabs/agent-visibility";
@@ -253,6 +256,29 @@ describe("selectSubagentsForParent", () => {
         parentSubagentId: "direct",
       },
     });
+    // One call started both of these. Its launch row opens one, whose activity lists the other.
+    for (const id of ["pair-1", "pair-2"]) {
+      store.applyUpdate(SERVER_ID, {
+        kind: "upsert",
+        subagent: { ...base, id, description: id, parentSubagentId: null, toolCallId: "call-pair" },
+      });
+    }
+    const pairOf = (nesting: boolean) =>
+      selectProviderSubagentsForParent(
+        useProviderSubagentStore.getState(),
+        { serverId: SERVER_ID, parentAgentId: "parent-a", providerParentSubagentId: "pair-1" },
+        true,
+        nesting,
+      ).map((row) => row.id);
+    expect([pairOf(true), pairOf(false)]).toEqual([["pair-2"], ["pair-2"]]);
+    // A Claude workflow's row has a plain detail, and nothing else in the app opens the run.
+    const launchedBy = (toolName: string) => {
+      const detail = { type: "unknown", input: null, output: null } as const;
+      const call = { serverId: SERVER_ID, agentId: "parent-a", callId: "call-pair", detail };
+      if (!launchesHelper(toolName, detail)) return null;
+      return selectLaunchedHelper(useProviderSubagentStore.getState(), call)?.id;
+    };
+    expect([launchedBy("Workflow"), launchedBy("Bash")]).toEqual(["pair-1", null]);
 
     expect(
       selectProviderSubagentsForParent(
@@ -261,7 +287,7 @@ describe("selectSubagentsForParent", () => {
         true,
         true,
       ).map((row) => row.id),
-    ).toEqual(["direct"]);
+    ).toEqual(["direct", "pair-1", "pair-2"]);
     expect(
       selectProviderSubagentsForParent(
         useProviderSubagentStore.getState(),
@@ -901,6 +927,40 @@ describe("selectManagedSubagentLookup", () => {
       );
     expect(lookup({ [`${SERVER_ID}:worker`]: true })).toBe("missing");
     expect(lookup({})).toBe("archived");
+  });
+});
+
+describe("selectStartedThreadStates", () => {
+  it("lists the threads below at any depth as the sidebar does, without archived or pending ones", () => {
+    const open = {
+      phase: "open" as const,
+      turnId: null,
+      startedAt: null,
+      cancellationRequestId: null,
+    };
+    const inSpace = (id: string, parentAgentId: string | null, rest: Partial<Agent> = {}) =>
+      makeAgent({ id, workspaceId: "space", parentAgentId, ...rest });
+    setAgents([
+      inSpace("parent", null),
+      inSpace("failed", "parent", { status: "error" }),
+      inSpace("idle", "parent"),
+      inSpace("grandchild", "idle", { workspaceId: "other", status: "running", turn: open }),
+      inSpace("archived", "parent", { archivedAt: new Date() }),
+      inSpace("leaving", "parent"),
+      inSpace("in history", "parent", { finishedHelperSince: "2026-08-26T00:00:00.000Z" }),
+      inSpace("reported", "parent", {
+        status: "error",
+        stopSeenByParentAt: "2026-08-26T00:00:00.000Z",
+      }),
+    ]);
+    const states = (startedThreadsReadDone: boolean) =>
+      selectStartedThreadStates(
+        useSessionStore.getState(),
+        { serverId: SERVER_ID, parentAgentId: "parent", startedThreadsReadDone },
+        new Set([`${SERVER_ID}:leaving`]),
+      );
+    expect(states(true)).toEqual(["failed", "done", "failed_seen", "running"]);
+    expect(states(false)).toEqual(["failed", "done", "failed", "running"]);
   });
 });
 

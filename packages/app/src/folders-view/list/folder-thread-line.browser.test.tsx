@@ -22,6 +22,7 @@ vi.mock("expo-router", () => {
   };
 });
 vi.mock("@/utils/navigate-to-agent", () => ({
+  shownWorkspaceIdOf: () => null,
   navigateToAgent: ({ agentId }: { agentId: string }) => {
     navigation.opened.push(agentId);
     return agentId;

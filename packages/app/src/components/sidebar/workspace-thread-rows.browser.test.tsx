@@ -16,6 +16,7 @@ import { APP_SETTINGS_QUERY_KEY } from "@/hooks/use-settings/storage";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { useSidebarThreadOrderStore } from "@/stores/sidebar-thread-order-store";
 import { useSidebarThreadFoldStore } from "@/stores/sidebar-thread-fold-store";
+import { useProviderSubagentStore } from "@/subagents/provider-store";
 import {
   WorkspaceThreadFoldToggle,
   WorkspaceThreadLine,
@@ -145,6 +146,7 @@ vi.mock("@/hooks/use-archive-agent", () => ({
   useArchiveAgent: () => ({ mutate: () => undefined, isPending: false }),
 }));
 vi.mock("@/utils/navigate-to-agent", () => ({
+  shownWorkspaceIdOf: () => null,
   navigateToAgent: ({ agentId }: { agentId: string }) => {
     navigation.opened.push(agentId);
     return agentId;
@@ -390,14 +392,89 @@ describe("folding a workspace's threads out in the sidebar", () => {
   });
 });
 
+describe("a thread's system sub-agents in the sidebar", () => {
+  const listed = (id: string, status: "running" | "completed") => ({
+    id,
+    parentAgentId: "only",
+    provider: "claude",
+    title: id,
+    description: null,
+    status,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    toolCallId: null,
+  });
+
+  afterEach(() => {
+    useProviderSubagentStore.setState({ descriptors: new Map(), hiddenFromTrack: new Set() });
+  });
+
+  it("asks the Host for them only when the thread folds out, and clears the finished ones", async () => {
+    const asked: string[] = [];
+    const client = {
+      listProviderSubagents: async (agentId: string) => {
+        asked.push(agentId);
+        return { subagents: [listed("explore", "running"), listed("review", "completed")] };
+      },
+    };
+    const helped = { activeProviderSubagentCount: 1 } as Partial<Agent>;
+    seed([thread("only", "w", helped), thread("other", "w"), thread("alone", "solo", helped)]);
+    useSessionStore.setState(
+      (state) =>
+        ({
+          sessions: {
+            srv: {
+              ...state.sessions.srv,
+              client,
+              serverInfo: {
+                features: {
+                  providerSubagents: true,
+                  providerSubagentNesting: true,
+                  agentSnapshotBadgeCounts: true,
+                },
+              },
+            },
+          },
+        }) as never,
+    );
+    const container = mountRows(
+      <>
+        <Row entry={workspace("w")} />
+        <Row entry={workspace("solo")} />
+      </>,
+    );
+    const find = (id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    act(() => find("sidebar-workspace-threads-toggle-srv:w")?.click());
+    expect(find("sidebar-workspace-thread-only")).not.toBeNull();
+    expect(asked).toEqual([]);
+
+    await act(async () => find("sidebar-system-helpers-toggle-only")?.click());
+    expect(asked).toEqual(["only"]);
+    expect(find("sidebar-system-helper-explore")).not.toBeNull();
+    expect(find("sidebar-system-helper-review")).not.toBeNull();
+
+    await act(async () => find("sidebar-system-helpers-clear-only")?.click());
+    expect(find("sidebar-system-helper-explore")).not.toBeNull();
+    expect(find("sidebar-system-helper-review")).toBeNull();
+
+    // A workspace with one thread folds out for what is under it, in one press.
+    expect(asked).toEqual(["only"]);
+    await act(async () => find("sidebar-workspace-threads-toggle-srv:solo")?.click());
+    expect(asked).toEqual(["only", "alone"]);
+  });
+});
+
 describe("sidebar rows as glyphs", () => {
-  function mountWithSettings(settings: Partial<AppSettings>): HTMLDivElement {
-    const client = new QueryClient();
-    client.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_CLIENT_SETTINGS, ...settings });
-    seed([
+  function mountWithSettings(
+    settings: Partial<AppSettings>,
+    agents = [
       thread("working", "w", { status: "running", turn: OPEN_TURN as Agent["turn"] }),
       thread("quiet", "w"),
-    ]);
+    ],
+  ): HTMLDivElement {
+    const client = new QueryClient();
+    client.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_CLIENT_SETTINGS, ...settings });
+    seed(agents);
     useSidebarThreadFoldStore.setState({ openWorkspaceKeys: new Set(["srv:w"]) });
     return mount(
       <QueryClientProvider client={client}>
@@ -417,6 +494,17 @@ describe("sidebar rows as glyphs", () => {
     const container = mountWithSettings({ sidebarRows: "word" });
     expect(line(container).textContent).toContain("Working");
     expect(container.querySelector('[data-testid^="sidebar-guide-"]')).toBeNull();
+  });
+
+  // No conversation lists the threads a thread started, so without folders this is the way to them.
+  it.each(["mark", "word"] as const)("opens a workspace's only started thread (%s)", (rows) => {
+    const agents = [thread("lead", "w"), thread("helper", "w", { parentAgentId: "lead" })];
+    const container = mountWithSettings({ sidebarRows: rows }, agents);
+    const press = (testID: string) =>
+      act(() => container.querySelector<HTMLElement>(`[data-testid="${testID}"]`)?.click());
+    press("sidebar-thread-subagents-toggle-lead");
+    press("sidebar-subagent-row-helper");
+    expect(navigation.opened).toEqual(["sidebar hidden", "helper"]);
   });
 
   it("draws the state as a mark alone on a tree line by default, and still says it to a reader", () => {

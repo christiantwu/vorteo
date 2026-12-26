@@ -9,14 +9,22 @@ import { useStoreWithEqualityFn } from "zustand/traditional";
 import { useRetainedPanelActive } from "@/components/retained-panel";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { refreshProviderSubagents, useProviderSubagentStore } from "./provider-store";
-import { managedWorkerGroup, managedWorkerHold, type ManagedWorkerFacts } from "./row-group";
+import {
+  managedWorkerGroup,
+  managedWorkerHold,
+  REVIEW_WAIT_REASON,
+  type ManagedWorkerFacts,
+} from "./row-group";
 import type { ManagedSubagentLookup } from "./archive-finished";
 import { taskState, type TaskState } from "@/task-checklist/review-wait";
+import type { ToolCallDetail } from "@getpaseo/protocol/agent-types";
 import type { AgentProfile, ProviderSubagentDescriptorPayload } from "@getpaseo/protocol/messages";
 import { presetNickname } from "@/agent-profiles/nickname";
 import { useAgentProfiles } from "@/agent-profiles/internal/use-agent-profiles";
 import { deriveWorkspaceAgentVisibility } from "@/workspace-tabs/agent-visibility";
 import { isPostponed } from "@/open-questions/model";
+import { listedThreadState } from "@/utils/workspace-agent-activity";
+import type { SidebarStatusKeyState } from "@/utils/sidebar-agent-state";
 
 export interface PaseoSubagentRow {
   kind: "paseo";
@@ -99,7 +107,10 @@ type ProviderSubagentStoreSnapshot = ReturnType<typeof useProviderSubagentStore.
 interface SelectSubagentsParams {
   serverId: string;
   parentAgentId: string;
-  /** Select children of this provider subagent instead of children of the managed agent. */
+  /**
+   * Select children of this provider subagent instead of children of the managed agent, with the
+   * others its call started.
+   */
   providerParentSubagentId?: string;
   /** Also list the other threads of the parent's workspace (the Threads card). */
   includeWorkspaceThreads?: boolean;
@@ -142,7 +153,7 @@ function describeOwnWaitReason(agent: Agent): string | null {
   const blocked = (agent.tasks ?? []).some((task) => !task.completed && task.status === "blocked");
   if (blocked) return "blocked task";
   const inReview = (agent.tasks ?? []).some((task) => !task.completed && task.status === "review");
-  if (inReview) return "waiting for review";
+  if (inReview) return REVIEW_WAIT_REASON;
   const undeliveredAnswer = !agent.isSummary
     ? (agent.questions ?? []).some(
         (question) => question.status === "answered" && !question.answerDeliveredAt,
@@ -291,19 +302,28 @@ export function selectManagedWorkerFacts(
   };
 }
 
+/** The profile, model and effort a thread runs with, each null until its Host reports it. */
+export function describeAgentRuntime(agent: Agent, profiles: readonly AgentProfile[]) {
+  const definition = profiles.find((profile) => profile.id === agent.profile?.id);
+  return {
+    profile: agent.profile
+      ? presetNickname({ name: agent.profile.name, nickname: definition?.nickname })
+      : null,
+    model: agent.runtimeInfo?.model ?? agent.model ?? null,
+    effort: agent.runtimeInfo?.thinkingOptionId ?? agent.thinkingOptionId ?? null,
+  };
+}
+
 function toSubagentRow(
   state: SessionStoreSnapshot,
   agent: Agent,
   profiles: readonly AgentProfile[],
   index: ChildIndex,
 ): PaseoSubagentRow {
-  const definition = profiles.find((profile) => profile.id === agent.profile?.id);
-  const profileCode = agent.profile
-    ? presetNickname({ name: agent.profile.name, nickname: definition?.nickname })
-    : "No profile";
-  const model = agent.runtimeInfo?.model ?? agent.model ?? "Model not reported";
-  const effort = agent.runtimeInfo?.thinkingOptionId ?? agent.thinkingOptionId;
-  const subtitle = [profileCode, model, effort].filter(Boolean).join(" · ");
+  const { profile, model, effort } = describeAgentRuntime(agent, profiles);
+  const subtitle = [profile ?? "No profile", model ?? "Model not reported", effort]
+    .filter(Boolean)
+    .join(" · ");
   const own = ownWorkerFacts(agent);
   const below = inspectWorkersBelow(index, agent);
   return {
@@ -473,6 +493,37 @@ export function countActiveManagedSubagents(
 }
 
 /**
+ * The states of the threads a thread started on its own host, at any depth, as their rows under it
+ * in the folder sidebar show them.
+ */
+export function selectStartedThreadStates(
+  state: SessionStoreSnapshot,
+  {
+    serverId,
+    parentAgentId,
+    startedThreadsReadDone,
+  }: SelectSubagentsParams & { startedThreadsReadDone: boolean },
+  pendingArchiveIds: ReadonlySet<string>,
+): SidebarStatusKeyState[] {
+  const agents = state.sessions[serverId]?.agents;
+  if (!agents) return [];
+  const startedBy = buildChildIndex(state, pendingArchiveIds);
+  const seen = new Set([parentAgentId]);
+  const states: SidebarStatusKeyState[] = [];
+  // A set takes the ids added while it is walked, so each level brings in the next one.
+  for (const starterId of seen) {
+    for (const child of startedBy(serverId, starterId)) {
+      if (child.serverId !== serverId || seen.has(child.id)) continue;
+      const shown = listedThreadState(agents, child, startedThreadsReadDone);
+      if (shown === null) continue;
+      seen.add(child.id);
+      states.push(shown);
+    }
+  }
+  return states;
+}
+
+/**
  * Keeps the previous object of every row that reads the same, and the previous array when all of
  * them do, so a change to one thread reaches only that thread's row.
  */
@@ -546,17 +597,20 @@ export function selectProviderSubagentsForParent(
   nestingSupported = false,
 ): ProviderSubagentRow[] {
   if (!supported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
-  if (params.providerParentSubagentId && !nestingSupported) return EMPTY_PROVIDER_SUBAGENT_ROWS;
   const rows: ProviderSubagentRow[] = [];
   const prefix = `${params.serverId}\0${params.parentAgentId}\0`;
+  const helperId = params.providerParentSubagentId ?? null;
+  // One call can start several helpers and its launch row opens only one, so that one's activity
+  // lists the rest.
+  const callId = helperId ? (state.descriptors.get(prefix + helperId)?.toolCallId ?? null) : null;
   for (const [key, subagent] of state.descriptors) {
     if (!key.startsWith(prefix) || state.hiddenFromTrack.has(key)) continue;
-    if (
-      nestingSupported &&
-      (subagent.parentSubagentId ?? null) !== (params.providerParentSubagentId ?? null)
-    ) {
-      continue;
-    }
+    const sameCall = callId !== null && subagent.toolCallId === callId && subagent.id !== helperId;
+    // A host without nesting lists every helper under the managed agent.
+    const isChild = nestingSupported
+      ? (subagent.parentSubagentId ?? null) === helperId
+      : helperId === null;
+    if (!isChild && !sameCall) continue;
     rows.push({
       kind: "provider",
       id: subagent.id,
@@ -573,6 +627,33 @@ export function selectProviderSubagentsForParent(
   }
   rows.sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime());
   return rows;
+}
+
+/**
+ * Whether a tool call can start a provider helper. A Claude workflow is known by its call's name:
+ * its row keeps the call's own detail, while the host lists the run as a helper.
+ */
+export function launchesHelper(toolName: string, detail: ToolCallDetail | undefined): boolean {
+  return detail?.type === "sub_agent" || toolName === "Workflow";
+}
+
+/** The first helper a tool call started, or null when this host has not listed one. */
+export function selectLaunchedHelper(
+  state: ProviderSubagentStoreSnapshot,
+  call: {
+    serverId: string;
+    agentId: string;
+    callId: string;
+    detail: ToolCallDetail | undefined;
+  },
+): ProviderSubagentDescriptorPayload | null {
+  const childSessionId = call.detail?.type === "sub_agent" ? call.detail.childSessionId : undefined;
+  const prefix = `${call.serverId}\0${call.agentId}\0`;
+  for (const [key, candidate] of state.descriptors) {
+    if (!key.startsWith(prefix)) continue;
+    if (candidate.toolCallId === call.callId || candidate.id === childSessionId) return candidate;
+  }
+  return null;
 }
 
 type ProviderActiveCounts = ReadonlyMap<string, number>;

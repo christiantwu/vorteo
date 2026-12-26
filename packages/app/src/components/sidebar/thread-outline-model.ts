@@ -261,6 +261,21 @@ export function threadWantsYou(state: SidebarStatusKeyState): boolean {
   );
 }
 
+/** How many threads a thread started, and how many of them need the owner or are working. */
+export interface ThreadFamilyCounts {
+  count: number;
+  needYou: number;
+  working: number;
+}
+
+export function countThreadFamily(states: readonly SidebarStatusKeyState[]): ThreadFamilyCounts {
+  return {
+    count: states.length,
+    needYou: states.filter(threadWantsYou).length,
+    working: states.filter((state) => state === "running").length,
+  };
+}
+
 /** The thread open on screen, for the lines of one workspace. */
 export interface OpenThread {
   /** The thread or helper on screen, when this workspace is the one open. */
@@ -274,23 +289,27 @@ export const NO_OPEN_THREAD: OpenThread = { agentId: null, ancestorIds: new Set(
 /**
  * How a thread line draws against the open thread. A line is lit when its thread is on screen, or
  * when a helper below it is on screen while that helper's own line is not offered. A thread that
- * holds the open helper unfolds by default. A manual fold takes precedence.
+ * holds the open helper unfolds by default. A manual fold takes precedence. The pill counts the
+ * threads it started; a thread with system sub-agents alone folds without one.
  */
 export function resolveThreadLineOutline(input: {
   agentId: string;
   open: OpenThread;
-  /** Helper outlines are offered: the sidebar is focused on one project. */
+  /** Helper outlines are offered. False where helpers have rows of their own in the list. */
   outlines: boolean;
   /** The explicit choice, or null to follow the open helper. */
   unfolded: boolean | null;
   helperCount: number;
-}): { lit: boolean; pill: boolean; expanded: boolean } {
+  hasSystemHelpers?: boolean;
+}): { lit: boolean; pill: boolean; foldsOut: boolean; expanded: boolean } {
   const holdsOpen = input.open.ancestorIds.has(input.agentId);
   const pill = input.outlines && input.helperCount > 0;
-  const expanded = pill && (input.unfolded ?? holdsOpen);
+  const foldsOut = pill || (input.outlines && input.hasSystemHelpers === true);
+  const expanded = foldsOut && (input.unfolded ?? holdsOpen);
   return {
     lit: input.open.agentId === input.agentId || (holdsOpen && !expanded),
     pill,
+    foldsOut,
     expanded,
   };
 }
