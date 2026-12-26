@@ -10517,9 +10517,29 @@ export class AgentManager {
     agentId: string,
     running = false,
   ): Promise<void> {
-    if (this.assertThreadArchiveAllowed)
-      return this.assertThreadArchiveAllowed({ workspaceId, agentId, running });
-    await this.assertWorkspaceArchiveAllowed?.(workspaceId);
+    if (!this.assertThreadArchiveAllowed) {
+      await this.assertWorkspaceArchiveAllowed?.(workspaceId);
+      return;
+    }
+    await this.assertThreadArchiveAllowed({ workspaceId, agentId, running });
+    // Check every child that cascadeArchiveChildren would archive with this thread before
+    // mutating the parent, so a scheduled or protected descendant refuses cleanly up front.
+    const scope = await this.questionArchiveScope(agentId);
+    for (const childId of scope) {
+      if (childId === agentId) continue;
+      const liveChild = this.agents.get(childId);
+      const storedChild = liveChild ? null : await this.registry?.get(childId);
+      const childWorkspaceId = liveChild?.workspaceId ?? storedChild?.workspaceId;
+      if (!childWorkspaceId) continue;
+      const childRunning = liveChild
+        ? liveChild.lifecycle === "running" || this.runs.hasRun(childId)
+        : false;
+      await this.assertThreadArchiveAllowed({
+        workspaceId: childWorkspaceId,
+        agentId: childId,
+        running: childRunning,
+      });
+    }
   }
 
   async archiveAgent(
