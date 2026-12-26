@@ -7,6 +7,8 @@ import { page } from "vitest/browser";
 import { useSessionStore } from "@/stores/session-store";
 import { AnsweredQuestions, OpenQuestion, OpenQuestionsCard } from "./card";
 import { useConversationTargetStore } from "./conversation-target";
+import { collectQuestionGallerySlides, QuestionMediaGalleryModal } from "./media-gallery";
+import { MediaOptionGrid } from "./media-option-grid";
 import { WHY_NESTED } from "./question-why.fixtures";
 
 vi.mock("expo-router", () => ({
@@ -753,6 +755,161 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       expect(
         container.querySelector('[data-testid="mock-expanded-questions-modal"]'),
       ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+});
+
+const MEDIA_TILE_QUESTION: AgentQuestion = {
+  id: "q-media-tile",
+  question: "Which look should we ship?",
+  why: "Compare both options.",
+  status: "open",
+  askedBy: "agent-1",
+  askedAt: "2026-04-12T10:00:00.000Z",
+  recommendedDefault: "Calm Horizon",
+  recommendedOptionIds: ["calm"],
+  input: {
+    kind: "choice",
+    options: [
+      {
+        id: "calm",
+        label: "Calm Horizon",
+        description: "Quiet horizon with warm reflections.",
+        media: [{ id: "m-1", mimeType: "image/png", caption: "Horizon preview" }],
+      },
+      {
+        id: "orbital",
+        label: "Orbital Alignment",
+        description: "Balanced celestial orbits.",
+        media: [{ id: "m-2", mimeType: "image/png", caption: "Orbital preview" }],
+      },
+    ],
+  },
+};
+const MEDIA_TILE_OPTIONS =
+  MEDIA_TILE_QUESTION.input?.kind === "choice" ? MEDIA_TILE_QUESTION.input.options : [];
+const MEDIA_TILE_RECOMMENDED = new Set(["calm"]);
+const MEDIA_TILE_SELECTED = ["calm"];
+
+const MEDIA_CRUMB_QUESTION: AgentQuestion = {
+  id: "q-media-crumb",
+  question: "Pick a header layout",
+  why: "Check breadcrumb close.",
+  status: "open",
+  askedBy: "agent-1",
+  askedAt: "2026-04-12T10:00:00.000Z",
+  recommendedDefault: "Option A",
+  input: {
+    kind: "choice",
+    options: [
+      {
+        id: "a",
+        label: "Option A",
+        media: [{ id: "m-a", mimeType: "image/png" }],
+      },
+    ],
+  },
+};
+const MEDIA_CRUMB_SLIDES = collectQuestionGallerySlides(MEDIA_CRUMB_QUESTION);
+const EMPTY_OPTION_IDS: string[] = [];
+
+describe("Questions media tiles and gallery breadcrumbs", () => {
+  it("opens preview when clicking a media thumbnail and selects when clicking the text block below", async () => {
+    const onToggle = vi.fn();
+    const onOpenMedia = vi.fn();
+    const container = document.createElement("div");
+    container.style.width = "820px";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <MediaOptionGrid
+            question={MEDIA_TILE_QUESTION}
+            options={MEDIA_TILE_OPTIONS}
+            multi={false}
+            recommended={MEDIA_TILE_RECOMMENDED}
+            selected={MEDIA_TILE_SELECTED}
+            disabled={false}
+            httpBase="http://127.0.0.1:6767"
+            onToggle={onToggle}
+            onOpenMedia={onOpenMedia}
+            testIDPrefix="test-q"
+          />,
+        );
+      });
+
+      await expect
+        .poll(() =>
+          container.querySelector('[data-testid="test-q-option-media-q-media-tile-orbital"]'),
+        )
+        .not.toBeNull();
+
+      // Clicking the preview media tile opens the expanded preview without toggling selection.
+      act(() => {
+        container
+          .querySelector<HTMLElement>('[data-testid="test-q-option-media-q-media-tile-orbital"]')
+          ?.click();
+      });
+      expect(onOpenMedia).toHaveBeenCalledWith("orbital");
+      expect(onToggle).not.toHaveBeenCalled();
+
+      // Clicking the lower option area (including its description) selects the option.
+      const lower = container.querySelector<HTMLElement>(
+        '[data-testid="test-q-option-q-media-tile-orbital"]',
+      );
+      expect(lower).not.toBeNull();
+      expect(lower?.textContent).toContain("Balanced celestial orbits.");
+      act(() => {
+        lower?.click();
+      });
+      expect(onToggle).toHaveBeenCalledWith("orbital");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("closes QuestionMediaGalleryModal when pressing the Questions ghost-button breadcrumb", async () => {
+    await page.viewport(1280, 900);
+    const onClose = vi.fn();
+    const queryClient = new QueryClient();
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <QuestionMediaGalleryModal
+              question={MEDIA_CRUMB_QUESTION}
+              slides={MEDIA_CRUMB_SLIDES}
+              initialIndex={0}
+              httpBase="http://127.0.0.1:6767"
+              canAnswer
+              selectedOptionIds={EMPTY_OPTION_IDS}
+              onClose={onClose}
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await expect
+        .poll(() => document.querySelector('[data-testid="question-gallery-breadcrumb-questions"]'))
+        .not.toBeNull();
+      expect(
+        document.querySelector('[data-testid="question-gallery-breadcrumb-question"]'),
+      ).not.toBeNull();
+
+      act(() => {
+        document
+          .querySelector<HTMLElement>('[data-testid="question-gallery-breadcrumb-questions"]')
+          ?.click();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
     } finally {
       act(() => root.unmount());
     }

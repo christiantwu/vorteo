@@ -53,6 +53,7 @@ const ThemedPanelRightOpen = withUnistyles(PanelRightOpen);
 const ThemedPanelBottomClose = withUnistyles(PanelBottomClose);
 const ThemedPanelBottomOpen = withUnistyles(PanelBottomOpen);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const extraMutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
 const fgIcon = (theme: Theme) => ({ color: theme.colors.foreground });
 const GALLERY_SIDE_PANEL_WIDTH = 316;
 const GALLERY_BOTTOM_DOCK_HEIGHT_WITH_STRIP = 132;
@@ -548,9 +549,14 @@ function GalleryBottomDock({
     <View style={styles.footer} testID="question-gallery-chrome-bottom">
       <View style={styles.footerRow}>
         <View style={styles.footerInfo}>
-          <Text style={styles.footerOptionTitle} numberOfLines={1}>
-            {current.optionLabel}
-          </Text>
+          <View style={styles.sideTitleRow}>
+            <Text style={styles.footerOptionTitle} numberOfLines={1}>
+              {current.optionLabel}
+            </Text>
+            {slides.length > 1 ? (
+              <Text style={styles.sideSlideCount}>{`${safeIndex + 1} / ${slides.length}`}</Text>
+            ) : null}
+          </View>
           {detail ? (
             <LinkedText style={styles.footerOptionDesc} numberOfLines={isCompact ? 3 : 1}>
               {detail}
@@ -627,14 +633,50 @@ function GalleryHeaderActions({
   );
 }
 
-function formatGalleryHeaderSubtitle(
-  current: QuestionGallerySlide | undefined,
-  safeIndex: number,
-  total: number,
-): string {
-  if (!current) return "";
-  const captionPart = current.caption ? ` · ${current.caption}` : "";
-  return `${current.optionLabel}${captionPart} (${safeIndex + 1} / ${total})`;
+function GalleryHeaderBreadcrumbs({
+  questionTitle,
+  onClose,
+}: {
+  questionTitle: string;
+  onClose: () => void;
+}) {
+  const isTouch = useVortonTouch();
+  const buttonBase = useMemo(
+    () => [
+      styles.breadcrumbButton,
+      isTouch ? styles.breadcrumbButtonTouch : styles.breadcrumbButtonDesktop,
+      styles.breadcrumbButtonHover,
+    ],
+    [isTouch],
+  );
+  return (
+    <View style={styles.breadcrumbTrail} testID="question-gallery-breadcrumbs">
+      <PressHighlight
+        onPress={onClose}
+        style={buttonBase}
+        accessibilityRole="button"
+        accessibilityLabel="Back to Questions"
+        testID="question-gallery-breadcrumb-questions"
+      >
+        {MODAL_ICON}
+        <Text style={styles.breadcrumbRootText} numberOfLines={1}>
+          Questions
+        </Text>
+      </PressHighlight>
+      <ThemedChevronRight size={14} uniProps={extraMutedIcon} />
+      <PressHighlight
+        onPress={onClose}
+        style={[...buttonBase, styles.breadcrumbQuestionButton]}
+        accessibilityRole="button"
+        accessibilityLabel={`Back to question: ${questionTitle}`}
+        testID="question-gallery-breadcrumb-question"
+      >
+        <Text style={styles.breadcrumbQuestionText} numberOfLines={1}>
+          {questionTitle}
+        </Text>
+      </PressHighlight>
+    </View>
+  );
 }
 
 function GalleryBody({
@@ -997,17 +1039,30 @@ export function QuestionMediaGalleryModal({
     }
   }, [canAnswer, currentOptionId, isMulti, isOpen, onClose, onSelectOption, onToggleMultiOption]);
 
-  const headerSubtitle = formatGalleryHeaderSubtitle(current, safeIndex, slides.length);
+  let hiddenDetailsSummary: string | null = null;
+  if (!showDetails && !showAllGrid && current) {
+    hiddenDetailsSummary =
+      slides.length > 1
+        ? `${current.optionLabel} · ${safeIndex + 1} / ${slides.length}`
+        : current.optionLabel;
+  }
 
   const header = useMemo(
     () => ({
-      leading: MODAL_ICON,
+      layout: "compact" as const,
       title: question.question,
-      subtitle: (
-        <Text style={styles.headerMeta} numberOfLines={1}>
-          {headerSubtitle}
-        </Text>
+      titleContent: (
+        <GalleryHeaderBreadcrumbs questionTitle={question.question} onClose={onClose} />
       ),
+      ...(hiddenDetailsSummary
+        ? {
+            inline: (
+              <Text style={styles.hiddenDetailsSummary} numberOfLines={1}>
+                {hiddenDetailsSummary}
+              </Text>
+            ),
+          }
+        : {}),
       actions: (
         <GalleryHeaderActions
           slideCount={slides.length}
@@ -1021,7 +1076,8 @@ export function QuestionMediaGalleryModal({
     }),
     [
       chromePlacement,
-      headerSubtitle,
+      hiddenDetailsSummary,
+      onClose,
       question.question,
       showAllGrid,
       showDetails,
@@ -1053,8 +1109,8 @@ export function QuestionMediaGalleryModal({
       onClose={onClose}
       header={header}
       snapPoints={FULL_SHEET_SNAP_POINTS}
-      desktopMaxWidth={100_000}
-      desktopHeight="96%"
+      desktopMaxWidth={1680}
+      desktopHeight="100%"
       desktopEdgePadding="compact"
       scrollable={false}
       enableContentPanningGesture={showAllGrid}
@@ -1111,6 +1167,53 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
   },
   headerMeta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
+  hiddenDetailsSummary: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    marginLeft: theme.spacing[2],
+    flexShrink: 1,
+  },
+  breadcrumbTrail: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1],
+    minWidth: 0,
+    flexShrink: 1,
+    marginLeft: -theme.spacing[2],
+  },
+  breadcrumbButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    paddingHorizontal: theme.spacing[2],
+    borderRadius: theme.shape.controlRadius,
+    backgroundColor: "transparent",
+    flexShrink: 0,
+  },
+  breadcrumbButtonDesktop: {
+    height: 32,
+  },
+  breadcrumbButtonTouch: {
+    height: 40,
+  },
+  breadcrumbButtonHover: hoverStyle({
+    backgroundColor: theme.colors.interactionHighlight,
+  }),
+  breadcrumbRootText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.lg,
+    fontWeight: theme.fontWeight.semibold,
+  },
+  breadcrumbQuestionButton: {
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  breadcrumbQuestionText: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    flexShrink: 1,
+  },
   iconButton: {
     borderRadius: theme.borderRadius.md,
     alignItems: "center",

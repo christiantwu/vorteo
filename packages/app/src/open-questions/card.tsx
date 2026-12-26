@@ -927,18 +927,20 @@ export function OpenQuestion({
       accessibilityState={highlighted ? HIGHLIGHTED_STATE : undefined}
     >
       {context}
-      {serverId && agentId && !hidePostpone ? (
-        <View style={styles.postpone}>
+      <View style={styles.topRow}>
+        <View style={styles.topMeta}>
+          <QuestionMetaStrip question={question} position={position} testIDPrefix={testIDPrefix} />
+        </View>
+        {serverId && agentId && !hidePostpone ? (
           <PostponeButton
             postponed={isPostponed(question)}
             onPress={togglePostponed}
             testID={`${testIDPrefix}-postpone-${question.id}`}
           />
-        </View>
-      ) : null}
+        ) : null}
+      </View>
       {/* The words keep a readable line in a wide view; everything else uses the full width. */}
       <View style={styles.prose}>
-        <QuestionMetaStrip question={question} position={position} testIDPrefix={testIDPrefix} />
         <QuestionReviewTrail question={question} testIDPrefix={testIDPrefix} />
         <LinkedText selectable={isNative || undefined} style={styles.title} shorthand={shorthand}>
           {question.question}
@@ -1338,7 +1340,14 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
   },
-  postpone: { flexDirection: "row", justifyContent: "flex-end" },
+  topRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: theme.spacing[2],
+    width: "100%",
+  },
+  topMeta: { flex: 1, minWidth: 0 },
   question: { gap: theme.spacing[1.5], paddingVertical: theme.spacing[2] },
   prose: { gap: theme.spacing[1.5], width: "100%", maxWidth: 760 },
   highlighted: { backgroundColor: theme.colors.accentSubtle },
