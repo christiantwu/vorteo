@@ -230,8 +230,8 @@ describe("OpenQuestion text selection inside primary content region", () => {
       const controlIds = [
         "open-question-task-task-380",
         "open-question-option-q-choice-1-flush",
-        "open-question-add-note-q-choice-1-flush",
-        "open-question-other-q-choice-1",
+        "open-question-option-q-choice-1-__vorteo_other__",
+        "open-question-submit-q-choice-1",
         "open-question-delete-q-choice-1",
         "open-question-option-q-multi-1-headlights",
       ];
@@ -300,7 +300,7 @@ describe("OpenQuestion answers carry their own words", () => {
     }
   });
 
-  it("opens a box under the answer that needs words or gets a note, and sends both together", async () => {
+  it("uses the always-visible note field for needsNote, optional notes, and Other answer as an option", async () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -319,15 +319,17 @@ describe("OpenQuestion answers carry their own words", () => {
         );
       });
 
-      await page.getByRole("button", { name: "Change…" }).click();
+      const noteBox = page.getByTestId("open-question-note-q-review-3");
+      const sendBtn = page.getByTestId("open-question-submit-q-review-3");
+
+      // The note field is always present before any click; selecting Change requires words before sending.
+      await expect.element(noteBox).toBeVisible();
+      await page.getByRole("radio", { name: "Change" }).click();
       expect(onAnswer).not.toHaveBeenCalled();
-      await expect
-        .element(page.getByRole("button", { name: "Send Change" }))
-        .toHaveAttribute("aria-disabled", "true");
-      await page
-        .getByRole("textbox", { name: "Note for Change" })
-        .fill("Say Done, but keep the key");
-      await page.getByRole("button", { name: "Send Change" }).click();
+      await expect.element(sendBtn).toHaveAttribute("aria-disabled", "true");
+      await noteBox.fill("Say Done, but keep the key");
+      await expect.element(sendBtn).not.toHaveAttribute("aria-disabled", "true");
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({
           questionId: "q-review-3",
@@ -338,16 +340,16 @@ describe("OpenQuestion answers carry their own words", () => {
         }),
       );
 
-      // Review H1: tapping the answer itself, the habit the old Add note taught, keeps the words.
-      await page.getByRole("button", { name: "Add a note to Keep" }).click();
-      await page.getByRole("textbox", { name: "Note for Keep" }).fill("Looks right");
-      await page.getByRole("button", { name: "Keep, recommended", exact: true }).click();
+      // Switching between options preserves typed words and sends them with the chosen option.
+      await page.getByRole("radio", { name: "Keep, recommended", exact: true }).click();
+      await noteBox.fill("Looks right");
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({ optionIds: ["keep"], note: "Looks right" }),
       );
 
-      // Typed words are never dropped by a tap: tapping another one-tap answer takes them along.
-      await page.getByRole("button", { name: "Drop", exact: true }).click();
+      await page.getByRole("radio", { name: "Drop", exact: true }).click();
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({
           questionId: "q-review-3",
@@ -358,15 +360,35 @@ describe("OpenQuestion answers carry their own words", () => {
         }),
       );
 
-      // With the box closed, a one-tap answer still sends alone.
-      await page.getByRole("button", { name: "Cancel" }).click();
-      await page.getByRole("button", { name: "Drop", exact: true }).click();
+      // Clearing the note lets an ordinary choice send alone; Space also picks a focused radio row.
+      await noteBox.fill("");
+      const keepRadio = container.querySelector<HTMLElement>(
+        '[data-testid="open-question-option-q-review-3-keep"]',
+      );
+      keepRadio?.focus();
+      await userEvent.keyboard(" ");
+      expect(keepRadio?.getAttribute("aria-checked")).toBe("true");
+      await page.getByRole("radio", { name: "Drop", exact: true }).click();
+      await sendBtn.click();
       expect(onAnswer).toHaveBeenLastCalledWith(
         expect.objectContaining({
           questionId: "q-review-3",
           answer: "Drop",
           optionIds: ["drop"],
           source: "option",
+        }),
+      );
+
+      // "Other answer" appears as the extra selectable option and sends a custom text answer.
+      await page.getByRole("radio", { name: "Other answer" }).click();
+      await expect.element(sendBtn).toHaveAttribute("aria-disabled", "true");
+      await noteBox.fill("Use five statuses instead");
+      await sendBtn.click();
+      expect(onAnswer).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          questionId: "q-review-3",
+          answer: "Use five statuses instead",
+          source: "other",
         }),
       );
     } finally {
@@ -403,10 +425,10 @@ describe("OpenQuestion answers carry their own words", () => {
           </>,
         );
       });
-      await page.getByTestId("open-question-add-note-q-review-3-drop").click();
+      await page.getByTestId("open-question-option-q-review-3-change").click();
       await expect
         .poll(() => document.activeElement?.getAttribute("data-testid"))
-        .toBe("open-question-note-q-review-3-drop");
+        .toBe("open-question-note-q-review-3");
     } finally {
       act(() => root.unmount());
     }
@@ -973,14 +995,19 @@ describe("Questions media tiles and gallery breadcrumbs", () => {
         .poll(() => container.querySelector('[data-testid="open-question-option-q-media-crumb-b"]'))
         .not.toBeNull();
 
-      // Selecting a needsNote media tile immediately reveals its note box.
+      // Selecting a needsNote media tile focuses the always-visible note box and includes Other answer in the list.
+      expect(
+        container.querySelector(
+          '[data-testid="open-question-option-q-media-crumb-__vorteo_other__"]',
+        ),
+      ).not.toBeNull();
       act(() => {
         container
           .querySelector<HTMLElement>('[data-testid="open-question-option-q-media-crumb-b"]')
           ?.click();
       });
       await expect
-        .poll(() => container.querySelector('[data-testid="open-question-note-q-media-crumb-b"]'))
+        .poll(() => container.querySelector('[data-testid="open-question-note-q-media-crumb"]'))
         .not.toBeNull();
 
       // Opening the gallery on Option B requires a note before closing, then sends option + note together.
@@ -1080,14 +1107,12 @@ describe("Questions media tiles and gallery breadcrumbs", () => {
           ?.click();
       });
 
-      // Closing must leave "orbital" picked with its note box showing the full gallery text and Send usable.
+      // Closing must leave "orbital" picked with the always-visible note box showing the full gallery text.
       await expect
-        .poll(() =>
-          container.querySelector('[data-testid="open-question-note-q-media-tile-orbital"]'),
-        )
+        .poll(() => container.querySelector('[data-testid="open-question-note-q-media-tile"]'))
         .not.toBeNull();
       await expect
-        .element(page.getByTestId("open-question-note-q-media-tile-orbital"))
+        .element(page.getByTestId("open-question-note-q-media-tile"))
         .toHaveValue("Keep warm glow please");
       await expect
         .poll(() =>

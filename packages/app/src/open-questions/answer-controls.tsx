@@ -7,9 +7,9 @@ import {
   type AgentQuestion,
   type QuestionOption,
 } from "@getpaseo/protocol/agent-questions";
-import { CheckSquare, Image as ImageIcon, Sparkles, Square, Trash2 } from "lucide-react-native";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Check, Image as ImageIcon, Sparkles, Trash2 } from "lucide-react-native";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import {
   deleteAttachments,
@@ -38,24 +38,10 @@ import type { Theme } from "@/styles/theme";
 import { useVortonTouch } from "@/vorton-touch";
 import { QuestionAnswerMediaInput } from "./answer-media-input";
 import { DraftAnswerMediaStrip } from "./answer-media-strip";
-import {
-  EVERY_CARD,
-  questionDraftKey,
-  sameComposer,
-  useQuestionDraft,
-  type DraftComposer,
-} from "./drafts";
+import { EVERY_CARD, questionDraftKey, useQuestionDraft } from "./drafts";
 import { collectQuestionGallerySlides, QuestionMediaGalleryModal } from "./media-gallery";
-import {
-  composeOptionAnswer,
-  composeTextAnswer,
-  answerName,
-  openBoxContent,
-  optionButtonLabel,
-  type ComposedAnswer,
-} from "./model";
+import { composeOptionAnswer, composeTextAnswer, answerName, type ComposedAnswer } from "./model";
 import { MediaOptionGrid, questionUsesMediaGrid } from "./media-option-grid";
-import { NoteButton } from "./note-button";
 
 /** Long recommendations get a taller field so the owner can read what they are accepting. */
 const MULTILINE_THRESHOLD = 60;
@@ -64,9 +50,23 @@ const NOTE_MAX_LENGTH = 2000;
 const ANSWER_MAX_LENGTH = 4000;
 const ThemedTrash = withUnistyles(Trash2);
 const ThemedImageIcon = withUnistyles(ImageIcon);
+const ThemedSparkles = withUnistyles(Sparkles);
+const ThemedCheck = withUnistyles(Check);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const checkMarkIcon = (theme: Theme) => ({ color: theme.colors.accentForeground });
 const DISABLED_STATE = { disabled: true };
 const ENABLED_STATE = { disabled: false };
+const OTHER_OPTION_PREFIX = "__vorteo_other__";
+const OPTION_ROW_DATA_KEY = "questionOptionRow";
+const OPTION_ROW_ATTR = "data-question-option-row";
+
+function resolveOtherOptionId(options: readonly QuestionOption[]): string {
+  let candidate = OTHER_OPTION_PREFIX;
+  while (options.some((option) => option.id === candidate)) {
+    candidate = `${candidate}_`;
+  }
+  return candidate;
+}
 
 function useQuestionAnswerMediaSupported(
   serverId: string | undefined,
@@ -358,9 +358,9 @@ function DeleteQuestionButton({
 
 /**
  * Answer controls for one question. Free-text questions get one editable field pre-filled with the
- * recommendation. Button questions answer in one click; each answer has its own note button, an
- * answer the agent marked as needing words opens its box first, and unless the agent turned it off
- * an Other answer covers the case where none of the options fit.
+ * recommendation. Option questions (choice, confirm, multi — both media tiles and plain lists) use
+ * a unified select + always-visible note/custom-answer field + single Send button, with "Other
+ * answer" included as the final selectable item whenever the agent allows custom answers.
  */
 export function QuestionAnswerControls(props: ControlsProps) {
   const kind = props.question.input?.kind ?? "text";
@@ -544,185 +544,135 @@ interface ComposerMediaProps {
   onError: (message: string) => void;
 }
 
-function AnswerComposerFooter({
-  media,
-  attachDisabled,
-  onSend,
-  onCancel,
-  ready,
-  sendLabel,
-  testID,
-}: {
-  media?: ComposerMediaProps;
-  attachDisabled: boolean;
-  onSend?: () => void;
-  onCancel?: () => void;
-  ready: boolean;
-  sendLabel?: string;
-  testID: string;
-}) {
-  const showAttach = Boolean(media?.supported);
-  if (!onSend) {
-    if (!showAttach || !media) return null;
-    return (
-      <View style={styles.composerAttachOnly}>
-        <AttachPhotoButton
-          disabled={attachDisabled}
-          onPress={media.onPick}
-          testID={`${testID}-attach-photo`}
-        />
-      </View>
-    );
-  }
-  return (
-    <View style={styles.composerActions}>
-      {showAttach && media ? (
-        <View style={styles.composerLeading}>
-          <AttachPhotoButton
-            disabled={attachDisabled}
-            onPress={media.onPick}
-            testID={`${testID}-attach-photo`}
-          />
-        </View>
-      ) : null}
-      {onCancel ? (
-        <Button variant="ghost" size="md" onPress={onCancel} testID={`${testID}-cancel`}>
-          Cancel
-        </Button>
-      ) : null}
-      <Button
-        variant="default"
-        size="md"
-        disabled={!ready}
-        onPress={onSend}
-        testID={`${testID}-send`}
-      >
-        {sendLabel ?? "Send"}
-      </Button>
-    </View>
-  );
-}
-
 /** A full-screen sheet keeps this whole box, Send included, above the on-screen keyboard. */
 const KEYBOARD_REVEAL = { keyboardReveal: "true" };
-const NOOP_ADD = (_images: PickedImageAttachmentInput[]) => {};
-const NOOP_ERROR = (_message: string) => {};
 
-/**
- * The one answer box, opened under whatever it belongs to: an option's note, the Other answer, or
- * a tick-box selection's note. Its Send names the answer it sends.
- */
-const EMPTY_MEDIA_PROPS: ComposerMediaProps = {
-  supported: false,
-  attachments: [],
-  processing: false,
-  onPick: () => {},
-  onAdd: NOOP_ADD,
-  onPasteNative: () => {},
-  onRemove: () => {},
-  onError: NOOP_ERROR,
-};
-
-function AnswerComposer({
-  label,
-  placeholder,
-  sendLabel,
-  value,
-  resetKey,
-  required,
-  maxLength = NOTE_MAX_LENGTH,
-  autoFocus,
-  canAnswer,
-  onChangeText,
-  onSend,
-  onCancel,
-  media = EMPTY_MEDIA_PROPS,
-  testID,
-}: {
-  label: string;
-  placeholder: string;
-  sendLabel?: string;
-  value: string;
-  resetKey: string;
-  required: boolean;
-  maxLength?: number;
-  autoFocus: boolean;
-  canAnswer: boolean;
-  onChangeText: (value: string) => void;
-  onSend?: () => void;
-  onCancel?: () => void;
-  media?: ComposerMediaProps;
-  testID: string;
-}) {
-  const busy = !canAnswer || media.processing;
-  const hasContent = value.trim().length > 0 || media.attachments.length > 0;
-  const ready = !busy && (!required || hasContent);
-  const submit = useCallback(() => {
-    if (ready) onSend?.();
-  }, [onSend, ready]);
-  const cancelOnEscape = useCallback(
-    (event: { nativeEvent: { key: string } }) => {
-      if (event.nativeEvent.key === "Escape") onCancel?.();
-    },
-    [onCancel],
-  );
-  const attachDisabled = busy || media.attachments.length >= QUESTION_ANSWER_MAX_ATTACHMENTS;
-  return (
-    <QuestionAnswerMediaInput
-      enabled={media.supported}
-      add={media.onAdd}
-      disabled={busy}
-      onError={media.onError}
-    >
-      <View style={styles.composer} dataSet={KEYBOARD_REVEAL}>
-        <FormTextInput
-          size="md"
-          initialValue={value}
-          resetKey={resetKey}
-          onChangeText={onChangeText}
-          onSubmitEditing={onSend ? submit : undefined}
-          onPasteImages={media.supported ? media.onPasteNative : undefined}
-          onPasteError={media.supported ? media.onError : undefined}
-          editable={canAnswer}
-          autoFocus={autoFocus}
-          onKeyPress={onCancel ? cancelOnEscape : undefined}
-          maxLength={maxLength}
-          placeholder={placeholder}
-          accessibilityLabel={label}
-          testID={testID}
-        />
-        {media.supported ? (
-          <DraftAnswerMediaStrip
-            attachments={media.attachments}
-            disabled={busy}
-            onRemove={media.onRemove}
-            testIDPrefix={`${testID}-media`}
-          />
-        ) : null}
-        <AnswerComposerFooter
-          media={media}
-          attachDisabled={attachDisabled}
-          onSend={onSend ? submit : undefined}
-          onCancel={onCancel}
-          ready={ready}
-          sendLabel={sendLabel}
-          testID={testID}
-        />
-      </View>
-    </QuestionAnswerMediaInput>
-  );
+interface UnifiedAnswerState {
+  pickedId: string | undefined;
+  pickedOption: QuestionOption | undefined;
+  realSelected: string[];
+  otherSelected: boolean;
+  isOtherOnly: boolean;
+  notePlaceholder: string;
+  noteLabel: string;
+  maxLength: number;
+  canSend: boolean;
+  sendLabel: string;
+  hint: string | null;
 }
 
-interface ComposerState {
-  composer: DraftComposer;
-  /** True only in the card that opened the box. */
-  autoFocus: boolean;
-  text: string;
-  resetKey: string;
-  canAnswer: boolean;
-  onChangeText: (value: string) => void;
-  onClose: () => void;
-  media: ComposerMediaProps;
+function resolveUnifiedNoteCopy(input: {
+  questionTitle: string;
+  multi: boolean;
+  isOtherOnly: boolean;
+  otherSelected: boolean;
+  pickedOption: QuestionOption | undefined;
+}): { notePlaceholder: string; noteLabel: string } {
+  const { questionTitle, multi, isOtherOnly, otherSelected, pickedOption } = input;
+  if (isOtherOnly) {
+    return {
+      notePlaceholder: "Write your own answer…",
+      noteLabel: `Other answer: ${questionTitle}`,
+    };
+  }
+  if (pickedOption?.needsNote) {
+    return {
+      notePlaceholder: `Say what ${answerName(pickedOption)} means here (required)…`,
+      noteLabel: `Note for ${answerName(pickedOption)}`,
+    };
+  }
+  if (multi && otherSelected) {
+    return {
+      notePlaceholder: "Write your other answer (required)…",
+      noteLabel: `Other answer: ${questionTitle}`,
+    };
+  }
+  return {
+    notePlaceholder: "Add a note (optional)…",
+    noteLabel: pickedOption ? `Note for ${answerName(pickedOption)}` : "Note on your selection",
+  };
+}
+
+function resolveUnifiedSendState(input: {
+  multi: boolean;
+  isOtherOnly: boolean;
+  otherSelected: boolean;
+  pickedId: string | undefined;
+  pickedOption: QuestionOption | undefined;
+  hasNoteContent: boolean;
+  fits: boolean;
+  range: { min: number; max: number };
+}): { canSend: boolean; hint: string | null } {
+  const { multi, isOtherOnly, otherSelected, pickedId, pickedOption, hasNoteContent, fits, range } =
+    input;
+  if (isOtherOnly) return { canSend: hasNoteContent, hint: null };
+  if (multi) {
+    return {
+      canSend: fits && (!otherSelected || hasNoteContent),
+      hint: fits ? null : rangeHint(range),
+    };
+  }
+  return {
+    canSend: Boolean(pickedOption) && (!pickedOption?.needsNote || hasNoteContent),
+    hint: pickedId ? null : "Choose one.",
+  };
+}
+
+function resolveUnifiedAnswerState(input: {
+  question: AgentQuestion;
+  options: readonly QuestionOption[];
+  selected: readonly string[];
+  multi: boolean;
+  allowsOther: boolean;
+  otherOptionId: string;
+  hasNoteContent: boolean;
+}): UnifiedAnswerState {
+  const { question, options, selected, multi, allowsOther, otherOptionId, hasNoteContent } = input;
+  const realOptionIds = new Set(options.map((option) => option.id));
+  const realSelected = selected.filter((id) => realOptionIds.has(id));
+  const otherSelected = allowsOther && selected.includes(otherOptionId);
+  const pickedId = multi
+    ? undefined
+    : selected.find((id) => (allowsOther && id === otherOptionId) || realOptionIds.has(id));
+  const pickedOption =
+    !multi && pickedId && pickedId !== otherOptionId
+      ? options.find((option) => option.id === pickedId)
+      : undefined;
+  const isOtherOnly =
+    (!multi && pickedId === otherOptionId) || (multi && otherSelected && realSelected.length === 0);
+  const range = multiRange(question.input, options.length);
+  const fits = realSelected.length >= range.min && realSelected.length <= range.max;
+  const { notePlaceholder, noteLabel } = resolveUnifiedNoteCopy({
+    questionTitle: question.question,
+    multi,
+    isOtherOnly,
+    otherSelected,
+    pickedOption,
+  });
+  const { canSend, hint } = resolveUnifiedSendState({
+    multi,
+    isOtherOnly,
+    otherSelected,
+    pickedId,
+    pickedOption,
+    hasNoteContent,
+    fits,
+    range,
+  });
+
+  return {
+    pickedId,
+    pickedOption,
+    realSelected,
+    otherSelected,
+    isOtherOnly,
+    notePlaceholder,
+    noteLabel,
+    maxLength: isOtherOnly ? ANSWER_MAX_LENGTH : NOTE_MAX_LENGTH,
+    canSend,
+    sendLabel: multi && !isOtherOnly ? "Send selection" : "Send answer",
+    hint,
+  };
 }
 
 function OptionAnswer({
@@ -737,9 +687,24 @@ function OptionAnswer({
 }: ControlsProps) {
   const input = question.input;
   const options = useMemo(() => questionOptions(input), [input]);
+  const allowsOther = questionAllowsOther(input);
+  const otherOptionId = useMemo(() => resolveOtherOptionId(options), [options]);
+  const displayOptions = useMemo<QuestionOption[]>(() => {
+    if (!allowsOther) return options;
+    return [
+      ...options,
+      {
+        id: otherOptionId,
+        label: "Other answer",
+        description: "Write your own answer below",
+        needsNote: true,
+      },
+    ];
+  }, [allowsOther, options, otherOptionId]);
   const slides = useMemo(() => collectQuestionGallerySlides(question), [question]);
   const httpBase = usePreviewsHttpBase(serverId ?? "");
   const [galleryIndex, setGalleryIndex] = useState<number | null>(null);
+  const noteInputRef = useRef<ComponentRef<typeof FormTextInput> | null>(null);
   const openOptionMedia = useCallback(
     (optionId: string) => {
       const idx = slides.findIndex((slide) => slide.optionId === optionId);
@@ -753,19 +718,11 @@ function OptionAnswer({
     [question.recommendedOptionIds],
   );
   const multi = input?.kind === "multi";
-  // Answers with pictures are tiles: a tap selects, and the button under the grid sends.
   const grid = questionUsesMediaGrid(input?.kind, options);
   const mediaSupported = useQuestionAnswerMediaSupported(serverId, question.askedBy);
   const draftKey = questionDraftKey(serverId, question);
   const draft = useQuestionDraft(draftKey, question.recommendedDefault);
-  const {
-    setSelected,
-    setComposer,
-    setComposerText,
-    attachments,
-    addAttachments,
-    removeAttachment,
-  } = draft;
+  const { setSelected, setComposerText, attachments, addAttachments, removeAttachment } = draft;
   const photos = useDraftAnswerPhotos({
     draftKey,
     enabled: mediaSupported,
@@ -773,102 +730,63 @@ function OptionAnswer({
     attachments,
     addAttachments,
   });
-  // A box for an option the agent has since removed is treated as closed.
-  const composer = useMemo<DraftComposer>(() => {
-    const open = draft.composer;
-    if (open?.kind === "note" && !options.some((option) => option.id === open.optionId))
-      return null;
-    return open;
-  }, [draft.composer, options]);
   const selected = useMemo(() => draft.selected ?? [...recommended], [draft.selected, recommended]);
   const text = draft.composerText;
+  const hasNoteContent = text.trim().length > 0 || attachments.length > 0;
+  const answerState = useMemo(
+    () =>
+      resolveUnifiedAnswerState({
+        question,
+        options,
+        selected,
+        multi,
+        allowsOther,
+        otherOptionId,
+        hasNoteContent,
+      }),
+    [allowsOther, hasNoteContent, multi, options, otherOptionId, question, selected],
+  );
 
-  const toggleComposer = useCallback(
-    (next: Exclude<DraftComposer, null>) =>
-      setComposer((current) => {
-        if (sameComposer(current, next)) {
-          photos.invalidate();
-          return null;
-        }
-        return next;
-      }),
-    [photos, setComposer],
-  );
-  const closeComposer = useCallback(() => {
-    photos.invalidate();
-    setComposer(() => null);
-  }, [photos, setComposer]);
-  const openNote = useCallback(
-    (optionId: string) => toggleComposer({ kind: "note", optionId }),
-    [toggleComposer],
-  );
-  // Typed words and attached photos are never dropped by a tap. Anything in an open box goes with
-  // whichever answer is sent: its Send, the answer button itself, another one-tap answer, or
-  // Select in the picture view. An answer that needs words opens its box instead, taking any
-  // typed words or photos with it.
-  const choose = useCallback(
-    (id: string) => {
-      if (photos.processing) return;
-      const option = options.find((item) => item.id === id);
-      if (!option) return;
-      const { words, attachments: attached } = openBoxContent(
-        composer,
-        text,
-        attachments,
-        NOTE_MAX_LENGTH,
-      );
-      const ownBox = composer?.kind === "note" && composer.optionId === id;
-      if (option.needsNote && !(ownBox && (words.trim() || attached.length > 0))) {
-        setComposer(() => ({ kind: "note", optionId: id }));
-        return;
-      }
-      onAnswer(composeOptionAnswer(question, [id], words, attached));
-    },
-    [attachments, composer, onAnswer, options, photos.processing, question, setComposer, text],
-  );
-  const sendNote = useCallback(() => {
-    if (composer?.kind === "note") choose(composer.optionId);
-  }, [choose, composer]);
-  const toggle = useCallback(
-    (id: string) =>
-      setSelected((current) => {
-        const base = current ?? [...recommended];
-        return base.includes(id) ? base.filter((item) => item !== id) : [...base, id];
-      }),
-    [recommended, setSelected],
-  );
-  // A picture question with one answer: the tile is a radio button, so tapping it replaces the
-  // selection. Selecting a `needsNote` option opens its note box immediately so the owner can type
-  // right away instead of seeing the note action vanish.
   const pick = useCallback(
     (id: string) => {
       setSelected(() => [id]);
       const option = options.find((item) => item.id === id);
-      if (option?.needsNote) {
-        setComposer(() => ({ kind: "note", optionId: id }));
-      } else {
-        setComposer((current) => {
-          if (current?.kind !== "note") return current;
-          return text.trim() || attachments.length > 0 ? { kind: "note", optionId: id } : null;
-        });
+      if (id === otherOptionId || option?.needsNote) {
+        noteInputRef.current?.focus();
       }
     },
-    [attachments.length, options, setComposer, setSelected, text],
+    [options, otherOptionId, setSelected],
+  );
+  const toggle = useCallback(
+    (id: string) => {
+      const turningOtherOn = id === otherOptionId && !selected.includes(id);
+      setSelected((current) => {
+        const base = current ?? [...recommended];
+        return base.includes(id) ? base.filter((item) => item !== id) : [...base, id];
+      });
+      if (turningOtherOn) {
+        noteInputRef.current?.focus();
+      }
+    },
+    [otherOptionId, recommended, selected, setSelected],
+  );
+  const handleNoteChange = useCallback(
+    (nextText: string) => {
+      setComposerText(nextText);
+      if (!multi && !answerState.pickedId && allowsOther && nextText.length > 0) {
+        setSelected(() => [otherOptionId]);
+      }
+    },
+    [allowsOther, answerState.pickedId, multi, otherOptionId, setComposerText, setSelected],
   );
   const handleGalleryNoteChange = useCallback(
     (optionId: string, nextText: string) => {
       setComposerText(nextText);
-      if (nextText.length > 0) {
-        if (grid && !multi) {
-          setSelected(() => [optionId]);
-        }
-        setComposer((current) => {
-          const target: DraftComposer = multi ? { kind: "selection" } : { kind: "note", optionId };
-          return sameComposer(current, target) ? current : target;
-        });
+      if (nextText.length > 0 && !multi) {
+        setSelected(() => [optionId]);
       }
     },
-    [grid, multi, setComposer, setComposerText, setSelected],
+    [multi, setComposerText, setSelected],
   );
   const chooseFromGallery = useCallback(
     (id: string): boolean => {
@@ -876,55 +794,45 @@ function OptionAnswer({
       const option = options.find((item) => item.id === id);
       if (!option) return false;
       const words = text.trim().slice(0, NOTE_MAX_LENGTH);
-      const attached = composer !== null ? attachments : [];
-      if (option.needsNote && !words && attached.length === 0) {
-        if (grid && !multi) {
+      if (option.needsNote && !words && attachments.length === 0) {
+        if (!multi) {
           setSelected(() => [id]);
         }
-        setComposer(() => ({ kind: "note", optionId: id }));
         return false;
       }
-      onAnswer(composeOptionAnswer(question, [id], words, attached));
+      onAnswer(composeOptionAnswer(question, [id], words, attachments));
       return true;
     },
-    [
-      attachments,
-      composer,
-      grid,
-      multi,
-      onAnswer,
-      options,
-      photos.processing,
-      question,
-      setComposer,
-      setSelected,
-      text,
-    ],
+    [attachments, multi, onAnswer, options, photos.processing, question, setSelected, text],
   );
-  const picked =
-    !multi && grid ? selected.find((id) => options.some((o) => o.id === id)) : undefined;
-  const sendPicked = useCallback(() => {
-    if (picked) choose(picked);
-  }, [choose, picked]);
-  const openPickedNote = useCallback(() => {
-    if (picked) openNote(picked);
-  }, [openNote, picked]);
-  const submitMulti = useCallback(() => {
-    if (photos.processing) return;
-    // Words or photos in any open box, Other included, go with the selection.
-    const box = openBoxContent(composer, text, attachments, NOTE_MAX_LENGTH);
-    onAnswer(composeOptionAnswer(question, selected, box.words, box.attachments));
-  }, [attachments, composer, onAnswer, photos.processing, question, selected, text]);
-  const sendOther = useCallback(() => {
-    if (photos.processing) return;
-    const composed = composeTextAnswer(question, text, attachments);
-    if (composed.answer) onAnswer(composed);
-  }, [attachments, onAnswer, photos.processing, question, text]);
-  const openOther = useCallback(() => toggleComposer({ kind: "other" }), [toggleComposer]);
-  const openSelectionNote = useCallback(
-    () => toggleComposer({ kind: "selection" }),
-    [toggleComposer],
-  );
+  const handleSend = useCallback(() => {
+    if (!canAnswer || photos.processing || !answerState.canSend) return;
+    if (answerState.isOtherOnly) {
+      const composed = composeTextAnswer(question, text, attachments);
+      if (composed.answer) onAnswer(composed);
+      return;
+    }
+    const words = text.trim().slice(0, NOTE_MAX_LENGTH);
+    if (multi) {
+      onAnswer(composeOptionAnswer(question, answerState.realSelected, words, attachments));
+      return;
+    }
+    if (answerState.pickedOption) {
+      onAnswer(composeOptionAnswer(question, [answerState.pickedOption.id], words, attachments));
+    }
+  }, [
+    answerState.canSend,
+    answerState.isOtherOnly,
+    answerState.pickedOption,
+    answerState.realSelected,
+    attachments,
+    canAnswer,
+    multi,
+    onAnswer,
+    photos.processing,
+    question,
+    text,
+  ]);
 
   const disabled = !canAnswer || photos.processing;
   const media = useMemo<ComposerMediaProps>(
@@ -949,38 +857,15 @@ function OptionAnswer({
       removeAttachment,
     ],
   );
-  const composerState = useMemo<ComposerState>(
-    () => ({
-      composer,
-      // Do not steal focus from the open media gallery when typing there opens the shared draft box.
-      autoFocus: draft.composerOpenedHere && galleryIndex === null,
-      text,
-      // The gallery writes the same draft, so the box behind it re-reads the text when the gallery closes.
-      resetKey: `${draft.composerResetKey}:${galleryIndex === null ? "card" : "gallery"}`,
-      canAnswer,
-      onChangeText: setComposerText,
-      onClose: closeComposer,
-      media,
-    }),
-    [
-      canAnswer,
-      closeComposer,
-      composer,
-      draft.composerOpenedHere,
-      draft.composerResetKey,
-      galleryIndex,
-      media,
-      setComposerText,
-      text,
-    ],
-  );
+  // The gallery writes the same draft, so the card's always-visible box re-reads on close.
+  const cardResetKey = `${draft.composerTextResetKey}:${galleryIndex === null ? "card" : "gallery"}`;
 
   return (
     <View style={styles.stack}>
       {grid ? (
         <MediaOptionGrid
           question={question}
-          options={options}
+          options={displayOptions}
           multi={multi}
           recommended={recommended}
           selected={selected}
@@ -994,15 +879,12 @@ function OptionAnswer({
       ) : (
         <OptionList
           question={question}
-          options={options}
+          options={displayOptions}
+          multi={multi}
           recommended={recommended}
           selected={selected}
           disabled={disabled}
-          composerState={composerState}
-          onChoose={choose}
-          onOpenNote={openNote}
-          onSendNote={sendNote}
-          onToggle={toggle}
+          onSelect={multi ? toggle : pick}
           shorthand={shorthand}
           testIDPrefix={testIDPrefix}
         />
@@ -1023,441 +905,244 @@ function OptionAnswer({
           onClose={closeGallery}
         />
       ) : null}
-      {multi ? (
-        <SelectionActions
-          question={question}
-          optionCount={options.length}
-          selected={selected}
-          disabled={disabled}
-          composerState={composerState}
-          onSubmit={submitMulti}
-          onOpenNote={openSelectionNote}
-          testIDPrefix={testIDPrefix}
-        />
-      ) : null}
-      {grid && !multi ? (
-        <PickedAnswerActions
-          question={question}
-          option={options.find((option) => option.id === picked)}
-          disabled={disabled}
-          composerState={composerState}
-          onSend={sendPicked}
-          onOpenNote={openPickedNote}
-          onSendNote={sendNote}
-          testIDPrefix={testIDPrefix}
-        />
-      ) : null}
-      <OtherAnswerFooter
-        question={question}
+      <OptionAnswerComposer
+        questionId={question.id}
+        inputRef={noteInputRef}
+        value={text}
+        resetKey={cardResetKey}
+        placeholder={answerState.notePlaceholder}
+        label={answerState.noteLabel}
+        maxLength={answerState.maxLength}
+        sendLabel={answerState.sendLabel}
+        hint={answerState.hint}
+        canSend={answerState.canSend}
+        canAnswer={canAnswer}
         disabled={disabled}
         canDismiss={canDismiss}
+        media={media}
+        onChangeText={handleNoteChange}
+        onSend={handleSend}
         onRequestDismiss={onRequestDismiss}
-        composerState={composerState}
-        onOpenOther={openOther}
-        onSendOther={sendOther}
         testIDPrefix={testIDPrefix}
       />
     </View>
   );
 }
 
-/** A tick-box question's Send, with the one note that goes with the whole selection beside it. */
-function SelectionActions({
-  question,
-  optionCount,
-  selected,
-  disabled,
-  composerState,
-  onSubmit,
-  onOpenNote,
-  testIDPrefix,
-}: {
-  question: AgentQuestion;
-  optionCount: number;
-  selected: readonly string[];
-  disabled: boolean;
-  composerState: ComposerState;
-  onSubmit: () => void;
-  onOpenNote: () => void;
-  testIDPrefix: string;
-}) {
-  const range = multiRange(question.input, optionCount);
-  const fits = selected.length >= range.min && selected.length <= range.max;
-  const open = composerState.composer?.kind === "selection";
-  return (
-    <>
-      <View style={styles.actions}>
-        <Button
-          variant="default"
-          size="md"
-          disabled={disabled || !fits}
-          onPress={onSubmit}
-          testID={`${testIDPrefix}-submit-${question.id}`}
-        >
-          Send selection
-        </Button>
-        <NoteButton
-          label="your selection"
-          open={open}
-          disabled={!composerState.canAnswer}
-          supportsMedia={composerState.media.supported}
-          onPress={onOpenNote}
-          testID={`${testIDPrefix}-add-note-${question.id}`}
-        />
-        {fits ? null : <Text style={styles.description}>{rangeHint(range)}</Text>}
-      </View>
-      {open ? (
-        <AnswerComposer
-          label="Note on your selection"
-          placeholder="Sent with your selection"
-          value={composerState.text}
-          resetKey={composerState.resetKey}
-          required={false}
-          autoFocus={composerState.autoFocus}
-          canAnswer={composerState.canAnswer}
-          onChangeText={composerState.onChangeText}
-          media={composerState.media}
-          testID={`${testIDPrefix}-note-${question.id}`}
-        />
-      ) : null}
-    </>
-  );
-}
-
-/** A picture question's Send for the one tile picked, with that answer's note beside it. */
-function PickedAnswerActions({
-  question,
-  option,
-  disabled,
-  composerState,
-  onSend,
-  onOpenNote,
-  onSendNote,
-  testIDPrefix,
-}: {
-  question: AgentQuestion;
-  option: QuestionOption | undefined;
-  disabled: boolean;
-  composerState: ComposerState;
-  onSend: () => void;
-  onOpenNote: () => void;
-  onSendNote: () => void;
-  testIDPrefix: string;
-}) {
-  const { composer } = composerState;
-  const noteOpen = Boolean(option) && composer?.kind === "note" && composer.optionId === option?.id;
-  return (
-    <>
-      <View style={styles.actions}>
-        <Button
-          variant="default"
-          size="md"
-          // One filled button per card: an open box's Send takes over.
-          disabled={disabled || !option || composer !== null}
-          onPress={onSend}
-          testID={`${testIDPrefix}-submit-${question.id}`}
-        >
-          Send answer
-        </Button>
-        {option && !option.needsNote ? (
-          <NoteButton
-            label={answerName(option)}
-            open={noteOpen}
-            disabled={!composerState.canAnswer}
-            supportsMedia={composerState.media.supported}
-            onPress={onOpenNote}
-            testID={`${testIDPrefix}-add-note-${question.id}`}
-          />
-        ) : null}
-        {option ? null : <Text style={styles.description}>Choose one.</Text>}
-      </View>
-      {option ? (
-        <OptionNoteBox
-          question={question}
-          option={option}
-          composerState={composerState}
-          onSendNote={onSendNote}
-          testIDPrefix={testIDPrefix}
-        />
-      ) : null}
-    </>
-  );
-}
-
-/** Other answer opens its own box in place; the delete control sits at the far end. */
-function OtherAnswerFooter({
-  question,
+/** Always-visible note/custom-answer field and single Send bar shared by all option questions. */
+function OptionAnswerComposer({
+  questionId,
+  inputRef,
+  value,
+  resetKey,
+  placeholder,
+  label,
+  maxLength,
+  sendLabel,
+  hint,
+  canSend,
+  canAnswer,
   disabled,
   canDismiss,
+  media,
+  onChangeText,
+  onSend,
   onRequestDismiss,
-  composerState,
-  onOpenOther,
-  onSendOther,
   testIDPrefix,
 }: {
-  question: AgentQuestion;
+  questionId: string;
+  inputRef: React.RefObject<ComponentRef<typeof FormTextInput> | null>;
+  value: string;
+  resetKey: string;
+  placeholder: string;
+  label: string;
+  maxLength: number;
+  sendLabel: string;
+  hint: string | null;
+  canSend: boolean;
+  canAnswer: boolean;
   disabled: boolean;
   canDismiss: boolean;
+  media: ComposerMediaProps;
+  onChangeText: (value: string) => void;
+  onSend: () => void;
   onRequestDismiss?: () => void;
-  composerState: ComposerState;
-  onOpenOther: () => void;
-  onSendOther: () => void;
   testIDPrefix: string;
 }) {
-  const otherOpen = composerState.composer?.kind === "other";
-  const otherState = useMemo(
-    () => ({ disabled: !composerState.canAnswer, expanded: otherOpen }),
-    [composerState.canAnswer, otherOpen],
-  );
+  const attachDisabled = disabled || media.attachments.length >= QUESTION_ANSWER_MAX_ATTACHMENTS;
   return (
-    <>
-      <View style={styles.footerActions}>
-        {questionAllowsOther(question.input) ? (
-          <Button
-            variant="ghost"
-            size="md"
-            onPress={onOpenOther}
-            disabled={!composerState.canAnswer}
-            accessibilityState={otherState}
-            testID={`${testIDPrefix}-other-${question.id}`}
-          >
-            Other answer
-          </Button>
-        ) : null}
-        {onRequestDismiss ? (
-          <DeleteQuestionButton
-            questionId={question.id}
-            disabled={!canDismiss || disabled}
-            onPress={onRequestDismiss}
-            testIDPrefix={testIDPrefix}
+    <QuestionAnswerMediaInput
+      enabled={media.supported}
+      add={media.onAdd}
+      disabled={disabled}
+      onError={media.onError}
+    >
+      <View style={styles.composer} dataSet={KEYBOARD_REVEAL}>
+        <FormTextInput
+          ref={inputRef}
+          size="md"
+          initialValue={value}
+          resetKey={resetKey}
+          onChangeText={onChangeText}
+          onSubmitEditing={onSend}
+          onPasteImages={media.supported ? media.onPasteNative : undefined}
+          onPasteError={media.supported ? media.onError : undefined}
+          editable={canAnswer}
+          maxLength={maxLength}
+          placeholder={placeholder}
+          accessibilityLabel={label}
+          testID={`${testIDPrefix}-note-${questionId}`}
+        />
+        {media.supported ? (
+          <DraftAnswerMediaStrip
+            attachments={media.attachments}
+            disabled={disabled}
+            onRemove={media.onRemove}
+            testIDPrefix={`${testIDPrefix}-note-${questionId}-media`}
           />
         ) : null}
+        <View style={styles.footerActions}>
+          <Button
+            variant="default"
+            size="md"
+            disabled={disabled || !canSend}
+            onPress={onSend}
+            testID={`${testIDPrefix}-submit-${questionId}`}
+          >
+            {sendLabel}
+          </Button>
+          {media.supported ? (
+            <AttachPhotoButton
+              disabled={attachDisabled}
+              onPress={media.onPick}
+              testID={`${testIDPrefix}-attach-photo-${questionId}`}
+            />
+          ) : null}
+          {hint ? <Text style={styles.hint}>{hint}</Text> : null}
+          {onRequestDismiss ? (
+            <DeleteQuestionButton
+              questionId={questionId}
+              disabled={!canDismiss || disabled}
+              onPress={onRequestDismiss}
+              testIDPrefix={testIDPrefix}
+            />
+          ) : null}
+        </View>
       </View>
-      {composerState.composer?.kind === "other" ? (
-        <AnswerComposer
-          label={`Other answer: ${question.question}`}
-          placeholder="Your own answer"
-          value={composerState.text}
-          resetKey={composerState.resetKey}
-          required
-          maxLength={ANSWER_MAX_LENGTH}
-          autoFocus={composerState.autoFocus}
-          canAnswer={composerState.canAnswer}
-          onChangeText={composerState.onChangeText}
-          onSend={onSendOther}
-          onCancel={composerState.onClose}
-          media={composerState.media}
-          testID={`${testIDPrefix}-other-answer-${question.id}`}
-        />
-      ) : null}
-    </>
+    </QuestionAnswerMediaInput>
   );
 }
 
-/** One answer button with its note button, and its box when open. */
-function OptionWithNote({
-  question,
-  option,
-  recommended,
-  disabled,
-  composerState,
-  onChoose,
-  onOpenNote,
-  testIDPrefix,
-}: {
-  question: AgentQuestion;
-  option: QuestionOption;
-  recommended: boolean;
-  disabled: boolean;
-  composerState: ComposerState;
-  onChoose: (id: string) => void;
-  onOpenNote: (id: string) => void;
-  testIDPrefix: string;
-}) {
-  const { composer } = composerState;
-  const open = composer?.kind === "note" && composer.optionId === option.id;
-  const anyOpen = composer !== null;
-  const openNote = useCallback(() => onOpenNote(option.id), [onOpenNote, option.id]);
+function SelectionMark({ multi, selected }: { multi: boolean; selected: boolean }) {
   return (
-    <View style={styles.optionWithNote}>
-      <OptionButton
-        option={option}
-        // One filled button per card: an open box's Send takes over from the recommendation.
-        recommended={recommended}
-        filled={recommended && !anyOpen}
-        chosen={open}
-        disabled={disabled}
-        onChoose={onChoose}
-        testID={`${testIDPrefix}-option-${question.id}-${option.id}`}
-      />
-      {option.needsNote ? null : (
-        <NoteButton
-          label={answerName(option)}
-          open={open}
-          disabled={!composerState.canAnswer}
-          supportsMedia={composerState.media.supported}
-          onPress={openNote}
-          testID={`${testIDPrefix}-add-note-${question.id}-${option.id}`}
-        />
-      )}
+    <View
+      style={[
+        styles.selectMark,
+        multi ? styles.selectMarkMulti : styles.selectMarkSingle,
+        selected ? styles.selectMarkSelected : styles.selectMarkIdle,
+      ]}
+      pointerEvents="none"
+    >
+      {selected ? <ThemedCheck size={12} strokeWidth={2.5} uniProps={checkMarkIcon} /> : null}
     </View>
   );
 }
 
-function OptionNoteBox({
-  question,
-  option,
-  composerState,
-  onSendNote,
-  testIDPrefix,
-}: {
-  question: AgentQuestion;
-  option: QuestionOption;
-  composerState: ComposerState;
-  onSendNote: () => void;
-  testIDPrefix: string;
-}) {
-  const { composer } = composerState;
-  if (composer?.kind !== "note" || composer.optionId !== option.id) return null;
-  return (
-    <AnswerComposer
-      label={`Note for ${answerName(option)}`}
-      placeholder={
-        option.needsNote ? `Say what ${answerName(option)} means here` : "Optional words"
+const OPTION_LIST_KEY_STEPS: Record<string, number> = {
+  ArrowUp: -1,
+  ArrowLeft: -1,
+  ArrowDown: 1,
+  ArrowRight: 1,
+};
+
+/** Moves focus between option rows with arrow keys and selects the focused row on Space. */
+function useOptionListKeys(onSelect: (id: string) => void, disabled: boolean) {
+  return useCallback(
+    (event: {
+      key: string;
+      target: unknown;
+      currentTarget: unknown;
+      preventDefault: () => void;
+    }) => {
+      const target = event.target as HTMLElement | null;
+      const group = event.currentTarget as HTMLElement | null;
+      const id = target?.getAttribute?.(OPTION_ROW_ATTR);
+      if (!id || !group?.querySelectorAll) return;
+      if (event.key === " " || event.key === "Spacebar") {
+        // react-native-web presses on Enter for every role, but on Space only for buttons.
+        event.preventDefault();
+        if (!disabled) onSelect(id);
+        return;
       }
-      sendLabel={`Send ${answerName(option)}`}
-      value={composerState.text}
-      resetKey={composerState.resetKey}
-      required={option.needsNote === true}
-      autoFocus={composerState.autoFocus}
-      canAnswer={composerState.canAnswer}
-      onChangeText={composerState.onChangeText}
-      onSend={onSendNote}
-      onCancel={composerState.onClose}
-      media={composerState.media}
-      testID={`${testIDPrefix}-note-${question.id}-${option.id}`}
-    />
+      const step = OPTION_LIST_KEY_STEPS[event.key];
+      if (step === undefined) return;
+      const rows = [...group.querySelectorAll<HTMLElement>(`[${OPTION_ROW_ATTR}]`)];
+      const next = rows[rows.indexOf(target!) + step];
+      if (!next) return;
+      event.preventDefault();
+      next.focus();
+    },
+    [disabled, onSelect],
   );
 }
 
 function OptionList({
   question,
   options,
+  multi,
   recommended,
   selected,
   disabled,
-  composerState,
-  onChoose,
-  onOpenNote,
-  onSendNote,
-  onToggle,
+  onSelect,
   shorthand,
   testIDPrefix,
 }: {
   question: AgentQuestion;
   options: QuestionOption[];
+  multi: boolean;
   recommended: ReadonlySet<string>;
   selected: readonly string[];
   disabled: boolean;
-  composerState: ComposerState;
-  onChoose: (id: string) => void;
-  onOpenNote: (id: string) => void;
-  onSendNote: () => void;
-  onToggle: (id: string) => void;
+  onSelect: (id: string) => void;
   shorthand?: ForgeShorthand | null;
   testIDPrefix: string;
 }) {
-  const kind = question.input?.kind;
+  const isConfirm = question.input?.kind === "confirm";
   const onSidebarSurface = useIsOnSidebarSurface();
   const optionHoverStyle = onSidebarSurface
     ? styles.optionRowSidebarHoverable
     : styles.optionRowRaisedHoverable;
-  if (kind === "confirm")
-    return (
-      <View style={styles.stack}>
-        <View style={styles.actions}>
-          {options.map((option) => (
-            <OptionWithNote
-              key={option.id}
-              question={question}
-              option={option}
-              recommended={recommended.has(option.id)}
-              disabled={disabled}
-              composerState={composerState}
-              onChoose={onChoose}
-              onOpenNote={onOpenNote}
-              testIDPrefix={testIDPrefix}
-            />
-          ))}
-        </View>
-        {options.map((option) => (
-          <OptionNoteBox
-            key={option.id}
-            question={question}
-            option={option}
-            composerState={composerState}
-            onSendNote={onSendNote}
-            testIDPrefix={testIDPrefix}
-          />
-        ))}
-      </View>
-    );
-  if (kind === "choice")
-    return (
-      <View style={styles.optionList}>
-        {options.map((option) => (
+  const onKeyDown = useOptionListKeys(onSelect, disabled);
+  const keyProps = isWeb ? ({ onKeyDown } as object) : null;
+  return (
+    <View
+      {...keyProps}
+      style={isConfirm ? styles.confirmList : styles.optionList}
+      accessibilityRole={multi ? undefined : "radiogroup"}
+      role={multi ? "group" : undefined}
+      accessibilityLabel={question.question}
+    >
+      {options.map((option) => {
+        const isSelected = selected.includes(option.id);
+        const isRecommended = recommended.has(option.id);
+        return (
           <View
             key={option.id}
-            style={[styles.choice, optionHoverStyle]}
+            style={[
+              isConfirm ? styles.confirmOptionRow : styles.selectOptionRow,
+              isSelected && styles.selectOptionRowSelected,
+            ]}
             testID={`${testIDPrefix}-choice-row-${question.id}-${option.id}`}
           >
-            <View style={styles.optionRow}>
-              <OptionWithNote
-                question={question}
-                option={option}
-                recommended={recommended.has(option.id)}
-                disabled={disabled}
-                composerState={composerState}
-                onChoose={onChoose}
-                onOpenNote={onOpenNote}
-                testIDPrefix={testIDPrefix}
-              />
-            </View>
-            {option.description ? (
-              <LinkedText
-                selectable={isNative || undefined}
-                style={styles.description}
-                shorthand={shorthand}
-              >
-                {option.description}
-              </LinkedText>
-            ) : null}
-            <OptionNoteBox
-              question={question}
+            <SelectRow
               option={option}
-              composerState={composerState}
-              onSendNote={onSendNote}
-              testIDPrefix={testIDPrefix}
-            />
-          </View>
-        ))}
-      </View>
-    );
-  return (
-    <View style={styles.optionList}>
-      {options.map((option) => (
-        <View
-          key={option.id}
-          style={[styles.multiOptionRow, optionHoverStyle]}
-          testID={`${testIDPrefix}-multi-row-${question.id}-${option.id}`}
-        >
-          <View style={styles.optionCheckWrap}>
-            <CheckRow
-              option={option}
-              checked={selected.includes(option.id)}
-              recommended={recommended.has(option.id)}
+              multi={multi}
+              compact={isConfirm}
+              selected={isSelected}
+              recommended={isRecommended}
               disabled={disabled}
-              onToggle={onToggle}
+              hoverStyle={!isSelected && !disabled ? optionHoverStyle : null}
+              onSelect={onSelect}
               testID={`${testIDPrefix}-option-${question.id}-${option.id}`}
             />
             {option.description ? (
@@ -1470,88 +1155,61 @@ function OptionList({
               </LinkedText>
             ) : null}
           </View>
-        </View>
-      ))}
+        );
+      })}
     </View>
   );
 }
 
-function OptionButton({
+function SelectRow({
   option,
+  multi,
+  compact,
+  selected,
   recommended,
-  filled,
-  chosen,
   disabled,
-  onChoose,
+  hoverStyle: hoverRowStyle,
+  onSelect,
   testID,
 }: {
   option: QuestionOption;
+  multi: boolean;
+  compact: boolean;
+  selected: boolean;
   recommended: boolean;
-  filled: boolean;
-  chosen: boolean;
   disabled: boolean;
-  onChoose: (id: string) => void;
+  hoverStyle: StyleProp<ViewStyle>;
+  onSelect: (id: string) => void;
   testID: string;
 }) {
-  const press = useCallback(() => onChoose(option.id), [onChoose, option.id]);
-  const label = optionButtonLabel(option);
+  const press = useCallback(() => onSelect(option.id), [onSelect, option.id]);
   const accessibilityState = useMemo(
-    () => ({ disabled, ...(option.needsNote ? { expanded: chosen } : {}) }),
-    [chosen, disabled, option.needsNote],
+    () => (multi ? { checked: selected, disabled } : { selected, disabled }),
+    [disabled, multi, selected],
   );
-  return (
-    <Button
-      variant={filled ? "default" : "secondary"}
-      size="md"
-      leftIcon={recommended ? Sparkles : undefined}
-      disabled={disabled}
-      onPress={press}
-      // Long labels wrap instead of pushing the note button off the card.
-      style={styles.optionButton}
-      accessibilityLabel={recommended ? `${label}, recommended` : label}
-      accessibilityState={accessibilityState}
-      testID={testID}
-    >
-      {label}
-    </Button>
-  );
-}
-
-function CheckRow({
-  option,
-  checked,
-  recommended,
-  disabled,
-  onToggle,
-  testID,
-}: {
-  option: QuestionOption;
-  checked: boolean;
-  recommended: boolean;
-  disabled: boolean;
-  onToggle: (id: string) => void;
-  testID: string;
-}) {
-  const press = useCallback(() => onToggle(option.id), [onToggle, option.id]);
-  const accessibilityState = useMemo(() => ({ checked, disabled }), [checked, disabled]);
-  const Icon = checked ? CheckSquare : Square;
+  const dataSet = useMemo(() => ({ [OPTION_ROW_DATA_KEY]: option.id }), [option.id]);
+  const rowStyle = useMemo(() => [styles.checkRow, hoverRowStyle], [hoverRowStyle]);
   return (
     <PressHighlight
-      accessibilityRole="checkbox"
+      accessibilityRole={multi ? "checkbox" : "radio"}
       accessibilityLabel={recommended ? `${option.label}, recommended` : option.label}
       accessibilityState={accessibilityState}
-      aria-checked={checked}
+      aria-checked={selected}
       disabled={disabled}
       onPress={press}
-      style={styles.checkRow}
+      style={rowStyle}
+      dataSet={dataSet}
       testID={testID}
     >
-      <Icon size={18} color={styles.label.color} />
-      <View style={styles.checkText}>
-        <Text style={styles.label}>
-          {option.label}
-          {recommended ? <Text style={styles.recommendedTag}> · Recommended</Text> : null}
-        </Text>
+      <SelectionMark multi={multi} selected={selected} />
+      <View style={compact ? styles.checkTextCompact : styles.checkText}>
+        <Text style={styles.label}>{option.label}</Text>
+        {recommended ? (
+          <View style={styles.recommendedRow}>
+            <ThemedSparkles size={12} uniProps={mutedIcon} />
+            <Text style={styles.recommendedTag}>Recommended</Text>
+          </View>
+        ) : null}
       </View>
     </PressHighlight>
   );
@@ -1620,75 +1278,84 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.surfaceSidebarHover,
     color: theme.colors.foreground,
   }),
-  optionList: { gap: theme.spacing[0.5] },
-  // Non-clickable hover container that visually groups each option button, its preview thumbnail,
-  // and its description as one clear row without making empty space a click target.
-  choice: {
-    gap: theme.spacing[1.5],
-    marginHorizontal: -theme.spacing[2],
-    paddingHorizontal: theme.spacing[2],
-    paddingVertical: theme.spacing[2],
-    borderRadius: theme.borderRadius.lg,
-  },
-  optionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: theme.spacing[2],
-    width: "100%",
-  },
-  multiOptionRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: theme.spacing[2],
-    marginHorizontal: -theme.spacing[2],
-    paddingHorizontal: theme.spacing[2],
-    paddingVertical: theme.spacing[2],
-    borderRadius: theme.borderRadius.lg,
-  },
-  optionRowSidebarHoverable: hoverStyle({ backgroundColor: theme.colors.surfaceSidebarHover }),
-  optionRowRaisedHoverable: hoverStyle({ backgroundColor: theme.colors.interactionHighlight }),
-  optionWithNote: {
-    flexDirection: "row",
-    alignItems: "center",
-    flexShrink: 1,
-    minWidth: 0,
-    // Room between a one-tap answer and its note button, so a near miss does not send.
-    gap: theme.spacing[3],
-  },
-  optionButton: { flexShrink: 1 },
-  composer: { gap: theme.spacing[2], width: "100%" },
-  composerActions: {
+  optionList: { gap: theme.spacing[1] },
+  confirmList: {
     flexDirection: "row",
     flexWrap: "wrap",
-    alignItems: "center",
-    justifyContent: "flex-end",
     gap: theme.spacing[2],
   },
-  composerLeading: {
-    marginRight: "auto",
+  selectOptionRow: {
+    borderRadius: theme.borderRadius.lg,
+    backgroundColor: theme.colors.surface2,
+    borderWidth: theme.appearance ? 0 : 1,
+    borderColor: theme.appearance ? "transparent" : theme.colors.controlBorder,
+    overflow: "hidden",
   },
-  composerAttachOnly: {
-    flexDirection: "row",
+  confirmOptionRow: {
+    minWidth: 120,
+    borderRadius: theme.borderRadius.lg,
+    backgroundColor: theme.colors.surface2,
+    borderWidth: theme.appearance ? 0 : 1,
+    borderColor: theme.appearance ? "transparent" : theme.colors.controlBorder,
+    overflow: "hidden",
+  },
+  selectOptionRowSelected: {
+    backgroundColor: theme.colors.accentSubtle,
+    borderColor: theme.appearance ? "transparent" : theme.colors.accent,
+  },
+  optionRowSidebarHoverable: hoverStyle({ backgroundColor: theme.colors.surfaceSidebarHover }),
+  optionRowRaisedHoverable: hoverStyle({ backgroundColor: theme.colors.hoverFill }),
+  selectMark: {
+    width: 20,
+    height: 20,
+    marginTop: 1,
     alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
-  optionCheckWrap: { flex: 1, minWidth: 0, gap: theme.spacing[0.5] },
+  selectMarkSingle: { borderRadius: theme.borderRadius.full },
+  selectMarkMulti: { borderRadius: theme.borderRadius.sm },
+  selectMarkSelected: { backgroundColor: theme.colors.accent },
+  selectMarkIdle: {
+    borderWidth: 1.5,
+    borderColor: theme.colors.foregroundExtraMuted,
+  },
+  composer: { gap: theme.spacing[2], width: "100%" },
   checkRow: {
     flexDirection: "row",
-    alignItems: "flex-start",
-    gap: theme.spacing[2],
+    alignItems: "center",
+    gap: theme.spacing[3],
+    minHeight: 44,
+    paddingHorizontal: theme.spacing[3],
+    paddingVertical: 10,
     ...(isWeb ? { userSelect: "none" as const } : {}),
   },
-  checkDescription: { paddingLeft: 18 + theme.spacing[2] },
-  checkText: { flex: 1, minWidth: 0, gap: theme.spacing[0.5] },
-  label: { color: theme.colors.foreground, fontSize: theme.fontSize.base },
-  recommendedTag: { color: theme.colors.foregroundMuted },
+  checkDescription: {
+    paddingLeft: theme.spacing[3] + 20 + theme.spacing[3],
+    paddingRight: theme.spacing[3],
+    paddingBottom: 10,
+    marginTop: -4,
+  },
+  checkText: { flex: 1, minWidth: 0, gap: 2 },
+  checkTextCompact: { flexShrink: 1, minWidth: 0, gap: 2 },
+  label: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    lineHeight: 20,
+  },
+  recommendedRow: { flexDirection: "row", alignItems: "center", gap: theme.spacing[1] },
+  recommendedTag: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
+  hint: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+  },
   description: {
     // Reading text keeps a comfortable line in a wide view; controls use the full width.
     maxWidth: 760,
     color: theme.colors.foregroundMuted,
-    fontSize: theme.fontSize.base,
+    fontSize: theme.fontSize.sm,
+    lineHeight: 18,
     ...(isWeb ? { userSelect: "text" as const } : {}),
   },
 }));
