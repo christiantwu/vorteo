@@ -17,17 +17,19 @@ import { PressHighlight } from "@/components/ui/press-highlight";
 import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePendingArchiveAgentIds } from "@/hooks/use-archive-agent";
 import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
-import { useSidebarFocus } from "@/sidebar-focus/context";
 import { useSessionStore } from "@/stores/session-store";
 import { framedHoverSurface, hoverGroup, hoverStyle, rowSurface } from "@/styles/hover";
 import { useIsDockedChrome } from "@/appearance/shape";
 import type { Theme } from "@/styles/theme";
+import { useHasSystemHelpers } from "@/subagents/system-helpers";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { agentStateWord } from "@/utils/sidebar-agent-state";
 import { useVortonTouch } from "@/vorton-touch";
 import { SidebarDisclosureBody } from "./disclosure-body";
 import { SIDEBAR_INDENT_UNIT, SIDEBAR_ROW_INSET, sidebarIndentStyle } from "./indent";
 import { SIDEBAR_LEADING_HOVER_GROUP, SidebarLeadingSlot } from "./leading-slot";
+import { SystemHelpersMark, SystemHelpersSection } from "./system-helpers";
+import { ThreadDetailLines } from "./thread-detail-lines";
 import {
   EMPTY_ROOT_SUBAGENT_SUMMARY,
   NO_OPEN_THREAD,
@@ -54,8 +56,7 @@ const dangerColor = (theme: Theme) => ({ color: theme.colors.statusDanger });
 const SELECTED = { selected: true } as const;
 
 /**
- * Which of a workspace's threads is on screen. Only outlined thread lines call this; the stock
- * lines mark nothing as open and do not follow the route.
+ * Which of a workspace's threads is on screen.
  */
 export function useOpenThread(workspace: { serverId: string; workspaceId: string }): OpenThread {
   const selection = useActiveWorkspaceSelection();
@@ -182,6 +183,7 @@ function HelperCountPill({
 
 interface HelperContext {
   serverId: string;
+  workspaceId: string;
   openAgentId: string | null;
   onBeforeNavigate?: () => void;
 }
@@ -217,7 +219,10 @@ function HelperBranch({
     (state) => state.overridesByParent.get(node.agentId) ?? null,
   );
   const setExpanded = useSidebarSubagentFoldStore((state) => state.setParentExpanded);
-  const expanded = override ?? true;
+  const hasSystemHelpers = useHasSystemHelpers(context.serverId, node.agentId);
+  const foldsOut = hasChildren || hasSystemHelpers;
+  // Threads under it show at once; its system sub-agents wait to be asked for.
+  const expanded = foldsOut && (override ?? hasChildren);
   const handleToggle = useCallback(
     () => setExpanded(node.agentId, !expanded),
     [expanded, node.agentId, setExpanded],
@@ -228,14 +233,25 @@ function HelperBranch({
         {...context}
         node={node}
         parent={parent}
-        hasChildren={hasChildren}
+        foldsOut={foldsOut}
         expanded={expanded}
         onToggleChildren={handleToggle}
       />
-      {hasChildren ? (
+      {foldsOut ? (
         <SidebarDisclosureBody expanded={expanded}>
           <View testID={`sidebar-guide-continuation-${node.agentId}`} style={styles.outlineGuide}>
-            <HelperOutline {...context} nodes={node.children} parent={node} />
+            {hasSystemHelpers ? (
+              <SystemHelpersSection
+                serverId={context.serverId}
+                agentId={node.agentId}
+                indentLevel={1}
+                openByDefault={!hasChildren}
+                onBeforeNavigate={context.onBeforeNavigate}
+              />
+            ) : null}
+            {hasChildren ? (
+              <HelperOutline {...context} nodes={node.children} parent={node} />
+            ) : null}
           </View>
         </SidebarDisclosureBody>
       ) : null}
@@ -243,34 +259,40 @@ function HelperBranch({
   );
 }
 
-function HelperDisclosure({
-  expanded,
-  childCount,
-  onToggleChildren,
-  children,
-}: {
+/** The fold of a line: the threads under it by their count, or its system sub-agents alone. */
+function useOutlineFold(input: {
+  foldsOut: boolean;
   expanded: boolean;
-  childCount: number;
-  onToggleChildren: () => void;
-  children: ReactNode;
-}) {
+  startedCount: number;
+  onToggle: () => void;
+}): ThreadRowDisclosure | null {
   const { t } = useTranslation();
-  const label = t(
-    expanded
+  const { foldsOut, expanded, startedCount, onToggle } = input;
+  return useMemo(() => {
+    if (!foldsOut) return null;
+    const started = expanded
       ? "settings.appearance.layoutSettings.sidebarRows.hideSubagents"
-      : "settings.appearance.layoutSettings.sidebarRows.showSubagents",
-    { count: childCount },
-  );
+      : "settings.appearance.layoutSettings.sidebarRows.showSubagents";
+    const system = expanded ? "sidebar.threadFamily.hideSystem" : "sidebar.threadFamily.showSystem";
+    return {
+      chevron: expanded ? "collapse" : "expand",
+      onToggle,
+      label: startedCount > 0 ? t(started, { count: startedCount }) : t(system),
+    };
+  }, [expanded, foldsOut, onToggle, startedCount, t]);
+}
+
+function HelperDisclosure({ fold, children }: { fold: ThreadRowDisclosure; children: ReactNode }) {
   return (
     <PressHighlight
       accessibilityRole="button"
-      accessibilityLabel={label}
-      aria-expanded={expanded}
-      onPress={onToggleChildren}
+      accessibilityLabel={fold.label}
+      aria-expanded={fold.chevron === "collapse"}
+      onPress={fold.onToggle}
       style={styles.disclosureSlot}
       highlightStyle={styles.pressed}
     >
-      <SidebarLeadingSlot chevron={expanded ? "collapse" : "expand"} cssHover>
+      <SidebarLeadingSlot chevron={fold.chevron} cssHover>
         {children}
       </SidebarLeadingSlot>
     </PressHighlight>
@@ -293,13 +315,13 @@ function HelperLine({
   onBeforeNavigate,
   node,
   parent,
-  hasChildren,
+  foldsOut,
   expanded,
   onToggleChildren,
 }: HelperContext & {
   node: SubagentTreeNode;
   parent: SubagentTreeNode | null;
-  hasChildren: boolean;
+  foldsOut: boolean;
   expanded: boolean;
   onToggleChildren: () => void;
 }) {
@@ -322,7 +344,13 @@ function HelperLine({
     onBeforeNavigate?.();
     navigateToAgent({ serverId, agentId: node.agentId });
   }, [node.agentId, onBeforeNavigate, serverId]);
-  const showHoverChevron = !docked && hasChildren;
+  const fold = useOutlineFold({
+    foldsOut,
+    expanded,
+    startedCount: node.children.length,
+    onToggle: onToggleChildren,
+  });
+  const showHoverChevron = !docked && foldsOut;
   const mark = (
     <StatusMark
       state={node.state}
@@ -339,14 +367,8 @@ function HelperLine({
       <Tooltip delayDuration={350} enabledOnMobile={false}>
         <TooltipTrigger asChild>
           <View style={helperLineStyle(lit, touch, showHoverChevron)}>
-            {showHoverChevron ? (
-              <HelperDisclosure
-                expanded={expanded}
-                childCount={node.children.length}
-                onToggleChildren={onToggleChildren}
-              >
-                {mark}
-              </HelperDisclosure>
+            {showHoverChevron && fold ? (
+              <HelperDisclosure fold={fold}>{mark}</HelperDisclosure>
             ) : null}
             <PressHighlight
               accessibilityRole="button"
@@ -372,6 +394,7 @@ function HelperLine({
                 </View>
               ) : null}
             </PressHighlight>
+            <SystemHelpersMark serverId={serverId} agentId={node.agentId} fold={fold} />
           </View>
         </TooltipTrigger>
         <TooltipContent side="right">
@@ -379,6 +402,7 @@ function HelperLine({
             <StatusMark state={node.state} surface="popover" />
             <TooltipText label={title} description={details.join(" · ")} />
           </View>
+          <ThreadDetailLines serverId={serverId} agentId={node.agentId} state={node.state} />
         </TooltipContent>
       </Tooltip>
     </View>
@@ -409,6 +433,7 @@ export function ThreadOutlineRow({
   rowTestID,
   rowStyle,
   familyFolded,
+  unfoldedAtFirst = false,
   onBeforeNavigate,
   children,
 }: {
@@ -422,6 +447,8 @@ export function ThreadOutlineRow({
    * count or outline is drawn here, and the line is lit for a thread under it only while folded.
    */
   familyFolded?: boolean;
+  /** What is under the line shows until the owner folds it. */
+  unfoldedAtFirst?: boolean;
   /** False for a thread with nothing above it to hang from: no tree line is drawn. */
   rail?: boolean;
   trailing?: ReactNode;
@@ -432,41 +459,39 @@ export function ThreadOutlineRow({
   onBeforeNavigate?: () => void;
   children: (line: { lit: boolean; disclosure: ThreadRowDisclosure | null }) => ReactNode;
 }) {
-  const { t } = useTranslation();
-  // Helper outlines open only while the sidebar is focused on one project, as the room for them.
-  const focused = Boolean(useSidebarFocus()?.focus);
-  const outlines = focused && familyFolded === undefined;
+  const outlines = familyFolded === undefined;
   const docked = useIsDockedChrome();
   const helpers = useThreadHelpers(serverId, workspaceId, agentId, outlines);
   const unfolded = useSidebarSubagentFoldStore(
     (state) => state.overridesByParent.get(agentId) ?? null,
   );
   const setExpanded = useSidebarSubagentFoldStore((state) => state.setParentExpanded);
+  const hasSystemHelpers = useHasSystemHelpers(serverId, agentId);
   const outline = resolveThreadLineOutline({
     agentId,
     open,
     outlines,
-    unfolded,
+    unfolded: unfolded ?? (unfoldedAtFirst ? true : null),
     helperCount: helpers.totalCount,
+    hasSystemHelpers,
   });
-  const { pill, expanded } = outline;
+  const { pill, foldsOut, expanded } = outline;
   const lit =
     familyFolded === undefined
       ? outline.lit
       : open.agentId === agentId || (familyFolded && open.ancestorIds.has(agentId));
-  const disclosure = useMemo<ThreadRowDisclosure | null>(() => {
-    if (!pill || docked) return null;
-    return {
-      chevron: expanded ? "collapse" : "expand",
-      onToggle: () => setExpanded(agentId, !expanded),
-      label: t(
-        expanded
-          ? "settings.appearance.layoutSettings.sidebarRows.hideSubagents"
-          : "settings.appearance.layoutSettings.sidebarRows.showSubagents",
-        { count: helpers.totalCount },
-      ),
-    };
-  }, [agentId, docked, expanded, helpers.totalCount, pill, setExpanded, t]);
+  const toggle = useCallback(
+    () => setExpanded(agentId, !expanded),
+    [agentId, expanded, setExpanded],
+  );
+  const fold = useOutlineFold({
+    foldsOut,
+    expanded,
+    startedCount: helpers.totalCount,
+    onToggle: toggle,
+  });
+  // In a docked frame the count beside the line folds it, where there is one.
+  const disclosure = docked && pill ? null : fold;
   return (
     <View>
       <View
@@ -491,24 +516,39 @@ export function ThreadOutlineRow({
               onToggle={setExpanded}
             />
           ) : null}
+          {outlines ? (
+            <SystemHelpersMark serverId={serverId} agentId={agentId} fold={fold} />
+          ) : null}
           {trailing}
         </View>
         {overlay}
       </View>
-      {pill ? (
+      {foldsOut ? (
         <SidebarDisclosureBody expanded={expanded}>
-          <View
-            testID={`sidebar-thread-subagents-${agentId}`}
-            style={[sidebarIndentStyle(indentLevel + 1), styles.outlineInset]}
-          >
-            <HelperOutline
+          {hasSystemHelpers ? (
+            <SystemHelpersSection
               serverId={serverId}
-              nodes={helpers.children}
-              parent={null}
-              openAgentId={open.agentId}
+              agentId={agentId}
+              indentLevel={indentLevel + 1}
+              openByDefault={!pill}
               onBeforeNavigate={onBeforeNavigate}
             />
-          </View>
+          ) : null}
+          {pill ? (
+            <View
+              testID={`sidebar-thread-subagents-${agentId}`}
+              style={[sidebarIndentStyle(indentLevel + 1), styles.outlineInset]}
+            >
+              <HelperOutline
+                serverId={serverId}
+                workspaceId={workspaceId}
+                nodes={helpers.children}
+                parent={null}
+                openAgentId={open.agentId}
+                onBeforeNavigate={onBeforeNavigate}
+              />
+            </View>
+          ) : null}
         </SidebarDisclosureBody>
       ) : null}
     </View>

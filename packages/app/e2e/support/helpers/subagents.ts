@@ -1,20 +1,9 @@
 import { connectDaemonClient } from "./daemon-client-loader";
 import { startIsolatedHostDaemon } from "./isolated-host-daemon";
 import { seedWorkspace, type SeededWorkspace } from "./seed-client";
-import { getE2EDaemonPort, daemonWsRoutePattern } from "./daemon-port";
+import { getE2EDaemonPort } from "./daemon-port";
 import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { expect, type Locator, type Page } from "@playwright/test";
-
-type WebSocketMessage = string | Buffer;
-
-export interface ManagedSubagentArchiveGate {
-  release(): void;
-  waitForRequest(): Promise<void>;
-}
-
-export interface ManagedSubagentArchiveRejection {
-  waitForRejection(): Promise<void>;
-}
 
 export interface SeededSubagentPair {
   parent: {
@@ -136,7 +125,7 @@ export async function seedParentWithCrossWorkspaceSubagent(
   };
 }
 
-/** Expand each available group without closing one that is already open. */
+/** Expand the helpers listed in a provider helper's activity, unless they already are. */
 export async function openSubagentsTrack(page: Page, scope?: Locator): Promise<void> {
   // Each group's body reuses the card's test ID, so the outer card is the first match. A pane
   // scope picks that pane's own card when another copy is on screen.
@@ -149,49 +138,6 @@ export async function openSubagentsTrack(page: Page, scope?: Locator): Promise<v
   }
 }
 
-/** Compact supporting-card rows open a standalone sheet, without a legacy list sheet. */
-export async function openSubagentFromCompactTrack(
-  page: Page,
-  childId: string,
-  scope: Page | Locator = page,
-): Promise<void> {
-  await openSubagentsTrack(page, scope === page ? undefined : (scope as Locator));
-  const row = scope.getByTestId(`subagents-track-row-${childId}`).filter({ visible: true }).first();
-  await row.scrollIntoViewIfNeeded();
-  await expect(row).toBeInViewport();
-  // Vorteo: on phones the first tap shows the row's details and the second opens it
-  // (docs/vorteo-customizations.md, Bounded worker teams).
-  await row.click();
-  await expect(page.getByTestId(`subagents-track-tooltip-${childId}`)).toBeVisible();
-  await row.click();
-}
-
-export async function expectSubagentRowVisible(page: Page, childId: string): Promise<void> {
-  await expect(
-    page.getByTestId(`subagents-track-row-${childId}`).filter({ visible: true }).first(),
-  ).toBeVisible({
-    timeout: 30_000,
-  });
-}
-
-export async function expectSubagentRowGone(page: Page, childId: string): Promise<void> {
-  // A retained pane can keep a hidden copy of the card, so check what is shown.
-  await expect(
-    page.getByTestId(`subagents-track-row-${childId}`).filter({ visible: true }),
-  ).toHaveCount(0, {
-    timeout: 30_000,
-  });
-}
-
-export async function expectManagedSubagentUnarchived(
-  workspace: { client: Pick<SeededWorkspace["client"], "fetchAgent"> },
-  childId: string,
-): Promise<void> {
-  await expect(workspace.client.fetchAgent({ agentId: childId })).resolves.toMatchObject({
-    agent: { id: childId, archivedAt: null },
-  });
-}
-
 export async function expectManagedSubagentArchived(
   workspace: { client: Pick<SeededWorkspace["client"], "fetchAgent"> },
   childId: string,
@@ -201,156 +147,39 @@ export async function expectManagedSubagentArchived(
     .toMatchObject({ agent: { id: childId, archivedAt: expect.any(String) } });
 }
 
-export async function archiveFinishedSubagents(page: Page): Promise<void> {
-  await page
-    .getByTestId("subagents-group-paseo")
-    .getByTestId("subagents-track-archive-finished")
-    .click();
+/** A thread's row in the folder sidebar. */
+export function sidebarThreadRow(page: Page, threadId: string): Locator {
+  return page.getByTestId(`folder-thread-row-${threadId}`).filter({ visible: true }).first();
 }
 
-export async function expectArchiveFinishedInProgress(
+/** Folds out the threads a thread started, in the sidebar, until the given row shows. */
+export async function showStartedThread(page: Page, parentId: string, row: Locator): Promise<void> {
+  const parent = sidebarThreadRow(page, parentId);
+  await expect(parent.getByTestId(`folder-thread-count-${parentId}`)).toBeVisible({
+    timeout: 30_000,
+  });
+  // The arrow its mark turns into; the row's menu covers the count while the pointer is there.
+  const unfold = parent.getByRole("button", { name: "Show the threads it started", exact: true });
+  if ((await unfold.count()) > 0) {
+    await parent.hover();
+    await unfold.click();
+  }
+  await showFinishedThread(page, parentId, row);
+}
+
+/** Opens an unfolded thread's line of finished threads if the given row sits behind it. */
+export async function showFinishedThread(
   page: Page,
-  completed: number,
-  total: number,
+  parentId: string,
+  row: Locator,
 ): Promise<void> {
-  const action = page
-    .getByTestId("subagents-group-paseo")
-    .getByTestId("subagents-track-archive-finished");
-  await expect(action).toBeDisabled();
-  // In a card the action is an icon, and its progress shows in the tooltip (2cf5e0cbb); the
-  // composer track row still shows it as text.
-  const label = `Clearing ${completed}/${total}`;
-  if ((await action.getByText(label, { exact: true }).count()) > 0) {
-    await expect(action.getByText(label, { exact: true })).toBeVisible();
-    return;
-  }
-  await action.hover();
-  await expect(page.getByRole("tooltip").filter({ hasText: label })).toBeVisible();
-}
-
-/** A failed Clear says why under the rows and leaves the same action ready to press again. */
-export async function expectArchiveFinishedRetry(page: Page, reason: string): Promise<void> {
-  const action = page
-    .getByTestId("subagents-group-paseo")
-    .getByTestId("subagents-track-archive-finished");
-  await expect(page.getByTestId("subagents-track-archive-result")).toContainText(reason);
-  await expect(action).toBeEnabled();
-}
-
-export async function holdManagedSubagentArchiveRequest(
-  page: Page,
-  subagentId: string,
-): Promise<ManagedSubagentArchiveGate> {
-  let released = false;
-  let resolveRequest: (() => void) | undefined;
-  const delayedForwards: Array<() => void> = [];
-  const request = new Promise<void>((resolve) => {
-    resolveRequest = resolve;
-  });
-
-  await page.routeWebSocket(daemonWsRoutePattern(), (ws) => {
-    const server = ws.connectToServer();
-    ws.onMessage((message) => {
-      if (isArchiveRequestForSubagent(message, subagentId) && !released) {
-        delayedForwards.push(() => server.send(message));
-        resolveRequest?.();
-        return;
-      }
-      server.send(message);
-    });
-    server.onMessage((message) => ws.send(message));
-  });
-
-  return {
-    release() {
-      released = true;
-      for (const forward of delayedForwards.splice(0)) forward();
-    },
-    waitForRequest: () => request,
-  };
-}
-
-export async function rejectNextManagedSubagentArchiveRequest(
-  page: Page,
-  subagentId: string,
-): Promise<ManagedSubagentArchiveRejection> {
-  let resolveRejection: (() => void) | undefined;
-  const rejection = new Promise<void>((resolve) => {
-    resolveRejection = resolve;
-  });
-  let rejected = false;
-
-  await page.routeWebSocket(daemonWsRoutePattern(), (ws) => {
-    const server = ws.connectToServer();
-    ws.onMessage((message) => {
-      const requestId = archiveRequestId(message, subagentId);
-      if (requestId && !rejected) {
-        rejected = true;
-        // A daemon-rejected archive RPC: the request never reaches the daemon, and its normal
-        // correlated error travels back through the real browser client and mutation rollback.
-        ws.send(
-          JSON.stringify({
-            type: "session",
-            message: {
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: "archive_agent_request",
-                error: "Archive rejected for test",
-                code: "archive_rejected",
-              },
-            },
-          }),
-        );
-        resolveRejection?.();
-        return;
-      }
-      server.send(message);
-    });
-    server.onMessage((message) => ws.send(message));
-  });
-
-  return { waitForRejection: () => rejection };
-}
-
-function isArchiveRequestForSubagent(message: WebSocketMessage, subagentId: string): boolean {
-  return archiveRequestId(message, subagentId) !== null;
-}
-
-function archiveRequestId(message: WebSocketMessage, subagentId: string): string | null {
-  const rawMessage = typeof message === "string" ? message : message.toString("utf8");
-  try {
-    const envelope = JSON.parse(rawMessage) as {
-      type?: unknown;
-      message?: { type?: unknown; agentId?: unknown; requestId?: unknown };
-    };
-    if (
-      envelope.type === "session" &&
-      envelope.message?.type === "archive_agent_request" &&
-      envelope.message.agentId === subagentId &&
-      typeof envelope.message.requestId === "string"
-    ) {
-      return envelope.message.requestId;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export async function detachSubagentFromTrack(page: Page, childId: string): Promise<void> {
-  const row = page.getByTestId(`subagents-track-row-${childId}`);
-  await expect(row).toBeVisible({ timeout: 30_000 });
-  await row.hover();
-
-  page.once("dialog", (dialog) => {
-    expect(dialog.message()).toContain("Detach subagent?");
-    void dialog.accept();
-  });
-
-  const detachButton = page.getByTestId(`subagents-track-detach-${childId}`);
-  await expect(detachButton).toBeVisible({ timeout: 30_000 });
-  await detachButton.click();
+  const finished = page
+    .locator(`[data-testid^="folder-finished-threads-thread:"][data-testid$=":${parentId}"]`)
+    .filter({ visible: true })
+    .first();
+  await expect(row.or(finished).first()).toBeVisible();
+  if (!(await row.isVisible())) await finished.click();
+  await expect(row).toBeVisible();
 }
 
 /** The primary children come from the real agent MCP endpoint on A. */
@@ -361,7 +190,9 @@ export async function delegateFleetThroughMcp() {
   const { z } = await import("zod");
   type DaemonClient = import("@getpaseo/client/internal/daemon-client").DaemonClient;
   const workspace = await seedWorkspace({ repoPrefix: "fleet-mcp-" });
-  const destination = await startIsolatedHostDaemon(`fleet_${crypto.randomUUID()}`);
+  const destination = await startIsolatedHostDaemon(`fleet_${crypto.randomUUID()}`, {
+    config: { version: 1, daemon: { threadFolders: true } },
+  });
   const a = await connectDaemonClient<DaemonClient>({ clientIdPrefix: "fleet-seed-A" });
   const b = await connectDaemonClient<DaemonClient>({
     clientIdPrefix: "fleet-observe-B",

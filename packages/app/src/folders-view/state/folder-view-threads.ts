@@ -32,6 +32,8 @@ export interface FolderSidebarThread extends FolderViewThread {
   ownerWait?: number;
   /** Since when the oldest question among them has waited; null when only approvals wait. */
   ownerWaitSince?: string | null;
+  /** A system sub-agent works inside it now, by its Host's own count. */
+  systemHelpersWork?: boolean;
 }
 
 interface FolderSidebarThreadsInput {
@@ -109,6 +111,7 @@ export function toFolderSidebarThreads({
         row: startedThreadsReadDone ? rowForStarted(row, agent, agents) : row,
         ownerWait: ownerWaitTotal(waits.get(agent.id)?.withDescendants),
         ownerWaitSince: waits.get(agent.id)?.withDescendants.oldestAskedAt ?? null,
+        systemHelpersWork: (agent.activeProviderSubagentCount ?? 0) > 0,
       });
     }
   }

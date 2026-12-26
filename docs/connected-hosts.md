@@ -42,8 +42,9 @@ launch it on the account the preset names rather than the one requested. Caller 
 calling daemon. Prompting a remote child acknowledges acceptance and uses the existing idle wait for
 finish notifications. Remote agent lists have no caller-directory default; pass `cwd` to filter them.
 
-The parent’s Subagents track shows qualified children across connected hosts. Opening a child uses
-the ordinary conversation on the destination's session. The runtime selects among that host's
+A child on another host is a row of its own in the sidebar, under its own host; only children on the
+parent's host nest under the parent. Opening a child uses the ordinary conversation on the
+destination's session. The runtime selects among that host's
 connection candidates, including direct connections and routes discovered through another daemon.
 Adding a direct connection to a discovered host adds another candidate. If no candidate connects,
 the destination workspace keeps its existing disconnected or reconnecting behavior.

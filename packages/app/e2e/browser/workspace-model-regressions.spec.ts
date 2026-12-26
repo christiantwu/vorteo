@@ -18,11 +18,7 @@ import {
 import { getServerId } from "../support/helpers/server-id";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
 import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
-import {
-  expectSubagentRowVisible,
-  openSubagentsTrack,
-  seedParentWithCrossWorkspaceSubagent,
-} from "../support/helpers/subagents";
+import { seedParentWithCrossWorkspaceSubagent } from "../support/helpers/subagents";
 import { expectWorkspaceHeader, waitForSidebarHydration } from "../support/helpers/workspace-ui";
 import { getVisibleWorkspaceAgentTabIds } from "../support/helpers/workspace-tabs";
 
@@ -557,10 +553,6 @@ test.describe("Workspace model regressions", () => {
         rowTestId: parentRowTestId,
         indicator: "done",
       });
-
-      await gotoWorkspace(page, agents.parent.workspaceId);
-      await openSubagentsTrack(page);
-      await expectSubagentRowVisible(page, agents.child.id);
     } finally {
       await seeded.cleanup();
     }

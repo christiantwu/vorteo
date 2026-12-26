@@ -471,6 +471,25 @@ export function buildWorkspaceHelperRows(
 }
 
 /**
+ * The state the folder sidebar shows a started thread in, from the same walk. Null for a thread
+ * without a row: an archived one, or a finished helper the Host has moved to History.
+ */
+export function listedThreadState(
+  agents: ReadonlyMap<string, Agent>,
+  agent: Agent,
+  startedThreadsReadDone: boolean,
+): SidebarStatusKeyState | null {
+  const { id, workspaceId } = agent;
+  if (!workspaceId) return null;
+  const { rowsByWorkspace, helpersByWorkspace } = threadIndexOf(agents);
+  for (const rows of [rowsByWorkspace.get(workspaceId), helpersByWorkspace.get(workspaceId)]) {
+    const row = rows?.find(({ agentId }) => agentId === id);
+    if (row) return (startedThreadsReadDone ? rowForStarted(row, agent, agents) : row).state;
+  }
+  return null;
+}
+
+/**
  * Whether two row lists show the same thing. Rows are rebuilt whenever any agent on the host
  * changes; a subscriber that keeps its previous list while this holds does not re-render for a
  * change in another workspace. Dates compare by value: an unchanged thread gets a new row object

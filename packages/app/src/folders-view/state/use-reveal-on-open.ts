@@ -33,6 +33,7 @@ import {
   openThread,
   useFoldedFolderAround,
   useOpenFolder,
+  useThreadFamilyRequest,
   useThreadReveal,
 } from "./reveal-on-open";
 
@@ -127,6 +128,7 @@ export function useRevealOnOpen<T extends FolderViewThread>(input: {
       : ([threadId, ...ancestorIds]
           .map((id) => treeThreadEntry(serverId, id))
           .find((entry) => tree.folderOfThread.has(entry)) ?? null);
+  const familyKey = useThreadFamilyRequest((state) => state.key);
   const latest = useRef(input);
   useLayoutEffect(() => {
     latest.current = input;
@@ -139,7 +141,10 @@ export function useRevealOnOpen<T extends FolderViewThread>(input: {
     const { tree: drawn, focusedFolderId: focused, focusedThread, finished, leaveFocus } = shown;
     const before = useThreadReveal.getState();
     const folders = foldersAbove(drawn, key);
-    const after = openThread(before, { key, requestId, folders, top: drawnRowTop(key) });
+    const familyAsked = familyKey === key;
+    if (familyKey !== null) useThreadFamilyRequest.setState({ key: null });
+    const top = drawnRowTop(key);
+    const after = openThread(before, { key, requestId, folders, top, familyAsked });
     if (after === before) return;
     useThreadReveal.setState(after);
     if (after.toShow !== null && !after.startersUnfolded.has(key)) {
@@ -160,9 +165,9 @@ export function useRevealOnOpen<T extends FolderViewThread>(input: {
       ? !threadHolds(focusedThread, key)
       : focused !== null && !folders.includes(focused);
     // The thread restored at start was not asked for, so a reload keeps the owner's Focus.
-    const restored = before.openAtStart === openKey && requestId === null;
+    const restored = before.openAtStart === openKey && requestId === null && !familyAsked;
     if (hidden && !restored) leaveFocus();
-  }, [key, openKey, requestId, ready]);
+  }, [key, openKey, requestId, familyKey, ready]);
 
   // A file, a diff or a draft in front has no row; the open Space's folder stands for it.
   const spaceFolderId =

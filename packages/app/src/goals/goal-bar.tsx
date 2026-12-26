@@ -128,6 +128,7 @@ export function GoalBar({ control, onExpand, queueNotice, onReviewMessages }: Go
           expanded={expanded}
           onPress={toggleExpanded}
           triage={elapsedTriage}
+          wideTriage
           testID="agent-goal-toggle"
         />
         <GoalActions control={control} onExpand={onExpand} compact={compact} />

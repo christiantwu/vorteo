@@ -10373,8 +10373,8 @@ export class AgentManager {
     const agent = live ?? (await this.registry?.get(agentId));
     // Running is judged only here, before archive cancels the run, so a refusal
     // never follows a cancellation. Later checks repeat the workspace rules.
-    const running = live ? live.lifecycle === "running" || this.runs.hasRun(agentId) : false;
-    if (agent?.workspaceId) await this.assertThreadArchive(agent.workspaceId, agentId, running);
+    if (agent?.workspaceId)
+      await this.assertThreadArchive(agent.workspaceId, agentId, { judgeRunning: true });
     if (options?.guardOpenQuestions) await this.assertNoOpenQuestionsForArchive(agentId);
   }
 
@@ -10515,11 +10515,38 @@ export class AgentManager {
   private async assertThreadArchive(
     workspaceId: string,
     agentId: string,
-    running = false,
+    options?: { judgeRunning?: boolean },
   ): Promise<void> {
-    if (this.assertThreadArchiveAllowed)
-      return this.assertThreadArchiveAllowed({ workspaceId, agentId, running });
-    await this.assertWorkspaceArchiveAllowed?.(workspaceId);
+    if (!this.assertThreadArchiveAllowed) {
+      await this.assertWorkspaceArchiveAllowed?.(workspaceId);
+      return;
+    }
+    const judgeRunning = options?.judgeRunning === true;
+    const isRunning = (id: string): boolean => {
+      if (!judgeRunning) return false;
+      const live = this.agents.get(id);
+      return live ? live.lifecycle === "running" || this.runs.hasRun(id) : false;
+    };
+    await this.assertThreadArchiveAllowed({
+      workspaceId,
+      agentId,
+      running: isRunning(agentId),
+    });
+    // Check every child that cascadeArchiveChildren would archive with this thread before
+    // mutating the parent, so a scheduled or protected descendant refuses cleanly up front.
+    const scope = await this.questionArchiveScope(agentId);
+    for (const childId of scope) {
+      if (childId === agentId) continue;
+      const liveChild = this.agents.get(childId);
+      const storedChild = liveChild ? null : await this.registry?.get(childId);
+      const childWorkspaceId = liveChild?.workspaceId ?? storedChild?.workspaceId;
+      if (!childWorkspaceId) continue;
+      await this.assertThreadArchiveAllowed({
+        workspaceId: childWorkspaceId,
+        agentId: childId,
+        running: isRunning(childId),
+      });
+    }
   }
 
   async archiveAgent(

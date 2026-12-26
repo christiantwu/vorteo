@@ -22,6 +22,7 @@ import { useSessionStore } from "@/stores/session-store";
 import { usePanelStore } from "@/stores/panel-store";
 import type { SupportingCardKind } from "@/stores/panel-store/state";
 import { countActiveSubagentsForParent } from "@/subagents/select";
+import { showStartedThreads } from "@/subagents/threads-strip";
 import { checklistProgress } from "@/task-checklist/progress";
 import { ChecklistProgressFlower } from "@/task-checklist/progress-flower";
 import type { Theme } from "@/styles/theme";
@@ -200,8 +201,9 @@ function MicroCard({
 
 /**
  * The thread row: one line of micro cards inside the phone composer, one for every card the thread
- * has in its sheet. A micro card opens the sheet with its card unfolded. While the thread has no
- * micro card, a plain door keeps the sheet reachable.
+ * has in its sheet. A micro card opens the sheet with its card unfolded, and the one for working
+ * threads opens the sidebar at them. While the thread has no micro card, a plain door keeps the
+ * sheet reachable.
  */
 export function PhoneThreadRowView({
   signals,
@@ -245,7 +247,11 @@ export function PhoneThreadRowView({
 function PhoneThreadRow({ sheet }: { sheet: PhoneThreadSheet }) {
   const signals = usePhoneThreadSignals(sheet.serverId, sheet.agentId);
   const open = useCallback(
-    (card: SupportingCardKind | null) => openThreadSheetAt(sheet, card),
+    (card: SupportingCardKind | null) => {
+      // The threads it started are in the sidebar, not on a card in the sheet.
+      if (card === "subagents") showStartedThreads(sheet.serverId, sheet.agentId);
+      else openThreadSheetAt(sheet, card);
+    },
     [sheet],
   );
   return <PhoneThreadRowView signals={signals} onOpen={open} />;

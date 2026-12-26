@@ -145,18 +145,7 @@ test("opens a populated demo without connecting to a real host", async ({ page }
     page.getByTestId("global-prompt-row").filter({ hasText: "Vorteo is not fully available" }),
   ).toHaveCount(0);
   expect(sockets.filter((url) => !url.includes("hot") && !url.includes("message"))).toEqual([]);
-  // React logs each nested button twice; only the descendant warning names the subagent row.
-  const nestedButtons = invalidDomProps.filter((text) =>
-    /(cannot contain a nested|cannot be a descendant)[\s\S]*button/.test(text),
-  );
-  const subagentRowNesting = nestedButtons.some((text) => text.includes("subagents-track-row-"));
-  expect(
-    invalidDomProps.filter((text) => !subagentRowNesting || !nestedButtons.includes(text)),
-  ).toEqual([]);
-  test.fixme(
-    subagentRowNesting,
-    "Product regression, reported to Builds on 2026-10-25: subagent card rows render their Archive and Detach buttons inside the row's own <button>, which React reports as invalid nesting (commit not identified). Remove the fixme once the row actions are siblings of the row button.",
-  );
+  expect(invalidDomProps).toEqual([]);
 });
 
 // The editing flow is theme independent; one dark theme keeps the themed surfaces covered.

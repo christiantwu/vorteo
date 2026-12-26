@@ -1,4 +1,5 @@
 import { useStoreWithEqualityFn } from "zustand/traditional";
+import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import {
   collectAllPanes,
@@ -25,15 +26,48 @@ function agentIdFromTabTarget(target: WorkspaceTabTarget | null | undefined): st
   return null;
 }
 
-function focusedTabAgentIdFromPane(
+/** The target while it shows a thread or a thread's system sub-agent; null for any other tab. */
+function threadTarget(target: WorkspaceTabTarget | null | undefined): WorkspaceTabTarget | null {
+  return target && agentIdFromTabTarget(target) !== null ? target : null;
+}
+
+function focusedThreadTarget(
   pane: SplitPane | null | undefined,
   tabs: readonly WorkspaceTab[],
-): string | null {
+): WorkspaceTabTarget | null {
   if (!pane || pane.hidden || pane.tabIds.length === 0) return null;
   const targetTabId = pane.focusedTabId ?? pane.tabIds[0] ?? null;
   if (!targetTabId) return null;
-  const focusedTab = tabs.find((tab) => tab.tabId === targetTabId) ?? null;
-  return agentIdFromTabTarget(focusedTab?.target);
+  return threadTarget(tabs.find((tab) => tab.tabId === targetTabId)?.target);
+}
+
+/** What the workspace shows of a thread: the thread itself, or one of its system sub-agents. */
+function activeThreadTarget(
+  state: ReturnType<typeof useWorkspaceLayoutStore.getState>,
+  workspaceKey: string | null,
+): WorkspaceTabTarget | null {
+  if (!workspaceKey) return null;
+
+  const pending = threadTarget(state.pendingOpenByWorkspace[workspaceKey]?.target);
+  if (pending) return pending;
+
+  const topSheet = threadTarget(state.sheetsByWorkspace[workspaceKey]?.at(-1)?.tab.target);
+  if (topSheet) return topSheet;
+
+  const layout = state.layoutByWorkspace[workspaceKey];
+  if (!layout) return null;
+
+  const tabs = collectAllTabs(layout.root);
+  const explorerPaneId = selectExplorerSidebarPaneId(state, workspaceKey);
+  const focusedPane = findPaneById(layout.root, layout.focusedPaneId);
+  if (focusedPane && !focusedPane.hidden && focusedPane.id !== explorerPaneId) {
+    return focusedThreadTarget(focusedPane, tabs);
+  }
+
+  const fallbackPane = collectAllPanes(layout.root).find(
+    (pane) => !pane.hidden && pane.id !== explorerPaneId && pane.tabIds.length > 0,
+  );
+  return focusedThreadTarget(fallbackPane, tabs);
 }
 
 /**
@@ -50,31 +84,24 @@ export function useActiveWorkspaceThreadId(
     ? buildWorkspaceTabPersistenceKey({ serverId, workspaceId })
     : null;
 
+  return useWorkspaceLayoutStore((state) =>
+    agentIdFromTabTarget(activeThreadTarget(state, workspaceKey)),
+  );
+}
+
+/**
+ * The thread's system sub-agent on screen, or null while the thread itself or another shows. It
+ * looks in the selected workspace, because a thread can be shown in another than the one it runs in.
+ */
+export function useOpenSystemHelperId(serverId: string, agentId: string): string | null {
+  const selection = useActiveWorkspaceSelection();
+  const workspaceKey =
+    selection?.serverId === serverId ? buildWorkspaceTabPersistenceKey(selection) : null;
   return useWorkspaceLayoutStore((state) => {
-    if (!workspaceKey) return null;
-
-    const pendingAgentId = agentIdFromTabTarget(state.pendingOpenByWorkspace[workspaceKey]?.target);
-    if (pendingAgentId) return pendingAgentId;
-
-    const sheets = state.sheetsByWorkspace[workspaceKey];
-    const topSheet = sheets && sheets.length > 0 ? sheets[sheets.length - 1] : null;
-    const sheetAgentId = agentIdFromTabTarget(topSheet?.tab.target);
-    if (sheetAgentId) return sheetAgentId;
-
-    const layout = state.layoutByWorkspace[workspaceKey];
-    if (!layout) return null;
-
-    const tabs = collectAllTabs(layout.root);
-    const explorerPaneId = selectExplorerSidebarPaneId(state, workspaceKey);
-    const focusedPane = findPaneById(layout.root, layout.focusedPaneId);
-    if (focusedPane && !focusedPane.hidden && focusedPane.id !== explorerPaneId) {
-      return focusedTabAgentIdFromPane(focusedPane, tabs);
-    }
-
-    const fallbackPane = collectAllPanes(layout.root).find(
-      (pane) => !pane.hidden && pane.id !== explorerPaneId && pane.tabIds.length > 0,
-    );
-    return focusedTabAgentIdFromPane(fallbackPane, tabs);
+    const target = activeThreadTarget(state, workspaceKey);
+    return target?.kind === "provider_subagent" && target.parentAgentId === agentId
+      ? target.subagentId
+      : null;
   });
 }
 
