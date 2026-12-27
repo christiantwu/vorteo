@@ -3697,6 +3697,7 @@ export class AgentManager {
             | "queueQuestionAnswer"
             | "queueOwnerMessage"
             | "onMessageAccepted"
+            | "onMessageQuotaRequeued"
             | "reviewQueue"
             | "pickup"
             | "onAnswerRemoved"
@@ -3722,6 +3723,7 @@ export class AgentManager {
         >)
     | null = null;
   private messageQueueAcceptedSubscription: (() => void) | null = null;
+  private messageQueueQuotaRequeuedSubscription: (() => void) | null = null;
   private messageQueueRemovedSubscription: (() => void) | null = null;
   private readonly manualStopListeners = new Set<(agentId: string) => void>();
   /**
@@ -4167,6 +4169,7 @@ export class AgentManager {
           | "queueQuestionAnswer"
           | "queueOwnerMessage"
           | "onMessageAccepted"
+          | "onMessageQuotaRequeued"
           | "reviewQueue"
           | "pickup"
           | "onAnswerRemoved"
@@ -4191,6 +4194,7 @@ export class AgentManager {
       >,
   ): void {
     this.messageQueueAcceptedSubscription?.();
+    this.messageQueueQuotaRequeuedSubscription?.();
     this.messageQueueControl = control;
     this.messageQueueRemovedSubscription?.();
     this.messageQueueRemovedSubscription =
@@ -4212,6 +4216,10 @@ export class AgentManager {
             "Received open question answer was not recorded",
           );
         });
+      }) ?? null;
+    this.messageQueueQuotaRequeuedSubscription =
+      control.onMessageQuotaRequeued?.((agentId) => {
+        this.noteQuotaRequeuedTurn(agentId);
       }) ?? null;
   }
 
@@ -13437,6 +13445,20 @@ export class AgentManager {
   }
 
   /**
+   * An unproductive account-limit rejection returned a queued turn to the queue before model work
+   * ran. Forget any unhandled stop notices attributed to that rejected attempt so a later unrelated
+   * turn cannot mark them handled.
+   */
+  private noteQuotaRequeuedTurn(starterAgentId: string): void {
+    const starter = this.agents.get(starterAgentId);
+    if (starter) {
+      this.noteTurnCanceled(starter);
+      return;
+    }
+    this.trackStopFactsWrite(starterAgentId, this.forgetUnhandledStopNotices(starterAgentId));
+  }
+
+  /**
    * A thread finished a turn normally: every stop it had been told of counts as handled. This
    * says the starter got through a turn after being told, not that it read or acted on the result.
    */
@@ -19476,6 +19498,9 @@ export class AgentManager {
     // Awaited only for a usage limit: a wait on every failure lets a caller waiting for the turn
     // to start see it running before this failure has been recorded.
     if (event.code === "quota_exhausted" && !fromHistory) {
+      if (event.usageLimit?.unproductive === true) {
+        this.noteTurnCanceled(agent);
+      }
       await this.holdForLiveUsageLimit(agent, event);
     }
     // A capacity refusal ends this turn, but the session can accept its next prompt.

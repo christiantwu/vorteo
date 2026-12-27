@@ -924,6 +924,77 @@ it("follows a saved message until a turn takes it or it is removed unsent", asyn
   }
 });
 
+it("notifies quota requeue and re-arms followed delivery when a requeued message runs productively", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-requeue-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  let attempt = 0;
+  let quotaHeld = false;
+  const requeuedIds: string[] = [];
+  let retryAcceptedCount = 0;
+  try {
+    service.onMessageQuotaRequeued((_agentId, item) => requeuedIds.push(item.id));
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => !quotaHeld,
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              attempt += 1;
+              yield { type: "turn_started", provider: "codex", turnId: `${prompt}-${attempt}` };
+              if (attempt === 1) {
+                quotaHeld = true;
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit reached",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: `${prompt}-${attempt}` };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    const followed = await service.queueFollowedMessage("agent", "auto-stop", "helper finished", {
+      onRetryAccepted: () => {
+        retryAcceptedCount += 1;
+      },
+    });
+    expect(await followed.savedInQueue).toBe(true);
+    await expect.poll(() => requeuedIds).toEqual(["auto-stop"]);
+    expect((await service.read("agent")).items.map((item) => item.id)).toEqual(["auto-stop"]);
+    expect(retryAcceptedCount).toBe(0);
+
+    // Release the quota hold: the requeued message delivers productively and fires onRetryAccepted.
+    quotaHeld = false;
+    service.wake("agent");
+    await expect.poll(() => retryAcceptedCount).toBe(1);
+    await expect.poll(async () => (await service.read("agent")).items).toEqual([]);
+  } finally {
+    service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it.each(["switch first", "floor first"])(
   "a message held by a waiting switch and a floor goes out once, in order, after both (%s)",
   async (order) => {

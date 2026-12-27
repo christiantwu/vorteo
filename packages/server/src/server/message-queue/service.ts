@@ -83,6 +83,11 @@ export class MessageQueueService {
   private deliveryPort: Omit<QueueDeliveryPort, "changed"> | null = null;
   private readonly stopGenerations = new Map<string, number>();
   private readonly acceptedListeners = new Set<(agentId: string, item: QueueItem) => void>();
+  private readonly quotaRequeuedListeners = new Set<(agentId: string, item: QueueItem) => void>();
+  private readonly attemptEndedListeners = new Set<
+    (agentId: string, messageId: string, requeued: boolean) => void
+  >();
+  private readonly followedCleanups = new Set<() => void>();
   private readonly removedListeners = new Set<(agentId: string, questionId: string) => void>();
   /** Threads whose own waiting switch a restart ended, until delivery starts and can tell them. */
   private readonly droppedSwitches: string[] = [];
@@ -92,6 +97,9 @@ export class MessageQueueService {
   ) {
     store.onAccepted = (agentId, item) => {
       for (const listener of this.acceptedListeners) listener(agentId, item);
+    };
+    store.onQuotaRequeued = (agentId, item) => {
+      for (const listener of this.quotaRequeuedListeners) listener(agentId, item);
     };
     store.onSwitchDropped = (agentId) => this.droppedSwitches.push(agentId);
   }
@@ -119,6 +127,19 @@ export class MessageQueueService {
     return () => this.acceptedListeners.delete(listener);
   }
 
+  /** Observe accepted items returned to the queue after an unproductive usage-limit rejection. */
+  onMessageQuotaRequeued(listener: (agentId: string, item: QueueItem) => void): () => void {
+    this.quotaRequeuedListeners.add(listener);
+    return () => this.quotaRequeuedListeners.delete(listener);
+  }
+
+  private onAttemptEnded(
+    listener: (agentId: string, messageId: string, requeued: boolean) => void,
+  ): () => void {
+    this.attemptEndedListeners.add(listener);
+    return () => this.attemptEndedListeners.delete(listener);
+  }
+
   async startDelivery(port: Omit<QueueDeliveryPort, "changed">): Promise<void> {
     await this.initialize();
     if (this.delivery) throw new Error("Queue delivery is already started");
@@ -132,6 +153,10 @@ export class MessageQueueService {
       complete: async (...args) => {
         if (await this.restartContinuationHeld(args[0])) return;
         await port.complete?.(...args);
+      },
+      onAttemptEnded: (agentId, messageId, requeued) => {
+        port.onAttemptEnded?.(agentId, messageId, requeued);
+        for (const listener of this.attemptEndedListeners) listener(agentId, messageId, requeued);
       },
       changed: (snapshot) => this.publish(snapshot),
     });
@@ -276,11 +301,14 @@ export class MessageQueueService {
   /**
    * Saves a message Vorteo delivers for another thread, and tells when a turn takes it (true) or
    * that it was removed before it was sent (false). Resolves once the text is stored.
+   * When an unproductive usage-limit rejection returns the item to the queue, `onRetryAccepted`
+   * runs if a later turn accepts it again.
    */
   async queueFollowedMessage(
     agentId: string,
     messageId: string,
     text: string,
+    options?: { onRetryAccepted?: () => void },
   ): Promise<{ savedInQueue: Promise<boolean> }> {
     const operation = {
       kind: "enqueue",
@@ -291,22 +319,50 @@ export class MessageQueueService {
     } satisfies QueueOperation;
     // Listening starts before the save, because an idle thread may take the message at once.
     let savedRevision = Infinity;
+    let settled = false;
+    let inFlight = false;
     let settle!: (started: boolean) => void;
     const savedInQueue = new Promise<boolean>((resolve) => {
       settle = resolve;
     });
-    const stopAccepted = this.onMessageAccepted((acceptedBy, item) => {
-      if (acceptedBy === agentId && item.id === messageId) finish(true);
-    });
-    const stopChanges = this.subscribe(agentId, (snapshot) => {
-      if (snapshot.revision < savedRevision) return;
-      if (!snapshot.items.some((item) => item.id === messageId)) finish(false);
-    });
-    const finish = (started: boolean) => {
+    const cleanup = () => {
       stopAccepted();
       stopChanges();
-      settle(started);
+      stopAttemptEnded();
+      this.followedCleanups.delete(cleanup);
     };
+    const finish = (started: boolean) => {
+      cleanup();
+      if (!settled) {
+        settled = true;
+        settle(started);
+      }
+    };
+    const stopAccepted = this.onMessageAccepted((acceptedBy, item) => {
+      if (acceptedBy !== agentId || item.id !== messageId) return;
+      const delivering = this.delivery?.isDelivering(agentId, messageId) === true;
+      if (!settled) {
+        settled = true;
+        settle(true);
+      } else {
+        options?.onRetryAccepted?.();
+      }
+      if (!delivering) {
+        cleanup();
+      } else {
+        inFlight = true;
+      }
+    });
+    const stopAttemptEnded = this.onAttemptEnded((endedAgentId, endedMessageId, requeued) => {
+      if (endedAgentId !== agentId || endedMessageId !== messageId) return;
+      inFlight = false;
+      if (!requeued) cleanup();
+    });
+    const stopChanges = this.subscribe(agentId, (snapshot) => {
+      if (snapshot.revision < savedRevision || inFlight) return;
+      if (!snapshot.items.some((item) => item.id === messageId)) finish(false);
+    });
+    this.followedCleanups.add(cleanup);
     try {
       savedRevision = (await this.mutate(agentId, operation)).revision;
     } catch (error) {
@@ -564,6 +620,7 @@ export class MessageQueueService {
   close(): void {
     this.closed = true;
     for (const pending of this.scheduled.values()) pending.cancel();
+    for (const cleanup of this.followedCleanups) cleanup();
     this.delivery?.close();
   }
 

@@ -1216,7 +1216,15 @@ test("a starter's seen and handled times follow its turns and clear when the sub
   const turn = async (
     agentId: string,
     session: SteeringTestSession,
-    end: "turn_completed" | "turn_canceled",
+    end:
+      | "turn_completed"
+      | "turn_canceled"
+      | {
+          type: "turn_failed";
+          error: string;
+          code?: string;
+          usageLimit?: { unproductive?: boolean };
+        },
     reply?: string,
   ) => {
     const run = drain(agentId);
@@ -1230,11 +1238,18 @@ test("a starter's seen and handled times follow its turns and clear when the sub
         item: { type: "assistant_message", text: reply },
       });
     }
-    session.pushEvent(
-      end === "turn_completed"
-        ? { type: "turn_completed", provider: "codex", turnId }
-        : { type: "turn_canceled", provider: "codex", turnId, reason: "Interrupted" },
-    );
+    if (typeof end === "object") {
+      session.pushEvent({ provider: "codex", turnId, ...end });
+    } else if (end === "turn_completed") {
+      session.pushEvent({ type: "turn_completed", provider: "codex", turnId });
+    } else {
+      session.pushEvent({
+        type: "turn_canceled",
+        provider: "codex",
+        turnId,
+        reason: "Interrupted",
+      });
+    }
     await run;
   };
   const noted: Promise<void>[] = [];
@@ -1355,6 +1370,61 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     expect(await stored(child.id)).toMatchObject({ seen: expect.any(String), handled: undefined });
     await turn(starter.id, starterSession, "turn_completed");
     expect((await stored(child.id)).handled).toEqual(expect.any(String));
+
+    // An unproductive usage-limit rejection never reached model work, so the starter no longer
+    // counts as told and a later unrelated turn does not mark the stop handled.
+    await turn(child.id, childSession, "turn_completed", "Third stop ready.");
+    const thirdStop = observedNow(child.id);
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    expect(await stored(child.id)).toMatchObject({ seen: expect.any(String), handled: undefined });
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+    await turn(starter.id, starterSession, "turn_completed");
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // A queued message requeued at a usage limit also clears stopSeenByParentAt even if the
+    // notice landed before requeue; once retried and completed normally it counts as handled.
+    const requeuedListeners = new Set<(agentId: string, item: { id: string }) => void>();
+    manager.setMessageQueueControl({
+      read: async () => ({ agentId: starter.id, revision: 0, paused: false, items: [] }),
+      pause: async () => {},
+      wake: () => {},
+      acceptedHistory: async () => [],
+      recordProviderMessageId: async () => {},
+      reconcileHistory: async () => {},
+      suppressHistoryRestoration: async () => {},
+      queueRestartContinuation: async () => {},
+      onMessageQuotaRequeued: (listener) => {
+        requeuedListeners.add(listener);
+        return () => requeuedListeners.delete(listener);
+      },
+    } as Parameters<AgentManager["setMessageQueueControl"]>[0]);
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    expect((await stored(child.id)).seen).toEqual(expect.any(String));
+    for (const listener of requeuedListeners) listener(starter.id, { id: "auto-1" });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    await turn(starter.id, starterSession, "turn_completed");
+    expect(await stored(child.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+    // An already-handled stop stays handled across a later unproductive usage-limit rejection.
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(child.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
 
     // A turn that fails to start is a new stop nobody has been told of.
     childSession.refuseNextStart = true;

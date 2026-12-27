@@ -725,7 +725,12 @@ function agentMessageDisposition(
  */
 function keptAtFloor(
   messageQueue: Pick<MessageQueueService, "queueFollowedMessage">,
-  batch: { recipientId: string; prompt: AgentPromptInput; lastAttempt: boolean },
+  batch: {
+    recipientId: string;
+    prompt: AgentPromptInput;
+    lastAttempt: boolean;
+    onDispatch?: (disposition: PromptDispatchDisposition) => void;
+  },
   logger: Pick<pino.Logger, "warn">,
 ) {
   return async (
@@ -738,6 +743,9 @@ function keptAtFloor(
           batch.recipientId,
           automaticQueueItemId(),
           batch.prompt,
+          batch.onDispatch
+            ? { onRetryAccepted: () => batch.onDispatch?.("turn_started") }
+            : undefined,
         );
       } catch (saveError) {
         logger.warn(
