@@ -407,32 +407,14 @@ function disclosureHintEnabled(input: {
 }
 
 /** Counts stay at the trailing edge inside the complete heading hover target, highlighted by CSS hover. */
-/** A fixed heading has nothing to unfold; an action-only heading opens another view without folding. */
-function disclosurePressConfig(
-  expanded: boolean,
-  fixed: boolean | undefined,
-  actionOnly: boolean | undefined,
-) {
-  if (fixed) {
-    return {
-      pressProps: { accessibilityRole: "header" as const, disabled: true },
-      hidesArrow: true,
-    };
-  }
-  if (actionOnly) {
-    return {
-      pressProps: { accessibilityRole: "button" as const, disabled: false },
-      hidesArrow: true,
-    };
-  }
+/** A fixed heading has nothing to unfold, so it is announced as a heading and takes no press. */
+function disclosurePressProps(expanded: boolean, fixed: boolean | undefined) {
+  if (fixed) return { accessibilityRole: "header" as const, disabled: true };
   return {
-    pressProps: {
-      accessibilityRole: "button" as const,
-      "aria-expanded": expanded,
-      accessibilityState: { expanded },
-      disabled: false,
-    },
-    hidesArrow: false,
+    accessibilityRole: "button" as const,
+    "aria-expanded": expanded,
+    accessibilityState: { expanded },
+    disabled: false,
   };
 }
 
@@ -454,13 +436,10 @@ export function CardDisclosure({
   hoverless,
   titleTag,
   fixed,
-  actionOnly,
 }: {
   title: string;
   /** A heading with nothing to unfold: no arrow, no press and no hover fill. */
   fixed?: boolean;
-  /** A clickable heading that opens another view instead of folding a body: no arrow, no aria-expanded. */
-  actionOnly?: boolean;
   /** Shorter title used while collapsed (for example, "Skills" for "Setup & skills"). */
   collapsedTitle?: string;
   status?: string;
@@ -513,11 +492,8 @@ export function CardDisclosure({
     hasCompactIndicator: Boolean(compactIndicator && !triage),
     metadataReserve: compactMetadataReserve(Boolean(triage || count), wideTriage),
   });
-  const { pressProps, hidesArrow } = useMemo(
-    () => disclosurePressConfig(expanded, fixed, actionOnly),
-    [actionOnly, expanded, fixed],
-  );
-  const hideArrow = layoutHidesArrow || hidesArrow;
+  const pressProps = useMemo(() => disclosurePressProps(expanded, fixed), [expanded, fixed]);
+  const hideArrow = layoutHidesArrow || fixed;
   const measureMetadata = useCallback(
     (event: LayoutChangeEvent) => {
       if (hideMetadata) return;

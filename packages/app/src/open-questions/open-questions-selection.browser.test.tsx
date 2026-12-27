@@ -7,6 +7,7 @@ import { page, userEvent } from "vitest/browser";
 import { useSessionStore } from "@/stores/session-store";
 import { AnsweredQuestions, OpenQuestion, OpenQuestionsCard } from "./card";
 import { useConversationTargetStore } from "./conversation-target";
+import { inlineVisibilityThreadKey, useInlineQuestionVisibilityStore } from "./inline-visibility";
 import { collectQuestionGallerySlides, QuestionMediaGalleryModal } from "./media-gallery";
 import { MediaOptionGrid } from "./media-option-grid";
 import { WHY_NESTED } from "./question-why.fixtures";
@@ -40,19 +41,17 @@ vi.mock("./expanded-modal", () => ({
   ExpandedOpenQuestionsModal: (props: {
     visible: boolean;
     postponedOpen?: boolean;
+    answeredOpen?: boolean;
     initialFocusedKey?: string | null;
   }) =>
     props.visible ? (
       <div
         data-testid="mock-expanded-questions-modal"
         data-postponed-open={String(Boolean(props.postponedOpen))}
+        data-answered-open={String(Boolean(props.answeredOpen))}
         data-focused-key={props.initialFocusedKey ?? ""}
       />
     ) : null,
-}));
-vi.mock("@/agent-stream/use-card-disclosure", () => ({
-  CardDisclosureLayoutContext: React.createContext(null),
-  useCardDisclosure: () => [true, vi.fn()],
 }));
 
 const PREVIEW_URL = "https://preview.example.com:32799/vehicle-lab.html?vehicle=jet-headlights";
@@ -554,17 +553,37 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
         );
       });
 
-      const headingBtn = container.querySelector<HTMLElement>(
+      // Full-width collapsed row keeps the right-hand Postponed button (not Expand); conversation target stays intact and modal stays closed.
+      expect(container.querySelector('[data-testid="open-questions-expand"]')).toBeNull();
+      const postponedHeadingBtn = container.querySelector<HTMLElement>(
         '[data-testid="open-questions-postponed-open"]',
       );
-      expect(headingBtn?.textContent).toContain("Postponed (1)");
-      // The conversation target stays intact for scrolling, and the modal stays closed.
+      expect(postponedHeadingBtn?.textContent).toContain("Postponed (1)");
       expect(useConversationTargetStore.getState().target?.id).toBe(postponed.id);
       expect(container.querySelector('[data-testid="mock-expanded-questions-modal"]')).toBeNull();
 
-      // Opening Postponed (1) manually still opens the modal focused on that postponed question.
+      // Clicking the Questions card title opens it in place with a one-line postponed summary (never
+      // listing postponed question bodies inside the card), without opening the modal.
+      const toggleBtnPostponed = container.querySelector<HTMLElement>(
+        '[data-testid="open-questions-toggle"]',
+      );
+      expect(toggleBtnPostponed).not.toBeNull();
       act(() => {
-        headingBtn?.click();
+        toggleBtnPostponed?.click();
+      });
+      expect(container.querySelector('[data-testid="mock-expanded-questions-modal"]')).toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-postponed-summary"]')?.textContent,
+      ).toContain("1 postponed");
+      expect(container.querySelector(`[data-testid="open-question-${postponed.id}"]`)).toBeNull();
+
+      // Clicking the right-hand Expand button while the card is open launches the modal focused on that postponed question.
+      const expandBtn = container.querySelector<HTMLElement>(
+        '[data-testid="open-questions-expand"]',
+      );
+      expect(expandBtn).not.toBeNull();
+      act(() => {
+        expandBtn?.click();
       });
       const modal = container.querySelector('[data-testid="mock-expanded-questions-modal"]');
       expect(modal).not.toBeNull();
@@ -582,7 +601,8 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       act(() => root.unmount());
     }
 
-    // Clicking the Questions heading/tile directly opens the modal when all questions are answered.
+    // Full-width collapsed answered row keeps the right-hand Answered button, while clicking the
+    // title/tile opens the card in place first and Expand launches the modal.
     const answeredOnly: AgentQuestion = {
       ...postponed,
       id: "q-answered-only",
@@ -624,6 +644,11 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       expect(
         containerAnswered.querySelector('[data-testid="mock-expanded-questions-modal"]'),
       ).toBeNull();
+      expect(containerAnswered.querySelector('[data-testid="open-questions-expand"]')).toBeNull();
+      expect(
+        containerAnswered.querySelector('[data-testid="open-questions-answered-open"]')
+          ?.textContent,
+      ).toContain("Answered (1)");
       const toggleBtn = containerAnswered.querySelector<HTMLElement>(
         '[data-testid="open-questions-toggle"]',
       );
@@ -634,10 +659,88 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       });
       expect(
         containerAnswered.querySelector('[data-testid="mock-expanded-questions-modal"]'),
+      ).toBeNull();
+      expect(
+        containerAnswered.querySelector(`[data-testid="answered-question-${answeredOnly.id}"]`),
       ).not.toBeNull();
+      const expandAnsweredBtn = containerAnswered.querySelector<HTMLElement>(
+        '[data-testid="open-questions-expand"]',
+      );
+      expect(expandAnsweredBtn).not.toBeNull();
+      act(() => {
+        expandAnsweredBtn?.click();
+      });
+      const answeredModal = containerAnswered.querySelector(
+        '[data-testid="mock-expanded-questions-modal"]',
+      );
+      expect(answeredModal).not.toBeNull();
+      expect(answeredModal?.getAttribute("data-answered-open")).toBe("true");
     } finally {
       act(() => rootAnswered.unmount());
       containerAnswered.remove();
+    }
+
+    // When a triage question scrolls into view inline in the bottom dock, the dock stays collapsed
+    // instead of popping open answered rows, while clicking the heading still opens it in place.
+    const triageQuestion: AgentQuestion = {
+      ...postponed,
+      id: "q-triage-inline",
+      status: "open",
+      postponedAt: undefined,
+      question: "Triage question visible inline?",
+    };
+    useSessionStore.setState({
+      sessions: {
+        "srv-1": {
+          ...session,
+          agents: new Map([
+            [
+              "agent-1",
+              {
+                id: "agent-1",
+                title: "Triage + answered thread",
+                status: "idle",
+                questions: [answeredOnly],
+                triageQuestions: [triageQuestion],
+                tasks: [],
+              },
+            ],
+          ]),
+        } as unknown as ReturnType<typeof useSessionStore.getState>["sessions"][string],
+      },
+    });
+    const inlineKey = inlineVisibilityThreadKey("srv-1", "agent-1");
+    useInlineQuestionVisibilityStore.getState().setVisible(inlineKey, triageQuestion.id, true);
+    const containerInline = document.createElement("div");
+    document.body.appendChild(containerInline);
+    const rootInline = createRoot(containerInline);
+    try {
+      act(() => {
+        rootInline.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <OpenQuestionsCard serverId="srv-1" agentId="agent-1" />
+          </QueryClientProvider>,
+        );
+      });
+      // Dock stayed collapsed while the triage question is visible inline.
+      expect(
+        containerInline.querySelector(`[data-testid="answered-question-${answeredOnly.id}"]`),
+      ).toBeNull();
+      // Clicking the heading still opens it in place to read answered questions.
+      const toggleInlineBtn = containerInline.querySelector<HTMLElement>(
+        '[data-testid="open-questions-toggle"]',
+      );
+      expect(toggleInlineBtn?.getAttribute("aria-disabled")).not.toBe("true");
+      act(() => {
+        toggleInlineBtn?.click();
+      });
+      expect(
+        containerInline.querySelector(`[data-testid="answered-question-${answeredOnly.id}"]`),
+      ).not.toBeNull();
+    } finally {
+      useInlineQuestionVisibilityStore.setState({ byThread: {} });
+      act(() => rootInline.unmount());
+      containerInline.remove();
     }
     useSessionStore.setState({ sessions: { "srv-1": session } });
 
