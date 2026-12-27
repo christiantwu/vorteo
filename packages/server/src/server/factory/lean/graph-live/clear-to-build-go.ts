@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isOnHold } from "../issue-judgment.js";
-import { overlappingBuild, planNeedsJudgment, sameFiles } from "../plan-rules.js";
+import { overlappingBuild, planNeedsJudgment } from "../plan-rules.js";
 import { protectedChanges } from "../protected-paths.js";
 import type { AdmissionFacts, Installation, LeanStateStore } from "../types.js";
-import type { GraphLiveLedger } from "./evidence-bridge.js";
+import {
+  runtimeGoMatchesReservation,
+  samePlanIdentity,
+  type GraphLiveLedger,
+} from "./evidence-bridge.js";
 import {
   failed,
   named,
@@ -35,10 +39,6 @@ export interface AtomicClearToBuildOptions {
   afterGoWritten?: (issue: number, plan: Plan) => Promise<void>;
 }
 
-function samePlanIdentity(left: Plan, right: Plan): boolean {
-  return (left.revision ?? null) === (right.revision ?? null) && sameFiles(left.files, right.files);
-}
-
 function checkLeaseHeld(
   ledger: GraphLiveLedger,
   issue: number,
@@ -54,15 +54,6 @@ function checkLeaseHeld(
     return failed("This Host no longer holds a live lease on the issue.");
   }
   return null;
-}
-
-function runtimeGoMatchesReservation(
-  ledger: GraphLiveLedger,
-  issue: number,
-  reservation: { plan: Plan; at: string },
-): boolean {
-  const go = ledger.runtimeGo?.[issue];
-  return Boolean(go && go.at === reservation.at && samePlanIdentity(go.plan, reservation.plan));
 }
 
 function clearPendingReservation(ledger: GraphLiveLedger, issue: number, token?: string): void {

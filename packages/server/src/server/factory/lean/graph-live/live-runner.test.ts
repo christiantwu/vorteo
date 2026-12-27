@@ -297,6 +297,7 @@ async function evaluateWithUntouchedGate(
         trustedThreadsOpen: 0,
         sensitivePaths: options.sensitivePaths ?? [],
         changedTests: options.changedTests ?? [],
+        allowUnreservedStandalone: true,
       }),
     currentMergeEpoch: async () => 1,
     fenceMerge: async () => true,
@@ -1174,6 +1175,7 @@ describe("live Factory runner bridge", () => {
         headSha: HEAD_1,
         planRevision: "plan-v1",
         runner: runnerRef("bad-role", "reviewer", "acct-builder"),
+        allowUnreservedStandalone: true,
       }),
     ).toMatchObject({ ok: false });
     expect(
@@ -1183,6 +1185,7 @@ describe("live Factory runner bridge", () => {
         headSha: HEAD_1,
         planRevision: "plan-v1",
         runner: runnerRef("foreign", "lead", "acct-builder", { installation: "other-host" }),
+        allowUnreservedStandalone: true,
       }),
     ).toMatchObject({ ok: false });
 
@@ -1194,6 +1197,7 @@ describe("live Factory runner bridge", () => {
         headSha: HEAD_1,
         planRevision: "plan-v1",
         runner: runnerRef("builder-15", "lead", "acct-builder"),
+        allowUnreservedStandalone: true,
       }),
     ).toEqual({ ok: true });
 
@@ -1329,6 +1333,7 @@ describe("live Factory runner bridge", () => {
         headSha: HEAD_2,
         planRevision: "plan-v2",
         runner: runnerRef("builder-15-b", "lead", "acct-builder-2"),
+        allowUnreservedStandalone: true,
       }),
     ).toEqual({ ok: true });
     expect(
@@ -2840,5 +2845,366 @@ describe("live Factory runner bridge", () => {
     await recoveredPort.stop({ run, ticket: origTicket, step: buildStep, link: null, why: "stop" });
     expect(baseStops).toEqual(["1:null"]);
     expect(repairStops).toEqual(["worker-persisted:2:null"]);
+  });
+
+  it("R1c: concurrent recovery cannot clear a newer failed finish write using a stale snapshot", async () => {
+    let failWrites = false;
+    let skipOneMutateFailure = false;
+    let delaySecondRead = false;
+    let readCount = 0;
+    let enteredDelayedRead: (() => void) | null = null;
+    const delayedReadStarted = new Promise<void>((resolve) => {
+      enteredDelayedRead = resolve;
+    });
+    let releaseDelayedRead: (() => void) | null = null;
+    const delayedReadGate = new Promise<void>((resolve) => {
+      releaseDelayedRead = resolve;
+    });
+    let targetRunId = "";
+
+    const harness = createHarness(home, {
+      shouldFailMutate: () => {
+        if (!failWrites) return false;
+        if (skipOneMutateFailure) {
+          skipOneMutateFailure = false;
+          return false;
+        }
+        return true;
+      },
+      wrapService: (raw) => ({
+        ...raw,
+        async readRunRecord(runId) {
+          const snapshot = await raw.readRunRecord(runId);
+          if (delaySecondRead && runId === targetRunId) {
+            readCount += 1;
+            // 1st read is initialSnapshot, 2nd read is inside inIssueStartTurn right before reconcile
+            if (readCount === 2) {
+              delaySecondRead = false;
+              enteredDelayedRead?.();
+              await delayedReadGate;
+            }
+          }
+          return snapshot;
+        },
+      }),
+    });
+    await harness.seedLease(1);
+    const { runs, bindings, runner, service } = harness.openService();
+    closers.push(() => runs.close());
+    await bindLiveOneIssue(home, runs, bindings);
+
+    const started = await runner.startIssueRun({ issue: 1, request: "r1c", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+    targetRunId = started.runId;
+    const plan = await harness.waitForStep(runs, started.runId, "Plan");
+
+    // Start recovery while Plan is open and pause right after recovery took its snapshot.
+    delaySecondRead = true;
+    const recoverPromise = runner.recover();
+    await delayedReadStarted;
+
+    // While recovery holds its stale snapshot (Plan open), Plan finishes and its evidence write throws!
+    failWrites = true;
+    await expect(
+      runner.finishIssueStep({
+        issue: 1,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "needs judgment",
+          summary: "plan",
+          values: { files: ["src/app.ts"] },
+          commit: null,
+        },
+      }),
+    ).rejects.toThrow("ledger write failed");
+    expect(service.bridge.hasEvidencePending(started.runId)).toBe(true);
+
+    // Let recoverSingleStart's graphLiveRuns lookup succeed while Plan evidence writes still fail:
+    // recovery MUST re-read inside inFinishTurn, replay Plan (still failing), keep evidencePending set,
+    // and NOT dispatch Judge the plan!
+    skipOneMutateFailure = true;
+    releaseDelayedRead?.();
+    await recoverPromise;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(service.bridge.hasEvidencePending(started.runId)).toBe(true);
+    expect(harness.createdByStep.get("Judge the plan") ?? []).toEqual([]);
+
+    // Once ledger heals, recover() commits Plan and dispatches Judge the plan.
+    failWrites = false;
+    await runner.recover();
+    expect(service.bridge.hasEvidencePending(started.runId)).toBe(false);
+    await harness.waitForStep(runs, started.runId, "Judge the plan");
+  });
+
+  it("R1d: failed Accept send-back write restores exact numbered improvements across restart", async () => {
+    let failWrites = false;
+    const harness = createHarness(home, { shouldFailMutate: () => failWrites });
+    await harness.seedLease(1);
+    const first = harness.openService();
+    closers.push(() => first.runs.close());
+    await bindLiveOneIssue(home, first.runs, first.bindings);
+
+    const started = await first.runner.startIssueRun({ issue: 1, request: "r1d", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+
+    const plan = await harness.waitForStep(first.runs, started.runId, "Plan");
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "ready",
+          summary: "plan",
+          values: { files: ["src/app.ts"] },
+          commit: null,
+        },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const build1 = await harness.waitForStep(first.runs, started.runId, "Build");
+    harness.setPull(1, HEAD_1);
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Build",
+        thread: build1.thread,
+        finish: { step: null, outcome: "done", summary: "built", values: {}, commit: HEAD_1 },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const review1 = await harness.waitForStep(first.runs, started.runId, "Review");
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Review",
+        thread: review1.thread,
+        finish: { step: null, outcome: "approved", summary: "lgtm", values: {}, commit: HEAD_1 },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const accept1 = await harness.waitForStep(first.runs, started.runId, "Accept");
+    const expectedImprovements = ["1. Handle empty payload cleanly", "2. Cover edge case in tests"];
+    failWrites = true;
+    await expect(
+      first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Accept",
+        thread: accept1.thread,
+        finish: {
+          step: null,
+          outcome: "sent back",
+          summary: "needs improvements",
+          values: {},
+          commit: HEAD_1,
+        },
+        improvements: expectedImprovements,
+      }),
+    ).rejects.toThrow("ledger write failed");
+
+    await expect
+      .poll(async () => hasAgainMove((await first.readRunRecord(started.runId)).moves))
+      .toBe(true);
+    await first.runs.close();
+
+    // Restart after ledger heals -> replayed Accept send-back MUST restore the exact improvements list!
+    failWrites = false;
+    const second = harness.openService();
+    closers.push(() => second.runs.close());
+    await second.runner.recover();
+    expect(second.service.bridge.hasEvidencePending(started.runId)).toBe(false);
+    const ledger = (await harness.rawState.read(PROJECT.projectId)) as GraphLiveLedger;
+    expect(ledger.acceptances[1]?.at(-1)?.improvements).toEqual(expectedImprovements);
+  });
+
+  it("R2c: transient read error on newer active mapping preserves mapping during recovery", async () => {
+    let failReadOfNew = false;
+    let newRunId = "";
+    const harness = createHarness(home, {
+      wrapService: (raw) => ({
+        ...raw,
+        async readRunRecord(runId) {
+          if (failReadOfNew && runId === newRunId) {
+            throw new Error("transient disk read error");
+          }
+          return raw.readRunRecord(runId);
+        },
+      }),
+    });
+    await harness.seedLease(1);
+    const { runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await bindLiveOneIssue(home, runs, bindings);
+
+    // Start `old` (unended record on disk), clear in-memory claim so a newer active run `new` can be
+    // started and mapped in `graphLiveRuns[1]` while `old`'s unended record remains on disk.
+    const oldStart = await runner.startIssueRun({
+      issue: 1,
+      request: "old",
+      directory: home,
+      runKey: "old-r2c",
+    });
+    if (oldStart.kind !== "started") throw new Error(oldStart.kind);
+    harness.held.clear();
+
+    const newStart = await runner.startIssueRun({
+      issue: 1,
+      request: "new",
+      directory: home,
+      runKey: "new-r2c",
+    });
+    if (newStart.kind !== "started") throw new Error(newStart.kind);
+    newRunId = newStart.runId;
+    expect((await runner.runOfIssue(1))?.runId).toBe(newRunId);
+
+    // During recovery, reading `new` fails transiently -> `old` MUST NOT displace `new`!
+    failReadOfNew = true;
+    await runner.recover();
+    failReadOfNew = false;
+    expect((await runner.runOfIssue(1))?.runId).toBe(newRunId);
+  });
+
+  it("R5c: live Build and Merge refuse missing reservation and same-revision/different-files divergence", async () => {
+    const harness = createHarness(home);
+    await harness.seedLease(1);
+    const { runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await bindLiveOneIssue(home, runs, bindings);
+
+    const started = await runner.startIssueRun({ issue: 1, request: "r5c", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+
+    const plan = await harness.waitForStep(runs, started.runId, "Plan");
+    expect(
+      await runner.finishIssueStep({
+        issue: 1,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "ready",
+          summary: "plan",
+          values: { files: ["src/app.ts"] },
+          commit: null,
+        },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const build1 = await harness.waitForStep(runs, started.runId, "Build");
+    harness.setPull(1, HEAD_1);
+
+    // Save the committed reservation so we can test both missing reservation and file-list mismatch.
+    const savedBefore = structuredClone(
+      ((await harness.rawState.read(PROJECT.projectId)) as GraphLiveLedger)
+        .graphLiveGoReservations?.[1],
+    );
+    expect(savedBefore?.status).toBe("committed");
+
+    // 1. Missing reservation -> Build finish MUST be refused on live path!
+    await harness.rawState.mutate(PROJECT.projectId, (raw) => {
+      const ledger = raw as GraphLiveLedger;
+      if (ledger.graphLiveGoReservations) delete ledger.graphLiveGoReservations[1];
+    });
+    expect(
+      await runner.finishIssueStep({
+        issue: 1,
+        stepName: "Build",
+        thread: build1.thread,
+        finish: { step: null, outcome: "done", summary: "built", values: {}, commit: HEAD_1 },
+      }),
+    ).toMatchObject({ kind: "refused" });
+
+    // 2. Same `at` and same `plan.revision`, but DIFFERENT `files` between reservation and runtimeGo -> refused!
+    await harness.rawState.mutate(PROJECT.projectId, (raw) => {
+      const ledger = raw as GraphLiveLedger;
+      if (savedBefore) {
+        (ledger.graphLiveGoReservations ??= {})[1] = {
+          ...structuredClone(savedBefore),
+          plan: { ...structuredClone(savedBefore.plan), files: ["src/other.ts"] },
+        };
+      }
+    });
+    expect(
+      await runner.finishIssueStep({
+        issue: 1,
+        stepName: "Build",
+        thread: build1.thread,
+        finish: { step: null, outcome: "done", summary: "built", values: {}, commit: HEAD_1 },
+      }),
+    ).toMatchObject({ kind: "refused" });
+
+    // Restore valid reservation -> Build succeeds; then test merge-evidence refusal on both mutations!
+    await harness.rawState.mutate(PROJECT.projectId, (raw) => {
+      const ledger = raw as GraphLiveLedger;
+      if (savedBefore) (ledger.graphLiveGoReservations ??= {})[1] = structuredClone(savedBefore);
+    });
+    expect(
+      await runner.finishIssueStep({
+        issue: 1,
+        stepName: "Build",
+        thread: build1.thread,
+        finish: { step: null, outcome: "done", summary: "built", values: {}, commit: HEAD_1 },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const validLedger = (await harness.rawState.read(PROJECT.projectId)) as GraphLiveLedger;
+    const pull: PullFacts = {
+      number: 71,
+      head: HEAD_1,
+      branch: "factory/issue-1",
+      sameRepo: true,
+      checks: "passing",
+      reviewEligible: true,
+      mergeable: true,
+      trustedThreadsOpen: 0,
+      labels: [],
+      files: ["src/app.ts"],
+      changes: [{ path: "src/app.ts", previousPath: null, status: "modified" }],
+    };
+
+    // Merge evidence with missing reservation -> unavailable!
+    const missingResLedger = structuredClone(validLedger);
+    delete missingResLedger.graphLiveGoReservations?.[1];
+    expect(
+      buildMergeEvidenceFromLedger({
+        ledger: missingResLedger,
+        issue: 1,
+        here: HERE,
+        pull,
+        trust: { trusted: true },
+        blocked: false,
+        lease: missingResLedger.leases[1] ?? null,
+        ownerOnly: { checkedHeadSha: HEAD_1, touched: [] },
+        checksHeadSha: HEAD_1,
+        trustedThreadsOpen: 0,
+        sensitivePaths: [],
+        changedTests: [],
+      }),
+    ).toMatchObject({ kind: "unavailable" });
+
+    // Merge evidence with same revision & timestamp but different files -> unavailable!
+    const diffFilesLedger = structuredClone(validLedger);
+    if (diffFilesLedger.graphLiveGoReservations?.[1]) {
+      diffFilesLedger.graphLiveGoReservations[1].plan.files = ["src/other.ts"];
+    }
+    expect(
+      buildMergeEvidenceFromLedger({
+        ledger: diffFilesLedger,
+        issue: 1,
+        here: HERE,
+        pull,
+        trust: { trusted: true },
+        blocked: false,
+        lease: diffFilesLedger.leases[1] ?? null,
+        ownerOnly: { checkedHeadSha: HEAD_1, touched: [] },
+        checksHeadSha: HEAD_1,
+        trustedThreadsOpen: 0,
+        sensitivePaths: [],
+        changedTests: [],
+      }),
+    ).toMatchObject({ kind: "unavailable" });
   });
 });

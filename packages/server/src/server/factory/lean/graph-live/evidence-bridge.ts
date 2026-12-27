@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ReviewAccountSelection } from "../accounts.js";
 import type { MergeEvidence } from "../merge-gate.js";
+import { sameFiles } from "../plan-rules.js";
 import type { SecurityReviewEvidence } from "../review-evidence.js";
 import type {
   Acceptance,
@@ -337,18 +338,34 @@ function resolvePlanRevision(
   return ledger.graphLivePlans?.[issue]?.revision?.trim() ?? "";
 }
 
-function goReservationProblem(ledger: GraphLiveLedger, issue: number): string | null {
+export function samePlanIdentity(left: Plan, right: Plan): boolean {
+  return (left.revision ?? null) === (right.revision ?? null) && sameFiles(left.files, right.files);
+}
+
+export function runtimeGoMatchesReservation(
+  ledger: GraphLiveLedger,
+  issue: number,
+  reservation: Pick<LiveGoReservation, "plan" | "at">,
+): boolean {
+  const go = ledger.runtimeGo?.[issue];
+  return Boolean(go && go.at === reservation.at && samePlanIdentity(go.plan, reservation.plan));
+}
+
+export function goReservationProblem(
+  ledger: GraphLiveLedger,
+  issue: number,
+  options: { allowUnreservedStandalone?: boolean } = {},
+): string | null {
   const reservation = ledger.graphLiveGoReservations?.[issue];
-  if (!reservation) return null;
+  if (!reservation) {
+    return options.allowUnreservedStandalone
+      ? null
+      : "No committed Clear to build reservation exists for this issue.";
+  }
   if (reservation.status !== "committed") {
     return "Clear to build reservation has not been committed.";
   }
-  const runtimeGo = ledger.runtimeGo?.[issue];
-  if (
-    !runtimeGo ||
-    runtimeGo.at !== reservation.at ||
-    runtimeGo.plan.revision !== reservation.plan.revision
-  ) {
+  if (!runtimeGoMatchesReservation(ledger, issue, reservation)) {
     return "Clear to build go record is missing or does not match the committed reservation.";
   }
   return null;
@@ -446,6 +463,8 @@ export function createFactoryEvidenceBridge({
       runner: RunnerRef;
       planRevision?: string;
       ticketKey?: string;
+      /** Explicit compatibility opt-in for standalone evidence fixtures without Clear to build. */
+      allowUnreservedStandalone?: boolean;
     }): Promise<EvidenceVerdict> {
       if (!FULL_COMMIT.test(input.headSha)) {
         return Promise.resolve({
@@ -457,7 +476,9 @@ export function createFactoryEvidenceBridge({
         return Promise.resolve({ ok: false, reason: "Build runId is required." });
       }
       return mutate((ledger) => {
-        const goProblem = goReservationProblem(ledger, input.issue);
+        const goProblem = goReservationProblem(ledger, input.issue, {
+          allowUnreservedStandalone: input.allowUnreservedStandalone,
+        });
         if (goProblem) return { ok: false, reason: goProblem };
         const planRevision = resolvePlanRevision(ledger, input.issue, input.planRevision);
         if (!planRevision) {
@@ -721,6 +742,8 @@ export interface LedgerMergeEvidenceInput {
   expectedRunId?: string;
   expectedPlanRevision?: string;
   reviewAccountSelection?: ReviewAccountSelection;
+  /** Explicit compatibility opt-in for standalone evidence fixtures without Clear to build. */
+  allowUnreservedStandalone?: boolean;
 }
 
 function toMergePull(pull: PullFacts) {
@@ -835,7 +858,9 @@ export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): M
   const mergePull = toMergePull(pull);
   if (!pull.changes) return { kind: "queued", pull: mergePull };
 
-  const goProblem = goReservationProblem(ledger, issue);
+  const goProblem = goReservationProblem(ledger, issue, {
+    allowUnreservedStandalone: input.allowUnreservedStandalone,
+  });
   if (goProblem) return { kind: "unavailable", reason: goProblem };
 
   const verified = requireVerifiedBuild(ledger, issue, here, pull.head, {

@@ -44,6 +44,7 @@ import {
   checkExistingRunnerConsistency,
   createFactoryEvidenceBridge,
   deterministicPlanRevision,
+  goReservationProblem,
   isRepoRelativePath,
   validatePlanFiles,
   validateTrustedRunner,
@@ -603,26 +604,9 @@ export function createLiveFactoryGraphRunner({
     if (!input.commit || !FULL_COMMIT.test(input.commit)) {
       return { ok: false, reason: "Build must report a 40-character commit id." };
     }
-    const reservation = ledger.graphLiveGoReservations?.[input.issue];
-    const runtimeGo = ledger.runtimeGo?.[input.issue];
-    if (reservation) {
-      if (reservation.status !== "committed") {
-        return { ok: false, reason: "Clear to build reservation is still pending." };
-      }
-      if (
-        !runtimeGo ||
-        runtimeGo.at !== reservation.at ||
-        runtimeGo.plan.revision !== reservation.plan.revision
-      ) {
-        return {
-          ok: false,
-          reason:
-            "Clear to build go record is missing or does not match the committed reservation.",
-        };
-      }
-    }
-    const planRevision =
-      runtimeGo?.plan.revision ?? ledger.graphLivePlans?.[input.issue]?.revision ?? null;
+    const goProblem = goReservationProblem(ledger, input.issue);
+    if (goProblem) return { ok: false, reason: goProblem };
+    const planRevision = ledger.runtimeGo?.[input.issue]?.plan.revision ?? null;
     if (!planRevision) {
       return { ok: false, reason: "No committed plan revision exists for Build." };
     }
@@ -732,6 +716,10 @@ export function createLiveFactoryGraphRunner({
       ok: true,
       prepared: {
         ...input,
+        improvements:
+          stepName === "Accept"
+            ? (input.improvements ?? stringListValue(input.values, "improvements"))
+            : input.improvements,
         runner: runnerResult.runner,
         expectedHead: facts.expectedHead,
         planRevision: verifiedBuild.planRevision,
@@ -1038,12 +1026,12 @@ export function createLiveFactoryGraphRunner({
     return !isOnHold(rawLedger as GraphLiveLedger, issue, now());
   }
 
-  async function isRunActive(runId: string): Promise<boolean> {
+  async function runActivityStatus(runId: string): Promise<"active" | "ended" | "unknown"> {
     try {
       const snapshot = await readRunRecord(runId);
-      return decide(snapshot.graph, snapshot.moves).ended === null;
+      return decide(snapshot.graph, snapshot.moves).ended === null ? "active" : "ended";
     } catch {
-      return false;
+      return "unknown";
     }
   }
 
@@ -1072,7 +1060,7 @@ export function createLiveFactoryGraphRunner({
     if (
       currentTracked &&
       currentTracked.runId !== runId &&
-      (await isRunActive(currentTracked.runId))
+      (await runActivityStatus(currentTracked.runId)) !== "ended"
     ) {
       return { kind: "keep-existing" };
     }
@@ -1103,12 +1091,12 @@ export function createLiveFactoryGraphRunner({
       if (decide(freshSnapshot.graph, freshSnapshot.moves).ended !== null) return null;
 
       const currentTracked = await runOfIssue(issue);
-      let verifiedInactiveRunId: string | null = null;
+      let verifiedEndedRunId: string | null = null;
       if (currentTracked && currentTracked.runId !== start.runId) {
-        if (await isRunActive(currentTracked.runId)) {
+        if ((await runActivityStatus(currentTracked.runId)) !== "ended") {
           return null;
         }
-        verifiedInactiveRunId = currentTracked.runId;
+        verifiedEndedRunId = currentTracked.runId;
       }
 
       let entry: LiveIssueRunRecord | null;
@@ -1117,7 +1105,7 @@ export function createLiveFactoryGraphRunner({
           const liveLedger = raw as GraphLiveLedger;
           const existing = liveLedger.graphLiveRuns?.[issue];
           if (existing?.runId === start.runId) return structuredClone(existing);
-          if (existing && existing.runId !== verifiedInactiveRunId) return null;
+          if (existing && existing.runId !== verifiedEndedRunId) return null;
           const created: LiveIssueRunRecord = {
             issue,
             runId: start.runId,
@@ -1136,12 +1124,24 @@ export function createLiveFactoryGraphRunner({
       }
       if (!entry) return null;
 
-      const reconciled = await reconcileAcceptedMoves(issue, freshSnapshot);
-      if (reconciled.ok) {
-        bridge.clearEvidencePending(start.runId);
-      } else {
-        bridge.markEvidencePending(start.runId);
-      }
+      // Serialize evidence reconciliation with finishes on the same run and re-read the
+      // authoritative record inside `inFinishTurn` so recovery can never clear a newer failed write.
+      const reconciled = await inFinishTurn(start.runId, async (): Promise<EvidenceVerdict> => {
+        let authoritativeSnapshot: LiveRunRecordSnapshot;
+        try {
+          authoritativeSnapshot = await readRunRecord(start.runId);
+        } catch (error) {
+          bridge.markEvidencePending(start.runId);
+          return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+        const result = await reconcileAcceptedMoves(issue, authoritativeSnapshot);
+        if (result.ok) {
+          bridge.clearEvidencePending(start.runId);
+        } else {
+          bridge.markEvidencePending(start.runId);
+        }
+        return result;
+      });
       return { entry, evidenceOk: reconciled.ok };
     });
   }
@@ -1308,10 +1308,20 @@ export function createLiveFactoryGraphRunner({
           return { kind: "refused", reason: preValidated.reason };
         }
 
+        // Persist Accept send-back improvements into the authoritative finish values so restart
+        // recovery restores the exact list even if the acceptance ledger write fails.
+        const persistedFinish: StepFinish =
+          input.stepName === "Accept" && input.improvements?.length
+            ? {
+                ...input.finish,
+                values: { ...input.finish.values, improvements: [...input.improvements] },
+              }
+            : input.finish;
+
         // Withhold ALL dependent step dispatch (agents + actions) via mayWork until evidence commits.
         const hadPending = bridge.hasEvidencePending(runId);
         bridge.markEvidencePending(runId);
-        const verdict = await runs.finishStep(input.thread, input.finish);
+        const verdict = await runs.finishStep(input.thread, persistedFinish);
         if (verdict.kind !== "accepted") {
           if (!hadPending) bridge.clearEvidencePending(runId);
           return verdict;
