@@ -110,7 +110,7 @@ export const ja: TranslationResources = {
       daemonClientUnavailable: "デーモンクライアントが利用できません",
       daemonClientDisconnected: "デーモンクライアントが切断されています",
       noFileFound: "{{token}}のファイルが見つかりません",
-      folderOutsideWorkspace: "{{path}} はこのワークスペースの外にあります",
+      folderOutsideWorkspace: "{{path}} はこのスレッドの外にあります",
       unexpectedDictationError: "音声入力処理中に予期しないエラーが発生しました。",
       hostConnectionLost: "ホストとの接続が切れました。再接続後にもう一度お試しください。",
       hostRequestTimeout:
@@ -133,13 +133,13 @@ export const ja: TranslationResources = {
       close: "メニューを閉じる",
     },
     commandCenter: {
-      placeholder: "コマンド、ファイル、ワークスペース、エージェントを検索...",
+      placeholder: "コマンド、ファイル、スレッドを検索...",
       filePlaceholder: "ファイルを検索...",
       searchingFiles: "ファイルを検索中...",
       noMatches: "一致なし",
       actions: "アクション",
       files: "ファイル",
-      workspaces: "ワークスペース",
+      workspaces: "トップレベルのスレッド",
       agents: "スレッド",
       newAgent: "新しいスレッド",
       open: "{{name}}を開く",
@@ -448,9 +448,9 @@ export const ja: TranslationResources = {
       copyMessage: "メッセージをコピー",
       forkMenu: "ここからスレッドをフォーク",
       forkInNewTab: "新しいタブにフォーク",
-      forkInNewWorkspace: "新しいワークスペースにフォーク",
+      forkInNewWorkspace: "新しいスレッドにフォーク",
       forkUnavailable: "これを使用するにはホストを更新してください。",
-      forkMissingWorkspace: "このエージェントはワークスペース内にありません。",
+      forkMissingWorkspace: "このスレッドはここからフォークできません。",
       forkFailed: "スレッドのフォークに失敗しました",
       openFile: "ファイルを開く",
       copied: "コピーしました",
@@ -1002,7 +1002,7 @@ export const ja: TranslationResources = {
     searchPlaceholder: "セッションを検索...",
     scope: {
       host: "{{host}} のセッション",
-      workspace: "このワークスペース",
+      workspace: "このスレッド",
     },
     filters: {
       all: "すべて",
@@ -1036,15 +1036,15 @@ export const ja: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "ワークスペースを読み込み中",
+      loading: "スレッドを読み込み中",
       connecting: "接続中",
       hostOffline: "{{hostName}}はオフラインです",
       cannotReachHost: "{{hostName}}に到達できません",
       hostStatus: "ホストの状態: {{status}}",
-      needsHostUpgrade: "このワークスペースを復元するにはホストを更新してください",
+      needsHostUpgrade: "このスレッドを復元するにはホストを更新してください",
       manageHost: "ホストを管理",
       recovery: {
-        archivedTitle: "ワークスペースはアーカイブ済みです",
+        archivedTitle: "スレッドはアーカイブ済みです",
         restoreDescription:
           "{{workspaceName}} を復元してエージェントに戻ります。worktree ではブランチ {{branch}} を使用します。",
         restoreWithoutBranchDescription:
@@ -1055,14 +1055,14 @@ export const ja: TranslationResources = {
         keptNamedFiles: "ファイルは残されています: {{files}}",
         restoreAction: "復元",
         unarchiveAction: "アーカイブを解除",
-        restoringTitle: "ワークスペースを復元中",
+        restoringTitle: "スレッドを復元中",
         restoringAction: "復元中...",
-        unavailableTitle: "ワークスペースを利用できません",
-        checkFailedTitle: "ワークスペースを確認できませんでした",
+        unavailableTitle: "スレッドを利用できません",
+        checkFailedTitle: "スレッドを確認できませんでした",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "ワークスペーススクリプト",
+      scriptsAccessibility: "スレッドスクリプト",
       copyPath: "パスをコピー",
       copyBranchName: "ブランチ名をコピー",
       copied: "コピーしました",
@@ -1122,7 +1122,7 @@ export const ja: TranslationResources = {
         noVisibleFiles: "表示可能なファイルなし",
       },
       states: {
-        unavailable: "ワークスペースが利用できません",
+        unavailable: "スレッドが利用できません",
         loading: "ファイルを読み込み中...",
       },
       errors: {
@@ -1139,12 +1139,12 @@ export const ja: TranslationResources = {
       },
     },
     setup: {
-      updateHost: "ワークスペースのセットアップ詳細を表示するにはホストを更新してください",
+      updateHost: "スレッドのセットアップ詳細を表示するにはホストを更新してください",
       descriptor: {
         label: "セットアップ",
         completed: "セットアップ完了",
         failed: "セットアップ失敗",
-        workspace: "ワークスペースセットアップ",
+        workspace: "スレッドセットアップ",
         blocked: "セットアップはブロックされました",
       },
       status: {
@@ -1154,20 +1154,20 @@ export const ja: TranslationResources = {
         waiting: "セットアップ出力を待機中",
         blocked: "ブロック済み",
       },
-      waiting: "ワークスペースをセットアップ中...",
+      waiting: "スレッドをセットアップ中...",
       blocked: {
         title: "セットアップは実行されませんでした",
         description:
           "このPRは別のリポジトリ {{repository}} からのものです。セットアップとスクリプトは未確認のコードを実行する可能性があります。",
         run: "セットアップを実行",
-        runFailed: "ワークスペースのセットアップに失敗しました",
+        runFailed: "スレッドのセットアップに失敗しました",
       },
       empty: {
-        noCommands: "このワークスペースでセットアップコマンドは実行されませんでした。",
+        noCommands: "このスレッドでセットアップコマンドは実行されませんでした。",
       },
       accessibility: {
-        noCommands: "このワークスペースでセットアップコマンドは実行されませんでした",
-        log: "ワークスペースセットアップログ",
+        noCommands: "このスレッドでセットアップコマンドは実行されませんでした",
+        log: "スレッドセットアップログ",
       },
       log: {
         noOutput: "出力なし",
@@ -1176,7 +1176,7 @@ export const ja: TranslationResources = {
     browser: {
       unavailable: {
         title: "ブラウザはデスクトップ専用です",
-        subtitle: "組み込みブラウザを使用するには、このワークスペースをElectronで開いてください。",
+        subtitle: "組み込みブラウザを使用するには、このスレッドをElectronで開いてください。",
       },
       session: "ブラウザセッション{{browserId}}",
       controls: {
@@ -1231,15 +1231,15 @@ export const ja: TranslationResources = {
       fallback: {
         newAgent: "新しいスレッド",
         setup: "セットアップ",
-        workspaceSetup: "ワークスペースセットアップ",
+        workspaceSetup: "スレッドセットアップ",
         terminal: "ターミナル",
         browser: "ブラウザ",
         agent: "スレッド",
-        workspace: "ワークスペース",
+        workspace: "スレッド",
       },
       switcher: {
         trigger: "タブを切り替え（{{count}}件開いています）",
-        title: "ワークスペースのタブ",
+        title: "スレッドのタブ",
         searchPlaceholder: "タブを検索",
       },
       menu: {
@@ -1335,24 +1335,24 @@ export const ja: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "ワークスペースアクション",
-        workspaceTools: "ワークスペースツール",
-        workspaceActionsUnhealthy: "ワークスペースアクション、異常なサービスがあります",
-        workspaceActionsRunning: "ワークスペースアクション、スクリプトを実行中です",
-        workspaceActionsChanged: "ワークスペースアクション、変更されたファイルがあります",
+        workspaceActions: "スレッドアクション",
+        workspaceTools: "スレッドツール",
+        workspaceActionsUnhealthy: "スレッドアクション、異常なサービスがあります",
+        workspaceActionsRunning: "スレッドアクション、スクリプトを実行中です",
+        workspaceActionsChanged: "スレッドアクション、変更されたファイルがあります",
         newAgent: "新しいスレッド",
         newTerminal: "新しいターミナル",
         newBrowser: "新しいブラウザタブ",
         importSession: "セッションをインポート",
-        copyPath: "ワークスペースパスをコピー",
+        copyPath: "スレッドパスをコピー",
         copyBranchName: "ブランチ名をコピー",
         showSetup: "セットアップを表示",
       },
       toasts: {
-        workspacePathUnavailable: "ワークスペースパスはまだ利用できません",
+        workspacePathUnavailable: "スレッドパスはまだ利用できません",
         branchNameUnavailable: "ブランチ名が利用できません",
-        terminalQueued: "ワークスペースを準備中、準備ができたらターミナルを開きます...",
-        workspacePathCopiedLabel: "ワークスペースパス",
+        terminalQueued: "スレッドを準備中、準備ができたらターミナルを開きます...",
+        workspacePathCopiedLabel: "スレッドパス",
         branchNameCopiedLabel: "ブランチ名",
       },
     },
@@ -1368,7 +1368,7 @@ export const ja: TranslationResources = {
         view: "ターミナルを表示",
       },
       accessibility: {
-        trigger: "ワークスペーススクリプト",
+        trigger: "スレッドスクリプト",
         openService: "{{scriptName}}サービスを表示",
         viewTerminal: "{{scriptName}}ターミナルを表示",
         runScript: "{{scriptName}}スクリプトを実行",
@@ -1439,7 +1439,7 @@ export const ja: TranslationResources = {
           success: "更新しました",
         },
         archive: {
-          label: "ワークスペースをアーカイブ",
+          label: "スレッドをアーカイブ",
           pending: "アーカイブ中...",
           success: "アーカイブしました",
         },
@@ -1497,7 +1497,7 @@ export const ja: TranslationResources = {
           updateCurrent: "このブランチはすでに{{baseRef}}と最新の状態のため、更新は利用できません",
           mergePrNoGithub: "GitHubが接続されていないため、PRのマージは現在利用できません",
           archiveNotWorktree:
-            "このワークスペースはVorteoワークツリーとして作成されていないため、アーカイブはここでは利用できません",
+            "このスレッドはVorteoワークツリーとして作成されていないため、アーカイブはここでは利用できません",
           mergePrNoForge: "{{brand}}が接続されていないため、{{noun}}のマージは現在利用できません",
           mergePrMissing: "プルリクエストがまだないため、PRのマージは利用できません",
           mergePrDraft: "プルリクエストがまだドラフトのため、PRのマージは利用できません",
@@ -1595,7 +1595,7 @@ export const ja: TranslationResources = {
         modifiedFile: "変更済み",
         commits: {
           title: "コミット",
-          countLabel: "ワークスペースのコミット数: {{count}}",
+          countLabel: "スレッドのコミット数: {{count}}",
           noneAhead: "{{baseRef}} より先のコミットはまだありません",
           fileDiffEmpty: "表示する変更はありません",
           fileDiffError: "ファイル差分の読み込みに失敗しました",
@@ -1607,9 +1607,9 @@ export const ja: TranslationResources = {
       openInEditor: {
         open: "開く",
         chooseEditor: "エディタを選択",
-        openIn: "{{target}}でワークスペースを開く",
+        openIn: "{{target}}でスレッドを開く",
         openFileIn: "{{target}}で{{fileName}}を開く",
-        failedOpen: "ワークスペースを開けませんでした",
+        failedOpen: "スレッドを開けませんでした",
       },
       pr: {
         actions: {
@@ -1768,8 +1768,8 @@ export const ja: TranslationResources = {
       save: "保存",
       delete: "削除",
       deleteTitle: "{{name}}を削除しますか？",
-      deleteMessage_one: "このホストの{{count}}個のワークスペースからラベルを削除します。",
-      deleteMessage_other: "このホストの{{count}}個のワークスペースからラベルを削除します。",
+      deleteMessage_one: "このホストの{{count}}個のスレッドからラベルを削除します。",
+      deleteMessage_other: "このホストの{{count}}個のスレッドからラベルを削除します。",
       offline: "このホストはオフラインです。",
       updateHost: "ラベルを管理するにはホストを更新してください。",
     },
@@ -1871,7 +1871,7 @@ export const ja: TranslationResources = {
       show: "{{count}} 件のスレッドを表示",
       hide: "スレッドを隠す",
       untitled: "無題のスレッド",
-      foldHint: "{{count}} 件のスレッド。数字を押すとこのワークスペースの下に展開します。",
+      foldHint: "{{count}} 件のスレッド。数字を押すとこのスレッドの下に展開します。",
       openQuestions: "未回答の質問 {{count}} 件",
       migratedFromDevBadge: "インポート済み",
       migratedFromDevTooltip: "インポートした会話",
@@ -1896,7 +1896,7 @@ export const ja: TranslationResources = {
         created: "作成日時",
         manual: "手動",
         lastPrompt: "最後のプロンプト",
-        updateHost: "ワークスペースを並べ替えるにはホストを更新してください",
+        updateHost: "スレッドを並べ替えるにはホストを更新してください",
       },
       grouping: {
         label: "グループ化",
@@ -1937,9 +1937,8 @@ export const ja: TranslationResources = {
       },
     },
     filterEmpty: {
-      title: "一致するワークスペースがありません",
-      description:
-        "ワークスペースを表示するにはサイドバーのフィルターを変更またはクリアしてください。",
+      title: "一致するスレッドがありません",
+      description: "スレッドを表示するにはサイドバーのフィルターを変更またはクリアしてください。",
       clear: "フィルターをクリア",
     },
     pinned: {
@@ -1959,7 +1958,7 @@ export const ja: TranslationResources = {
     },
     actions: {
       addProject: "プロジェクトを追加",
-      newWorkspace: "新しいワークスペース",
+      newWorkspace: "新しいスレッド",
       hosts: "ホスト",
       settings: "設定",
       closeSidebar: "サイドバーを閉じる",
@@ -1994,7 +1993,7 @@ export const ja: TranslationResources = {
         collapse: "{{name}} を折りたたむ",
         expand: "{{name}} を展開",
         newFolder: "新しいフォルダ",
-        newWorkspaceFolder: "新しいワークスペースフォルダ",
+        newWorkspaceFolder: "新しいスレッドフォルダ",
         newSubfolder: "中に新しいフォルダ",
         rename: "フォルダ名を変更",
         delete: "フォルダを削除",
@@ -2030,7 +2029,7 @@ export const ja: TranslationResources = {
         remove: "プロジェクトを削除",
         removing: "削除中...",
         removeBlockedSystem:
-          "Vorteo System にはこのインストール自体のソースと保守用ワークスペースが含まれるため、削除できません。",
+          "Vorteo System にはこのインストール自体のソースと保守用スレッドが含まれるため、削除できません。",
       },
       confirmations: {
         removeTitle: "プロジェクトを削除しますか？",
@@ -2041,7 +2040,7 @@ export const ja: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "ホストが接続されていません",
-        removeFailed: "一部のワークスペースの削除に失敗しました",
+        removeFailed: "一部のスレッドの削除に失敗しました",
         updateHostToRemove: "プロジェクトを削除するにはホストを更新してください。",
       },
       empty: {
@@ -2064,46 +2063,46 @@ export const ja: TranslationResources = {
         pending: "保留中: {{count}}",
       },
       actions: {
-        menu: "ワークスペースアクション",
-        newWorkspace: "新しいワークスペース",
+        menu: "スレッドアクション",
+        newWorkspace: "新しいスレッド",
         showMore: "さらに表示",
         showLess: "表示を減らす",
-        createWorkspaceFor: "{{projectName}}の新しいワークスペースを作成",
+        createWorkspaceFor: "{{projectName}}の新しいスレッドを作成",
         copyPath: "パスをコピー",
         copyBranchName: "ブランチ名をコピー",
-        rename: "ワークスペースの名前を変更",
+        rename: "スレッドの名前を変更",
         pin: "上部に固定",
         unpin: "固定解除",
         archive: "アーカイブ",
-        archiveWorkspace: "ワークスペースをアーカイブ",
+        archiveWorkspace: "スレッドをアーカイブ",
         hideFromSidebar: "サイドバーから非表示",
         archiving: "アーカイブ中...",
         hiding: "非表示にしています...",
       },
       confirmations: {
-        hideTitle: "ワークスペースを非表示にしますか？",
+        hideTitle: "スレッドを非表示にしますか？",
         hideMessage:
           '"{{workspaceName}}"をサイドバーから非表示にしますか？\n\nディスク上のファイルは変更されません。',
         hideConfirm: "非表示",
         cancel: "キャンセル",
       },
       rename: {
-        title: "ワークスペースの名前を変更",
+        title: "スレッドの名前を変更",
         submit: "名前を変更",
         invalidBranchName: "無効なブランチ名",
       },
       toasts: {
-        workspacePathUnavailable: "ワークスペースパスが利用できません",
+        workspacePathUnavailable: "スレッドパスが利用できません",
         pathCopied: "パスをコピーしました",
         branchNameCopied: "ブランチ名をコピーしました",
         hostDisconnected: "ホストが接続されていません",
-        hideFailed: "ワークスペースの非表示に失敗しました",
-        archiveFailed: "ワークスペースのアーカイブに失敗しました",
+        hideFailed: "スレッドの非表示に失敗しました",
+        archiveFailed: "スレッドのアーカイブに失敗しました",
       },
     },
   },
   newWorkspace: {
-    title: "新しいワークスペース",
+    title: "新しいスレッド",
     create: "作成",
     isolation: {
       local: "ローカル",
@@ -2359,7 +2358,7 @@ export const ja: TranslationResources = {
     openPath: "パスを開く",
   },
   branchSwitcher: {
-    triggerTooltip: "ワークスペースのブランチを切り替え",
+    triggerTooltip: "スレッドのブランチを切り替え",
     currentBranch: "現在のブランチ: {{branchName}}。押してブランチを切り替えてください。",
     placeholder: "ブランチを切り替え...",
     searchPlaceholder: "ブランチをフィルタ...",
@@ -2378,7 +2377,7 @@ export const ja: TranslationResources = {
     stashRestored: "スタッシュした変更を復元しました",
   },
   agentAutocomplete: {
-    searchingWorkspace: "ワークスペースを検索中...",
+    searchingWorkspace: "スレッドを検索中...",
     loadingCommands: "コマンドを読み込み中...",
     noFiles: "ファイルまたはディレクトリが見つかりません",
     noCommands: "コマンドが見つかりません",
@@ -2398,14 +2397,14 @@ export const ja: TranslationResources = {
     dialogFilterName: "画像",
   },
   workspaceSetup: {
-    title: "ワークスペースを作成",
+    title: "スレッドを作成",
     errors: {
       failedCreateWorktree: "ワークツリーの作成に失敗しました",
       failedOpenProject: "プロジェクトを開けませんでした",
       selectModel: "モデルを選択してください",
       hostDisconnected: "ホストが接続されていません",
-      pendingRequired: "保留中のワークスペースセットアップがありません",
-      composerStateRequired: "ワークスペースセットアップのコンポーザー状態が必要です",
+      pendingRequired: "保留中のスレッドセットアップがありません",
+      composerStateRequired: "スレッドセットアップのコンポーザー状態が必要です",
     },
   },
   onboarding: {
@@ -2447,7 +2446,7 @@ export const ja: TranslationResources = {
           label: "オーケストレーション",
           title: "エージェントに Vorteo を使わせる",
           description:
-            "エージェントがワークスペースを作成し、ほかのエージェントとやり取りできるようにします",
+            "エージェントがスレッドを作成し、ほかのエージェントとやり取りできるようにします",
         },
         phone: {
           label: "モバイル",
@@ -2535,7 +2534,7 @@ export const ja: TranslationResources = {
       modelDefaultsLoading: "モデルのデフォルトをまだ読み込んでいます",
       waitingForModels: "モデルの読み込みが完了すると、メッセージが送信されます。",
       noModelAvailable: "選択したプロバイダーで利用可能なモデルがありません",
-      workspaceDirectoryNotFound: "ワークスペースディレクトリが見つかりません",
+      workspaceDirectoryNotFound: "スレッドディレクトリが見つかりません",
       hostDisconnected: "ホストが接続されていません",
     },
   },
@@ -2841,7 +2840,7 @@ export const ja: TranslationResources = {
           source: "ソース",
         },
       },
-      directoryMissing: "ワークスペースディレクトリが見つかりません。",
+      directoryMissing: "スレッドディレクトリが見つかりません。",
       loading: "ファイルを読み込み中...",
       noPreview: "プレビューが利用できません",
       binaryPreviewUnavailable: "バイナリプレビューが利用できません",
@@ -2875,15 +2874,15 @@ export const ja: TranslationResources = {
     },
     files: {
       label: "ファイル",
-      subtitle: "ワークスペースのファイル",
-      tooltip: "ワークスペースのファイルを参照",
+      subtitle: "スレッドのファイル",
+      tooltip: "スレッドのファイルを参照",
       chooseFile: "ファイルを選択",
     },
     sharedFiles: {
       incomplete: "一部のスレッドの履歴を読み取れませんでした。",
       label: "共有ファイル",
-      subtitle: "このワークスペースで共有されたファイル",
-      tooltip: "このワークスペースのスレッドで共有されたファイルを参照",
+      subtitle: "このスレッドで共有されたファイル",
+      tooltip: "このスレッドで共有されたファイルを参照",
       filterLabel: "種類",
       filterAll: "すべて",
       filterImages: "画像",
@@ -2920,7 +2919,7 @@ export const ja: TranslationResources = {
       commitSubtitle: "コミット差分",
       uncommittedSubtitle: "未コミットの変更",
       baseSubtitle: "{{baseRef}} との比較",
-      directoryMissing: "ワークスペースディレクトリが見つかりません。",
+      directoryMissing: "スレッドディレクトリが見つかりません。",
       empty: "変更はありません",
       loadError: "差分の読み込みに失敗しました",
       capabilityMissing: "コミット差分を表示するにはホストを更新してください。",
@@ -3061,8 +3060,7 @@ export const ja: TranslationResources = {
       sending: "フィードバックを送信中 ({{count}})",
       chooseAgent: "スレッドを選択",
       sent: "{{recipient}} にフィードバックを送信しました",
-      "no-agents":
-        "フィードバックを送信するには、このワークスペースでエージェントタブを開いてください。",
+      "no-agents": "フィードバックを送信するには、このスレッドでエージェントタブを開いてください。",
       disconnected: "フィードバックを送信するにはホストに接続してください。",
       "no-context": "保存したコメントはこの差分と一致しなくなりました。",
       failed: "フィードバックを送信できませんでした。もう一度お試しください。",
@@ -3259,7 +3257,7 @@ export const ja: TranslationResources = {
       agents: "エージェント",
       metadata: "メタデータ",
       voice: "音声",
-      workspaces: "ワークスペース",
+      workspaces: "スレッド",
       providers: "プロバイダー",
       usage: "使用状況",
       terminals: "ターミナル",
@@ -3270,12 +3268,12 @@ export const ja: TranslationResources = {
     metadataGeneration: {
       title: "スレッドの自動命名",
       description:
-        "ワークスペースのタイトル、ブランチ名、コミットメッセージ、プルリクエストの下書きに使用するモデルを選択します",
+        "スレッドのタイトル、ブランチ名、コミットメッセージ、プルリクエストの下書きに使用するモデルを選択します",
       selection: "モデル選択",
       automatic: "自動",
       preferred: "手動",
       automaticHint:
-        "Claude のスレッドはそのアカウントの Haiku が名前を付けます。その他のスレッドは最初の行を使います。新しいワークスペースのタイトルとブランチ名には最初のスレッドのアカウントを使います。",
+        "Claude のスレッドはそのアカウントの Haiku が名前を付けます。その他のスレッドは最初の行を使います。新しいスレッドのタイトルとブランチ名には最初のスレッドのアカウントを使います。",
       preferredHint:
         "設定したモデルがすべてのアカウントのスレッドの名前とメタデータを作成します。スレッドの自動命名には、ツールを使わずに実行できるモデルのみを使用します。",
       model: "モデル",
@@ -3624,7 +3622,7 @@ export const ja: TranslationResources = {
       },
       sections: {
         general: "一般",
-        workspaces: "プロジェクト＆ワークスペース",
+        workspaces: "プロジェクト＆スレッド",
         tabsPanes: "タブ＆ペイン",
         layout: "レイアウト",
         agentInput: "エージェント入力",
@@ -3632,15 +3630,15 @@ export const ja: TranslationResources = {
       help: {
         toggleFocusMode: "フォーカスモードを切り替え",
         openProject: "プロジェクトを開く",
-        newWorkspace: "新しいワークスペース",
+        newWorkspace: "新しいスレッド",
         newWorktree: "新しいワークツリー",
-        archiveWorkspace: "ワークスペースをアーカイブ",
+        archiveWorkspace: "スレッドをアーカイブ",
         newTab: "新しいタブ",
         closeCurrentTab: "現在のタブを閉じる",
-        jumpToWorkspace: "ワークスペースにジャンプ",
+        jumpToWorkspace: "スレッドにジャンプ",
         jumpToTab: "タブにジャンプ",
-        previousWorkspace: "前のワークスペース",
-        nextWorkspace: "次のワークスペース",
+        previousWorkspace: "前のスレッド",
+        nextWorkspace: "次のスレッド",
         previousTab: "前のタブ",
         nextTab: "次のタブ",
         splitPaneRight: "右にペインを分割",
@@ -3749,7 +3747,7 @@ export const ja: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "my-workspace",
+          workspaceName: "my-thread",
         },
       },
       notFound: "ホストが見つかりません",
@@ -3866,7 +3864,7 @@ export const ja: TranslationResources = {
         },
       },
       workspaces: {
-        unavailable: "ワークスペースを管理するにはこのホストに接続してください",
+        unavailable: "スレッドを管理するにはこのホストに接続してください",
       },
       terminalProfiles: {
         unavailable: "ターミナルプロファイルを管理するにはこのホストに接続してください",
@@ -4104,7 +4102,7 @@ export const ja: TranslationResources = {
       system: {
         title: "Vorteo System について",
         description:
-          "このプロジェクトは、この Vorteo インストールを改良するためのものです。インストールのビルド元となったチェックアウトを基にしており、Vorteo :: Mechanic など、デーモンが管理する保守用ワークスペースも含みます。デーモンが再作成し、依存しているため、削除や名前の変更はできません。",
+          "このプロジェクトは、この Vorteo インストールを改良するためのものです。インストールのビルド元となったチェックアウトを基にしており、Vorteo :: Mechanic など、デーモンが管理する保守用スレッドも含みます。デーモンが再作成し、依存しているため、削除や名前の変更はできません。",
       },
       readFailures: {
         invalidTitle: "{{file}}を解析できませんでした",

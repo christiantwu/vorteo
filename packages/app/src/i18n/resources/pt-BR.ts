@@ -138,7 +138,7 @@ export const ptBR: TranslationResources = {
       daemonClientUnavailable: "Cliente do daemon indisponível",
       daemonClientDisconnected: "O cliente do daemon está desconectado",
       noFileFound: "Nenhum arquivo encontrado para {{token}}",
-      folderOutsideWorkspace: "{{path}} está fora deste workspace",
+      folderOutsideWorkspace: "{{path}} está fora desta conversa",
       unexpectedDictationError: "Ocorreu um erro inesperado ao processar o ditado.",
       hostConnectionLost: "Conexão com o host perdida. Tente novamente quando reconectar.",
       hostRequestTimeout: "O host não respondeu a tempo. Verifique a conexão e tente novamente.",
@@ -160,13 +160,13 @@ export const ptBR: TranslationResources = {
       close: "Fechar menu",
     },
     commandCenter: {
-      placeholder: "Buscar comandos, arquivos, espaços de trabalho e agentes...",
+      placeholder: "Buscar comandos, arquivos e conversas...",
       filePlaceholder: "Pesquisar arquivos...",
       searchingFiles: "Pesquisando arquivos...",
       noMatches: "Nenhuma correspondência",
       actions: "Ações",
       files: "Arquivos",
-      workspaces: "Espaços de trabalho",
+      workspaces: "Conversas de nível superior",
       agents: "Conversas",
       newAgent: "Nova conversa",
       open: "Abrir {{name}}",
@@ -476,9 +476,9 @@ export const ptBR: TranslationResources = {
       copyMessage: "Copiar mensagem",
       forkMenu: "Bifurcar a conversa a partir daqui",
       forkInNewTab: "Bifurcar em uma nova aba",
-      forkInNewWorkspace: "Bifurcar em um novo workspace",
+      forkInNewWorkspace: "Bifurcar em uma nova conversa",
       forkUnavailable: "Atualize o host para usar isto.",
-      forkMissingWorkspace: "Este agente não está em um workspace.",
+      forkMissingWorkspace: "Esta conversa não pode ser bifurcada daqui.",
       forkFailed: "Falha ao bifurcar a conversa",
       openFile: "Abrir arquivo",
       copied: "Copiado",
@@ -1042,7 +1042,7 @@ export const ptBR: TranslationResources = {
     searchPlaceholder: "Buscar sessões...",
     scope: {
       host: "Sessões em {{host}}",
-      workspace: "Este workspace",
+      workspace: "Esta conversa",
     },
     filters: {
       all: "Tudo",
@@ -1076,33 +1076,33 @@ export const ptBR: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "Carregando workspace",
+      loading: "Carregando conversa",
       connecting: "Conectando",
       hostOffline: "{{hostName}} está offline",
       cannotReachHost: "Não é possível acessar {{hostName}}",
       hostStatus: "Status do host: {{status}}",
-      needsHostUpgrade: "Atualize o host para restaurar este workspace",
+      needsHostUpgrade: "Atualize o host para restaurar esta conversa",
       manageHost: "Gerenciar host",
       recovery: {
-        archivedTitle: "Workspace arquivado",
+        archivedTitle: "Conversa arquivada",
         restoreDescription:
           "Restaure {{workspaceName}} para voltar aos seus agentes. A worktree usará a branch {{branch}}.",
         restoreWithoutBranchDescription:
           "Restaure {{workspaceName}} para voltar aos seus agentes. Uma nova branch partirá da base salva ou da branch padrão do repositório.",
         unarchiveDescription:
-          "{{workspaceName}} está arquivado. Desarquive-o para abri-lo novamente.",
+          "{{workspaceName}} está arquivada. Desarquive-a para abri-la novamente.",
         keptFiles: "Os arquivos dele foram mantidos.",
         keptNamedFiles: "Os arquivos dele foram mantidos: {{files}}",
         restoreAction: "Restaurar",
         unarchiveAction: "Desarquivar",
-        restoringTitle: "Restaurando workspace",
+        restoringTitle: "Restaurando conversa",
         restoringAction: "Restaurando...",
-        unavailableTitle: "Workspace indisponível",
-        checkFailedTitle: "Não foi possível verificar o workspace",
+        unavailableTitle: "Conversa indisponível",
+        checkFailedTitle: "Não foi possível verificar a conversa",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "Scripts do workspace",
+      scriptsAccessibility: "Scripts da conversa",
       copyPath: "Copiar caminho",
       copyBranchName: "Copiar nome da branch",
       copied: "Copiado",
@@ -1162,7 +1162,7 @@ export const ptBR: TranslationResources = {
         noVisibleFiles: "Nenhum arquivo visível",
       },
       states: {
-        unavailable: "Workspace indisponível",
+        unavailable: "Conversa indisponível",
         loading: "Carregando arquivos...",
       },
       errors: {
@@ -1179,12 +1179,12 @@ export const ptBR: TranslationResources = {
       },
     },
     setup: {
-      updateHost: "Atualize o host para ver os detalhes da configuração do espaço de trabalho",
+      updateHost: "Atualize o host para ver os detalhes da configuração da conversa",
       descriptor: {
         label: "Configuração",
         completed: "Configuração concluída",
         failed: "Falha na configuração",
-        workspace: "Configuração do workspace",
+        workspace: "Configuração da conversa",
         blocked: "Configuração bloqueada",
       },
       status: {
@@ -1194,20 +1194,20 @@ export const ptBR: TranslationResources = {
         waiting: "Aguardando saída da configuração",
         blocked: "Bloqueado",
       },
-      waiting: "Configurando workspace...",
+      waiting: "Configurando conversa...",
       blocked: {
         title: "A configuração não foi executada",
         description:
           "Este PR vem de {{repository}}, um repositório diferente. A configuração e os scripts podem executar código que você não revisou.",
         run: "Executar configuração",
-        runFailed: "Falha ao executar a configuração do workspace",
+        runFailed: "Falha ao executar a configuração da conversa",
       },
       empty: {
-        noCommands: "Nenhum comando de configuração foi executado para este workspace.",
+        noCommands: "Nenhum comando de configuração foi executado para esta conversa.",
       },
       accessibility: {
-        noCommands: "Nenhum comando de configuração foi executado para este workspace",
-        log: "Log de configuração do workspace",
+        noCommands: "Nenhum comando de configuração foi executado para esta conversa",
+        log: "Log de configuração da conversa",
       },
       log: {
         noOutput: "Nenhuma saída",
@@ -1216,7 +1216,7 @@ export const ptBR: TranslationResources = {
     browser: {
       unavailable: {
         title: "O navegador é exclusivo do desktop",
-        subtitle: "Abra este workspace no Electron para usar o navegador integrado.",
+        subtitle: "Abra esta conversa no Electron para usar o navegador integrado.",
       },
       session: "Sessão do navegador {{browserId}}",
       controls: {
@@ -1271,15 +1271,15 @@ export const ptBR: TranslationResources = {
       fallback: {
         newAgent: "Nova conversa",
         setup: "Configuração",
-        workspaceSetup: "Configuração do workspace",
+        workspaceSetup: "Configuração da conversa",
         terminal: "Terminal",
         browser: "Navegador",
         agent: "Conversa",
-        workspace: "Workspace",
+        workspace: "Conversa",
       },
       switcher: {
         trigger: "Alternar abas ({{count}} abertas)",
-        title: "Abas do workspace",
+        title: "Abas da conversa",
         searchPlaceholder: "Buscar abas",
       },
       menu: {
@@ -1376,24 +1376,24 @@ export const ptBR: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "Ações do workspace",
-        workspaceTools: "Ferramentas do workspace",
-        workspaceActionsUnhealthy: "Ações do workspace, há um serviço com problema",
-        workspaceActionsRunning: "Ações do workspace, há um script em execução",
-        workspaceActionsChanged: "Ações do workspace, há arquivos alterados",
+        workspaceActions: "Ações da conversa",
+        workspaceTools: "Ferramentas da conversa",
+        workspaceActionsUnhealthy: "Ações da conversa, há um serviço com problema",
+        workspaceActionsRunning: "Ações da conversa, há um script em execução",
+        workspaceActionsChanged: "Ações da conversa, há arquivos alterados",
         newAgent: "Nova conversa",
         newTerminal: "Novo terminal",
         newBrowser: "Nova aba de navegador",
         importSession: "Importar sessão",
-        copyPath: "Copiar caminho do workspace",
+        copyPath: "Copiar caminho da conversa",
         copyBranchName: "Copiar nome da branch",
         showSetup: "Mostrar configuração",
       },
       toasts: {
-        workspacePathUnavailable: "O caminho do workspace ainda não está disponível",
+        workspacePathUnavailable: "O caminho da conversa ainda não está disponível",
         branchNameUnavailable: "Nome da branch indisponível",
-        terminalQueued: "Preparando workspace, abrindo terminal quando estiver pronto...",
-        workspacePathCopiedLabel: "Caminho do workspace",
+        terminalQueued: "Preparando conversa, abrindo terminal quando estiver pronto...",
+        workspacePathCopiedLabel: "Caminho da conversa",
         branchNameCopiedLabel: "Nome da branch",
       },
     },
@@ -1409,7 +1409,7 @@ export const ptBR: TranslationResources = {
         view: "Ver terminal",
       },
       accessibility: {
-        trigger: "Scripts do workspace",
+        trigger: "Scripts da conversa",
         openService: "Ver serviço {{scriptName}}",
         viewTerminal: "Ver terminal de {{scriptName}}",
         runScript: "Executar script {{scriptName}}",
@@ -1480,7 +1480,7 @@ export const ptBR: TranslationResources = {
           success: "Atualizado",
         },
         archive: {
-          label: "Arquivar workspace",
+          label: "Arquivar conversa",
           pending: "Arquivando...",
           success: "Arquivado",
         },
@@ -1547,7 +1547,7 @@ export const ptBR: TranslationResources = {
           mergePrNoGithub:
             "Merge da PR não está disponível agora porque o GitHub não está conectado",
           archiveNotWorktree:
-            "Arquivar não está disponível aqui porque este workspace não foi criado como um worktree do Vorteo",
+            "Arquivar não está disponível aqui porque esta conversa não foi criada como um worktree do Vorteo",
           mergePrNoForge:
             "Merge da {{noun}} não está disponível agora porque o {{brand}} não está conectado",
           mergePrMissing: "Merge da PR não está disponível porque ainda não há uma pull request",
@@ -1646,7 +1646,7 @@ export const ptBR: TranslationResources = {
         modifiedFile: "Modificado",
         commits: {
           title: "Commits",
-          countLabel: "{{count}} commits do espaço de trabalho",
+          countLabel: "{{count}} commits nesta conversa",
           noneAhead: "Ainda não há commits à frente de {{baseRef}}",
           fileDiffEmpty: "Nenhuma alteração para exibir",
           fileDiffError: "Falha ao carregar diff do arquivo",
@@ -1658,9 +1658,9 @@ export const ptBR: TranslationResources = {
       openInEditor: {
         open: "Abrir",
         chooseEditor: "Escolher editor",
-        openIn: "Abrir workspace em {{target}}",
+        openIn: "Abrir conversa em {{target}}",
         openFileIn: "Abrir {{fileName}} em {{target}}",
-        failedOpen: "Falha ao abrir workspace",
+        failedOpen: "Falha ao abrir conversa",
       },
       pr: {
         actions: {
@@ -1819,8 +1819,8 @@ export const ptBR: TranslationResources = {
       save: "Salvar",
       delete: "Excluir",
       deleteTitle: "Excluir {{name}}?",
-      deleteMessage_one: "Isso remove a etiqueta de {{count}} workspace neste host.",
-      deleteMessage_other: "Isso remove a etiqueta de {{count}} workspaces neste host.",
+      deleteMessage_one: "Isso remove a etiqueta de {{count}} conversa neste host.",
+      deleteMessage_other: "Isso remove a etiqueta de {{count}} conversas neste host.",
       offline: "Este host está offline.",
       updateHost: "Atualize este host para gerenciar etiquetas.",
     },
@@ -1925,7 +1925,7 @@ export const ptBR: TranslationResources = {
       show: "Mostrar {{count}} conversas",
       hide: "Ocultar conversas",
       untitled: "Conversa sem título",
-      foldHint: "{{count}} conversas. Toque no número para abri-las sob este espaço de trabalho.",
+      foldHint: "{{count}} conversas. Toque no número para abri-las sob esta conversa.",
       openQuestions: "{{count}} perguntas abertas",
       migratedFromDevBadge: "Importada",
       migratedFromDevTooltip: "Conversa importada",
@@ -1950,7 +1950,7 @@ export const ptBR: TranslationResources = {
         created: "Criação",
         manual: "Manual",
         lastPrompt: "Último prompt",
-        updateHost: "Atualize os hosts para ordenar os espaços de trabalho",
+        updateHost: "Atualize os hosts para ordenar as conversas",
       },
       grouping: {
         label: "Agrupamento",
@@ -1991,8 +1991,8 @@ export const ptBR: TranslationResources = {
       },
     },
     filterEmpty: {
-      title: "Nenhum espaço de trabalho corresponde",
-      description: "Altere ou limpe os filtros da barra lateral para ver espaços de trabalho.",
+      title: "Nenhuma conversa corresponde",
+      description: "Altere ou limpe os filtros da barra lateral para ver conversas.",
       clear: "Limpar filtros",
     },
     pinned: {
@@ -2012,7 +2012,7 @@ export const ptBR: TranslationResources = {
     },
     actions: {
       addProject: "Adicionar projeto",
-      newWorkspace: "Novo workspace",
+      newWorkspace: "Nova conversa",
       hosts: "Hosts",
       settings: "Configurações",
       closeSidebar: "Fechar barra lateral",
@@ -2047,7 +2047,7 @@ export const ptBR: TranslationResources = {
         collapse: "Recolher {{name}}",
         expand: "Expandir {{name}}",
         newFolder: "Nova pasta",
-        newWorkspaceFolder: "Nova pasta de workspaces",
+        newWorkspaceFolder: "Nova pasta de conversas",
         newSubfolder: "Nova pasta dentro",
         rename: "Renomear pasta",
         delete: "Excluir pasta",
@@ -2083,7 +2083,7 @@ export const ptBR: TranslationResources = {
         remove: "Remover projeto",
         removing: "Removendo...",
         removeBlockedSystem:
-          "O Vorteo System guarda o código-fonte e os espaços de trabalho de manutenção desta instalação, então não pode ser removido.",
+          "O Vorteo System guarda o código-fonte e as conversas de manutenção desta instalação, então não pode ser removido.",
       },
       confirmations: {
         removeTitle: "Remover projeto?",
@@ -2094,7 +2094,7 @@ export const ptBR: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "Host não está conectado",
-        removeFailed: "Falha ao remover alguns workspaces",
+        removeFailed: "Falha ao remover algumas conversas",
         updateHostToRemove: "Atualize o host para remover projetos.",
       },
       empty: {
@@ -2117,46 +2117,46 @@ export const ptBR: TranslationResources = {
         pending: "Pendentes: {{count}}",
       },
       actions: {
-        menu: "Ações do workspace",
-        newWorkspace: "Novo workspace",
+        menu: "Ações da conversa",
+        newWorkspace: "Nova conversa",
         showMore: "Mostrar mais",
         showLess: "Mostrar menos",
-        createWorkspaceFor: "Criar um novo workspace para {{projectName}}",
+        createWorkspaceFor: "Criar uma nova conversa para {{projectName}}",
         copyPath: "Copiar caminho",
         copyBranchName: "Copiar nome da branch",
-        rename: "Renomear workspace",
+        rename: "Renomear conversa",
         pin: "Fixar no topo",
         unpin: "Desafixar",
         archive: "Arquivar",
-        archiveWorkspace: "Arquivar workspace",
+        archiveWorkspace: "Arquivar conversa",
         hideFromSidebar: "Ocultar da barra lateral",
         archiving: "Arquivando...",
         hiding: "Ocultando...",
       },
       confirmations: {
-        hideTitle: "Ocultar workspace?",
+        hideTitle: "Ocultar conversa?",
         hideMessage:
           'Ocultar "{{workspaceName}}" da barra lateral?\n\nOs arquivos no disco não serão alterados.',
         hideConfirm: "Ocultar",
         cancel: "Cancelar",
       },
       rename: {
-        title: "Renomear workspace",
+        title: "Renomear conversa",
         submit: "Renomear",
         invalidBranchName: "Nome de branch inválido",
       },
       toasts: {
-        workspacePathUnavailable: "Caminho do workspace indisponível",
+        workspacePathUnavailable: "Caminho da conversa indisponível",
         pathCopied: "Caminho copiado",
         branchNameCopied: "Nome da branch copiado",
         hostDisconnected: "Host não está conectado",
-        hideFailed: "Falha ao ocultar workspace",
-        archiveFailed: "Falha ao arquivar workspace",
+        hideFailed: "Falha ao ocultar conversa",
+        archiveFailed: "Falha ao arquivar conversa",
       },
     },
   },
   newWorkspace: {
-    title: "Novo workspace",
+    title: "Nova conversa",
     create: "Criar",
     isolation: {
       local: "Local",
@@ -2414,7 +2414,7 @@ export const ptBR: TranslationResources = {
     openPath: "Abrir caminho",
   },
   branchSwitcher: {
-    triggerTooltip: "Trocar branch do workspace",
+    triggerTooltip: "Trocar branch da conversa",
     currentBranch: "Branch atual: {{branchName}}. Pressione para trocar de branch.",
     placeholder: "Trocar branch...",
     searchPlaceholder: "Filtrar branches...",
@@ -2433,7 +2433,7 @@ export const ptBR: TranslationResources = {
     stashRestored: "Alterações em stash restauradas",
   },
   agentAutocomplete: {
-    searchingWorkspace: "Buscando workspace...",
+    searchingWorkspace: "Buscando conversa...",
     loadingCommands: "Carregando comandos...",
     noFiles: "Nenhum arquivo ou diretório encontrado",
     noCommands: "Nenhum comando encontrado",
@@ -2453,14 +2453,14 @@ export const ptBR: TranslationResources = {
     dialogFilterName: "Imagens",
   },
   workspaceSetup: {
-    title: "Criar workspace",
+    title: "Criar conversa",
     errors: {
       failedCreateWorktree: "Falha ao criar worktree",
       failedOpenProject: "Falha ao abrir projeto",
       selectModel: "Selecione um modelo",
       hostDisconnected: "Host não está conectado",
-      pendingRequired: "Nenhuma configuração de workspace está pendente",
-      composerStateRequired: "O estado do composer da configuração do workspace é obrigatório",
+      pendingRequired: "Nenhuma configuração de conversa está pendente",
+      composerStateRequired: "O estado do composer da configuração da conversa é obrigatório",
     },
   },
   onboarding: {
@@ -2501,7 +2501,7 @@ export const ptBR: TranslationResources = {
         orchestration: {
           label: "Orquestração",
           title: "Deixe os agentes usarem o Vorteo",
-          description: "Deixe seus agentes criarem workspaces e conversarem com outros agentes",
+          description: "Deixe seus agentes criarem conversas e conversarem com outros agentes",
         },
         phone: {
           label: "Celular",
@@ -2589,7 +2589,7 @@ export const ptBR: TranslationResources = {
       modelDefaultsLoading: "Os modelos padrão ainda estão carregando",
       waitingForModels: "Sua mensagem será enviada quando os modelos terminarem de carregar.",
       noModelAvailable: "Nenhum modelo disponível para o provedor selecionado",
-      workspaceDirectoryNotFound: "Diretório do workspace não encontrado",
+      workspaceDirectoryNotFound: "Diretório da conversa não encontrado",
       hostDisconnected: "Host não está conectado",
     },
   },
@@ -2895,7 +2895,7 @@ export const ptBR: TranslationResources = {
           source: "Fonte",
         },
       },
-      directoryMissing: "Diretório do workspace não encontrado.",
+      directoryMissing: "Diretório da conversa não encontrado.",
       loading: "Carregando arquivo...",
       noPreview: "Nenhuma prévia disponível",
       binaryPreviewUnavailable: "Prévia binária indisponível",
@@ -2929,15 +2929,15 @@ export const ptBR: TranslationResources = {
     },
     files: {
       label: "Arquivos",
-      subtitle: "Arquivos do espaço de trabalho",
-      tooltip: "Explorar arquivos do espaço de trabalho",
+      subtitle: "Arquivos da conversa",
+      tooltip: "Explorar arquivos da conversa",
       chooseFile: "Escolha um arquivo",
     },
     sharedFiles: {
       incomplete: "Não foi possível ler o histórico de algumas conversas.",
       label: "Arquivos compartilhados",
-      subtitle: "Arquivos compartilhados neste espaço de trabalho",
-      tooltip: "Explorar os arquivos compartilhados nas conversas deste espaço de trabalho",
+      subtitle: "Arquivos compartilhados nesta conversa",
+      tooltip: "Explorar os arquivos compartilhados nesta conversa",
       filterLabel: "Tipo",
       filterAll: "Todos",
       filterImages: "Imagens",
@@ -2973,7 +2973,7 @@ export const ptBR: TranslationResources = {
       commitSubtitle: "Diff do commit",
       uncommittedSubtitle: "Alterações não commitadas",
       baseSubtitle: "Comparado com {{baseRef}}",
-      directoryMissing: "Diretório do workspace não encontrado.",
+      directoryMissing: "Diretório da conversa não encontrado.",
       empty: "Nenhuma alteração",
       loadError: "Falha ao carregar diff",
       capabilityMissing: "Atualize o host para ver diffs de commits.",
@@ -3115,7 +3115,7 @@ export const ptBR: TranslationResources = {
       sending: "Enviando comentários ({{count}})",
       chooseAgent: "Escolher uma conversa",
       sent: "Comentários enviados para {{recipient}}",
-      "no-agents": "Abra uma aba de agente neste espaço de trabalho para enviar comentários.",
+      "no-agents": "Abra uma aba de conversa aqui para enviar comentários.",
       disconnected: "Conecte-se ao host para enviar comentários.",
       "no-context": "Os comentários salvos não correspondem mais a este diff.",
       failed: "Falha ao enviar comentários. Tente novamente.",
@@ -3312,7 +3312,7 @@ export const ptBR: TranslationResources = {
       agents: "Agentes",
       metadata: "Metadados",
       voice: "Voz",
-      workspaces: "Workspaces",
+      workspaces: "Conversas",
       providers: "Provedores",
       usage: "Uso",
       terminals: "Terminais",
@@ -3323,12 +3323,12 @@ export const ptBR: TranslationResources = {
     metadataGeneration: {
       title: "Nomear threads automaticamente",
       description:
-        "Escolha o modelo usado pelo Vorteo para títulos de espaços de trabalho, nomes de branches, mensagens de commit e rascunhos de pull request",
+        "Escolha o modelo usado pelo Vorteo para títulos de conversas, nomes de branches, mensagens de commit e rascunhos de pull request",
       selection: "Seleção de modelo",
       automatic: "Automática",
       preferred: "Manual",
       automaticHint:
-        "O Haiku nomeia as threads do Claude com a conta da própria thread. As demais mantêm a primeira linha. O título do novo espaço de trabalho e o nome da branch usam a conta da primeira thread.",
+        "O Haiku nomeia as threads do Claude com a conta da própria thread. As demais mantêm a primeira linha. O título e o nome da branch de uma nova conversa usam a conta dessa conversa.",
       preferredHint:
         "Os modelos configurados geram nomes e metadados para threads de todas as contas. A nomeação automática de threads usa apenas modelos que podem funcionar sem ferramentas.",
       model: "Modelo",
@@ -3682,7 +3682,7 @@ export const ptBR: TranslationResources = {
       },
       sections: {
         general: "Geral",
-        workspaces: "Projetos e workspaces",
+        workspaces: "Projetos e conversas",
         tabsPanes: "Abas e painéis",
         layout: "Layout",
         agentInput: "Entrada do agente",
@@ -3690,15 +3690,15 @@ export const ptBR: TranslationResources = {
       help: {
         toggleFocusMode: "Alternar modo de foco",
         openProject: "Abrir projeto",
-        newWorkspace: "Novo workspace",
+        newWorkspace: "Nova conversa",
         newWorktree: "Novo worktree",
-        archiveWorkspace: "Arquivar workspace",
+        archiveWorkspace: "Arquivar conversa",
         newTab: "Nova aba",
         closeCurrentTab: "Fechar aba atual",
-        jumpToWorkspace: "Ir para workspace",
+        jumpToWorkspace: "Ir para conversa",
         jumpToTab: "Ir para aba",
-        previousWorkspace: "Workspace anterior",
-        nextWorkspace: "Próximo workspace",
+        previousWorkspace: "Conversa anterior",
+        nextWorkspace: "Próxima conversa",
         previousTab: "Aba anterior",
         nextTab: "Próxima aba",
         splitPaneRight: "Dividir painel à direita",
@@ -3806,7 +3806,7 @@ export const ptBR: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "my-workspace",
+          workspaceName: "my-thread",
         },
       },
       notFound: "Host não encontrado",
@@ -3923,7 +3923,7 @@ export const ptBR: TranslationResources = {
         },
       },
       workspaces: {
-        unavailable: "Conecte-se a este host para gerenciar workspaces",
+        unavailable: "Conecte-se a este host para gerenciar conversas",
       },
       terminalProfiles: {
         unavailable: "Conecte-se a este host para gerenciar perfis de terminal",
@@ -4161,7 +4161,7 @@ export const ptBR: TranslationResources = {
       system: {
         title: "Sobre o Vorteo System",
         description:
-          "Este projeto serve para evoluir esta instalação do Vorteo. Ele usa o checkout a partir do qual a instalação foi construída e também guarda espaços de trabalho de manutenção gerenciados pelo daemon, como o Vorteo :: Mechanic. O daemon o recria e depende dele, então ele não pode ser removido nem renomeado.",
+          "Este projeto serve para evoluir esta instalação do Vorteo. Ele usa o checkout a partir do qual a instalação foi construída e também guarda conversas de manutenção gerenciados pelo daemon, como o Vorteo :: Mechanic. O daemon o recria e depende dele, então ele não pode ser removido nem renomeado.",
       },
       readFailures: {
         invalidTitle: "Não foi possível analisar {{file}}",
