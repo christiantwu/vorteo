@@ -965,6 +965,7 @@ function ConnectionRow({
               would close a menu the owner has just opened. */}
           <ProviderReconnectControl
             serverId={signInServerId}
+            withdrawn={!account.enabled}
             providerId={signInId}
             name={name}
             usage={connection.signInUsage}
@@ -1790,8 +1791,9 @@ function ProviderConnectionActions({
   if (!canRemove && !removed)
     return fallback ? <Text style={settingsStyles.rowHint}>{fallback}</Text> : null;
   return (
-    <View>
+    <View style={styles.connectionActions}>
       <SettingsStatusLine
+        unclipped
         testID={`shared-provider-remove-error-${provider.id}-${environment.serverId}`}
         message={error ? toErrorMessage(error) : null}
       />
@@ -2039,6 +2041,8 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: CONTROL_HEIGHTS.md,
   },
   overflowHint: { flex: 1, marginTop: 0 },
+  // Stays inside the row, so a refusal wraps instead of running past its edge.
+  connectionActions: { flexShrink: 1, minWidth: 0 },
   removal: {
     flexDirection: "row",
     flexWrap: "wrap",

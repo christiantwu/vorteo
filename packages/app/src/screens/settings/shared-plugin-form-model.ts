@@ -1,6 +1,7 @@
 import equal from "fast-deep-equal";
 import { PluginIdSchema } from "@getpaseo/protocol/plugin-config";
 import type {
+  InstallationSettings,
   InstallationSettingsSnapshot,
   InstallationSettingsUpdate,
 } from "@getpaseo/protocol/installation-settings";
@@ -17,6 +18,26 @@ interface SharedPluginFormPorts {
   /** Reports a lost connection outside the form, which keeps no error text for it. */
   reportConnectionLost(error: unknown): void;
 }
+/** The current plugins, unless this one is no longer the definition the owner was looking at. */
+export function pluginsAsShown(settings: InstallationSettings, shown: InstallationPlugin) {
+  const current = settings.plugins?.find((entry) => entry.id === shown.id);
+  if (!current || !equal(current.source, shown.source))
+    throw new Error(`${shown.id} changed elsewhere. Review it before you try again.`);
+  return settings.plugins ?? [];
+}
+
+/** Turns plugins on, unless that would run a plugin the owner has not been shown. */
+export function enablePluginsAsShown(
+  settings: InstallationSettings,
+  shown: readonly InstallationPlugin[],
+) {
+  const runs = (plugins: readonly InstallationPlugin[]) =>
+    Object.fromEntries(plugins.map(({ id, source, enabled }) => [id, { source, enabled }]));
+  if (!equal(runs(settings.plugins ?? []), runs(shown)))
+    throw new Error("The plugins changed elsewhere. Review them before you turn plugins on.");
+  return { pluginsEnabled: true };
+}
+
 export type SharedPluginSourceKind = "managed" | "directory";
 type PluginSourceReview = ResolvedPluginSource | { kind: "directory"; id: string };
 

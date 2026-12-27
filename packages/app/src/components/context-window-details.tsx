@@ -83,7 +83,11 @@ export function ContextWindowDetails({
             refreshable={refreshable}
           />
           {showPlanUsage ? (
-            <ProviderUsageTooltipSection view={planUsage} activeProviderId={provider} />
+            <ProviderUsageTooltipSection
+              serverId={serverId}
+              view={planUsage}
+              activeProviderId={provider}
+            />
           ) : null}
         </>
       )}

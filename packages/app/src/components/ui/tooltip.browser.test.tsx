@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { Pressable, Text, View } from "react-native";
@@ -21,6 +21,22 @@ function Harness({ open }: { open?: boolean }) {
         <Pressable testID="tooltip-trigger" style={triggerStyle}>
           <Text>Details</Text>
         </Pressable>
+      </TooltipTrigger>
+      <TooltipContent>
+        <TooltipText label="Details" description="Conversation information" />
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** Pressing swaps the icon under the mouse, as Toggle replace does in Find. */
+function IconSwapHarness() {
+  const [on, setOn] = useState(false);
+  const toggle = useCallback(() => setOn((value) => !value), []);
+  return (
+    <Tooltip delayDuration={50}>
+      <TooltipTrigger testID="tooltip-trigger" style={triggerStyle} onPress={toggle}>
+        <View key={String(on)} style={iconBoxStyle} testID={on ? "icon-on" : "icon-off"} />
       </TooltipTrigger>
       <TooltipContent>
         <TooltipText label="Details" description="Conversation information" />
@@ -144,6 +160,23 @@ describe("Tooltip portal cleanup", () => {
     await expectRemoved();
     expect(document.activeElement).toBe(trigger);
   });
+
+  it("stays away after a click that swaps the icon until the mouse comes back", async () => {
+    flushSync(() => root.render(<IconSwapHarness />));
+    const trigger = document.querySelector('[data-testid="tooltip-trigger"]')!;
+    await userEvent.hover(trigger);
+    await expectVisible();
+    await userEvent.click(trigger);
+    await expect.poll(() => document.querySelector('[data-testid="icon-on"]')).not.toBeNull();
+    await expectRemoved();
+    // Well past the hover delay: the browser reports the mouse as entering the new icon.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(document.querySelectorAll('[role="tooltip"]').length).toBe(0);
+    await userEvent.unhover(trigger);
+    await userEvent.hover(trigger);
+    await expectVisible();
+  });
+
   it("keeps a disabled button inert while its wrapper exposes hover and keyboard guidance", async () => {
     const press = vi.fn();
     const longPress = vi.fn();
