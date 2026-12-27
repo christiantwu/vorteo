@@ -1,5 +1,6 @@
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { isConnectionToast } from "@/components/connection-toast";
+import { useRetainedPanelActive } from "@/components/retained-panel";
 
 import {
   FloatingHeaderOverlay,
@@ -135,7 +136,23 @@ interface ToastViewportProps {
   placement?: ToastViewportPlacement;
 }
 
-export function ToastViewport({ toast, onDismiss, placement }: ToastViewportProps) {
+/**
+ * On web a toast fades out as a copy of itself, and a hidden panel runs no animation: a toast that
+ * left while its panel hid would wait there and fade beside whatever the panel shows on return.
+ * So a hidden panel keeps the toast it had, and shows the current one when it returns.
+ */
+function useToastWhileShown(toast: ToastState | null): ToastState | null {
+  const active = useRetainedPanelActive();
+  const [last, setLast] = useState(toast);
+  if (!isWeb || active) {
+    if (last !== toast) setLast(toast);
+    return toast;
+  }
+  return last;
+}
+
+export function ToastViewport({ toast: current, onDismiss, placement }: ToastViewportProps) {
+  const toast = useToastWhileShown(current);
   const presentation = useMemo(() => {
     if (!toast || !isConnectionToast({ content: toast.content, testID: toast.testID })) {
       return toast;
