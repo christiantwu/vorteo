@@ -56,12 +56,23 @@ function checkLeaseHeld(
   return null;
 }
 
+function runtimeGoMatchesReservation(
+  ledger: GraphLiveLedger,
+  issue: number,
+  reservation: { plan: Plan; at: string },
+): boolean {
+  const go = ledger.runtimeGo?.[issue];
+  return Boolean(go && go.at === reservation.at && samePlanIdentity(go.plan, reservation.plan));
+}
+
 function clearPendingReservation(ledger: GraphLiveLedger, issue: number, token?: string): void {
   const current = ledger.graphLiveGoReservations?.[issue];
   if (current?.status !== "pending") return;
   if (token !== undefined && current.token !== token) return;
   delete ledger.graphLiveGoReservations?.[issue];
-  if (ledger.runtimeGo) delete ledger.runtimeGo[issue];
+  if (ledger.runtimeGo && runtimeGoMatchesReservation(ledger, issue, current)) {
+    delete ledger.runtimeGo[issue];
+  }
 }
 
 function classifyExistingGo(
@@ -78,7 +89,12 @@ function classifyExistingGo(
     return failed("Factory already recorded go for a different plan on this issue.");
   }
   if (reservation?.status === "pending") return "pending";
-  if (reservation?.status === "committed") return "committed";
+  if (reservation?.status === "committed") {
+    if (!runtimeGoMatchesReservation(ledger, issue, reservation)) {
+      return failed("Factory go record does not match the committed Clear to build reservation.");
+    }
+    return "committed";
+  }
   return hasExternalMirror ? "pending" : "committed";
 }
 
@@ -237,9 +253,14 @@ export function createAtomicClearToBuild({
           !reservations ||
           current?.status !== "pending" ||
           current.token !== verdict.token ||
+          current.at !== verdict.at ||
           !samePlanIdentity(current.plan, plan)
         ) {
           return failed("Clear to build reservation changed before settlement.");
+        }
+        if (!runtimeGoMatchesReservation(ledger, issue, current)) {
+          delete reservations[issue];
+          return failed("Clear to build go record changed or disappeared before settlement.");
         }
         const blocked = checkBuildPreconditions(ledger, {
           issue,

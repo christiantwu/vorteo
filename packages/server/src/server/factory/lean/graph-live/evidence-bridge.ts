@@ -337,6 +337,23 @@ function resolvePlanRevision(
   return ledger.graphLivePlans?.[issue]?.revision?.trim() ?? "";
 }
 
+function goReservationProblem(ledger: GraphLiveLedger, issue: number): string | null {
+  const reservation = ledger.graphLiveGoReservations?.[issue];
+  if (!reservation) return null;
+  if (reservation.status !== "committed") {
+    return "Clear to build reservation has not been committed.";
+  }
+  const runtimeGo = ledger.runtimeGo?.[issue];
+  if (
+    !runtimeGo ||
+    runtimeGo.at !== reservation.at ||
+    runtimeGo.plan.revision !== reservation.plan.revision
+  ) {
+    return "Clear to build go record is missing or does not match the committed reservation.";
+  }
+  return null;
+}
+
 function isSameBuild(
   prev: LiveBuildEvidenceRecord | undefined,
   next: { runId: string; planRevision: string; headSha: string; leadAgentId: string },
@@ -440,13 +457,8 @@ export function createFactoryEvidenceBridge({
         return Promise.resolve({ ok: false, reason: "Build runId is required." });
       }
       return mutate((ledger) => {
-        const reservation = ledger.graphLiveGoReservations?.[input.issue];
-        if (reservation && reservation.status !== "committed") {
-          return {
-            ok: false,
-            reason: "Clear to build reservation is still pending and not committed.",
-          };
-        }
+        const goProblem = goReservationProblem(ledger, input.issue);
+        if (goProblem) return { ok: false, reason: goProblem };
         const planRevision = resolvePlanRevision(ledger, input.issue, input.planRevision);
         if (!planRevision) {
           return { ok: false, reason: "A verified plan revision is required to record Build." };
@@ -823,10 +835,8 @@ export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): M
   const mergePull = toMergePull(pull);
   if (!pull.changes) return { kind: "queued", pull: mergePull };
 
-  const reservation = ledger.graphLiveGoReservations?.[issue];
-  if (reservation && reservation.status !== "committed") {
-    return { kind: "unavailable", reason: "Clear to build reservation has not been committed." };
-  }
+  const goProblem = goReservationProblem(ledger, issue);
+  if (goProblem) return { kind: "unavailable", reason: goProblem };
 
   const verified = requireVerifiedBuild(ledger, issue, here, pull.head, {
     runId: input.expectedRunId ?? ledger.graphLiveRuns?.[issue]?.runId,

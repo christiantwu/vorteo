@@ -310,10 +310,11 @@ export function createBuildThreadReusePort({
 
       const saved = await recordedForScope(scope);
       const isRepair =
-        stop.link?.kind === "thread" &&
-        saved?.agentId === stop.link.agentId &&
-        saved.tickets?.[ticketKey] === "repair";
-      if (isRepair && saved && stopRepairBrief) {
+        saved !== null &&
+        saved.tickets?.[ticketKey] === "repair" &&
+        (stop.link === null ||
+          (stop.link.kind === "thread" && stop.link.agentId === saved.agentId));
+      if (isRepair && stopRepairBrief) {
         await stopRepairBrief({ agentId: saved.agentId, stop });
         return;
       }

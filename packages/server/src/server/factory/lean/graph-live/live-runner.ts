@@ -317,24 +317,56 @@ function isPlanStep(name: LiveAgentStepName): boolean {
   return name === "Plan" || name === "Judge the plan";
 }
 
-/** Collects only the current-try accepted moves (latest planning try + latest building try). */
-function currentTryAgentMoves(graph: SavedGraph, moves: readonly Move[]): FinishedMove[] {
+function isDriverTroubleOutcome(outcome: string): boolean {
+  return outcome === "failed" || outcome === "timed out";
+}
+
+/**
+ * Collects authoritative (non-trouble) agent finishes that must be reconciled on recovery:
+ * - Always skips driver-generated trouble outcomes (`failed`, `timed out`), which carry no agent
+ *   evidence and may have no linked thread.
+ * - Across a repeat boundary (`again`), keeps the triggering try's finishes until a newer
+ *   authoritative `Plan` (for planning repeats) or `Build` (for building repeats) finishes, so an
+ *   unresolved send-back write (Review, Security review, Test-change review, Accept, Judge the
+ *   plan) cannot disappear across restart recovery.
+ */
+function movesToReconcile(graph: SavedGraph, moves: readonly Move[]): FinishedMove[] {
+  let prevPlanAgainN = 0;
   let lastPlanAgainN = 0;
+  let prevBuildAgainN = 0;
   let lastBuildAgainN = 0;
   for (const move of moves) {
     if (move.move !== "again") continue;
     const fromName = stepAt(graph, move.from.place)?.name;
     if (fromName === "Judge the plan" || fromName === "Clear to build") {
+      prevPlanAgainN = lastPlanAgainN;
       lastPlanAgainN = move.n;
     } else {
+      prevBuildAgainN = lastBuildAgainN;
       lastBuildAgainN = move.n;
     }
   }
+  const hasNewerPlan = moves.some(
+    (move) =>
+      move.move === "finished" &&
+      move.n > lastPlanAgainN &&
+      !isDriverTroubleOutcome(move.outcome) &&
+      stepAt(graph, move.ticket.place)?.name === "Plan",
+  );
+  const hasNewerBuild = moves.some(
+    (move) =>
+      move.move === "finished" &&
+      move.n > lastBuildAgainN &&
+      !isDriverTroubleOutcome(move.outcome) &&
+      stepAt(graph, move.ticket.place)?.name === "Build",
+  );
+  const planThreshold = lastPlanAgainN > 0 && !hasNewerPlan ? prevPlanAgainN : lastPlanAgainN;
+  const buildThreshold = lastBuildAgainN > 0 && !hasNewerBuild ? prevBuildAgainN : lastBuildAgainN;
   return moves.filter((move): move is FinishedMove => {
-    if (move.move !== "finished") return false;
+    if (move.move !== "finished" || isDriverTroubleOutcome(move.outcome)) return false;
     const stepName = stepAt(graph, move.ticket.place)?.name;
     if (!isLiveAgentStep(stepName)) return false;
-    const threshold = isPlanStep(stepName) ? lastPlanAgainN : lastBuildAgainN;
+    const threshold = isPlanStep(stepName) ? planThreshold : buildThreshold;
     return move.n > threshold;
   });
 }
@@ -572,13 +604,25 @@ export function createLiveFactoryGraphRunner({
       return { ok: false, reason: "Build must report a 40-character commit id." };
     }
     const reservation = ledger.graphLiveGoReservations?.[input.issue];
-    if (reservation && reservation.status !== "committed") {
-      return { ok: false, reason: "Clear to build reservation is still pending." };
+    const runtimeGo = ledger.runtimeGo?.[input.issue];
+    if (reservation) {
+      if (reservation.status !== "committed") {
+        return { ok: false, reason: "Clear to build reservation is still pending." };
+      }
+      if (
+        !runtimeGo ||
+        runtimeGo.at !== reservation.at ||
+        runtimeGo.plan.revision !== reservation.plan.revision
+      ) {
+        return {
+          ok: false,
+          reason:
+            "Clear to build go record is missing or does not match the committed reservation.",
+        };
+      }
     }
     const planRevision =
-      ledger.runtimeGo?.[input.issue]?.plan.revision ??
-      ledger.graphLivePlans?.[input.issue]?.revision ??
-      null;
+      runtimeGo?.plan.revision ?? ledger.graphLivePlans?.[input.issue]?.revision ?? null;
     if (!planRevision) {
       return { ok: false, reason: "No committed plan revision exists for Build." };
     }
@@ -780,7 +824,7 @@ export function createLiveFactoryGraphRunner({
     snapshot: LiveRunRecordSnapshot,
   ): Promise<EvidenceVerdict> {
     const { start, moves, graph } = snapshot;
-    const toReplay = currentTryAgentMoves(graph, moves);
+    const toReplay = movesToReconcile(graph, moves);
     for (const move of toReplay) {
       const stepName = stepAt(graph, move.ticket.place)?.name;
       if (!isLiveAgentStep(stepName)) continue;
@@ -892,20 +936,15 @@ export function createLiveFactoryGraphRunner({
       return;
     }
     const after = activePauseMove((await readRunRecord(runId)).moves);
-    if (verdict.kind === "already") {
-      if (!after) {
-        await clearOwned();
-        await replayIfWithheld(runId);
-      }
-      return;
-    }
-    // Refused: if the active pause changed (e.g. owner resumed & manually paused), clear stale
-    // ownership and restore withheld checks without overriding the owner's pause.
+    // For both `already` (run was not paused when resume ran) and `refused` where the active pause
+    // is no longer Factory's `ownedMoveN` (e.g. owner resumed and immediately re-paused), clear
+    // stale Factory ownership and replay withheld recovery without overriding any owner pause.
     if (!after || after.n !== ownedMoveN || !isFactoryPause(after)) {
       await clearOwned();
       await replayIfWithheld(runId);
       return;
     }
+    if (verdict.kind === "already") return;
     // Transient refusal while Factory still owns move `ownedMoveN`: keep ownership intact.
     bridge.revokeRun(runId);
   }
@@ -1045,43 +1084,66 @@ export function createLiveFactoryGraphRunner({
   ): Promise<{ entry: LiveIssueRunRecord; evidenceOk: boolean } | null> {
     if (start.workItem?.kind !== "issue") return null;
     const issue = start.workItem.number;
-    let snapshot: LiveRunRecordSnapshot;
+    let initialSnapshot: LiveRunRecordSnapshot;
     try {
-      snapshot = await readRunRecord(start.runId);
+      initialSnapshot = await readRunRecord(start.runId);
     } catch {
       return null;
     }
-    if (decide(snapshot.graph, snapshot.moves).ended !== null) return null;
+    if (decide(initialSnapshot.graph, initialSnapshot.moves).ended !== null) return null;
 
-    let entry: LiveIssueRunRecord;
-    try {
-      entry = await state.mutate(projectId, (raw): LiveIssueRunRecord => {
-        const liveLedger = raw as GraphLiveLedger;
-        const existing = liveLedger.graphLiveRuns?.[issue];
-        if (existing?.runId === start.runId) return structuredClone(existing);
-        const created: LiveIssueRunRecord = {
-          issue,
-          runId: start.runId,
-          graph: start.graph,
-          startedAt: start.startedAt,
-          factoryPauseMoveN: null,
-        };
-        (liveLedger.graphLiveRuns ??= {})[issue] = created;
-        return structuredClone(created);
-      });
-    } catch {
-      bridge.revokeRun(start.runId);
-      bridge.markEvidencePending(start.runId);
-      withheldAtRecovery.add(start.runId);
-      return null;
-    }
-    const reconciled = await reconcileAcceptedMoves(issue, snapshot);
-    if (reconciled.ok) {
-      bridge.clearEvidencePending(start.runId);
-    } else {
-      bridge.markEvidencePending(start.runId);
-    }
-    return { entry, evidenceOk: reconciled.ok };
+    return inIssueStartTurn(String(issue), async () => {
+      // Revalidate fresh snapshot and active issue mapping inside the serialized issue turn.
+      let freshSnapshot: LiveRunRecordSnapshot;
+      try {
+        freshSnapshot = await readRunRecord(start.runId);
+      } catch {
+        return null;
+      }
+      if (decide(freshSnapshot.graph, freshSnapshot.moves).ended !== null) return null;
+
+      const currentTracked = await runOfIssue(issue);
+      let verifiedInactiveRunId: string | null = null;
+      if (currentTracked && currentTracked.runId !== start.runId) {
+        if (await isRunActive(currentTracked.runId)) {
+          return null;
+        }
+        verifiedInactiveRunId = currentTracked.runId;
+      }
+
+      let entry: LiveIssueRunRecord | null;
+      try {
+        entry = await state.mutate(projectId, (raw): LiveIssueRunRecord | null => {
+          const liveLedger = raw as GraphLiveLedger;
+          const existing = liveLedger.graphLiveRuns?.[issue];
+          if (existing?.runId === start.runId) return structuredClone(existing);
+          if (existing && existing.runId !== verifiedInactiveRunId) return null;
+          const created: LiveIssueRunRecord = {
+            issue,
+            runId: start.runId,
+            graph: start.graph,
+            startedAt: start.startedAt,
+            factoryPauseMoveN: null,
+          };
+          (liveLedger.graphLiveRuns ??= {})[issue] = created;
+          return structuredClone(created);
+        });
+      } catch {
+        bridge.revokeRun(start.runId);
+        bridge.markEvidencePending(start.runId);
+        withheldAtRecovery.add(start.runId);
+        return null;
+      }
+      if (!entry) return null;
+
+      const reconciled = await reconcileAcceptedMoves(issue, freshSnapshot);
+      if (reconciled.ok) {
+        bridge.clearEvidencePending(start.runId);
+      } else {
+        bridge.markEvidencePending(start.runId);
+      }
+      return { entry, evidenceOk: reconciled.ok };
+    });
   }
 
   async function resolveFinishTicket(

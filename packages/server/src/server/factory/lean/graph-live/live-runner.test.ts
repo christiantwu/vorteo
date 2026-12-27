@@ -2,7 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { GRAPH_RUN_LABEL, GRAPH_TICKET_LABEL, ticketLabel } from "../../../runs/daemon/labels.js";
+import {
+  GRAPH_RUN_LABEL,
+  GRAPH_TICKET_LABEL,
+  stepKey,
+  ticketLabel,
+} from "../../../runs/daemon/labels.js";
 import type { StepToCheck, StepToStart, StepToStop } from "../../../runs/engine/driver.js";
 import { CLAIM_TTL_MS } from "../../../runs/locks/claim-lock.js";
 import type { WorkClaims } from "../../../runs/locks/work-claims.js";
@@ -245,6 +250,10 @@ interface FakeThreadState {
   account: string;
 }
 
+function hasAgainMove(moves: readonly { move: string }[]): boolean {
+  return moves.some((move) => move.move === "again");
+}
+
 function noopPort(): DoerPort {
   return {
     start: () => ({ kind: "command" }),
@@ -302,8 +311,17 @@ async function evaluateWithUntouchedGate(
 interface HarnessOptions {
   shouldFailMutate?: () => boolean;
   beforeMutate?: (ledger: GraphLiveLedger) => void;
+  onAgentStart?: (start: StepToStart) => void;
   onAgentCheck?: () => void;
   onClaimRenew?: (item: WorkItem) => void;
+  onAskYou?: (input: {
+    runId: string;
+    askedN: number;
+    place: string;
+    outcome: string;
+    options: readonly string[];
+    answer: (choice: "redo" | "carry-on" | "more-tries" | "skip-side") => Promise<unknown>;
+  }) => void;
   wrapService?: (service: LiveFactoryRunServiceHandle) => LiveFactoryRunServiceHandle;
 }
 
@@ -562,6 +580,7 @@ function createHarness(home: string, options: HarnessOptions = {}) {
   function openService() {
     const baseAgentDoer: DoerPort = {
       async start(start: StepToStart): Promise<StepLink> {
+        options.onAgentStart?.(start);
         nextThreadId += 1;
         const slug = start.step.name.toLowerCase().replaceAll(/\s+/gu, "-");
         const agentId = `${slug}-${nextThreadId}`;
@@ -624,7 +643,7 @@ function createHarness(home: string, options: HarnessOptions = {}) {
           return { providerType: "codex", account, accountDefinition: account };
         },
       },
-      outside: () => ({
+      outside: (report) => ({
         doers: {
           agent: baseAgentDoer,
           borrowed: noopPort(),
@@ -633,7 +652,16 @@ function createHarness(home: string, options: HarnessOptions = {}) {
           you: noopPort(),
         },
         questions: {
-          askYou: async () => {},
+          askYou: async (asked) => {
+            options.onAskYou?.({
+              runId: asked.run.runId,
+              askedN: asked.askedN,
+              place: asked.place,
+              outcome: asked.outcome,
+              options: asked.options,
+              answer: (choice) => report.answer(asked.run.runId, asked.place, { choice }),
+            });
+          },
           runEnded: async () => {},
         },
         hasBegun: async () => false,
@@ -2350,5 +2378,467 @@ describe("live Factory runner bridge", () => {
     await p2;
     expect(repairStopLinks).toContain(null);
     expect(repairStopLinks).toContainEqual({ kind: "thread", agentId: "worker-orig" });
+  });
+
+  it("R1a: preserves unresolved Review send-back evidence across an again boundary on restart", async () => {
+    let failWrites = false;
+    let skipMutateFailures = 0;
+    const harness = createHarness(home, {
+      shouldFailMutate: () => {
+        if (!failWrites) return false;
+        if (skipMutateFailures > 0) {
+          skipMutateFailures -= 1;
+          return false;
+        }
+        return true;
+      },
+    });
+    await harness.seedLease(1);
+    const first = harness.openService();
+    closers.push(() => first.runs.close());
+    await bindLiveOneIssue(home, first.runs, first.bindings);
+
+    const started = await first.runner.startIssueRun({
+      issue: 1,
+      request: "r1a-sendback",
+      directory: home,
+    });
+    if (started.kind !== "started") throw new Error(started.kind);
+
+    const plan = await harness.waitForStep(first.runs, started.runId, "Plan");
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "ready",
+          summary: "plan",
+          values: { files: ["src/app.ts"] },
+          commit: null,
+        },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const build1 = await harness.waitForStep(first.runs, started.runId, "Build");
+    harness.setPull(1, HEAD_1);
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Build",
+        thread: build1.thread,
+        finish: { step: null, outcome: "done", summary: "built", values: {}, commit: HEAD_1 },
+      }),
+    ).toEqual({ kind: "accepted" });
+
+    const review1 = await harness.waitForStep(first.runs, started.runId, "Review");
+    failWrites = true;
+    await expect(
+      first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Review",
+        thread: review1.thread,
+        finish: {
+          step: null,
+          outcome: "changes needed",
+          summary: "fix edge case",
+          values: {},
+          commit: HEAD_1,
+        },
+      }),
+    ).rejects.toThrow("ledger write failed");
+
+    // Wait until driver appends `again` while withholding Build try 2.
+    await expect
+      .poll(async () => hasAgainMove((await first.readRunRecord(started.runId)).moves))
+      .toBe(true);
+    expect(await isBuildTryOpen(first.runs, started.runId, 2)).toBe(false);
+
+    // Restart while `graphLiveRuns` + `Plan` + `Build` mutates succeed and ONLY `Review` commit throws:
+    // recovery must still replay `Review` across `again`, fail closed, and keep Build try 2 withheld!
+    await first.runs.close();
+    skipMutateFailures = 3; // 1: graphLiveRuns registration, 2: Plan replay, 3: Build replay; 4th (Review) throws!
+    const second = harness.openService();
+    closers.push(() => second.runs.close());
+    await second.runner.recover();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(second.service.bridge.hasEvidencePending(started.runId)).toBe(true);
+    expect(await isBuildTryOpen(second.runs, started.runId, 2)).toBe(false);
+
+    // Once ledger heals, recover() commits the Review send-back and allows Build try 2.
+    failWrites = false;
+    await second.runner.recover();
+    expect(second.service.bridge.hasEvidencePending(started.runId)).toBe(false);
+    await expect.poll(() => isBuildTryOpen(second.runs, started.runId, 2)).toBe(true);
+    const after = (await harness.rawState.read(PROJECT.projectId)) as GraphLiveLedger;
+    expect(after.localVerdicts?.[1]).toMatchObject({ sha: HEAD_1, approved: false });
+  });
+
+  it("R1b: driver-generated failed Plan start followed by owner redo reconciles cleanly on restart", async () => {
+    let failFirstPlanStart = true;
+    const answers: Promise<unknown>[] = [];
+    const harness = createHarness(home, {
+      onAgentStart: (start) => {
+        if (start.step.name === "Plan" && failFirstPlanStart) {
+          failFirstPlanStart = false;
+          throw new Error("transient spawn failure");
+        }
+      },
+      onAskYou: ({ answer }) => {
+        answers.push(answer("redo"));
+      },
+    });
+    await harness.seedLease(1);
+    const first = harness.openService();
+    closers.push(() => first.runs.close());
+    await bindLiveOneIssue(home, first.runs, first.bindings);
+
+    const started = await first.runner.startIssueRun({
+      issue: 1,
+      request: "r1b-redo",
+      directory: home,
+    });
+    if (started.kind !== "started") throw new Error(started.kind);
+
+    await expect.poll(() => answers.length).toBe(1);
+    await Promise.all(answers);
+
+    const planRedo = await harness.waitForStep(first.runs, started.runId, "Plan");
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 1,
+        stepName: "Plan",
+        thread: planRedo.thread,
+        finish: {
+          step: null,
+          outcome: "needs judgment",
+          summary: "plan after redo",
+          values: { files: ["src/app.ts"] },
+          commit: null,
+        },
+      }),
+    ).toEqual({ kind: "accepted" });
+    await harness.waitForStep(first.runs, started.runId, "Judge the plan");
+    await first.runs.close();
+
+    // Restart: earlier driver-generated `failed` Plan move has no linked thread and must NOT poison recovery.
+    const second = harness.openService();
+    closers.push(() => second.runs.close());
+    await second.runner.recover();
+    expect(second.service.bridge.hasEvidencePending(started.runId)).toBe(false);
+  });
+
+  it("R2b: concurrent recovery reading stale active old run cannot overwrite newer active mapping", async () => {
+    let delayOldRead = false;
+    let oldReadStarted: (() => void) | null = null;
+    const oldReadEntered = new Promise<void>((resolve) => {
+      oldReadStarted = resolve;
+    });
+    let releaseOldRead: (() => void) | null = null;
+    const oldReadGate = new Promise<void>((resolve) => {
+      releaseOldRead = resolve;
+    });
+    let oldRunId = "";
+
+    const harness = createHarness(home, {
+      wrapService: (raw) => ({
+        ...raw,
+        async readRunRecord(runId) {
+          const snapshot = await raw.readRunRecord(runId);
+          if (delayOldRead && runId === oldRunId) {
+            delayOldRead = false;
+            oldReadStarted?.();
+            await oldReadGate;
+          }
+          return snapshot;
+        },
+      }),
+    });
+    await harness.seedLease(1);
+    const { runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await bindLiveOneIssue(home, runs, bindings);
+
+    const oldStart = await runner.startIssueRun({
+      issue: 1,
+      request: "old",
+      directory: home,
+      runKey: "old",
+    });
+    if (oldStart.kind !== "started") throw new Error(oldStart.kind);
+    oldRunId = oldStart.runId;
+
+    // Start recovery; pause right after it reads an active snapshot of `old`.
+    delayOldRead = true;
+    const recoverPromise = runner.recover();
+    await oldReadEntered;
+
+    // While recovery is paused on stale `old`, `old` stops & ends, and `new` starts!
+    expect(await runner.stopIssueRun(1)).toEqual({ kind: "stopping" });
+    await expect.poll(async () => (await runs.summarizeRun(oldRunId))?.state).toBe("ended");
+
+    const newStart = await runner.startIssueRun({
+      issue: 1,
+      request: "new",
+      directory: home,
+      runKey: "new",
+    });
+    if (newStart.kind !== "started") throw new Error(newStart.kind);
+    expect((await runner.runOfIssue(1))?.runId).toBe(newStart.runId);
+
+    // Release delayed recovery read -> MUST NOT displace `new` with ended `old`!
+    releaseOldRead?.();
+    await recoverPromise;
+    expect((await runner.runOfIssue(1))?.runId).toBe(newStart.runId);
+  });
+
+  it("R4b: already resume followed by owner re-pause clears stale ownership and replays withheld recovery", async () => {
+    let interleaveAlreadyAndRepause = false;
+    let checkCalls = 0;
+    const harness = createHarness(home, {
+      onAgentCheck: () => {
+        checkCalls += 1;
+      },
+      wrapService: (raw) => ({
+        ...raw,
+        runs: {
+          ...raw.runs,
+          async resumeRun(runId, by, condition) {
+            if (interleaveAlreadyAndRepause && by.kind === "service") {
+              interleaveAlreadyAndRepause = false;
+              // Owner resumes BEFORE Factory's conditional resume -> Factory gets `already`!
+              await raw.runs.resumeRun(runId, { kind: "owner" });
+              const verdict = await raw.runs.resumeRun(runId, by, condition);
+              expect(verdict).toEqual({ kind: "already" });
+              // Owner manually pauses again BEFORE finishOwnedResume rereads the record!
+              await raw.runs.pauseRun(runId, { kind: "owner" });
+              return verdict;
+            }
+            return raw.runs.resumeRun(runId, by, condition);
+          },
+        },
+      }),
+    });
+    await harness.seedLease(1);
+    const first = harness.openService();
+    closers.push(() => first.runs.close());
+    await bindLiveOneIssue(home, first.runs, first.bindings);
+
+    const started = await first.runner.startIssueRun({
+      issue: 1,
+      request: "r4b",
+      directory: home,
+    });
+    if (started.kind !== "started") throw new Error(started.kind);
+    await harness.waitForStep(first.runs, started.runId, "Plan");
+
+    // Put issue on hold and let Factory pause it, then restart so recovery withholds monitoring.
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      recordIssueJudgment({
+        ledger,
+        operationId: "hold-r4b",
+        decision: { kind: "block", issue: 1, reason: "hold" },
+        now: new Date(START_ISO),
+        claimAttempt: null,
+      });
+    });
+    await first.runner.syncHoldAndPause(1);
+    await first.runs.close();
+
+    checkCalls = 0;
+    const second = harness.openService();
+    closers.push(() => second.runs.close());
+    await second.runner.recover();
+    expect(checkCalls).toBe(0);
+
+    // Hold clears; owner resumes right before Factory's resumeRun (giving `already`) and immediately re-pauses.
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      for (const esc of ledger.escalations) {
+        if (esc.answeredAt === null && esc.blocksIssues.includes(1)) {
+          esc.answer = resumeIssueChoice;
+          esc.answeredAt = START_ISO;
+        }
+      }
+    });
+    interleaveAlreadyAndRepause = true;
+    await second.runner.syncHoldAndPause(1);
+
+    // Owner manual pause must remain intact, stale Factory ownership cleared, and withheld recovery replayed!
+    const active = (await second.readRunRecord(started.runId)).moves.findLast(
+      (m) => m.move === "paused" || m.move === "resumed",
+    );
+    expect(active?.move).toBe("paused");
+    expect(active?.move === "paused" ? active.by.kind : null).toBe("owner");
+    expect((await second.runner.runOfIssue(1))?.factoryPauseMoveN).toBeNull();
+    expect(checkCalls).toBeGreaterThan(0);
+  });
+
+  it("R5b: settlement and cleanup verify runtimeGo matches the pending reservation and preserve replacements", async () => {
+    const state = createLeanStateStore(home);
+    await state.mutate(PROJECT.projectId, (ledger) => {
+      ledger.leases[1] = leaseFor(1);
+      ledger.leases[2] = leaseFor(2);
+      ledger.leases[3] = leaseFor(3);
+    });
+    const planA = { revision: "rev-a", files: ["src/a.ts"], heavy: false, postedAt: START_ISO };
+    const planB = { revision: "rev-b", files: ["src/b.ts"], heavy: false, postedAt: START_ISO };
+
+    // 1. runtimeGo deleted during afterGoWritten -> settlement refuses and clears stale reservation.
+    const deletedGo = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      async afterGoWritten(issue) {
+        await state.mutate(PROJECT.projectId, (raw) => {
+          const ledger = raw as GraphLiveLedger;
+          if (ledger.runtimeGo) delete ledger.runtimeGo[issue];
+        });
+      },
+    });
+    expect(await deletedGo({ issue: 1, plan: planA, labels: [] })).toMatchObject({
+      kind: "failed",
+    });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[1],
+    ).toBeUndefined();
+
+    // 2. runtimeGo replaced with plan B during afterGoWritten -> settlement refuses AND preserves plan B!
+    const replacedGo = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      async afterGoWritten(issue) {
+        await state.mutate(PROJECT.projectId, (raw) => {
+          const ledger = raw as GraphLiveLedger;
+          (ledger.runtimeGo ??= {})[issue] = { plan: planB, at: "2026-12-26T00:01:00.000Z" };
+        });
+      },
+    });
+    expect(await replacedGo({ issue: 2, plan: planA, labels: [] })).toMatchObject({
+      kind: "failed",
+    });
+    const ledger2 = (await state.read(PROJECT.projectId)) as GraphLiveLedger;
+    expect(ledger2.graphLiveGoReservations?.[2]).toBeUndefined();
+    expect(ledger2.runtimeGo?.[2]?.plan.revision).toBe("rev-b");
+
+    // 3. Hold occurs AND runtimeGo replaced with plan B -> cleanup clears pending reservation WITHOUT wiping plan B!
+    const heldWithReplacedGo = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      async afterGoWritten(issue) {
+        await state.mutate(PROJECT.projectId, (raw) => {
+          const ledger = raw as GraphLiveLedger;
+          (ledger.runtimeGo ??= {})[issue] = { plan: planB, at: "2026-12-26T00:02:00.000Z" };
+          recordIssueJudgment({
+            ledger,
+            operationId: "hold-r5b",
+            decision: { kind: "block", issue, reason: "hold" },
+            now: new Date(START_ISO),
+            claimAttempt: null,
+          });
+        });
+      },
+    });
+    expect(await heldWithReplacedGo({ issue: 3, plan: planA, labels: [] })).toMatchObject({
+      kind: "failed",
+    });
+    const ledger3 = (await state.read(PROJECT.projectId)) as GraphLiveLedger;
+    expect(ledger3.graphLiveGoReservations?.[3]).toBeUndefined();
+    expect(ledger3.runtimeGo?.[3]?.plan.revision).toBe("rev-b");
+  });
+
+  it("R6b: recovered pre-link stop (link: null) routes persisted repair ticket to stopRepairBrief and original to baseAgentDoer", async () => {
+    const state = createLeanStateStore(home);
+    const run: RunStart = {
+      format: 1,
+      runId: "run-r6b",
+      startedAt: START_ISO,
+      request: "r6b",
+      directory: home,
+      fromCommit: null,
+      startedBy: { kind: "service", service: "lean-factory" },
+      inner: null,
+      graph: { id: ONE_ISSUE_GRAPH.id, version: 1 },
+      spendingLimitTokens: null,
+      workItem: { kind: "issue", repository: PROJECT.repository, number: 7 },
+    };
+    const buildStep: StepToStart["step"] = {
+      kind: "step",
+      name: "Build",
+      brief: "build",
+      doer: { by: "agent-profile", profile: "p", otherAccountThan: null, oneAtATime: false },
+      outcomes: [],
+      again: [],
+      gives: [],
+      timeLimitMinutes: null,
+    };
+    const origTicket = { place: "1.0", try: 1, attempt: 1 };
+    const repairTicket = { place: "1.0", try: 2, attempt: 2 };
+
+    // Simulate state left on disk after restart (empty in-memory inFlight map).
+    await state.mutate(PROJECT.projectId, (raw) => {
+      const ledger = raw as GraphLiveLedger;
+      const record = {
+        issue: 7,
+        repository: PROJECT.repository,
+        runId: run.runId,
+        agentId: "worker-persisted",
+        providerType: "codex",
+        account: "acct-1",
+        accountDefinition: "acct-1",
+        openedAt: START_ISO,
+        attempt: 1,
+        tickets: {
+          [stepKey(run.runId, origTicket)]: "original" as const,
+          [stepKey(run.runId, repairTicket)]: "repair" as const,
+        },
+      };
+      (ledger.graphLiveBuildThreadsByRun ??= {})[run.runId] = record;
+      (ledger.graphLiveBuildThreads ??= {})[7] = structuredClone(record);
+    });
+
+    const baseStops: string[] = [];
+    const repairStops: string[] = [];
+    const recoveredPort = createBuildThreadReusePort({
+      projectId: PROJECT.projectId,
+      state,
+      baseAgentDoer: {
+        start: async () => ({ kind: "thread", agentId: "unused" }),
+        stop: async (s) => {
+          baseStops.push(`${s.ticket.try}:${s.link ? "linked" : "null"}`);
+        },
+        check: async () => {},
+      },
+      isThreadUsable: async () => true,
+      deliverRepairBrief: async () => {},
+      stopRepairBrief: async ({ agentId, stop }) => {
+        repairStops.push(`${agentId}:${stop.ticket.try}:${stop.link ? "linked" : "null"}`);
+      },
+      now: () => new Date(START_ISO),
+    });
+
+    // Recovered pre-link stop on persisted repair ticket MUST call stopRepairBrief, NOT baseAgentDoer.stop!
+    await recoveredPort.stop({
+      run,
+      ticket: repairTicket,
+      step: buildStep,
+      link: null,
+      why: "stop",
+    });
+    expect(repairStops).toEqual(["worker-persisted:2:null"]);
+    expect(baseStops).toEqual([]);
+
+    // Recovered pre-link stop on persisted original ticket MUST still delegate to baseAgentDoer.stop!
+    await recoveredPort.stop({ run, ticket: origTicket, step: buildStep, link: null, why: "stop" });
+    expect(baseStops).toEqual(["1:null"]);
+    expect(repairStops).toEqual(["worker-persisted:2:null"]);
   });
 });
