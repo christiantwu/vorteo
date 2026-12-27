@@ -3,35 +3,40 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GRAPH_RUN_LABEL, GRAPH_TICKET_LABEL, ticketLabel } from "../../../runs/daemon/labels.js";
-import type { StepToStart } from "../../../runs/engine/driver.js";
+import type { StepToCheck, StepToStart, StepToStop } from "../../../runs/engine/driver.js";
 import { CLAIM_TTL_MS } from "../../../runs/locks/claim-lock.js";
 import type { WorkClaims } from "../../../runs/locks/work-claims.js";
 import { workItemKey, type WorkItem } from "../../../runs/locks/work-item.js";
 import type { DoerPort } from "../../../runs/ports/router.js";
 import { createPracticeLog, type PracticeEntry } from "../../../runs/practice/log.js";
-import type { StepLink } from "../../../runs/record/moves.js";
+import type { RunStart, StepLink } from "../../../runs/record/moves.js";
 import type { StepThread } from "../../../runs/service.js";
 import type { LeanGitHubFacts } from "../github.js";
 import { recordIssueJudgment, resumeIssueChoice } from "../issue-judgment.js";
 import { createMergeGate, type MergeIntent } from "../merge-gate.js";
-import {
-  createGraphBindings,
-  readVerifiedPracticeReport,
-  type BoundProject,
-} from "../practice/binding.js";
+import { createGraphBindings, type BoundProject } from "../practice/binding.js";
 import { ONE_ISSUE_GRAPH } from "../practice/one-issue.js";
 import { FACTORY_RULES } from "../practice/rules.js";
 import { createLeanStateStore } from "../state.js";
-import type { AdmissionFacts, Lease, PullFacts, RunnerRef } from "../types.js";
+import type { AdmissionFacts, Lease, PullFacts, RunnerRef, RunnerRole } from "../types.js";
+import { createBuildThreadReusePort } from "./build-thread.js";
 import { createAtomicClearToBuild } from "./clear-to-build-go.js";
-import { buildMergeEvidenceFromLedger, type GraphLiveLedger } from "./evidence-bridge.js";
-import { createLiveFactoryGraphRunner, createLiveFactoryRunService } from "./live-runner.js";
+import {
+  buildMergeEvidenceFromLedger,
+  createFactoryEvidenceBridge,
+  type GraphLiveLedger,
+} from "./evidence-bridge.js";
+import {
+  createLiveFactoryGraphRunner,
+  createLiveFactoryRunService,
+  type LiveFactoryRunServiceHandle,
+} from "./live-runner.js";
 import type { FactoryActionPorts } from "./ports.js";
 
 /**
- * End-to-end in-memory drills for the live Factory runner bridge:
+ * End-to-end in-memory drills and B1-B7 hardening regressions for the live Factory runner bridge:
  * real `createRunService`, real `createHostWorkClaims`, real `createFactoryActions`,
- * real disk-backed `createLeanStateStore`, real `createGraphBindings` 20-match gate,
+ * real disk-backed `createLeanStateStore`, real `createGraphBindings` fresh-replay 20-match gate,
  * and real untouched `createMergeGate`.
  */
 
@@ -43,7 +48,12 @@ const HEAD_3 = "3".repeat(40);
 const MERGE_SHA = "9".repeat(40);
 const START_ISO = "2026-12-26T10:00:00.000Z";
 
-function runnerRef(agentId: string, role: RunnerRef["role"], accountDefinition: string): RunnerRef {
+function runnerRef(
+  agentId: string,
+  role: RunnerRef["role"],
+  accountDefinition: string,
+  overrides: Partial<RunnerRef> = {},
+): RunnerRef {
   return {
     agentId,
     role,
@@ -54,6 +64,7 @@ function runnerRef(agentId: string, role: RunnerRef["role"], accountDefinition: 
     accountDefinition,
     openedAt: START_ISO,
     attempt: 1,
+    ...overrides,
   };
 }
 
@@ -224,6 +235,7 @@ interface FakeThreadState {
   stepName: string;
   briefs: string[];
   usable: boolean;
+  account: string;
 }
 
 function noopPort(): DoerPort {
@@ -235,7 +247,7 @@ function noopPort(): DoerPort {
 }
 
 async function isBuildTryOpen(
-  runs: Pick<ReturnType<typeof createLiveFactoryRunService>["runs"], "showRun">,
+  runs: Pick<LiveFactoryRunServiceHandle["runs"], "showRun">,
   runId: string,
   tryNumber: number,
 ): Promise<boolean> {
@@ -247,8 +259,41 @@ async function isBuildTryOpen(
   );
 }
 
+async function evaluateWithUntouchedGate(
+  ledger: GraphLiveLedger,
+  issue: number,
+  pull: PullFacts,
+  options: { sensitivePaths?: string[]; changedTests?: string[] } = {},
+) {
+  const gate = createMergeGate({
+    here: HERE,
+    read: async () =>
+      buildMergeEvidenceFromLedger({
+        ledger,
+        issue,
+        here: HERE,
+        pull,
+        trust: { trusted: true },
+        blocked: false,
+        lease: ledger.leases[issue] ?? null,
+        ownerOnly: { checkedHeadSha: pull.head, touched: [] },
+        checksHeadSha: pull.head,
+        trustedThreadsOpen: 0,
+        sensitivePaths: options.sensitivePaths ?? [],
+        changedTests: options.changedTests ?? [],
+      }),
+    currentMergeEpoch: async () => 1,
+    fenceMerge: async () => true,
+    readIntent: async () => null,
+    recordIntent: async () => ({ done: true }),
+    submit: async () => ({ kind: "submitted" }),
+    complete: async () => ({ done: true }),
+  });
+  return gate.evaluate(issue);
+}
+
 function createHarness(home: string) {
-  let currentNow = new Date(START_ISO);
+  const currentNow = new Date(START_ISO);
   let projectPaused = false;
   let leanOn = false;
   const state = createLeanStateStore(home);
@@ -418,6 +463,7 @@ function createHarness(home: string) {
           stepName: start.step.name,
           briefs: [start.step.brief],
           usable: true,
+          account: `acct-${slug}-${nextThreadId}`,
         });
         const list = createdByStep.get(start.step.name) ?? [];
         list.push(agentId);
@@ -428,7 +474,7 @@ function createHarness(home: string) {
       async check() {},
     };
 
-    const { runs, readRunRecord } = createLiveFactoryRunService({
+    const service = createLiveFactoryRunService({
       home,
       project: PROJECT,
       here: HERE,
@@ -457,11 +503,10 @@ function createHarness(home: string) {
           item.briefs.push(`repair:${start.ticket.try}:${start.step.brief}`);
         },
         async stopRepairBrief() {},
-        describeThread: async (agentId) => ({
-          providerType: "codex",
-          account: `acct-${agentId}`,
-          accountDefinition: `acct-${agentId}`,
-        }),
+        describeThread: async (agentId) => {
+          const account = threads.get(agentId)?.account ?? `acct-${agentId}`;
+          return { providerType: "codex", account, accountDefinition: account };
+        },
       },
       outside: () => ({
         doers: {
@@ -484,14 +529,8 @@ function createHarness(home: string) {
 
     const bindings = createGraphBindings({
       home,
-      loadGraph: (id, version) => runs.graphs.load(id, version),
-      readPracticeReport: (bound, graph) =>
-        readVerifiedPracticeReport({
-          home,
-          project: bound,
-          graph,
-          loadGraph: (id, version) => runs.graphs.load(id, version),
-        }),
+      loadGraph: (id, version) => service.runs.graphs.load(id, version),
+      allowLiveMode: true,
     });
 
     const runner = createLiveFactoryGraphRunner({
@@ -499,17 +538,21 @@ function createHarness(home: string) {
       here: HERE,
       state,
       bindings,
-      runs,
+      service,
       isProjectPaused: () => projectPaused,
-      readRunRecord,
+      async resolveRunner({ agentId, role }: { agentId: string; role: RunnerRole }) {
+        const entry = threads.get(agentId);
+        if (!entry) return null;
+        return runnerRef(agentId, role, entry.account);
+      },
       now: () => currentNow,
     });
 
-    return { runs, bindings, runner, readRunRecord };
+    return { service, runs: service.runs, bindings, runner, readRunRecord: service.readRunRecord };
   }
 
   async function waitForStep(
-    runs: ReturnType<typeof openService>["runs"],
+    runs: LiveFactoryRunServiceHandle["runs"],
     runId: string,
     stepName: string,
   ): Promise<FakeThreadState> {
@@ -585,7 +628,6 @@ describe("live Factory runner bridge", () => {
     await runs.saveGraph(ONE_ISSUE_GRAPH);
     await harness.seedLease(7);
 
-    // No binding -> refused
     expect(
       await runner.startIssueRun({ issue: 7, request: "Fix #7", directory: home }),
     ).toMatchObject({
@@ -593,7 +635,6 @@ describe("live Factory runner bridge", () => {
       reason: expect.stringContaining("No qualified live graph"),
     });
 
-    // Practice-only binding -> refused
     await bindings.practice(PROJECT, {
       graph: { id: ONE_ISSUE_GRAPH.id, version: 1 },
       setAt: START_ISO,
@@ -602,7 +643,6 @@ describe("live Factory runner bridge", () => {
       await runner.startIssueRun({ issue: 7, request: "Fix #7", directory: home }),
     ).toMatchObject({ kind: "refused", reason: expect.stringContaining("practice mode") });
 
-    // Qualify with 20 consecutive matches and bindLive -> still refused while Lean Factory is on!
     await qualifyTwentyMatches(home, 1);
     const live = await bindings.bindLive(
       PROJECT,
@@ -616,7 +656,6 @@ describe("live Factory runner bridge", () => {
       await runner.startIssueRun({ issue: 7, request: "Fix #7", directory: home }),
     ).toMatchObject({ kind: "refused" });
 
-    // With Lean Factory off -> starts cleanly and guards against Lean turning on!
     harness.setLeanOn(false);
     const started = await runner.startIssueRun({ issue: 7, request: "Fix #7", directory: home });
     expect(started).toMatchObject({ kind: "started", graphVersion: 1 });
@@ -650,14 +689,12 @@ describe("live Factory runner bridge", () => {
     if (started.kind !== "started") throw new Error(started.kind);
     const { runId } = started;
 
-    // 1. Plan -> needs judgment
     const planThread = await harness.waitForStep(runs, runId, "Plan");
     expect(
       await runner.finishIssueStep({
         issue: 7,
         stepName: "Plan",
         thread: planThread.thread,
-        runner: runnerRef(planThread.thread.agentId, "lead", "acct-plan"),
         finish: {
           step: null,
           outcome: "needs judgment",
@@ -668,31 +705,23 @@ describe("live Factory runner bridge", () => {
       }),
     ).toEqual({ kind: "accepted" });
 
-    // 2. Judge the plan -> go -> Clear to build writes atomic runtimeGo automatically
     const judgeThread = await harness.waitForStep(runs, runId, "Judge the plan");
     expect(
       await runner.finishIssueStep({
         issue: 7,
         stepName: "Judge the plan",
         thread: judgeThread.thread,
-        runner: runnerRef(judgeThread.thread.agentId, "foreman-op", "acct-judge"),
-        finish: {
-          step: null,
-          outcome: "go",
-          summary: "Approved.",
-          values: {},
-          commit: null,
-        },
+        finish: { step: null, outcome: "go", summary: "Approved.", values: {}, commit: null },
       }),
     ).toEqual({ kind: "accepted" });
 
-    // 3. Build opens after atomic Clear to build wrote runtimeGo
     const buildThread = await harness.waitForStep(runs, runId, "Build");
     const ledgerAfterGo = await harness.readIssueLedger();
     expect(ledgerAfterGo.runtimeGo?.[7]?.plan.files).toEqual([
       "secrets/key.ts",
       "src/login.test.ts",
     ]);
+    expect(ledgerAfterGo.graphLiveGoReservations?.[7]?.status).toBe("committed");
 
     harness.setPull(7, HEAD_1, [
       { path: "secrets/key.ts", previousPath: null, status: "modified" },
@@ -703,7 +732,6 @@ describe("live Factory runner bridge", () => {
         issue: 7,
         stepName: "Build",
         thread: buildThread.thread,
-        runner: runnerRef(buildThread.thread.agentId, "lead", "acct-builder"),
         finish: {
           step: null,
           outcome: "done",
@@ -714,14 +742,12 @@ describe("live Factory runner bridge", () => {
       }),
     ).toEqual({ kind: "accepted" });
 
-    // 4. Checks runs automatically -> Review opens -> approves on HEAD_1
     const reviewThread = await harness.waitForStep(runs, runId, "Review");
     expect(
       await runner.finishIssueStep({
         issue: 7,
         stepName: "Review",
         thread: reviewThread.thread,
-        runner: runnerRef(reviewThread.thread.agentId, "reviewer", "acct-reviewer"),
         finish: {
           step: null,
           outcome: "approved",
@@ -732,14 +758,12 @@ describe("live Factory runner bridge", () => {
       }),
     ).toEqual({ kind: "accepted" });
 
-    // 5. Checks after review & Sensitive files run -> Security review opens (auto-reads sensitive_files!)
     const securityThread = await harness.waitForStep(runs, runId, "Security review");
     expect(
       await runner.finishIssueStep({
         issue: 7,
         stepName: "Security review",
         thread: securityThread.thread,
-        runner: runnerRef(securityThread.thread.agentId, "reviewer", "acct-security"),
         finish: {
           step: null,
           outcome: "approved",
@@ -750,14 +774,12 @@ describe("live Factory runner bridge", () => {
       }),
     ).toEqual({ kind: "accepted" });
 
-    // 6. Existing tests runs -> Test-change review opens (auto-reads changed_tests!)
     const testReviewThread = await harness.waitForStep(runs, runId, "Test-change review");
     expect(
       await runner.finishIssueStep({
         issue: 7,
         stepName: "Test-change review",
         thread: testReviewThread.thread,
-        runner: runnerRef(testReviewThread.thread.agentId, "reviewer", "acct-test-review"),
         finish: {
           step: null,
           outcome: "approved",
@@ -768,14 +790,12 @@ describe("live Factory runner bridge", () => {
       }),
     ).toEqual({ kind: "accepted" });
 
-    // 7. Accept opens -> approves -> Merge runs through untouched merge-gate.ts -> Done!
     const acceptThread = await harness.waitForStep(runs, runId, "Accept");
     expect(
       await runner.finishIssueStep({
         issue: 7,
         stepName: "Accept",
         thread: acceptThread.thread,
-        runner: runnerRef(acceptThread.thread.agentId, "foreman-op", "acct-foreman"),
         finish: {
           step: null,
           outcome: "accepted",
@@ -787,7 +807,7 @@ describe("live Factory runner bridge", () => {
     ).toEqual({ kind: "accepted" });
 
     await expect
-      .poll(async () => (await runs.summarizeRun(runId))?.state, { timeout: 10_000, interval: 15 })
+      .poll(async () => (await runs.summarizeRun(runId))?.state, { timeout: 3_500, interval: 15 })
       .toBe("ended");
     expect((await runs.summarizeRun(runId))?.end).toBe("Done");
     expect(harness.recordedMerges).toEqual([`#7:${HEAD_1}:${MERGE_SHA}`]);
@@ -798,7 +818,7 @@ describe("live Factory runner bridge", () => {
     expect(harness.problems).toEqual([]);
   });
 
-  it("reuses the same Build thread across send-backs and daemon restarts, and loops on out of date", async () => {
+  it("reuses the same Build thread across send-backs and Factory-owned restarts, and loops on out of date", async () => {
     const harness = createHarness(home);
     let session = harness.openService();
     closers.push(() => session.runs.close());
@@ -824,7 +844,6 @@ describe("live Factory runner bridge", () => {
       issue: 8,
       stepName: "Plan",
       thread: plan.thread,
-      runner: runnerRef(plan.thread.agentId, "lead", "acct-plan"),
       finish: {
         step: null,
         outcome: "ready",
@@ -834,7 +853,6 @@ describe("live Factory runner bridge", () => {
       },
     });
 
-    // Try 1: Build creates the initial Build thread
     const build1 = await harness.waitForStep(session.runs, runId, "Build");
     const firstBuildId = build1.thread.agentId;
     harness.setPull(8, HEAD_1);
@@ -842,17 +860,14 @@ describe("live Factory runner bridge", () => {
       issue: 8,
       stepName: "Build",
       thread: build1.thread,
-      runner: runnerRef(firstBuildId, "lead", "acct-builder"),
       finish: { step: null, outcome: "done", summary: "v1", values: {}, commit: HEAD_1 },
     });
 
-    // Review sends back -> Build try 2 MUST reuse the exact same Build thread
     const rev1 = await harness.waitForStep(session.runs, runId, "Review");
     await session.runner.finishIssueStep({
       issue: 8,
       stepName: "Review",
       thread: rev1.thread,
-      runner: runnerRef(rev1.thread.agentId, "reviewer", "acct-reviewer"),
       finish: {
         step: null,
         outcome: "changes needed",
@@ -867,27 +882,19 @@ describe("live Factory runner bridge", () => {
     expect(harness.createdByStep.get("Build")).toEqual([firstBuildId]);
     expect(build2.briefs.length).toBeGreaterThanOrEqual(2);
 
-    // Push HEAD_2 and approve review, then mutate PR to HEAD_3 right before Sensitive files
-    // to prove "out of date" loops back to Build on the same thread without failing!
     harness.setPull(8, HEAD_2);
     await session.runner.finishIssueStep({
       issue: 8,
       stepName: "Build",
       thread: build2.thread,
-      runner: runnerRef(firstBuildId, "lead", "acct-builder"),
       finish: { step: null, outcome: "done", summary: "v2", values: {}, commit: HEAD_2 },
     });
 
     const rev2 = await harness.waitForStep(session.runs, runId, "Review");
-    // Move the PR head to HEAD_3 BEFORE Review finishes, so Sensitive files sees HEAD_3 != HEAD_2
-    // Wait: Checks after review also checks HEAD_2; to test Sensitive files / Existing tests
-    // specifically returning "out of date", complete Checks after review cleanly on HEAD_2 first
-    // by moving to HEAD_3 right when Accept sends back, and test restart reuse on Accept send-back!
     await session.runner.finishIssueStep({
       issue: 8,
       stepName: "Review",
       thread: rev2.thread,
-      runner: runnerRef(rev2.thread.agentId, "reviewer", "acct-reviewer"),
       finish: {
         step: null,
         outcome: "approved",
@@ -897,20 +904,18 @@ describe("live Factory runner bridge", () => {
       },
     });
 
-    // Simulate a daemon restart while Accept is open!
+    // Simulate daemon restart while Accept is open using Factory-owned runner.recover()
     const accept1 = await harness.waitForStep(session.runs, runId, "Accept");
     await session.runs.close();
     closers.pop();
     session = harness.openService();
     closers.push(() => session.runs.close());
-    await session.runs.recover();
+    await session.runner.recover();
 
-    // Accept sends back after restart -> Build try 3 MUST still reuse firstBuildId from disk ledger!
     await session.runner.finishIssueStep({
       issue: 8,
       stepName: "Accept",
       thread: accept1.thread,
-      runner: runnerRef(accept1.thread.agentId, "foreman-op", "acct-foreman"),
       finish: {
         step: null,
         outcome: "sent back",
@@ -924,16 +929,11 @@ describe("live Factory runner bridge", () => {
     expect(build3.thread.agentId).toBe(firstBuildId);
     expect(harness.createdByStep.get("Build")).toEqual([firstBuildId]);
 
-    // Now test stale-commit "out of date" loop-back from Sensitive files:
-    // Build try 3 finishes on HEAD_2, Review approves HEAD_2, and immediately after Checks after
-    // review reads HEAD_2, the PR moves to HEAD_3 -> Sensitive files returns "out of date" and
-    // loops cleanly back to Build try 4 on the exact same Build thread (no failure, no You ask)!
     harness.setPull(8, HEAD_2);
     await session.runner.finishIssueStep({
       issue: 8,
       stepName: "Build",
       thread: build3.thread,
-      runner: runnerRef(firstBuildId, "lead", "acct-builder"),
       finish: { step: null, outcome: "done", summary: "v3", values: {}, commit: HEAD_2 },
     });
 
@@ -945,7 +945,6 @@ describe("live Factory runner bridge", () => {
       issue: 8,
       stepName: "Review",
       thread: rev3.thread,
-      runner: runnerRef(rev3.thread.agentId, "reviewer", "acct-reviewer"),
       finish: {
         step: null,
         outcome: "approved",
@@ -956,7 +955,7 @@ describe("live Factory runner bridge", () => {
     });
 
     await expect
-      .poll(() => isBuildTryOpen(session.runs, runId, 4), { timeout: 10_000, interval: 15 })
+      .poll(() => isBuildTryOpen(session.runs, runId, 4), { timeout: 3_500, interval: 15 })
       .toBe(true);
     const record = await session.readRunRecord(runId);
     expect(
@@ -965,103 +964,19 @@ describe("live Factory runner bridge", () => {
     expect(harness.createdByStep.get("Build")).toEqual([firstBuildId]);
   });
 
-  it("synchronizes Factory holds and project pauses with graph pause/resume without overriding owner pauses", async () => {
-    const harness = createHarness(home);
-    const { runs, bindings, runner } = harness.openService();
-    closers.push(() => runs.close());
-    await runs.saveGraph(ONE_ISSUE_GRAPH);
-    await qualifyTwentyMatches(home, 1);
-    await bindings.bindLive(
-      PROJECT,
-      { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, setAt: START_ISO },
-      { explicitLiveRequest: true },
-    );
-    await harness.seedLease(9);
-
-    const started = await runner.startIssueRun({ issue: 9, request: "Fix #9", directory: home });
-    if (started.kind !== "started") throw new Error(started.kind);
-    const { runId } = started;
-    await harness.waitForStep(runs, runId, "Plan");
-
-    // 1. Factory issue hold -> syncHoldAndPause pauses the run
-    await harness.state.mutate(PROJECT.projectId, (ledger) => {
-      recordIssueJudgment({
-        ledger,
-        operationId: "hold-9",
-        decision: { kind: "block", issue: 9, reason: "Waiting on design decision." },
-        now: new Date(START_ISO),
-        claimAttempt: null,
-      });
-    });
-    await runner.syncHoldAndPause(9);
-    expect((await runs.summarizeRun(runId))?.state).toBe("paused");
-
-    // 2. Answering the hold escalation with resumeIssueChoice -> syncHoldAndPause resumes the run
-    await harness.state.mutate(PROJECT.projectId, (ledger) => {
-      const esc = ledger.escalations[0];
-      if (esc) {
-        esc.answer = resumeIssueChoice;
-        esc.answeredAt = START_ISO;
-      }
-    });
-    await runner.syncHoldAndPause(9);
-    expect((await runs.summarizeRun(runId))?.state).toBe("working");
-
-    // 3. Owner manual pause MUST NOT be undone by syncHoldAndPause!
-    expect(await runs.pauseRun(runId, { kind: "owner" })).toEqual({ kind: "done" });
-    await runner.syncHoldAndPause(9);
-    expect((await runs.summarizeRun(runId))?.state).toBe("paused");
-
-    // Owner resumes -> project pause pauses and resumes cleanly
-    expect(await runs.resumeRun(runId, { kind: "owner" })).toEqual({ kind: "done" });
-    harness.setPaused(true);
-    await runner.syncHoldAndPause();
-    expect((await runs.summarizeRun(runId))?.state).toBe("paused");
-    harness.setPaused(false);
-    await runner.syncHoldAndPause();
-    expect((await runs.summarizeRun(runId))?.state).toBe("working");
-  });
-
-  it("serializes atomic Clear to build go-writes so concurrent overlapping issues cannot both enter Build", async () => {
+  it("B1: requires verified Build bound to (runId, planRevision, head), explicit commit pins, and trusted runners", async () => {
     const state = createLeanStateStore(home);
-    const now = () => new Date(START_ISO);
-    await state.mutate(PROJECT.projectId, (ledger) => {
-      ledger.leases[11] = leaseFor(11);
-      ledger.leases[12] = leaseFor(12);
-    });
-    const commitGo = createAtomicClearToBuild({
+    const bridge = createFactoryEvidenceBridge({
       projectId: PROJECT.projectId,
       here: HERE,
       state,
-      now,
-      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      now: () => new Date(START_ISO),
     });
-    const sharedPlan = {
-      revision: "rev-shared",
-      files: ["src/shared.ts"],
-      heavy: false,
-      postedAt: START_ISO,
-    };
+    await state.mutate(PROJECT.projectId, (ledger) => {
+      ledger.leases[15] = leaseFor(15);
+    });
 
-    const [first, second] = await Promise.all([
-      commitGo({ issue: 11, plan: sharedPlan, labels: [] }),
-      commitGo({ issue: 12, plan: sharedPlan, labels: [] }),
-    ]);
-
-    const verdicts = [first, second];
-    expect(verdicts.filter((item) => item === null)).toHaveLength(1);
-    expect(verdicts.filter((item) => item?.kind === "waiting")).toHaveLength(1);
-    const ledger = (await state.read(PROJECT.projectId)) as GraphLiveLedger;
-    expect(Object.keys(ledger.runtimeGo ?? {})).toHaveLength(1);
-  });
-
-  it("fails closed in untouched merge-gate.ts on missing, mismatched, or non-independent ledger evidence", async () => {
-    const harness = createHarness(home);
-    const { runs, runner } = harness.openService();
-    closers.push(() => runs.close());
-    await harness.seedLease(15);
-
-    const pull: PullFacts = {
+    const pullA: PullFacts = {
       number: 85,
       head: HEAD_1,
       branch: "factory/issue-15",
@@ -1078,91 +993,772 @@ describe("live Factory runner bridge", () => {
       ],
     };
 
-    const evaluate = async () => {
-      const ledger = await harness.readIssueLedger();
-      const gate = createMergeGate({
-        here: HERE,
-        read: async () =>
-          buildMergeEvidenceFromLedger({
-            ledger,
-            issue: 15,
-            here: HERE,
-            pull,
-            trust: { trusted: true },
-            blocked: false,
-            lease: ledger.leases[15] ?? null,
-            ownerOnly: { checkedHeadSha: HEAD_1, touched: [] },
-            checksHeadSha: HEAD_1,
-            trustedThreadsOpen: 0,
-            sensitivePaths: ["secrets/key.ts"],
-            changedTests: ["src/login.test.ts"],
-          }),
-        currentMergeEpoch: async () => 1,
-        fenceMerge: async () => true,
-        readIntent: async () => null,
-        recordIntent: async () => ({ done: true }),
-        submit: async () => ({ kind: "submitted" }),
-        complete: async () => ({ done: true }),
+    // 1. Plan-only (no Build!) -> recordReview/Accept refused and merge-gate returns ready: false
+    expect(
+      await bridge.recordPlan({
+        issue: 15,
+        files: ["secrets/key.ts", "src/login.test.ts"],
+        revision: "plan-v1",
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await bridge.recordReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        approved: true,
+        runner: runnerRef("rev-15", "reviewer", "acct-rev"),
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining("No verified Build") });
+    expect(
+      await evaluateWithUntouchedGate(
+        (await state.read(PROJECT.projectId)) as GraphLiveLedger,
+        15,
+        pullA,
+      ),
+    ).toMatchObject({ ready: false });
+
+    // 2. Untrusted runner metadata (wrong role, foreign installation, closed runner) refused
+    expect(
+      await bridge.recordBuild({
+        issue: 15,
+        runId: "run-1",
+        headSha: HEAD_1,
+        planRevision: "plan-v1",
+        runner: runnerRef("bad-role", "reviewer", "acct-builder"),
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      await bridge.recordBuild({
+        issue: 15,
+        runId: "run-1",
+        headSha: HEAD_1,
+        planRevision: "plan-v1",
+        runner: runnerRef("foreign", "lead", "acct-builder", { installation: "other-host" }),
+      }),
+    ).toMatchObject({ ok: false });
+
+    // Record valid Build A on HEAD_1
+    expect(
+      await bridge.recordBuild({
+        issue: 15,
+        runId: "run-1",
+        headSha: HEAD_1,
+        planRevision: "plan-v1",
+        runner: runnerRef("builder-15", "lead", "acct-builder"),
+      }),
+    ).toEqual({ ok: true });
+
+    // 3. Omitted / empty reportedCommit MUST be refused on every commit-bound step!
+    expect(
+      await bridge.recordReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: null,
+        approved: true,
+        runner: runnerRef("rev-15", "reviewer", "acct-rev"),
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      await bridge.recordSecurityReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: "",
+        approved: true,
+        sensitivePaths: ["secrets/key.ts"],
+        findings: "ok",
+        runner: runnerRef("sec-15", "reviewer", "acct-sec"),
+      }),
+    ).toMatchObject({ ok: false });
+    expect(
+      await bridge.recordAcceptance({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: undefined,
+        outcome: "accepted",
+        runner: runnerRef("foreman-15", "foreman-op", "acct-foreman"),
+      }),
+    ).toMatchObject({ ok: false });
+
+    // 4. Closed runner cannot be revived!
+    await state.mutate(PROJECT.projectId, (ledger) => {
+      ledger.runners["closed-rev"] = {
+        ...runnerRef("closed-rev", "reviewer", "acct-closed"),
+        issue: 15,
+        closedAt: START_ISO,
+        closeReason: "done",
+      };
+    });
+    expect(
+      await bridge.recordReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        approved: true,
+        runner: runnerRef("closed-rev", "reviewer", "acct-closed"),
+      }),
+    ).toMatchObject({ ok: false, reason: expect.stringContaining("closed") });
+
+    // 5. Same-account reviewer refused by untouched merge-gate.ts, independent reviewer accepted
+    expect(
+      await bridge.recordReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        approved: true,
+        runner: runnerRef("rev-same", "reviewer", "acct-builder"),
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await bridge.recordSecurityReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        approved: true,
+        sensitivePaths: ["secrets/key.ts"],
+        findings: "ok",
+        runner: runnerRef("sec-15", "reviewer", "acct-sec"),
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await bridge.recordTestChangeReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        approved: true,
+        changedTests: ["src/login.test.ts"],
+        findings: "ok",
+        runner: runnerRef("test-15", "reviewer", "acct-test"),
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await bridge.recordAcceptance({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        outcome: "accepted",
+        runner: runnerRef("foreman-15", "foreman-op", "acct-foreman"),
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await evaluateWithUntouchedGate(
+        (await state.read(PROJECT.projectId)) as GraphLiveLedger,
+        15,
+        pullA,
+        {
+          sensitivePaths: ["secrets/key.ts"],
+          changedTests: ["src/login.test.ts"],
+        },
+      ),
+    ).toMatchObject({ ready: false });
+
+    expect(
+      await bridge.recordReview({
+        issue: 15,
+        expectedHead: HEAD_1,
+        reportedCommit: HEAD_1,
+        approved: true,
+        runner: runnerRef("rev-indep", "reviewer", "acct-rev"),
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await evaluateWithUntouchedGate(
+        (await state.read(PROJECT.projectId)) as GraphLiveLedger,
+        15,
+        pullA,
+        {
+          sensitivePaths: ["secrets/key.ts"],
+          changedTests: ["src/login.test.ts"],
+        },
+      ),
+    ).toMatchObject({ ready: true });
+
+    // 6. Recording a second Build for another run/worker/SHA B invalidates head A!
+    expect(
+      await bridge.recordBuild({
+        issue: 15,
+        runId: "run-2",
+        headSha: HEAD_2,
+        planRevision: "plan-v2",
+        runner: runnerRef("builder-15-b", "lead", "acct-builder-2"),
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await evaluateWithUntouchedGate(
+        (await state.read(PROJECT.projectId)) as GraphLiveLedger,
+        15,
+        pullA,
+        {
+          sensitivePaths: ["secrets/key.ts"],
+          changedTests: ["src/login.test.ts"],
+        },
+      ),
+    ).toMatchObject({ ready: false });
+  });
+
+  it("B2: keeps accepted graph finish authoritative before committing Factory evidence and rejects wrong stepName", async () => {
+    const harness = createHarness(home);
+    const { runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await runs.saveGraph(ONE_ISSUE_GRAPH);
+    await qualifyTwentyMatches(home, 1);
+    await bindings.bindLive(
+      PROJECT,
+      { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, setAt: START_ISO },
+      { explicitLiveRequest: true },
+    );
+    await harness.seedLease(20);
+
+    const started = await runner.startIssueRun({ issue: 20, request: "Fix #20", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+    const plan = await harness.waitForStep(runs, started.runId, "Plan");
+
+    // 1. Invalid outcome -> refused, ZERO ledger mutation
+    expect(
+      await runner.finishIssueStep({
+        issue: 20,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "not-a-real-outcome",
+          summary: "bad",
+          values: { files: ["src/a.ts"] },
+          commit: null,
+        },
+      }),
+    ).toMatchObject({ kind: "refused" });
+    expect((await harness.readIssueLedger()).graphLivePlans?.[20]).toBeUndefined();
+
+    // 2. Wrong stepName with valid Plan thread labels -> refused, NEVER advances Plan!
+    expect(
+      await runner.finishIssueStep({
+        issue: 20,
+        stepName: "Accept",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "ready",
+          summary: "sneaky",
+          values: { files: ["src/a.ts"] },
+          commit: null,
+        },
+      }),
+    ).toMatchObject({ kind: "refused" });
+    expect((await harness.readIssueLedger()).graphLivePlans?.[20]).toBeUndefined();
+    const viewAfterSneaky = await runs.viewRun(started.runId, plan.thread);
+    expect(viewAfterSneaky?.atWork.map((item) => item.step)).toEqual(["Plan"]);
+
+    // 3. Concurrent finishes on same ticket -> serialized: winner commits, loser sees already & leaves winner intact
+    const [first, second] = await Promise.all([
+      runner.finishIssueStep({
+        issue: 20,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "ready",
+          summary: "winner",
+          values: { files: ["src/winner.ts"] },
+          commit: null,
+        },
+      }),
+      runner.finishIssueStep({
+        issue: 20,
+        stepName: "Plan",
+        thread: plan.thread,
+        finish: {
+          step: null,
+          outcome: "needs judgment",
+          summary: "loser",
+          values: { files: ["src/loser.ts"] },
+          commit: null,
+        },
+      }),
+    ]);
+    expect(first).toEqual({ kind: "accepted" });
+    expect(second).toEqual({ kind: "already", outcome: "ready" });
+    expect((await harness.readIssueLedger()).graphLivePlans?.[20]?.files).toEqual([
+      "src/winner.ts",
+    ]);
+  });
+
+  it("B3: namespaces service runId per project/repo/issue and verifies existing record on already", async () => {
+    const harness = createHarness(home);
+    const { service, runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await runs.saveGraph(ONE_ISSUE_GRAPH);
+    await qualifyTwentyMatches(home, 1);
+    await bindings.bindLive(
+      PROJECT,
+      { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, setAt: START_ISO },
+      { explicitLiveRequest: true },
+    );
+    await harness.seedLease(21);
+    await harness.seedLease(22);
+
+    const r1 = await runner.startIssueRun({
+      issue: 21,
+      request: "Fix #21",
+      directory: home,
+      runKey: "shared",
+    });
+    const r2 = await runner.startIssueRun({
+      issue: 22,
+      request: "Fix #22",
+      directory: home,
+      runKey: "shared",
+    });
+    if (r1.kind !== "started" || r2.kind !== "started") throw new Error("Expected both started.");
+    expect(r2.runId).not.toBe(r1.runId);
+
+    // Stopping issue 22 stops ONLY issue 22; issue 21 stays working!
+    expect(await runner.stopIssueRun(22)).toEqual({ kind: "stopping" });
+    await expect
+      .poll(async () => (await runs.summarizeRun(r2.runId))?.state, {
+        timeout: 3_500,
+        interval: 15,
+      })
+      .toBe("ended");
+    expect((await runs.summarizeRun(r1.runId))?.state).toBe("working");
+
+    // Defense-in-depth: mocked `already` pointing at issue 21's runId for issue 23 is REFUSED!
+    const spoofedService: LiveFactoryRunServiceHandle = {
+      ...service,
+      runs: {
+        ...service.runs,
+        startServiceRun: async () => ({ kind: "already", runId: r1.runId }),
+      },
+    };
+    const spoofedRunner = createLiveFactoryGraphRunner({
+      project: PROJECT,
+      here: HERE,
+      state: harness.state,
+      bindings,
+      service: spoofedService,
+      isProjectPaused: () => false,
+      resolveRunner: async () => null,
+      now: () => new Date(START_ISO),
+    });
+    expect(
+      await spoofedRunner.startIssueRun({ issue: 23, request: "Fix #23", directory: home }),
+    ).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("different repository or issue"),
+    });
+    expect(await runner.runOfIssue(23)).toBeNull();
+  });
+
+  it("B4: ties Factory pause ownership to the exact durable pause move and survives crashes/refusals", async () => {
+    const harness = createHarness(home);
+    const { service, runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await runs.saveGraph(ONE_ISSUE_GRAPH);
+    await qualifyTwentyMatches(home, 1);
+    await bindings.bindLive(
+      PROJECT,
+      { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, setAt: START_ISO },
+      { explicitLiveRequest: true },
+    );
+    await harness.seedLease(9);
+
+    const started = await runner.startIssueRun({ issue: 9, request: "Fix #9", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+    const { runId } = started;
+    await harness.waitForStep(runs, runId, "Plan");
+
+    // 1. Factory pauses on hold -> records exact pause moveN
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      recordIssueJudgment({
+        ledger,
+        operationId: "hold-9",
+        decision: { kind: "block", issue: 9, reason: "Waiting on design decision." },
+        now: new Date(START_ISO),
+        claimAttempt: null,
       });
-      return gate.evaluate(15);
+    });
+    await runner.syncHoldAndPause(9);
+    expect((await runs.summarizeRun(runId))?.state).toBe("paused");
+    const firstPauseN = (await runner.runOfIssue(9))?.factoryPauseMoveN;
+    expect(typeof firstPauseN).toBe("number");
+
+    // 2. Hold clears, owner manually resumes AND re-pauses -> syncHoldAndPause MUST NOT resume owner's pause!
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      ledger.escalations[0]!.answer = resumeIssueChoice;
+      ledger.escalations[0]!.answeredAt = START_ISO;
+    });
+    expect(await runs.resumeRun(runId, { kind: "owner" })).toEqual({ kind: "done" });
+    expect(await runs.pauseRun(runId, { kind: "owner" })).toEqual({ kind: "done" });
+    await runner.syncHoldAndPause(9);
+    expect((await runs.summarizeRun(runId))?.state).toBe("paused");
+    expect((await runner.runOfIssue(9))?.factoryPauseMoveN).toBeNull();
+
+    // 3. Owner resumes -> simulate crash between Factory pauseRun() and recording factoryPauseMoveN
+    expect(await runs.resumeRun(runId, { kind: "owner" })).toEqual({ kind: "done" });
+    await harness.state.mutate(PROJECT.projectId, (raw) => {
+      const rec = (raw as GraphLiveLedger).graphLiveRuns?.[9];
+      if (rec) {
+        rec.pendingFactoryPause = true;
+        rec.factoryPauseMoveN = null;
+      }
+    });
+    await runs.pauseRun(runId, { kind: "service", service: "lean-factory" });
+    await runner.syncHoldAndPause(9);
+    expect((await runs.summarizeRun(runId))?.state).toBe("working");
+    expect((await runner.runOfIssue(9))?.factoryPauseMoveN).toBeNull();
+
+    // 4. Failed/refused resumeRun() MUST NOT clear factoryPauseMoveN!
+    harness.setPaused(true);
+    await runner.syncHoldAndPause(9);
+    const heldPauseN = (await runner.runOfIssue(9))?.factoryPauseMoveN;
+    expect(typeof heldPauseN).toBe("number");
+    harness.setPaused(false);
+    const failingResumeRunner = createLiveFactoryGraphRunner({
+      project: PROJECT,
+      here: HERE,
+      state: harness.state,
+      bindings,
+      service: {
+        ...service,
+        runs: { ...service.runs, resumeRun: async () => ({ kind: "refused", reason: "busy" }) },
+      },
+      isProjectPaused: () => false,
+      resolveRunner: async () => null,
+      now: () => new Date(START_ISO),
+    });
+    await failingResumeRunner.syncHoldAndPause(9);
+    expect((await runner.runOfIssue(9))?.factoryPauseMoveN).toBe(heldPauseN);
+
+    // Real sync succeeds cleanly afterward
+    await runner.syncHoldAndPause(9);
+    expect((await runs.summarizeRun(runId))?.state).toBe("working");
+  });
+
+  it("B5: hides raw runs.recover() and enforces current live qualification, holds, and stranded starts in runner.recover()", async () => {
+    const harness = createHarness(home);
+    let session = harness.openService();
+    closers.push(() => session.runs.close());
+    expect("recover" in session.runs).toBe(false);
+
+    await session.runs.saveGraph(ONE_ISSUE_GRAPH);
+    await qualifyTwentyMatches(home, 1);
+    await session.bindings.bindLive(
+      PROJECT,
+      { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, setAt: START_ISO },
+      { explicitLiveRequest: true },
+    );
+    await harness.seedLease(30);
+
+    const started = await session.runner.startIssueRun({
+      issue: 30,
+      request: "Fix #30",
+      directory: home,
+    });
+    if (started.kind !== "started") throw new Error(started.kind);
+    const { runId } = started;
+    const plan = await harness.waitForStep(session.runs, runId, "Plan");
+    await session.runner.finishIssueStep({
+      issue: 30,
+      stepName: "Plan",
+      thread: plan.thread,
+      finish: {
+        step: null,
+        outcome: "needs judgment",
+        summary: "Plan",
+        values: { files: ["src/app.ts"] },
+        commit: null,
+      },
+    });
+    await harness.waitForStep(session.runs, runId, "Judge the plan");
+
+    // Simulate crash: close daemon, remove graphLiveRuns[30] (stranded run!), AND revoke live binding!
+    await session.runs.close();
+    closers.pop();
+    await harness.state.mutate(PROJECT.projectId, (raw) => {
+      delete (raw as GraphLiveLedger).graphLiveRuns?.[30];
+    });
+    await session.bindings.remove(PROJECT.projectId);
+    const createdBeforeRecover = harness.threads.size;
+
+    session = harness.openService();
+    closers.push(() => session.runs.close());
+    await session.runner.recover();
+
+    // Stranded run was discovered & registered, paused cleanly, and ZERO new threads dispatched!
+    expect((await session.runner.runOfIssue(30))?.runId).toBe(runId);
+    expect((await session.runs.summarizeRun(runId))?.state).toBe("paused");
+    expect(harness.threads.size).toBe(createdBeforeRecover);
+  });
+
+  it("B6: tracks pending vs committed go reservations and rejects malformed lease timestamps", async () => {
+    const state = createLeanStateStore(home);
+    const now = () => new Date(START_ISO);
+    await state.mutate(PROJECT.projectId, (ledger) => {
+      ledger.leases[11] = leaseFor(11);
+      ledger.leases[12] = leaseFor(12);
+      ledger.leases[13] = leaseFor(13, "not-a-valid-timestamp");
+      ledger.runtimePlanApproval = {
+        11: {
+          revision: "rev-shared",
+          files: ["secrets/shared.ts"],
+          heavy: false,
+          postedAt: START_ISO,
+        },
+      };
+    });
+
+    // 1. Concurrent overlapping-file serialization
+    const sharedPlan = {
+      revision: "rev-plain",
+      files: ["src/shared.ts"],
+      heavy: false,
+      postedAt: START_ISO,
+    };
+    const plainCommit = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now,
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+    });
+    const [first, second] = await Promise.all([
+      plainCommit({ issue: 11, plan: sharedPlan, labels: [] }),
+      plainCommit({ issue: 12, plan: sharedPlan, labels: [] }),
+    ]);
+    expect([first, second].filter((item) => item === null)).toHaveLength(1);
+    expect([first, second].filter((item) => item?.kind === "waiting")).toHaveLength(1);
+
+    // 2. Malformed lease expiresAt fails closed!
+    expect(await plainCommit({ issue: 13, plan: sharedPlan, labels: [] })).toMatchObject({
+      kind: "failed",
+      reason: expect.stringContaining("live lease"),
+    });
+
+    // 3. Pending vs committed reservation when afterGoWritten throws and overlap/approval changes
+    await state.mutate(PROJECT.projectId, (ledger) => {
+      delete ledger.runtimeGo;
+      delete (ledger as GraphLiveLedger).graphLiveGoReservations;
+      ledger.leases[14] = leaseFor(14);
+      ledger.runtimePlanApproval = {
+        14: { revision: "rev-14", files: ["secrets/a.ts"], heavy: false, postedAt: START_ISO },
+      };
+    });
+    let mirrorShouldFail = true;
+    let mirrorCalls = 0;
+    let externalOverlap = false;
+    const plan14 = {
+      revision: "rev-14",
+      files: ["secrets/a.ts"],
+      heavy: false,
+      postedAt: START_ISO,
+    };
+    const commit14 = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now,
+      readPolicy: async () => ({ sensitivePaths: ["secrets/**"], recipeFiles: [] }),
+      readAdmissions: async (): Promise<AdmissionFacts[]> =>
+        externalOverlap
+          ? [
+              {
+                number: 99,
+                title: "#99",
+                labels: [],
+                trust: { trusted: true },
+                heavy: false,
+                priority: false,
+                createdAt: START_ISO,
+                plan: null,
+                go: { at: START_ISO, files: ["secrets/a.ts"] },
+                questions: [],
+                sendBacks: [],
+              },
+            ]
+          : [],
+      afterGoWritten: async () => {
+        mirrorCalls += 1;
+        if (mirrorShouldFail) throw new Error("GitHub comment failed");
+      },
+    });
+
+    await expect(commit14({ issue: 14, plan: plan14, labels: [] })).rejects.toThrow(
+      "GitHub comment failed",
+    );
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[14]
+        ?.status,
+    ).toBe("pending");
+
+    // Retry while external overlap exists -> MUST return waiting (NOT clear!) and clear pending go
+    mirrorShouldFail = false;
+    externalOverlap = true;
+    expect(await commit14({ issue: 14, plan: plan14, labels: [] })).toMatchObject({
+      kind: "waiting",
+    });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[14],
+    ).toBeUndefined();
+
+    // Retry once overlap clears -> runs afterGoWritten, commits, and subsequent retry is idempotent!
+    externalOverlap = false;
+    expect(await commit14({ issue: 14, plan: plan14, labels: [] })).toBeNull();
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[14]
+        ?.status,
+    ).toBe("committed");
+    const callsAfterCommit = mirrorCalls;
+    expect(await commit14({ issue: 14, plan: plan14, labels: [] })).toBeNull();
+    expect(mirrorCalls).toBe(callsAfterCommit);
+  });
+
+  it("B7: scopes Build thread reuse to (runId, repo, issue), routes original check/stop to base, and stops leaked workers on persist failure", async () => {
+    const state = createLeanStateStore(home);
+    let created = 0;
+    let baseChecks = 0;
+    let baseStops = 0;
+    let repairChecks = 0;
+    let repairStops = 0;
+    const usable = new Set<string>();
+
+    const baseAgent: DoerPort = {
+      async start() {
+        created += 1;
+        const agentId = `build-worker-${created}`;
+        usable.add(agentId);
+        return { kind: "thread", agentId };
+      },
+      async check() {
+        baseChecks += 1;
+      },
+      async stop() {
+        baseStops += 1;
+      },
     };
 
-    // 1. Missing all evidence -> refused
-    expect(await evaluate()).toMatchObject({ ready: false });
+    const port = createBuildThreadReusePort({
+      projectId: PROJECT.projectId,
+      state,
+      baseAgentDoer: baseAgent,
+      isThreadUsable: async (id) => usable.has(id),
+      deliverRepairBrief: async () => {},
+      checkRepairBrief: async () => {
+        repairChecks += 1;
+      },
+      stopRepairBrief: async () => {
+        repairStops += 1;
+      },
+      now: () => new Date(START_ISO),
+    });
 
-    // 2. Build + review on WRONG head (HEAD_2 != HEAD_1) -> refused
-    await runner.evidence.recordBuild({
-      issue: 15,
-      runId: "run-15",
-      headSha: HEAD_1,
-      runner: runnerRef("builder-15", "lead", "acct-builder"),
+    const makeRun = (runId: string, repository = PROJECT.repository): RunStart => ({
+      format: 1,
+      runId,
+      startedAt: START_ISO,
+      request: "r",
+      directory: home,
+      fromCommit: null,
+      startedBy: { kind: "service", service: "lean-factory" },
+      inner: null,
+      graph: { id: ONE_ISSUE_GRAPH.id, version: 1 },
+      spendingLimitTokens: null,
+      workItem: { kind: "issue", repository, number: 7 },
     });
-    await runner.evidence.recordReview({
-      issue: 15,
-      expectedHead: HEAD_2,
-      approved: true,
-      runner: runnerRef("reviewer-15", "reviewer", "acct-reviewer"),
-    });
-    expect(await evaluate()).toMatchObject({ ready: false });
+    const buildStep = {
+      kind: "step" as const,
+      name: "Build",
+      brief: "build",
+      doer: {
+        by: "agent-profile" as const,
+        profile: "p",
+        otherAccountThan: null,
+        oneAtATime: false,
+      },
+      outcomes: [],
+      again: [],
+      gives: [],
+      timeLimitMinutes: null,
+    };
+    const given = {
+      lastResults: [],
+      sidesWithout: [],
+      againResult: null,
+      values: {},
+      outcomes: ["done"],
+    };
+    const t1 = { place: "1.0", try: 1, attempt: 1 };
+    const t2 = { place: "1.0", try: 2, attempt: 2 };
 
-    // 3. Review on HEAD_1 with SAME account as builder -> refused by merge-gate.ts!
-    await runner.evidence.recordReview({
-      issue: 15,
-      expectedHead: HEAD_1,
-      approved: true,
-      runner: runnerRef("reviewer-same-acct", "reviewer", "acct-builder"),
-    });
-    await runner.evidence.recordSecurityReview({
-      issue: 15,
-      expectedHead: HEAD_1,
-      approved: true,
-      sensitivePaths: ["secrets/key.ts"],
-      findings: "ok",
-      runner: runnerRef("sec-15", "reviewer", "acct-sec"),
-    });
-    await runner.evidence.recordTestChangeReview({
-      issue: 15,
-      expectedHead: HEAD_1,
-      approved: true,
-      changedTests: ["src/login.test.ts"],
-      findings: "ok",
-      runner: runnerRef("testrev-15", "reviewer", "acct-testrev"),
-    });
-    await runner.evidence.recordAcceptance({
-      issue: 15,
-      expectedHead: HEAD_1,
-      outcome: "accepted",
-      runner: runnerRef("foreman-15", "foreman-op", "acct-foreman"),
-    });
-    expect(await evaluate()).toMatchObject({ ready: false });
+    // 1. Original Build ticket check() and stop() delegate to baseAgentDoer
+    const runA = makeRun("run-A");
+    const link1 = await port.start({ run: runA, ticket: t1, step: buildStep, given });
+    await port.check({ run: runA, ticket: t1, step: buildStep, given, link: link1 } as StepToCheck);
+    await port.stop({
+      run: runA,
+      ticket: t1,
+      step: buildStep,
+      link: link1,
+      why: "stop",
+    } as StepToStop);
+    expect(baseChecks).toBe(1);
+    expect(baseStops).toBe(1);
+    expect(repairChecks).toBe(0);
+    expect(repairStops).toBe(0);
 
-    // 4. Independent reviewer on a distinct account -> merge-gate.ts returns ready: true!
-    await runner.evidence.recordReview({
-      issue: 15,
-      expectedHead: HEAD_1,
-      approved: true,
-      runner: runnerRef("reviewer-indep", "reviewer", "acct-reviewer"),
+    // 2. Repair ticket in SAME run reuses worker and routes check/stop to repair hooks
+    const link2 = await port.start({ run: runA, ticket: t2, step: buildStep, given });
+    expect(link2).toEqual(link1);
+    await port.check({ run: runA, ticket: t2, step: buildStep, given, link: link2 } as StepToCheck);
+    await port.stop({
+      run: runA,
+      ticket: t2,
+      step: buildStep,
+      link: link2,
+      why: "stop",
+    } as StepToStop);
+    expect(repairChecks).toBe(1);
+    expect(repairStops).toBe(1);
+
+    // 3. Archived/missing repair thread on check() falls back to baseAgentDoer.check
+    if (link2.kind === "thread") usable.delete(link2.agentId);
+    await port.check({ run: runA, ticket: t2, step: buildStep, given, link: link2 } as StepToCheck);
+    expect(baseChecks).toBe(2);
+
+    // 4. Different runId or different repository MUST NOT reuse run-A's thread!
+    if (link1.kind === "thread") usable.add(link1.agentId);
+    const linkRunB = await port.start({
+      run: makeRun("run-B"),
+      ticket: t1,
+      step: buildStep,
+      given,
     });
-    expect(await evaluate()).toMatchObject({ ready: true });
+    expect(linkRunB).not.toEqual(link1);
+    const linkOtherRepo = await port.start({
+      run: makeRun("run-A", "other/repo"),
+      ticket: t1,
+      step: buildStep,
+      given,
+    });
+    expect(linkOtherRepo).not.toEqual(link1);
+
+    // 5. Persistence failure stops newly created worker instead of leaking it!
+    const failingPort = createBuildThreadReusePort({
+      projectId: PROJECT.projectId,
+      state: {
+        read: (id) => state.read(id),
+        mutate: async () => {
+          throw new Error("disk full");
+        },
+      },
+      baseAgentDoer: baseAgent,
+      isThreadUsable: async () => false,
+      deliverRepairBrief: async () => {},
+      now: () => new Date(START_ISO),
+    });
+    const stopsBefore = baseStops;
+    await expect(
+      failingPort.start({ run: makeRun("run-fail"), ticket: t1, step: buildStep, given }),
+    ).rejects.toThrow("disk full");
+    expect(baseStops).toBe(stopsBefore + 1);
   });
 });

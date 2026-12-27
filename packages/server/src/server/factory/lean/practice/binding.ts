@@ -65,7 +65,16 @@ export type BindingVerdict =
 export type PracticeReportSummary = Pick<
   PracticeReport,
   "subject" | "matchedInARow" | "matchesNeeded"
->;
+> & {
+  /** Number of concluded runs claiming a match whose recorded deeds contradict graph replay. */
+  replayContradictions?: number;
+};
+
+export interface VerifiedPracticeReport extends PracticeReport {
+  /** Always 0 on returned reports; any contradiction throws fail-closed during replay. */
+  replayContradictions: 0;
+  verifiedFromReplay: true;
+}
 
 export interface LiveQualificationInput {
   graph: SavedGraph;
@@ -93,6 +102,9 @@ export function whyNotLive({
   if (graphProblem !== null) return graphProblem;
   if (!report?.subject) {
     return "No verified practice report exists for this graph.";
+  }
+  if ((report.replayContradictions ?? 0) > 0) {
+    return "The practice log contains a claimed match whose steps contradict graph replay.";
   }
   const { subject, matchedInARow, matchesNeeded } = report;
   if (subject.graph.id !== graph.id || subject.graph.version !== graph.version) {
@@ -131,7 +143,8 @@ function replayMatched(graph: SavedGraph, run: PracticeRun): boolean {
 
 /**
  * Re-reads and replays a project's persisted `comparisons.jsonl` for one exact `(graphId, version)`
- * to compute its verified practice report. Throws on damaged logs, symlinks, or invalid project ids.
+ * to compute its verified practice report. Throws fail-closed on damaged logs, symlinks, invalid
+ * project ids, or any claimed match whose recorded deeds contradict graph replay.
  */
 export async function readVerifiedPracticeReport({
   home,
@@ -145,7 +158,7 @@ export async function readVerifiedPracticeReport({
   graph: GraphBinding["graph"];
   loadGraph(id: string, version: number): Promise<SavedGraph>;
   rulesVersion?: number;
-}): Promise<PracticeReport> {
+}): Promise<VerifiedPracticeReport> {
   if (!/^\w[\w.-]*$/u.test(project.projectId)) throw new Error("Invalid project identifier.");
   const directory = path.join(home, "graph-practice", project.projectId);
   const log = createPracticeLog(directory);
@@ -164,15 +177,19 @@ export async function readVerifiedPracticeReport({
   const subject: PracticeSubject = { graph, rules: rulesVersion };
   const proven = new Set<string>();
   for (const run of ours.concluded) {
-    if (
-      run.result?.result.kind === "matched" &&
-      isAbout(run, subject) &&
-      replayMatched(savedGraph, run)
-    ) {
-      proven.add(run.began.runId);
+    if (run.result?.result.kind !== "matched" || !isAbout(run, subject)) continue;
+    if (!replayMatched(savedGraph, run)) {
+      throw new Error(
+        `The practice log contains a claimed match (${run.began.runId}) whose recorded steps contradict replay against "${graph.id}" version ${graph.version}.`,
+      );
     }
+    proven.add(run.began.runId);
   }
-  return reportOf(ours, { subject, paths: FACTORY_RULES.paths, proven });
+  return {
+    ...reportOf(ours, { subject, paths: FACTORY_RULES.paths, proven }),
+    replayContradictions: 0,
+    verifiedFromReplay: true,
+  };
 }
 
 const UNREADABLE_FILE = "The file of graph bindings cannot be read.";
@@ -201,19 +218,16 @@ export function whyNotFollowable(graph: SavedGraph): string | null {
 export function createGraphBindings({
   home,
   loadGraph,
-  readPracticeReport,
+  allowLiveMode = false,
   expectedRulesVersion = FACTORY_RULES.version,
 }: {
   home: string;
   loadGraph(id: string, version: number): Promise<SavedGraph>;
   /**
-   * Reads the persisted, verified practice report for a project and graph version. Omitted by
-   * practice-only callers so `mode: "live"` stays refused fail-closed.
+   * Enables `mode: "live"` verification by freshly replaying the persisted practice log on disk on
+   * every `bindLive()` and `read()`. Defaults to false so practice-only callers fail closed.
    */
-  readPracticeReport?: (
-    project: BoundProject,
-    graph: GraphBinding["graph"],
-  ) => Promise<PracticeReportSummary>;
+  allowLiveMode?: boolean;
   expectedRulesVersion?: number;
 }) {
   const file = path.join(home, "factory", "graph-bindings.json");
@@ -251,14 +265,20 @@ export function createGraphBindings({
     explicitLiveRequest: boolean,
   ): Promise<string | null> {
     if (!explicitLiveRequest) return "Live mode must be requested explicitly.";
-    if (!readPracticeReport) return whyNotMode("live");
+    if (!allowLiveMode) return whyNotMode("live");
     const graph = await loadGraph(graphRef.id, graphRef.version).catch((error: unknown) =>
       error instanceof Error ? error : new Error(String(error)),
     );
     if (graph instanceof Error) return graph.message;
-    let report: PracticeReportSummary;
+    let report: VerifiedPracticeReport;
     try {
-      report = await readPracticeReport(project, graphRef);
+      report = await readVerifiedPracticeReport({
+        home,
+        project,
+        graph: graphRef,
+        loadGraph,
+        rulesVersion: expectedRulesVersion,
+      });
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
@@ -324,7 +344,8 @@ export function createGraphBindings({
       change(projectId, { repository, graph, mode: "practice", setAt }),
     /**
      * Switches a project to `mode: "live"` only after verifying followability, explicit live
-     * request, and 20 consecutive distinct matched issues on the exact `(graphId, version)`.
+     * request, and 20 consecutive distinct matched issues on the exact `(graphId, version)` from a
+     * fresh replay of the persisted practice log.
      */
     async bindLive(
       project: BoundProject,

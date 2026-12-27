@@ -97,6 +97,7 @@ export type RunReport = Pick<RunDriver, "finish" | "trouble" | "briefReceived" |
 export interface RunFacts {
   loadGraph(id: string, version: number): Promise<SavedGraph>;
   readRunRecord: RunRecordStore["read"];
+  listRunStarts: RunRecordStore["listStarts"];
   isOpen(runId: string, ticket: Ticket): Promise<boolean>;
   /** The thread that last did the step of that name. Null when none did. */
   threadOfStep(runId: string, stepName: string): Promise<string | null>;
@@ -159,6 +160,8 @@ export interface RunServiceOptions {
    * names a work item and its planned files takes its lock. Left out, nothing is known to overlap.
    */
   overlap?: OverlapCheck;
+  /** Optional additional gate on whether a run may begin or check steps. */
+  mayWork?: (run: RunStart) => boolean;
   /** Something went wrong that no caller is waiting to hear about. */
   onProblem(problem: RunProblem): void;
   /** Runs `work` after the delay. Returns a way to call it off. */
@@ -575,6 +578,7 @@ export function createRunService(options: RunServiceOptions): RunService {
   const facts: RunFacts = {
     loadGraph: (id, version) => graphs.load(id, version),
     readRunRecord: (runId) => records.read(runId),
+    listRunStarts: () => records.listStarts(),
     async isOpen(runId, ticket) {
       const { start, moves } = await records.read(runId);
       const { open } = decide(await graphs.load(start.graph.id, start.graph.version), moves);
@@ -686,6 +690,7 @@ export function createRunService(options: RunServiceOptions): RunService {
     },
     onError: (runId, error) => failed(runId, error),
     mayWork(run) {
+      if (options.mayWork && !options.mayWork(run)) return false;
       const claim = claimOf(run);
       return !claim || (holding.has(run.runId) && locks.isSure(claim));
     },

@@ -14,9 +14,9 @@ import {
 } from "./ports.js";
 
 /**
- * Serializes the final "Clear to build" check and Factory `runtimeGo` write into one atomic turn
- * on this Host, so two concurrent issues whose plans touch the same file can never both enter
- * Build.
+ * Serializes the final "Clear to build" check and Factory `runtimeGo` reservation into one atomic
+ * turn on this Host, with distinguishable `pending` vs `committed` state so an interrupted external
+ * mirror callback (`afterGoWritten`) repeats approval and overlap checks before confirming.
  */
 
 type Plan = NonNullable<AdmissionFacts["plan"]>;
@@ -29,8 +29,12 @@ export interface AtomicClearToBuildOptions {
   readPolicy: FactoryActionPorts["readPolicy"];
   /** Optional fresh issue admission snapshot (for checking external `go` entries and labels). */
   readAdmissions?: (issue: number) => Promise<readonly AdmissionFacts[]>;
-  /** Optional external mirror callback invoked after `runtimeGo` is durably persisted. */
+  /** Optional external mirror callback invoked after `runtimeGo` is reserved as `pending`. */
   afterGoWritten?: (issue: number, plan: Plan) => Promise<void>;
+}
+
+function samePlanIdentity(left: Plan, right: Plan): boolean {
+  return (left.revision ?? null) === (right.revision ?? null) && sameFiles(left.files, right.files);
 }
 
 function checkLeaseHeld(
@@ -40,29 +44,38 @@ function checkLeaseHeld(
   nowMs: number,
 ): Failed | null {
   const lease = ledger.leases[issue];
-  if (
-    !lease ||
-    lease.released ||
-    lease.installation !== here ||
-    Date.parse(lease.expiresAt) <= nowMs
-  ) {
+  if (!lease || lease.released || lease.installation !== here) {
+    return failed("This Host no longer holds a live lease on the issue.");
+  }
+  const expiresAtMs = Date.parse(lease.expiresAt);
+  if (!Number.isFinite(nowMs) || !Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
     return failed("This Host no longer holds a live lease on the issue.");
   }
   return null;
 }
 
-function checkExistingGo(
+function clearPendingReservation(ledger: GraphLiveLedger, issue: number): void {
+  if (ledger.graphLiveGoReservations?.[issue]?.status !== "pending") return;
+  delete ledger.graphLiveGoReservations[issue];
+  if (ledger.runtimeGo) delete ledger.runtimeGo[issue];
+}
+
+function classifyExistingGo(
   ledger: GraphLiveLedger,
   issue: number,
   plan: Plan,
-): "same" | Failed | null {
+  hasExternalMirror: boolean,
+): "committed" | "pending" | Failed | null {
   const existing = ledger.runtimeGo?.[issue];
-  if (!existing) return null;
-  const sameRevision =
-    (existing.plan.revision ?? null) === (plan.revision ?? null) &&
-    sameFiles(existing.plan.files, plan.files);
-  if (sameRevision) return "same";
-  return failed("Factory already recorded go for a different plan on this issue.");
+  const reservation = ledger.graphLiveGoReservations?.[issue];
+  if (!existing && !reservation) return null;
+  const savedPlan = existing?.plan ?? reservation?.plan;
+  if (!savedPlan || !samePlanIdentity(savedPlan, plan)) {
+    return failed("Factory already recorded go for a different plan on this issue.");
+  }
+  if (reservation?.status === "pending") return "pending";
+  if (reservation?.status === "committed") return "committed";
+  return hasExternalMirror ? "pending" : "committed";
 }
 
 function findOverlappingIssue(
@@ -120,38 +133,60 @@ export function createAtomicClearToBuild({
 
       const verdict = await state.mutate(
         projectId,
-        (rawLedger): "written" | "same" | Waiting | Failed => {
+        (rawLedger): { kind: "reserved"; at: string } | "committed" | Waiting | Failed => {
           const ledger = rawLedger as GraphLiveLedger;
           const currentNow = now();
           const leaseProblem = checkLeaseHeld(ledger, issue, here, currentNow.getTime());
-          if (leaseProblem) return leaseProblem;
+          if (leaseProblem) {
+            clearPendingReservation(ledger, issue);
+            return leaseProblem;
+          }
           if (isOnHold(ledger, issue, currentNow)) {
+            clearPendingReservation(ledger, issue);
             return waiting("The issue is on hold in Factory, or a question about it is open.");
           }
-          const existing = checkExistingGo(ledger, issue, plan);
-          if (existing === "same") return "same";
-          if (existing) return existing;
+          const existing = classifyExistingGo(ledger, issue, plan, Boolean(afterGoWritten));
+          if (existing === "committed") return "committed";
+          if (existing && existing !== "pending") return existing;
           if (needsApproval && !isDeepStrictEqual(ledger.runtimePlanApproval?.[issue], plan)) {
+            clearPendingReservation(ledger, issue);
             return failed(
               "This plan has to be judged before it is built, and nobody has approved it.",
             );
           }
           const overlap = findOverlappingIssue(ledger, issue, here, plan, admissions);
           if (overlap !== null) {
+            clearPendingReservation(ledger, issue);
             return waiting(`Issue #${overlap} is being built and changes some of the same files.`);
           }
-          (ledger.runtimeGo ??= {})[issue] = {
+          const at = currentNow.toISOString();
+          const snapshot = structuredClone(plan);
+          (ledger.runtimeGo ??= {})[issue] = { plan: snapshot, at };
+          (ledger.graphLiveGoReservations ??= {})[issue] = {
             plan: structuredClone(plan),
-            at: currentNow.toISOString(),
+            status: afterGoWritten ? "pending" : "committed",
+            at,
           };
-          return "written";
+          return afterGoWritten ? { kind: "reserved", at } : "committed";
         },
       );
 
-      if (verdict === "written") {
-        await afterGoWritten?.(issue, plan);
-        return null;
-      }
-      return verdict === "same" ? null : verdict;
+      if (verdict === "committed") return null;
+      if (verdict.kind !== "reserved") return verdict;
+
+      await afterGoWritten?.(issue, plan);
+      await state.mutate(projectId, (rawLedger) => {
+        const ledger = rawLedger as GraphLiveLedger;
+        const reservations = ledger.graphLiveGoReservations;
+        const current = reservations?.[issue];
+        if (reservations && current?.status === "pending" && samePlanIdentity(current.plan, plan)) {
+          reservations[issue] = {
+            plan: current.plan,
+            status: "committed",
+            at: verdict.at,
+          };
+        }
+      });
+      return null;
     });
 }

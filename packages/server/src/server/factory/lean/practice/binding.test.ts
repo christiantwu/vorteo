@@ -230,8 +230,7 @@ it("gates mode live strictly on 20 consecutive distinct verified practice matche
     createGraphBindings({
       home,
       loadGraph,
-      readPracticeReport: (bound, graph) =>
-        readVerifiedPracticeReport({ home, project: bound, graph, loadGraph }),
+      allowLiveMode: true,
     });
 
   const bindingV1 = {
@@ -339,4 +338,64 @@ it("gates mode live strictly on 20 consecutive distinct verified practice matche
     kind: "live",
     binding: bindingV1,
   });
+
+  // B8: Replay-contradicted claimed match appended after 20 valid matches MUST fail closed!
+  const log = createPracticeLog(path.join(home, "graph-practice", project.projectId));
+  await log.load(() => undefined);
+  const at = "2026-12-25T01:00:00.000Z";
+  await log.append([
+    {
+      entry: "began",
+      at,
+      runId: "impossible-match-21",
+      repository: project.repository,
+      issue: 21,
+      claim: "claim-21",
+      graph: { id: ONE_ISSUE_GRAPH.id, version: 1 },
+      chosenAt: at,
+      rules: FACTORY_RULES.version,
+    },
+    {
+      entry: "did",
+      at,
+      runId: "impossible-match-21",
+      deed: {
+        step: "Merge",
+        outcome: "merged",
+        on: "head-1",
+        thread: null,
+        values: {},
+        basis: "seen",
+      },
+    },
+    { entry: "result", at, runId: "impossible-match-21", result: { kind: "matched" } },
+    { entry: "closed", at, runId: "impossible-match-21" },
+  ]);
+
+  // Fresh replay immediately invalidates both read() and bindLive() and throws on direct report read.
+  await expect(
+    readVerifiedPracticeReport({ home, project, graph: bindingV1.graph, loadGraph }),
+  ).rejects.toThrow("contradict replay");
+  expect(await openLiveBindings().read(project)).toMatchObject({
+    kind: "refused",
+    reason: expect.stringContaining("contradict replay"),
+  });
+  expect(await bindings.bindLive(project, bindingV1, { explicitLiveRequest: true })).toMatchObject({
+    kind: "refused",
+    reason: expect.stringContaining("contradict replay"),
+  });
+
+  // Pure helper also rejects reports carrying replayContradictions > 0.
+  expect(
+    canBindLive({
+      graph: ONE_ISSUE_GRAPH,
+      report: {
+        subject: { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, rules: FACTORY_RULES.version },
+        matchedInARow: 20,
+        matchesNeeded: 20,
+        replayContradictions: 1,
+      },
+      explicitLiveRequest: true,
+    }),
+  ).toMatchObject({ ok: false, reason: expect.stringContaining("contradict") });
 });

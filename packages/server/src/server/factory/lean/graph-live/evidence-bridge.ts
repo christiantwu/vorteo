@@ -17,14 +17,40 @@ import type { FactoryRecord } from "./ports.js";
 /**
  * Records verified graph-step outcomes into Factory's persisted ledger and constructs
  * `MergeEvidence` directly from those ledger entries for untouched `merge-gate.ts`.
- * Every check fails closed on missing actors, mismatched commit SHAs, or missing reviews.
+ * Every check fails closed on missing verified Builds, missing or mismatched commit pins,
+ * untrusted/closed runners, or evidence from another Build attempt/run/plan.
  */
 
 const FULL_COMMIT = /^[0-9a-f]{40}$/u;
 type Plan = NonNullable<AdmissionFacts["plan"]>;
 
+export interface LiveGoReservation {
+  plan: Plan;
+  status: "pending" | "committed";
+  at: string;
+}
+
+export interface LiveBuildEvidenceRecord {
+  issue: number;
+  runId: string;
+  planRevision: string;
+  headSha: string;
+  leadAgentId: string;
+  ticketKey?: string;
+  recordedAt: string;
+}
+
+export interface ScopedEvidenceBinding {
+  runId: string;
+  planRevision: string;
+  headSha: string;
+  agentId: string;
+}
+
 export interface TestChangeReviewRecord {
   issue: number;
+  runId: string;
+  planRevision: string;
   headSha: string;
   approved: boolean;
   reviewer: RunnerRef;
@@ -35,6 +61,7 @@ export interface TestChangeReviewRecord {
 
 export interface LiveBuildThreadRecord {
   issue: number;
+  repository: string;
   runId: string;
   agentId: string;
   providerType: string | null;
@@ -42,6 +69,8 @@ export interface LiveBuildThreadRecord {
   accountDefinition: string | null;
   openedAt: string;
   attempt: number;
+  /** Per-ticket mode (`stepKey(runId, ticket)` -> `"original"` | `"repair"`). */
+  tickets?: Record<string, "original" | "repair">;
 }
 
 export interface LiveIssueRunRecord {
@@ -49,7 +78,10 @@ export interface LiveIssueRunRecord {
   runId: string;
   graph: { id: string; version: number };
   startedAt: string;
-  pausedByFactory: boolean;
+  /** Exact move number `n` of the `paused` move owned by Factory, or null when none. */
+  factoryPauseMoveN: number | null;
+  /** Set before calling `pauseRun` so a crash before recording `factoryPauseMoveN` reconciles. */
+  pendingFactoryPause?: boolean;
 }
 
 export interface GraphLiveLedger extends FactoryRecord {
@@ -61,8 +93,14 @@ export interface GraphLiveLedger extends FactoryRecord {
     }
   >;
   graphLivePlans?: Record<string, Plan>;
+  graphLiveGoReservations?: Record<string, LiveGoReservation>;
+  graphLiveBuilds?: Record<string, LiveBuildEvidenceRecord>;
+  graphLiveReviewBindings?: Record<string, ScopedEvidenceBinding>;
+  graphLiveSecurityBindings?: Record<string, ScopedEvidenceBinding>;
+  graphLiveAcceptanceBindings?: Record<string, ScopedEvidenceBinding>;
   graphLiveTestReviews?: Record<string, TestChangeReviewRecord>;
   graphLiveBuildThreads?: Record<string, LiveBuildThreadRecord>;
+  graphLiveBuildThreadsByRun?: Record<string, LiveBuildThreadRecord>;
   graphLiveRuns?: Record<string, LiveIssueRunRecord>;
 }
 
@@ -90,21 +128,80 @@ function samePathSet(left: readonly string[], right: readonly string[]): boolean
   return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
-function bindRunner(
+function validateTrustedRunner(
+  runner: RunnerRef,
+  here: Installation,
+  expectedRole: RunnerRole,
+): string | null {
+  if (!runner.agentId.trim()) return "Runner agentId is required.";
+  if (runner.role !== expectedRole) {
+    return `Runner ${runner.agentId} has role "${runner.role}", expected "${expectedRole}".`;
+  }
+  if (runner.installation !== here || runner.serverId !== null) {
+    return `Runner ${runner.agentId} is not a local runner bound to installation ${here}.`;
+  }
+  if (!runner.providerType?.trim() || !runner.accountDefinition?.trim()) {
+    return `Runner ${runner.agentId} is missing verified provider or account metadata.`;
+  }
+  if (!Number.isSafeInteger(runner.attempt) || runner.attempt < 1) {
+    return `Runner ${runner.agentId} has an invalid attempt number.`;
+  }
+  if (!Number.isFinite(Date.parse(runner.openedAt))) {
+    return `Runner ${runner.agentId} has an invalid openedAt timestamp.`;
+  }
+  return null;
+}
+
+function checkExistingRunnerConsistency(
+  existing: GraphLiveLedger["runners"][string],
+  issue: number,
+  here: Installation,
+  runner: RunnerRef,
+  expectedRole: RunnerRole,
+): string | null {
+  if (existing.closedAt !== null) {
+    return `Runner ${runner.agentId} is already closed and cannot be revived.`;
+  }
+  if (existing.issue !== issue || existing.role !== expectedRole) {
+    return `Runner ${runner.agentId} is already bound to another issue or role.`;
+  }
+  if (
+    existing.installation !== here ||
+    existing.serverId !== null ||
+    existing.providerType !== runner.providerType ||
+    existing.accountDefinition !== runner.accountDefinition ||
+    existing.account !== runner.account
+  ) {
+    return `Runner ${runner.agentId} metadata does not match its recorded ledger binding.`;
+  }
+  return null;
+}
+
+function bindTrustedRunner(
   ledger: GraphLiveLedger,
   issue: number,
   here: Installation,
   runner: RunnerRef,
-  role: RunnerRole,
-): RunnerRef {
+  expectedRole: RunnerRole,
+): { ok: true; runner: RunnerRef } | { ok: false; reason: string } {
+  const shapeProblem = validateTrustedRunner(runner, here, expectedRole);
+  if (shapeProblem) return { ok: false, reason: shapeProblem };
   const existing = ledger.runners[runner.agentId];
+  if (existing) {
+    const mismatch = checkExistingRunnerConsistency(existing, issue, here, runner, expectedRole);
+    if (mismatch) return { ok: false, reason: mismatch };
+    return { ok: true, runner: existing };
+  }
   const bound: RunnerRef = {
-    ...runner,
-    role,
+    agentId: runner.agentId,
+    role: expectedRole,
     installation: here,
     serverId: null,
-    openedAt: existing?.openedAt ?? runner.openedAt,
-    attempt: existing?.attempt ?? runner.attempt,
+    account: runner.account,
+    accountDefinition: runner.accountDefinition,
+    providerType: runner.providerType,
+    openedAt: runner.openedAt,
+    attempt: runner.attempt,
   };
   ledger.runners[runner.agentId] = {
     ...bound,
@@ -112,19 +209,7 @@ function bindRunner(
     closedAt: null,
     closeReason: null,
   };
-  return bound;
-}
-
-function activeLeadOf(ledger: GraphLiveLedger, issue: number): RunnerRef | null {
-  const tracked = ledger.graphLiveBuildThreads?.[issue];
-  if (tracked) {
-    const found = ledger.runners[tracked.agentId];
-    if (found && found.issue === issue && found.role === "lead") return found;
-  }
-  const lead = Object.values(ledger.runners).findLast(
-    (item) => item.issue === issue && item.role === "lead",
-  );
-  return lead ?? null;
+  return { ok: true, runner: bound };
 }
 
 function checkHeadPin(
@@ -134,10 +219,131 @@ function checkHeadPin(
   if (!FULL_COMMIT.test(expectedHead)) {
     return "A verified 40-character commit id is required to record review or acceptance evidence.";
   }
-  if (reportedCommit && reportedCommit !== expectedHead) {
+  if (!reportedCommit || !FULL_COMMIT.test(reportedCommit)) {
+    return "Step must explicitly report the 40-character commit id it reviewed or accepted.";
+  }
+  if (reportedCommit !== expectedHead) {
     return `Step reported commit ${reportedCommit}, which does not match reviewed head ${expectedHead}.`;
   }
   return null;
+}
+
+function findBoundRunner(
+  ledger: GraphLiveLedger,
+  issue: number,
+  here: Installation,
+  agentId: string | undefined,
+  role: RunnerRole,
+): RunnerRef | null {
+  if (!agentId) return null;
+  const candidate = ledger.runners[agentId];
+  if (
+    !candidate ||
+    candidate.issue !== issue ||
+    candidate.role !== role ||
+    candidate.installation !== here ||
+    candidate.serverId !== null
+  ) {
+    return null;
+  }
+  return candidate;
+}
+
+function requireVerifiedBuild(
+  ledger: GraphLiveLedger,
+  issue: number,
+  here: Installation,
+  expectedHead: string,
+  scope?: { runId?: string; planRevision?: string },
+): { ok: true; build: LiveBuildEvidenceRecord; lead: RunnerRef } | { ok: false; reason: string } {
+  const build = ledger.graphLiveBuilds?.[issue];
+  if (!build) {
+    return { ok: false, reason: "No verified Build record exists for this issue." };
+  }
+  if (build.headSha !== expectedHead) {
+    return {
+      ok: false,
+      reason: `Verified Build head (${build.headSha}) does not match reviewed head (${expectedHead}).`,
+    };
+  }
+  const builderHead = ledger.runtimeBuilderHead?.[issue];
+  if (
+    !builderHead ||
+    builderHead.head !== expectedHead ||
+    builderHead.planId !== build.planRevision
+  ) {
+    return { ok: false, reason: "Verified Build head does not match Factory's builder record." };
+  }
+  if (scope?.runId && build.runId !== scope.runId) {
+    return { ok: false, reason: "Verified Build belongs to a different graph run." };
+  }
+  if (scope?.planRevision && build.planRevision !== scope.planRevision) {
+    return { ok: false, reason: "Verified Build belongs to a different plan revision." };
+  }
+  const lead = findBoundRunner(ledger, issue, here, build.leadAgentId, "lead");
+  if (!lead) {
+    return { ok: false, reason: "Verified Build has no valid local Lead binding." };
+  }
+  return { ok: true, build, lead };
+}
+
+function clearCommitEvidence(ledger: GraphLiveLedger, issue: number): void {
+  if (ledger.localVerdicts) delete ledger.localVerdicts[issue];
+  if (ledger.runtimeSecurityReviews) delete ledger.runtimeSecurityReviews[issue];
+  if (ledger.graphLiveTestReviews) delete ledger.graphLiveTestReviews[issue];
+  if (ledger.graphLiveReviewBindings) delete ledger.graphLiveReviewBindings[issue];
+  if (ledger.graphLiveSecurityBindings) delete ledger.graphLiveSecurityBindings[issue];
+  if (ledger.graphLiveAcceptanceBindings) delete ledger.graphLiveAcceptanceBindings[issue];
+}
+
+function matchesScope(
+  binding: ScopedEvidenceBinding | undefined,
+  build: LiveBuildEvidenceRecord,
+  agentId: string,
+): boolean {
+  return (
+    binding !== undefined &&
+    binding.runId === build.runId &&
+    binding.planRevision === build.planRevision &&
+    binding.headSha === build.headSha &&
+    binding.agentId === agentId
+  );
+}
+
+function resolvePlanRevision(
+  ledger: GraphLiveLedger,
+  issue: number,
+  explicit: string | undefined,
+): string {
+  const fromExplicit = explicit?.trim();
+  if (fromExplicit) return fromExplicit;
+  const fromGo = ledger.runtimeGo?.[issue]?.plan.revision?.trim();
+  if (fromGo) return fromGo;
+  return ledger.graphLivePlans?.[issue]?.revision?.trim() ?? "";
+}
+
+function isSameBuild(
+  prev: LiveBuildEvidenceRecord | undefined,
+  next: { runId: string; planRevision: string; headSha: string; leadAgentId: string },
+): boolean {
+  return (
+    prev !== undefined &&
+    prev.runId === next.runId &&
+    prev.planRevision === next.planRevision &&
+    prev.headSha === next.headSha &&
+    prev.leadAgentId === next.leadAgentId
+  );
+}
+
+export function deterministicPlanRevision(
+  issue: number,
+  files: readonly string[],
+  scopeKey: string,
+): string {
+  const uniqueFiles = [...new Set(files.map((file) => file.trim()).filter(Boolean))].toSorted();
+  return createHash("sha256")
+    .update(JSON.stringify([issue, scopeKey, uniqueFiles]))
+    .digest("hex");
 }
 
 export function createFactoryEvidenceBridge({
@@ -156,7 +362,7 @@ export function createFactoryEvidenceBridge({
       files: readonly string[];
       revision?: string;
       heavy?: boolean;
-      runner?: RunnerRef;
+      postedAt?: string;
     }): Promise<EvidenceVerdict> {
       const uniqueFiles = [...new Set(input.files.map((file) => file.trim()).filter(Boolean))];
       if (!uniqueFiles.length || !uniqueFiles.every(isRepoRelativePath)) {
@@ -166,19 +372,17 @@ export function createFactoryEvidenceBridge({
         });
       }
       return mutate((ledger) => {
-        const postedAt = now().toISOString();
+        const postedAt = input.postedAt ?? now().toISOString();
         const revision =
-          input.revision ??
-          createHash("sha256")
-            .update(JSON.stringify([input.issue, uniqueFiles.toSorted(), postedAt]))
-            .digest("hex");
+          input.revision ?? deterministicPlanRevision(input.issue, uniqueFiles, postedAt);
+        const existing = ledger.graphLivePlans?.[input.issue];
+        if (existing?.revision === revision) return { ok: true };
         const plan: Plan = {
           revision,
           files: uniqueFiles,
           heavy: input.heavy === true,
           postedAt,
         };
-        if (input.runner) bindRunner(ledger, input.issue, here, input.runner, "lead");
         (ledger.graphLivePlans ??= {})[input.issue] = plan;
         if (!ledger.runtimeGo?.[input.issue] && ledger.runtimePlanApproval) {
           delete ledger.runtimePlanApproval[input.issue];
@@ -208,10 +412,12 @@ export function createFactoryEvidenceBridge({
 
     recordBuild(input: {
       issue: number;
+      repository?: string;
       runId: string;
       headSha: string;
       runner: RunnerRef;
       planRevision?: string;
+      ticketKey?: string;
     }): Promise<EvidenceVerdict> {
       if (!FULL_COMMIT.test(input.headSha)) {
         return Promise.resolve({
@@ -219,40 +425,60 @@ export function createFactoryEvidenceBridge({
           reason: `Build must report a 40-character commit id, got "${input.headSha}".`,
         });
       }
-      if (!input.runner.agentId) {
-        return Promise.resolve({ ok: false, reason: "Build runner agentId is required." });
+      if (!input.runId.trim()) {
+        return Promise.resolve({ ok: false, reason: "Build runId is required." });
       }
       return mutate((ledger) => {
-        const previous = ledger.graphLiveBuildThreads?.[input.issue];
-        const attempt =
-          previous && previous.agentId !== input.runner.agentId
-            ? previous.attempt + 1
-            : (previous?.attempt ?? input.runner.attempt);
-        const bound = bindRunner(ledger, input.issue, here, { ...input.runner, attempt }, "lead");
-        (ledger.graphLiveBuildThreads ??= {})[input.issue] = {
+        const reservation = ledger.graphLiveGoReservations?.[input.issue];
+        if (reservation && reservation.status !== "committed") {
+          return {
+            ok: false,
+            reason: "Clear to build reservation is still pending and not committed.",
+          };
+        }
+        const planRevision = resolvePlanRevision(ledger, input.issue, input.planRevision);
+        if (!planRevision) {
+          return { ok: false, reason: "A verified plan revision is required to record Build." };
+        }
+        const bound = bindTrustedRunner(ledger, input.issue, here, input.runner, "lead");
+        if (!bound.ok) return bound;
+
+        const leadAgentId = bound.runner.agentId;
+        const prevBuild = ledger.graphLiveBuilds?.[input.issue];
+        if (
+          !isSameBuild(prevBuild, {
+            runId: input.runId,
+            planRevision,
+            headSha: input.headSha,
+            leadAgentId,
+          })
+        ) {
+          clearCommitEvidence(ledger, input.issue);
+        }
+        const buildRecord: LiveBuildEvidenceRecord = {
           issue: input.issue,
           runId: input.runId,
-          agentId: bound.agentId,
-          providerType: bound.providerType,
-          account: bound.account,
-          accountDefinition: bound.accountDefinition,
-          openedAt: bound.openedAt,
-          attempt: bound.attempt,
+          planRevision,
+          headSha: input.headSha,
+          leadAgentId,
+          recordedAt: now().toISOString(),
         };
-        const planId =
-          input.planRevision ??
-          ledger.runtimeGo?.[input.issue]?.plan.revision ??
-          ledger.graphLivePlans?.[input.issue]?.revision ??
-          "plan";
-        (ledger.runtimeBuilderHead ??= {})[input.issue] = { planId, head: input.headSha };
+        if (input.ticketKey) buildRecord.ticketKey = input.ticketKey;
+        ledger.graphLiveBuilds = { ...ledger.graphLiveBuilds, [input.issue]: buildRecord };
+        ledger.runtimeBuilderHead = {
+          ...ledger.runtimeBuilderHead,
+          [input.issue]: { planId: planRevision, head: input.headSha },
+        };
         return { ok: true };
       });
     },
 
     recordReview(input: {
       issue: number;
+      runId?: string;
+      planRevision?: string;
       expectedHead: string;
-      reportedCommit?: string | null;
+      reportedCommit: string | null | undefined;
       approved: boolean;
       findings?: string | null;
       runner: RunnerRef;
@@ -260,17 +486,28 @@ export function createFactoryEvidenceBridge({
       const pinProblem = checkHeadPin(input.expectedHead, input.reportedCommit);
       if (pinProblem) return Promise.resolve({ ok: false, reason: pinProblem });
       return mutate((ledger) => {
-        const lead = activeLeadOf(ledger, input.issue);
-        if (lead && lead.agentId === input.runner.agentId) {
+        const verified = requireVerifiedBuild(ledger, input.issue, here, input.expectedHead, {
+          runId: input.runId,
+          planRevision: input.planRevision,
+        });
+        if (!verified.ok) return verified;
+        if (verified.lead.agentId === input.runner.agentId) {
           return { ok: false, reason: "Reviewer must be a separate thread from Build." };
         }
-        const bound = bindRunner(ledger, input.issue, here, input.runner, "reviewer");
+        const bound = bindTrustedRunner(ledger, input.issue, here, input.runner, "reviewer");
+        if (!bound.ok) return bound;
         (ledger.localVerdicts ??= {})[input.issue] = {
           sha: input.expectedHead,
           approved: input.approved,
-          reviewer: bound,
+          reviewer: bound.runner,
           findings: input.approved ? null : input.findings?.trim() || "Reviewer requested changes.",
           source: "local-runner",
+        };
+        (ledger.graphLiveReviewBindings ??= {})[input.issue] = {
+          runId: verified.build.runId,
+          planRevision: verified.build.planRevision,
+          headSha: input.expectedHead,
+          agentId: bound.runner.agentId,
         };
         return { ok: true };
       });
@@ -278,8 +515,10 @@ export function createFactoryEvidenceBridge({
 
     recordSecurityReview(input: {
       issue: number;
+      runId?: string;
+      planRevision?: string;
       expectedHead: string;
-      reportedCommit?: string | null;
+      reportedCommit: string | null | undefined;
       approved: boolean;
       sensitivePaths: readonly string[];
       findings: string;
@@ -295,9 +534,13 @@ export function createFactoryEvidenceBridge({
         });
       }
       return mutate((ledger) => {
-        const lead = activeLeadOf(ledger, input.issue);
+        const verified = requireVerifiedBuild(ledger, input.issue, here, input.expectedHead, {
+          runId: input.runId,
+          planRevision: input.planRevision,
+        });
+        if (!verified.ok) return verified;
         const primaryReviewer = ledger.localVerdicts?.[input.issue]?.reviewer;
-        if (lead && lead.agentId === input.runner.agentId) {
+        if (verified.lead.agentId === input.runner.agentId) {
           return { ok: false, reason: "Security reviewer must be separate from Build." };
         }
         if (primaryReviewer && primaryReviewer.agentId === input.runner.agentId) {
@@ -306,13 +549,14 @@ export function createFactoryEvidenceBridge({
             reason: "Security reviewer must be separate from the primary reviewer.",
           };
         }
-        const bound = bindRunner(ledger, input.issue, here, input.runner, "reviewer");
+        const bound = bindTrustedRunner(ledger, input.issue, here, input.runner, "reviewer");
+        if (!bound.ok) return bound;
         const reviewedAt = now().toISOString();
         const evidence: SecurityReviewEvidence = {
           kind: "security-review",
           issue: input.issue,
           sha: input.expectedHead,
-          reviewer: bound,
+          reviewer: bound.runner,
           source: "local-runner",
           approved: input.approved,
           sensitivePaths: paths,
@@ -323,14 +567,22 @@ export function createFactoryEvidenceBridge({
           binding: { headSha: input.expectedHead, sensitivePaths: paths },
           evidence,
         };
+        (ledger.graphLiveSecurityBindings ??= {})[input.issue] = {
+          runId: verified.build.runId,
+          planRevision: verified.build.planRevision,
+          headSha: input.expectedHead,
+          agentId: bound.runner.agentId,
+        };
         return { ok: true };
       });
     },
 
     recordTestChangeReview(input: {
       issue: number;
+      runId?: string;
+      planRevision?: string;
       expectedHead: string;
-      reportedCommit?: string | null;
+      reportedCommit: string | null | undefined;
       approved: boolean;
       changedTests: readonly string[];
       findings: string;
@@ -346,16 +598,23 @@ export function createFactoryEvidenceBridge({
         });
       }
       return mutate((ledger) => {
-        const lead = activeLeadOf(ledger, input.issue);
-        if (lead && lead.agentId === input.runner.agentId) {
+        const verified = requireVerifiedBuild(ledger, input.issue, here, input.expectedHead, {
+          runId: input.runId,
+          planRevision: input.planRevision,
+        });
+        if (!verified.ok) return verified;
+        if (verified.lead.agentId === input.runner.agentId) {
           return { ok: false, reason: "Test-change reviewer must be separate from Build." };
         }
-        const bound = bindRunner(ledger, input.issue, here, input.runner, "reviewer");
+        const bound = bindTrustedRunner(ledger, input.issue, here, input.runner, "reviewer");
+        if (!bound.ok) return bound;
         (ledger.graphLiveTestReviews ??= {})[input.issue] = {
           issue: input.issue,
+          runId: verified.build.runId,
+          planRevision: verified.build.planRevision,
           headSha: input.expectedHead,
           approved: input.approved,
-          reviewer: bound,
+          reviewer: bound.runner,
           changedTests: tests,
           findings: input.findings.trim() || (input.approved ? "Approved." : "Changes needed."),
           reviewedAt: now().toISOString(),
@@ -366,31 +625,37 @@ export function createFactoryEvidenceBridge({
 
     recordAcceptance(input: {
       issue: number;
+      runId?: string;
+      planRevision?: string;
       expectedHead: string;
-      reportedCommit?: string | null;
+      reportedCommit: string | null | undefined;
       outcome: Acceptance["outcome"];
       improvements?: readonly string[];
       runner: RunnerRef;
-      planRevision?: string;
     }): Promise<EvidenceVerdict> {
       const pinProblem = checkHeadPin(input.expectedHead, input.reportedCommit);
       if (pinProblem) return Promise.resolve({ ok: false, reason: pinProblem });
       return mutate((ledger) => {
-        const lead = activeLeadOf(ledger, input.issue);
+        const verified = requireVerifiedBuild(ledger, input.issue, here, input.expectedHead, {
+          runId: input.runId,
+          planRevision: input.planRevision,
+        });
+        if (!verified.ok) return verified;
         const reviewer = ledger.localVerdicts?.[input.issue]?.reviewer;
-        if (lead && lead.agentId === input.runner.agentId) {
+        if (verified.lead.agentId === input.runner.agentId) {
           return { ok: false, reason: "Acceptance session must be separate from Build." };
         }
         if (reviewer && reviewer.agentId === input.runner.agentId) {
           return { ok: false, reason: "Acceptance session must be separate from Review." };
         }
-        const bound = bindRunner(ledger, input.issue, here, input.runner, "foreman-op");
+        const bound = bindTrustedRunner(ledger, input.issue, here, input.runner, "foreman-op");
+        if (!bound.ok) return bound;
         const entry: Acceptance = {
           sha: input.expectedHead,
-          ...(input.planRevision ? { planRevision: input.planRevision } : {}),
+          planRevision: verified.build.planRevision,
           outcome: input.outcome,
           improvements: [...(input.improvements ?? [])],
-          session: bound.agentId,
+          session: bound.runner.agentId,
           source: "local-session",
           at: now().toISOString(),
         };
@@ -398,9 +663,16 @@ export function createFactoryEvidenceBridge({
         const last = list.at(-1);
         const isDuplicate =
           last?.sha === entry.sha &&
+          last.planRevision === entry.planRevision &&
           last.outcome === entry.outcome &&
           last.session === entry.session;
         if (!isDuplicate) list.push(entry);
+        (ledger.graphLiveAcceptanceBindings ??= {})[input.issue] = {
+          runId: verified.build.runId,
+          planRevision: verified.build.planRevision,
+          headSha: input.expectedHead,
+          agentId: bound.runner.agentId,
+        };
         return { ok: true };
       });
     },
@@ -422,6 +694,9 @@ export interface LedgerMergeEvidenceInput {
   trustedThreadsOpen: number;
   sensitivePaths: readonly string[];
   changedTests: readonly string[];
+  /** Optional explicit runId / planRevision pins; falls back to active ledger run / go. */
+  expectedRunId?: string;
+  expectedPlanRevision?: string;
   reviewAccountSelection?: ReviewAccountSelection;
 }
 
@@ -439,23 +714,26 @@ function toMergePull(pull: PullFacts) {
 function securityEvidenceSatisfied(
   ledger: GraphLiveLedger,
   issue: number,
-  headSha: string,
+  here: Installation,
+  build: LiveBuildEvidenceRecord,
   sensitivePaths: readonly string[],
-  lead: RunnerRef | null,
+  lead: RunnerRef,
   primaryReviewer: RunnerRef | null,
 ): boolean {
   if (!sensitivePaths.length) return true;
   const saved = ledger.runtimeSecurityReviews?.[issue];
-  if (!saved || saved.binding.headSha !== headSha) return false;
+  if (!saved || saved.binding.headSha !== build.headSha) return false;
   const { evidence } = saved;
-  const runner = ledger.runners[evidence.reviewer.agentId];
+  if (!matchesScope(ledger.graphLiveSecurityBindings?.[issue], build, evidence.reviewer.agentId)) {
+    return false;
+  }
+  const runner = findBoundRunner(ledger, issue, here, evidence.reviewer.agentId, "reviewer");
   return (
     evidence.approved &&
-    evidence.sha === headSha &&
+    evidence.sha === build.headSha &&
     evidence.source === "local-runner" &&
-    runner?.issue === issue &&
-    runner.role === "reviewer" &&
-    runner.agentId !== lead?.agentId &&
+    runner !== null &&
+    runner.agentId !== lead.agentId &&
     runner.agentId !== primaryReviewer?.agentId &&
     samePathSet(evidence.sensitivePaths, sensitivePaths)
   );
@@ -464,40 +742,69 @@ function securityEvidenceSatisfied(
 function testReviewSatisfied(
   ledger: GraphLiveLedger,
   issue: number,
-  headSha: string,
+  here: Installation,
+  build: LiveBuildEvidenceRecord,
   changedTests: readonly string[],
-  lead: RunnerRef | null,
+  lead: RunnerRef,
 ): boolean {
   if (!changedTests.length) return true;
   const saved = ledger.graphLiveTestReviews?.[issue];
-  if (!saved || saved.headSha !== headSha || !saved.approved) return false;
-  const runner = ledger.runners[saved.reviewer.agentId];
+  if (
+    !saved ||
+    saved.runId !== build.runId ||
+    saved.planRevision !== build.planRevision ||
+    saved.headSha !== build.headSha ||
+    !saved.approved
+  ) {
+    return false;
+  }
+  const runner = findBoundRunner(ledger, issue, here, saved.reviewer.agentId, "reviewer");
   return (
-    runner?.issue === issue &&
-    runner.role === "reviewer" &&
-    runner.agentId !== lead?.agentId &&
+    runner !== null &&
+    runner.agentId !== lead.agentId &&
     samePathSet(saved.changedTests, changedTests)
   );
 }
 
-function findBoundRunner(
+function resolveScopedVerdict(
   ledger: GraphLiveLedger,
   issue: number,
-  agentId: string | undefined,
-  role: RunnerRole,
-): RunnerRef | null {
-  if (!agentId) return null;
-  const candidate = ledger.runners[agentId];
-  return candidate && candidate.issue === issue && candidate.role === role ? candidate : null;
+  here: Installation,
+  build: LiveBuildEvidenceRecord,
+) {
+  const raw = ledger.localVerdicts?.[issue];
+  if (!raw || raw.sha !== build.headSha) return { verdict: null, reviewer: null };
+  if (!matchesScope(ledger.graphLiveReviewBindings?.[issue], build, raw.reviewer.agentId)) {
+    return { verdict: null, reviewer: null };
+  }
+  const reviewer = findBoundRunner(ledger, issue, here, raw.reviewer.agentId, "reviewer");
+  return { verdict: raw, reviewer };
+}
+
+function resolveScopedAcceptance(
+  ledger: GraphLiveLedger,
+  issue: number,
+  here: Installation,
+  build: LiveBuildEvidenceRecord,
+) {
+  const raw = ledger.acceptances[issue]?.at(-1);
+  if (!raw || raw.sha !== build.headSha || raw.planRevision !== build.planRevision) {
+    return { acceptance: null, acceptanceSession: null };
+  }
+  if (!matchesScope(ledger.graphLiveAcceptanceBindings?.[issue], build, raw.session)) {
+    return { acceptance: null, acceptanceSession: null };
+  }
+  const acceptanceSession = findBoundRunner(ledger, issue, here, raw.session, "foreman-op");
+  return { acceptance: raw, acceptanceSession };
 }
 
 /**
  * Constructs `MergeEvidence` for untouched `merge-gate.ts` strictly from persisted ledger
- * evidence. Any missing or head-mismatched review, security review, test-change review, or
- * acceptance fails closed.
+ * evidence bound to one verified Build `(issue, runId, planRevision, headSha)`. Any missing Build,
+ * pending go reservation, or head/run/plan mismatch fails closed.
  */
 export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): MergeEvidence {
-  const { ledger, issue, pull, merged, sensitivePaths, changedTests } = input;
+  const { ledger, issue, here, pull, merged, sensitivePaths, changedTests } = input;
   if (merged) {
     return { kind: "merged", pull: toMergePull(merged.pull), mergeSha: merged.mergeSha };
   }
@@ -505,30 +812,34 @@ export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): M
   const mergePull = toMergePull(pull);
   if (!pull.changes) return { kind: "queued", pull: mergePull };
 
-  const headSha = pull.head;
-  const lead = activeLeadOf(ledger, issue);
-  const rawVerdict = ledger.localVerdicts?.[issue];
-  const verdict = rawVerdict?.sha === headSha ? rawVerdict : null;
-  const reviewer = findBoundRunner(ledger, issue, verdict?.reviewer.agentId, "reviewer");
+  const reservation = ledger.graphLiveGoReservations?.[issue];
+  if (reservation && reservation.status !== "committed") {
+    return { kind: "unavailable", reason: "Clear to build reservation has not been committed." };
+  }
 
-  if (!securityEvidenceSatisfied(ledger, issue, headSha, sensitivePaths, lead, reviewer)) {
+  const verified = requireVerifiedBuild(ledger, issue, here, pull.head, {
+    runId: input.expectedRunId ?? ledger.graphLiveRuns?.[issue]?.runId,
+    planRevision: input.expectedPlanRevision ?? ledger.runtimeGo?.[issue]?.plan.revision,
+  });
+  if (!verified.ok) return { kind: "unavailable", reason: verified.reason };
+  const { build, lead } = verified;
+
+  const { verdict, reviewer } = resolveScopedVerdict(ledger, issue, here, build);
+  if (!securityEvidenceSatisfied(ledger, issue, here, build, sensitivePaths, lead, reviewer)) {
     return {
       kind: "unavailable",
       reason: "Get security review approval for the sensitive files on the current head.",
     };
   }
-  if (!testReviewSatisfied(ledger, issue, headSha, changedTests, lead)) {
+  if (!testReviewSatisfied(ledger, issue, here, build, changedTests, lead)) {
     return {
       kind: "unavailable",
       reason: "Get test-change review approval for the changed tests on the current head.",
     };
   }
 
-  const rawAcceptance = ledger.acceptances[issue]?.at(-1);
-  const acceptance = rawAcceptance?.sha === headSha ? rawAcceptance : null;
-  const acceptanceSession = findBoundRunner(ledger, issue, acceptance?.session, "foreman-op");
-
-  return {
+  const { acceptance, acceptanceSession } = resolveScopedAcceptance(ledger, issue, here, build);
+  const openEvidence: MergeEvidence = {
     kind: "open",
     pull: mergePull,
     trust: input.trust,
@@ -543,8 +854,9 @@ export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): M
     verdict,
     acceptance,
     acceptanceSession,
-    ...(input.reviewAccountSelection
-      ? { reviewAccountSelection: input.reviewAccountSelection }
-      : {}),
   };
+  if (input.reviewAccountSelection) {
+    openEvidence.reviewAccountSelection = input.reviewAccountSelection;
+  }
+  return openEvidence;
 }
