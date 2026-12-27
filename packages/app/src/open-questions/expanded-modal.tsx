@@ -1828,7 +1828,7 @@ const styles = StyleSheet.create((theme) => ({
   rail: {
     width: 300,
     flexShrink: 0,
-    borderRightWidth: 1,
+    borderRightWidth: theme.docked ? 1 : 0,
     borderRightColor: theme.colors.divider,
     backgroundColor: theme.colors.surface0,
     minHeight: 0,
@@ -2030,7 +2030,7 @@ const styles = StyleSheet.create((theme) => ({
     textAlign: "center",
   },
   answeredSection: {
-    borderTopWidth: 1,
+    borderTopWidth: theme.docked ? 1 : 0,
     borderTopColor: theme.colors.divider,
     paddingTop: theme.spacing[2],
   },
