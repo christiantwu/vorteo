@@ -8,9 +8,10 @@ import type { GraphLiveLedger, LiveBuildThreadRecord } from "./evidence-bridge.j
 /**
  * Reuses an issue's existing Build thread on send-back repairs strictly within the same
  * `(runId, repository, issue)`. Tracks per-ticket mode (`"original"` vs `"repair"`) in Factory's
- * ledger so original Build recovery and cancellation delegate to `baseAgentDoer` (preserving
- * monitoring and time limits), repairs restore monitoring cleanly, and concurrent starts are
- * serialized without leaking untracked workers on persistence failures.
+ * ledger so original Build recovery and cancellation delegate to `baseAgentDoer`, repairs restore
+ * monitoring cleanly, concurrent starts are serialized without leaking untracked workers, and
+ * `stop()` propagates immediately to any in-flight start or repair without deadlocking behind the
+ * start serialization turn.
  */
 
 export interface BuildThreadReuseOptions {
@@ -46,6 +47,13 @@ interface BuildScope {
   issue: number;
 }
 
+interface InFlightBuild {
+  mode: "original" | "repair";
+  agentId: string | null;
+  cancelled: boolean;
+  stopArg: StepToStop | null;
+}
+
 function scopeOfBuildStep(input: Pick<StepToStart, "run" | "step">): BuildScope | null {
   if (input.step.name !== "Build" || input.step.doer.by !== "agent-profile") return null;
   const { workItem } = input.run;
@@ -74,6 +82,8 @@ export function createBuildThreadReusePort({
   now,
 }: BuildThreadReuseOptions): DoerPort {
   const turns = new Map<string, Promise<void>>();
+  const inFlight = new Map<string, InFlightBuild>();
+  const earlyStops = new Map<string, StepToStop>();
 
   function inBuildTurn<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = turns.get(key) ?? Promise.resolve();
@@ -150,20 +160,75 @@ export function createBuildThreadReusePort({
     });
   }
 
-  async function startFresh(
+  async function runRepairStart(
     scope: BuildScope,
+    agentId: string,
     input: StepToStart,
     ticketKey: string,
   ): Promise<StepLink> {
-    const link = await baseAgentDoer.start(input);
-    if (link.kind !== "thread") return link;
+    const early = earlyStops.get(ticketKey);
+    earlyStops.delete(ticketKey);
+    const link: StepLink = { kind: "thread", agentId };
+    if (early) {
+      if (stopRepairBrief) await stopRepairBrief({ agentId, stop: { ...early, link } });
+      throw new Error("Build repair step was stopped before delivery.");
+    }
+    const entry: InFlightBuild = { mode: "repair", agentId, cancelled: false, stopArg: null };
+    inFlight.set(ticketKey, entry);
     try {
-      await persistNewThread(scope, link.agentId, ticketKey);
-    } catch (error) {
-      await baseAgentDoer
-        .stop({ run: input.run, ticket: input.ticket, step: input.step, link, why: "stop" })
-        .catch(() => undefined);
-      throw error;
+      await persistRepairTicket(scope, agentId, ticketKey);
+      if (entry.cancelled) {
+        throw new Error("Build repair step was stopped before delivery.");
+      }
+      await deliverRepairBrief({ agentId, start: input });
+    } finally {
+      if (inFlight.get(ticketKey) === entry) inFlight.delete(ticketKey);
+    }
+    if (entry.cancelled && entry.stopArg && stopRepairBrief) {
+      await stopRepairBrief({ agentId, stop: { ...entry.stopArg, link } });
+    }
+    return link;
+  }
+
+  async function runOriginalStart(
+    scope: BuildScope,
+    input: StepToStart,
+    ticketKey: string,
+    shouldPersist: boolean,
+  ): Promise<StepLink> {
+    const early = earlyStops.get(ticketKey);
+    earlyStops.delete(ticketKey);
+    if (early) {
+      throw new Error("Build step was stopped before start.");
+    }
+    const entry: InFlightBuild = {
+      mode: "original",
+      agentId: null,
+      cancelled: false,
+      stopArg: null,
+    };
+    inFlight.set(ticketKey, entry);
+    let link: StepLink;
+    try {
+      link = await baseAgentDoer.start(input);
+    } finally {
+      if (inFlight.get(ticketKey) === entry) inFlight.delete(ticketKey);
+    }
+    if (link.kind === "thread" && shouldPersist) {
+      try {
+        await persistNewThread(scope, link.agentId, ticketKey);
+      } catch (error) {
+        await baseAgentDoer
+          .stop({ run: input.run, ticket: input.ticket, step: input.step, link, why: "stop" })
+          .catch(() => undefined);
+        throw error;
+      }
+    }
+    if (entry.cancelled) {
+      const stopCall: StepToStop = entry.stopArg
+        ? { ...entry.stopArg, link }
+        : { run: input.run, ticket: input.ticket, step: input.step, link, why: "stop" };
+      await baseAgentDoer.stop(stopCall);
     }
     return link;
   }
@@ -179,14 +244,12 @@ export function createBuildThreadReusePort({
         const saved = await recordedForScope(scope);
         const existingMode = saved?.tickets?.[ticketKey];
         if (existingMode === "original") {
-          return baseAgentDoer.start(input);
+          return runOriginalStart(scope, input, ticketKey, false);
         }
         if (saved && (await isThreadUsable(saved.agentId))) {
-          await persistRepairTicket(scope, saved.agentId, ticketKey);
-          await deliverRepairBrief({ agentId: saved.agentId, start: input });
-          return { kind: "thread", agentId: saved.agentId };
+          return runRepairStart(scope, saved.agentId, input, ticketKey);
         }
-        return startFresh(scope, input, ticketKey);
+        return runOriginalStart(scope, input, ticketKey, true);
       });
     },
 
@@ -228,18 +291,33 @@ export function createBuildThreadReusePort({
       const turnKey = `${scope.runId}:${scope.issue}`;
       const ticketKey = stepKey(scope.runId, stop.ticket);
 
-      await inBuildTurn(turnKey, async () => {
-        const saved = await recordedForScope(scope);
-        const isRepair =
-          stop.link?.kind === "thread" &&
-          saved?.agentId === stop.link.agentId &&
-          saved.tickets?.[ticketKey] === "repair";
-        if (isRepair && saved && stopRepairBrief) {
-          await stopRepairBrief({ agentId: saved.agentId, stop });
+      // Propagate immediately to any in-flight start or repair BEFORE awaiting the serialized turn.
+      const active = inFlight.get(ticketKey);
+      if (active) {
+        active.cancelled = true;
+        active.stopArg = stop;
+        if (active.mode === "repair" && active.agentId && stopRepairBrief) {
+          await stopRepairBrief({ agentId: active.agentId, stop });
           return;
         }
         await baseAgentDoer.stop(stop);
-      });
+        return;
+      }
+
+      if (!stop.link && turns.has(turnKey)) {
+        earlyStops.set(ticketKey, stop);
+      }
+
+      const saved = await recordedForScope(scope);
+      const isRepair =
+        stop.link?.kind === "thread" &&
+        saved?.agentId === stop.link.agentId &&
+        saved.tickets?.[ticketKey] === "repair";
+      if (isRepair && saved && stopRepairBrief) {
+        await stopRepairBrief({ agentId: saved.agentId, stop });
+        return;
+      }
+      await baseAgentDoer.stop(stop);
     },
   };
 }

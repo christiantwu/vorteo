@@ -10,7 +10,7 @@ import { workItemKey, type WorkItem } from "../../../runs/locks/work-item.js";
 import type { DoerPort } from "../../../runs/ports/router.js";
 import { createPracticeLog, type PracticeEntry } from "../../../runs/practice/log.js";
 import type { RunStart, StepLink } from "../../../runs/record/moves.js";
-import type { StepThread } from "../../../runs/service.js";
+import { createRunService, type StepThread } from "../../../runs/service.js";
 import type { LeanGitHubFacts } from "../github.js";
 import { recordIssueJudgment, resumeIssueChoice } from "../issue-judgment.js";
 import { createMergeGate, type MergeIntent } from "../merge-gate.js";
@@ -18,7 +18,14 @@ import { createGraphBindings, type BoundProject } from "../practice/binding.js";
 import { ONE_ISSUE_GRAPH } from "../practice/one-issue.js";
 import { FACTORY_RULES } from "../practice/rules.js";
 import { createLeanStateStore } from "../state.js";
-import type { AdmissionFacts, Lease, PullFacts, RunnerRef, RunnerRole } from "../types.js";
+import type {
+  AdmissionFacts,
+  Lease,
+  LeanStateStore,
+  PullFacts,
+  RunnerRef,
+  RunnerRole,
+} from "../types.js";
 import { createBuildThreadReusePort } from "./build-thread.js";
 import { createAtomicClearToBuild } from "./clear-to-build-go.js";
 import {
@@ -292,12 +299,119 @@ async function evaluateWithUntouchedGate(
   return gate.evaluate(issue);
 }
 
-function createHarness(home: string) {
+interface HarnessOptions {
+  shouldFailMutate?: () => boolean;
+  beforeMutate?: (ledger: GraphLiveLedger) => void;
+  onAgentCheck?: () => void;
+  onClaimRenew?: (item: WorkItem) => void;
+  wrapService?: (service: LiveFactoryRunServiceHandle) => LiveFactoryRunServiceHandle;
+}
+
+async function startUnrelatedRunInHome(home: string, claims: WorkClaims): Promise<void> {
+  const otherSvc = createRunService({
+    home,
+    now: () => new Date(START_ISO),
+    actions: new Set(),
+    claimsFor: (item) => (item.kind === "issue" ? claims : null),
+    outside: () => ({
+      doers: {
+        agent: noopPort(),
+        borrowed: noopPort(),
+        check: noopPort(),
+        wait: noopPort(),
+        you: noopPort(),
+      },
+      questions: { askYou: async () => {}, runEnded: async () => {} },
+      hasBegun: async () => false,
+      noticeBriefs: async () => {},
+      close: async () => {},
+    }),
+    onProblem: () => {},
+  });
+  try {
+    await otherSvc.saveGraph({
+      format: 1,
+      id: "unrelated-graph",
+      name: "Unrelated",
+      changesFiles: false,
+      items: [
+        {
+          kind: "step",
+          name: "Do",
+          brief: "do",
+          doer: { by: "agent-profile", profile: "p", otherAccountThan: null, oneAtATime: false },
+          outcomes: [],
+          again: [],
+          gives: [],
+          timeLimitMinutes: null,
+        },
+      ],
+      spendingLimitTokens: null,
+    });
+    const started = await otherSvc.startRun({
+      callerAgentId: "owner-thread",
+      graphId: "unrelated-graph",
+      graphVersion: 1,
+      request: "unrelated",
+      runKey: "unrelated-1",
+      directory: home,
+      callerDirectory: home,
+      callerRunsCommandsFreely: false,
+      callerMaySendMessages: false,
+      workItem: { kind: "issue", repository: "other/repo", number: 99 },
+    });
+    expect(started.kind).toBe("started");
+  } finally {
+    await otherSvc.close();
+  }
+}
+
+async function bindLiveOneIssue(
+  home: string,
+  runs: LiveFactoryRunServiceHandle["runs"],
+  bindings: ReturnType<typeof createGraphBindings>,
+): Promise<void> {
+  await runs.saveGraph(ONE_ISSUE_GRAPH);
+  await qualifyTwentyMatches(home, 1);
+  const live = await bindings.bindLive(
+    PROJECT,
+    { graph: { id: ONE_ISSUE_GRAPH.id, version: 1 }, setAt: START_ISO },
+    { explicitLiveRequest: true },
+  );
+  expect(live.kind).toBe("live");
+}
+
+function createHarness(home: string, options: HarnessOptions = {}) {
   const currentNow = new Date(START_ISO);
   let projectPaused = false;
   let leanOn = false;
-  const state = createLeanStateStore(home);
-  const { claims, held, released } = createFakeClaims();
+  const rawState = createLeanStateStore(home);
+  const state: LeanStateStore =
+    options.shouldFailMutate || options.beforeMutate
+      ? {
+          read: (id) => rawState.read(id),
+          mutate: (id, fn) => {
+            if (options.shouldFailMutate?.()) {
+              return Promise.reject(new Error("ledger write failed"));
+            }
+            return rawState.mutate(id, (raw) => {
+              options.beforeMutate?.(raw as GraphLiveLedger);
+              return fn(raw);
+            });
+          },
+        }
+      : rawState;
+  const baseClaims = createFakeClaims();
+  const { held, released } = baseClaims;
+  const claims: WorkClaims = options.onClaimRenew
+    ? {
+        ...baseClaims.claims,
+        async renew(item, generation) {
+          options.onClaimRenew?.(item);
+          return baseClaims.claims.renew(item, generation);
+        },
+      }
+    : baseClaims.claims;
   const threads = new Map<string, FakeThreadState>();
   const createdByStep = new Map<string, string[]>();
   const pulls = new Map<number, PullFacts>();
@@ -471,10 +585,12 @@ function createHarness(home: string) {
         return { kind: "thread", agentId };
       },
       async stop() {},
-      async check() {},
+      async check() {
+        options.onAgentCheck?.();
+      },
     };
 
-    const service = createLiveFactoryRunService({
+    const rawService = createLiveFactoryRunService({
       home,
       project: PROJECT,
       here: HERE,
@@ -527,6 +643,8 @@ function createHarness(home: string) {
       onProblem: (problem) => problems.push(problem),
     });
 
+    const service = options.wrapService ? options.wrapService(rawService) : rawService;
+
     const bindings = createGraphBindings({
       home,
       loadGraph: (id, version) => service.runs.graphs.load(id, version),
@@ -577,6 +695,8 @@ function createHarness(home: string) {
 
   return {
     state,
+    rawState,
+    claims,
     held,
     released,
     threads,
@@ -1760,5 +1880,475 @@ describe("live Factory runner bridge", () => {
       failingPort.start({ run: makeRun("run-fail"), ticket: t1, step: buildStep, given }),
     ).rejects.toThrow("disk full");
     expect(baseStops).toBe(stopsBefore + 1);
+  });
+
+  it("R1: refuses invalid Plan paths before finish and withholds ALL dependent steps when evidence commit fails or returns !ok", async () => {
+    let failWrites = false;
+    let wipePlanOnNextMutate = false;
+    const harness = createHarness(home, {
+      shouldFailMutate: () => failWrites,
+      beforeMutate: (ledger) => {
+        if (wipePlanOnNextMutate) {
+          wipePlanOnNextMutate = false;
+          if (ledger.graphLivePlans) delete ledger.graphLivePlans[3];
+        }
+      },
+    });
+    await harness.rawState.mutate(PROJECT.projectId, (ledger) => {
+      ledger.leases[1] = leaseFor(1);
+      ledger.leases[2] = leaseFor(2);
+      ledger.leases[3] = leaseFor(3);
+    });
+
+    const first = harness.openService();
+    closers.push(() => first.runs.close());
+    await bindLiveOneIssue(home, first.runs, first.bindings);
+
+    // 1. Invalid repository-relative path refused BEFORE runs.finishStep accepts Plan
+    const s1 = await first.runner.startIssueRun({ issue: 1, request: "r1-bad", directory: home });
+    if (s1.kind !== "started") throw new Error(s1.kind);
+    const plan1 = await harness.waitForStep(first.runs, s1.runId, "Plan");
+    const badPath = await first.runner.finishIssueStep({
+      issue: 1,
+      stepName: "Plan",
+      thread: plan1.thread,
+      finish: {
+        step: null,
+        outcome: "ready",
+        summary: "invalid path",
+        values: { files: ["../invalid"] },
+        commit: null,
+      },
+    });
+    expect(badPath.kind).toBe("refused");
+    const rec1 = await first.readRunRecord(s1.runId);
+    expect(rec1.moves.some((m) => m.move === "finished")).toBe(false);
+
+    // 2. Throwing ledger write on Plan ("needs judgment") keeps Judge the plan (agent step!) withheld
+    const s2 = await first.runner.startIssueRun({ issue: 2, request: "r1-throw", directory: home });
+    if (s2.kind !== "started") throw new Error(s2.kind);
+    const plan2 = await harness.waitForStep(first.runs, s2.runId, "Plan");
+    failWrites = true;
+    await expect(
+      first.runner.finishIssueStep({
+        issue: 2,
+        stepName: "Plan",
+        thread: plan2.thread,
+        finish: {
+          step: null,
+          outcome: "needs judgment",
+          summary: "needs judge",
+          values: { files: ["src/a.ts"] },
+          commit: null,
+        },
+      }),
+    ).rejects.toThrow("ledger write failed");
+    await new Promise((r) => setTimeout(r, 60));
+    expect(harness.createdByStep.get("Judge the plan") ?? []).toEqual([]);
+    expect(first.service.bridge.hasEvidencePending(s2.runId)).toBe(true);
+
+    // 3. Non-throwing !verdict.ok refusal on Judge the plan ("go") keeps Clear to build withheld
+    failWrites = false;
+    const s3 = await first.runner.startIssueRun({
+      issue: 3,
+      request: "r1-verdict",
+      directory: home,
+    });
+    if (s3.kind !== "started") throw new Error(s3.kind);
+    const plan3 = await harness.waitForStep(first.runs, s3.runId, "Plan");
+    expect(
+      await first.runner.finishIssueStep({
+        issue: 3,
+        stepName: "Plan",
+        thread: plan3.thread,
+        finish: {
+          step: null,
+          outcome: "needs judgment",
+          summary: "needs judge",
+          values: { files: ["src/c.ts"] },
+          commit: null,
+        },
+      }),
+    ).toEqual({ kind: "accepted" });
+    const judge3 = await harness.waitForStep(first.runs, s3.runId, "Judge the plan");
+    wipePlanOnNextMutate = true;
+    const verdictRefused = await first.runner.finishIssueStep({
+      issue: 3,
+      stepName: "Judge the plan",
+      thread: judge3.thread,
+      finish: { step: null, outcome: "go", summary: "go", values: {}, commit: null },
+    });
+    expect(verdictRefused.kind).toBe("refused");
+    expect(first.service.bridge.hasEvidencePending(s3.runId)).toBe(true);
+    await new Promise((r) => setTimeout(r, 60));
+    const rec3 = await first.readRunRecord(s3.runId);
+    expect(rec3.moves.filter((m) => m.move === "about-to-start")).toHaveLength(2);
+
+    // 4. Restart while ledger writes STILL fail -> Judge the plan for issue #2 stays withheld!
+    await first.runs.close();
+    failWrites = true;
+    const second = harness.openService();
+    closers.push(() => second.runs.close());
+    await second.runner.recover();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(harness.createdByStep.get("Judge the plan")?.length ?? 0).toBe(1);
+
+    // 5. Ledger heals -> recover() reconciles Plan for issue #2 and dispatches Judge the plan
+    failWrites = false;
+    await second.runner.recover();
+    const judge2 = await harness.waitForStep(second.runs, s2.runId, "Judge the plan");
+    expect(judge2.stepName).toBe("Judge the plan");
+    expect(second.service.bridge.hasEvidencePending(s2.runId)).toBe(false);
+  });
+
+  it("R2: retrying an ended run returns already without displacing the active issue mapping", async () => {
+    const harness = createHarness(home);
+    await harness.seedLease(1);
+    const { runs, bindings, runner } = harness.openService();
+    closers.push(() => runs.close());
+    await bindLiveOneIssue(home, runs, bindings);
+
+    const oldStart = await runner.startIssueRun({
+      issue: 1,
+      request: "old",
+      directory: home,
+      runKey: "old",
+    });
+    if (oldStart.kind !== "started") throw new Error(oldStart.kind);
+    await runner.stopIssueRun(1);
+    await expect.poll(async () => (await runs.summarizeRun(oldStart.runId))?.state).toBe("ended");
+
+    const newStart = await runner.startIssueRun({
+      issue: 1,
+      request: "new",
+      directory: home,
+      runKey: "new",
+    });
+    if (newStart.kind !== "started") throw new Error(newStart.kind);
+
+    const retryOld = await runner.startIssueRun({
+      issue: 1,
+      request: "old",
+      directory: home,
+      runKey: "old",
+    });
+    expect(retryOld).toEqual({ kind: "already", runId: oldStart.runId });
+    expect((await runner.runOfIssue(1))?.runId).toBe(newStart.runId);
+
+    // stopIssueRun(1) continues targeting the active "new" run
+    expect(await runner.stopIssueRun(1)).toEqual({ kind: "stopping" });
+    await expect.poll(async () => (await runs.summarizeRun(newStart.runId))?.state).toBe("ended");
+  });
+
+  it("R3: interleaved owner resume + manual pause right before Factory resume keeps owner pause intact", async () => {
+    let interleave = false;
+    const harness = createHarness(home, {
+      wrapService: (raw) => ({
+        ...raw,
+        runs: {
+          ...raw.runs,
+          async resumeRun(runId, by, condition) {
+            if (interleave && by.kind === "service") {
+              interleave = false;
+              await raw.runs.resumeRun(runId, { kind: "owner" });
+              await raw.runs.pauseRun(runId, { kind: "owner" });
+            }
+            return raw.runs.resumeRun(runId, by, condition);
+          },
+        },
+      }),
+    });
+    await harness.seedLease(1);
+    const { runs, bindings, runner, readRunRecord } = harness.openService();
+    closers.push(() => runs.close());
+    await bindLiveOneIssue(home, runs, bindings);
+
+    const started = await runner.startIssueRun({ issue: 1, request: "r3", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      recordIssueJudgment({
+        ledger,
+        operationId: `hold-${ledger.escalations.length + 1}`,
+        decision: { kind: "block", issue: 1, reason: "hold" },
+        now: new Date(START_ISO),
+        claimAttempt: null,
+      });
+    });
+    await runner.syncHoldAndPause(1);
+    expect((await runs.summarizeRun(started.runId))?.state).toBe("paused");
+
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      for (const esc of ledger.escalations) {
+        if (esc.answeredAt === null && esc.blocksIssues.includes(1)) {
+          esc.answer = resumeIssueChoice;
+          esc.answeredAt = START_ISO;
+        }
+      }
+    });
+    interleave = true;
+    await runner.syncHoldAndPause(1);
+
+    const active = (await readRunRecord(started.runId)).moves.findLast(
+      (m) => m.move === "paused" || m.move === "resumed",
+    );
+    expect(active?.move).toBe("paused");
+    expect(active?.move === "paused" ? active.by.kind : null).toBe("owner");
+  });
+
+  it("R4: replays withheld recovery after hold clears under owner pause and ignores unrelated runs", async () => {
+    const renewed: string[] = [];
+    let checkCalls = 0;
+    const harness = createHarness(home, {
+      onAgentCheck: () => {
+        checkCalls += 1;
+      },
+      onClaimRenew: (item) => {
+        renewed.push(workItemKey(item));
+      },
+    });
+    await harness.seedLease(1);
+
+    const first = harness.openService();
+    closers.push(() => first.runs.close());
+    await bindLiveOneIssue(home, first.runs, first.bindings);
+
+    const started = await first.runner.startIssueRun({ issue: 1, request: "r4", directory: home });
+    if (started.kind !== "started") throw new Error(started.kind);
+    await harness.waitForStep(first.runs, started.runId, "Plan");
+    await first.runs.pauseRun(started.runId, { kind: "owner" });
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      recordIssueJudgment({
+        ledger,
+        operationId: `hold-${ledger.escalations.length + 1}`,
+        decision: { kind: "block", issue: 1, reason: "hold" },
+        now: new Date(START_ISO),
+        claimAttempt: null,
+      });
+    });
+    await startUnrelatedRunInHome(home, harness.claims);
+    await first.runs.close();
+
+    renewed.length = 0;
+    checkCalls = 0;
+    const second = harness.openService();
+    closers.push(() => second.runs.close());
+    await second.runner.recover();
+    expect(checkCalls).toBe(0);
+    expect(renewed.some((key) => key.includes("other/repo"))).toBe(false);
+
+    // Clear Factory hold while owner pause remains active -> restores step monitoring without resuming owner pause
+    await harness.state.mutate(PROJECT.projectId, (ledger) => {
+      for (const esc of ledger.escalations) {
+        if (esc.answeredAt === null && esc.blocksIssues.includes(1)) {
+          esc.answer = resumeIssueChoice;
+          esc.answeredAt = START_ISO;
+        }
+      }
+    });
+    await second.runner.syncHoldAndPause(1);
+    expect((await second.runs.summarizeRun(started.runId))?.state).toBe("paused");
+    expect(checkCalls).toBeGreaterThan(0);
+    expect(await second.runs.resumeRun(started.runId, { kind: "owner" })).toEqual({ kind: "done" });
+  });
+
+  it("R5: re-verifies reservation token, lease, hold, and overlap at Clear to build settlement", async () => {
+    const state = createLeanStateStore(home);
+    await state.mutate(PROJECT.projectId, (ledger) => {
+      ledger.leases[1] = leaseFor(1);
+      ledger.leases[2] = leaseFor(2);
+      ledger.leases[3] = leaseFor(3);
+      ledger.leases[4] = leaseFor(4);
+    });
+    const plan = { revision: "rev-1", files: ["src/a.ts"], heavy: false, postedAt: START_ISO };
+
+    const lostLease = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      async afterGoWritten(issue) {
+        await state.mutate(PROJECT.projectId, (ledger) => {
+          if (ledger.leases[issue]) ledger.leases[issue].released = true;
+        });
+      },
+    });
+    expect(await lostLease({ issue: 1, plan, labels: [] })).toMatchObject({ kind: "failed" });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[1],
+    ).toBeUndefined();
+
+    const replaced = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      async afterGoWritten(issue) {
+        await state.mutate(PROJECT.projectId, (raw) => {
+          const ledger = raw as GraphLiveLedger;
+          if (ledger.graphLiveGoReservations?.[issue]) {
+            ledger.graphLiveGoReservations[issue] = {
+              plan,
+              status: "pending",
+              at: START_ISO,
+              token: "other-token",
+            };
+          }
+        });
+      },
+    });
+    expect(await replaced({ issue: 2, plan, labels: [] })).toMatchObject({ kind: "failed" });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[2]
+        ?.token,
+    ).toBe("other-token");
+
+    const heldDuring = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      async afterGoWritten(issue) {
+        await state.mutate(PROJECT.projectId, (ledger) => {
+          recordIssueJudgment({
+            ledger,
+            operationId: "hold-r5",
+            decision: { kind: "block", issue, reason: "hold" },
+            now: new Date(START_ISO),
+            claimAttempt: null,
+          });
+        });
+      },
+    });
+    expect(await heldDuring({ issue: 3, plan, labels: [] })).toMatchObject({ kind: "waiting" });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[3],
+    ).toBeUndefined();
+
+    let remoteOverlap: AdmissionFacts[] = [];
+    const overlappedDuring = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: [], recipeFiles: [] }),
+      readAdmissions: async () => remoteOverlap,
+      async afterGoWritten() {
+        remoteOverlap = [
+          {
+            number: 99,
+            title: "Other",
+            labels: [],
+            trust: { trusted: true },
+            heavy: false,
+            priority: false,
+            createdAt: START_ISO,
+            plan: null,
+            go: { at: START_ISO, files: ["src/a.ts"] },
+            questions: [],
+            sendBacks: [],
+          },
+        ];
+      },
+    });
+    expect(await overlappedDuring({ issue: 4, plan, labels: [] })).toMatchObject({
+      kind: "waiting",
+    });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[4],
+    ).toBeUndefined();
+  });
+
+  it("R6: propagates Build stop(link: null) immediately to in-flight original start and repair without deadlocking", async () => {
+    const state = createLeanStateStore(home);
+    let releaseOrigStart: ((link: StepLink) => void) | null = null;
+    let releaseRepair: (() => void) | null = null;
+    const baseStopLinks: (StepLink | null)[] = [];
+    const repairStopLinks: (StepLink | null)[] = [];
+    const usable = new Set<string>(["worker-orig"]);
+
+    const port = createBuildThreadReusePort({
+      projectId: PROJECT.projectId,
+      state,
+      baseAgentDoer: {
+        start: () =>
+          new Promise<StepLink>((resolve) => {
+            releaseOrigStart = resolve;
+          }),
+        stop: async (s) => {
+          baseStopLinks.push(s.link);
+          if (!s.link) releaseOrigStart?.({ kind: "thread", agentId: "worker-orig" });
+        },
+        check: async () => {},
+      },
+      isThreadUsable: async (id) => usable.has(id),
+      deliverRepairBrief: () =>
+        new Promise<void>((resolve) => {
+          releaseRepair = resolve;
+        }),
+      stopRepairBrief: async ({ stop }) => {
+        repairStopLinks.push(stop.link);
+        if (!stop.link) releaseRepair?.();
+      },
+      now: () => new Date(START_ISO),
+    });
+
+    const run: RunStart = {
+      format: 1,
+      runId: "run-r6",
+      startedAt: START_ISO,
+      request: "r6",
+      directory: home,
+      fromCommit: null,
+      startedBy: { kind: "service", service: "lean-factory" },
+      inner: null,
+      graph: { id: ONE_ISSUE_GRAPH.id, version: 1 },
+      spendingLimitTokens: null,
+      workItem: { kind: "issue", repository: PROJECT.repository, number: 7 },
+    };
+    const buildStep: StepToStart["step"] = {
+      kind: "step",
+      name: "Build",
+      brief: "build",
+      doer: { by: "agent-profile", profile: "p", otherAccountThan: null, oneAtATime: false },
+      outcomes: [],
+      again: [],
+      gives: [],
+      timeLimitMinutes: null,
+    };
+    const given = {
+      lastResults: [],
+      sidesWithout: [],
+      againResult: null,
+      values: {},
+      outcomes: ["done"],
+    };
+    const t1 = { place: "1.0", try: 1, attempt: 1 };
+    const t2 = { place: "1.0", try: 2, attempt: 2 };
+
+    const p1 = port.start({ run, ticket: t1, step: buildStep, given });
+    await expect.poll(() => Boolean(releaseOrigStart)).toBe(true);
+    const race1 = await Promise.race([
+      port.stop({ run, ticket: t1, step: buildStep, link: null, why: "stop" }).then(() => "ok"),
+      new Promise<string>((resolve) => setTimeout(() => resolve("deadlock"), 300)),
+    ]);
+    expect(race1).toBe("ok");
+    await p1;
+    expect(baseStopLinks).toContain(null);
+    expect(baseStopLinks).toContainEqual({ kind: "thread", agentId: "worker-orig" });
+
+    const p2 = port.start({ run, ticket: t2, step: buildStep, given });
+    await expect.poll(() => Boolean(releaseRepair)).toBe(true);
+    const race2 = await Promise.race([
+      port.stop({ run, ticket: t2, step: buildStep, link: null, why: "stop" }).then(() => "ok"),
+      new Promise<string>((resolve) => setTimeout(() => resolve("deadlock"), 300)),
+    ]);
+    expect(race2).toBe("ok");
+    await p2;
+    expect(repairStopLinks).toContain(null);
+    expect(repairStopLinks).toContainEqual({ kind: "thread", agentId: "worker-orig" });
   });
 });

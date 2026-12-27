@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isOnHold } from "../issue-judgment.js";
 import { overlappingBuild, planNeedsJudgment, sameFiles } from "../plan-rules.js";
@@ -15,8 +16,9 @@ import {
 
 /**
  * Serializes the final "Clear to build" check and Factory `runtimeGo` reservation into one atomic
- * turn on this Host, with distinguishable `pending` vs `committed` state so an interrupted external
- * mirror callback (`afterGoWritten`) repeats approval and overlap checks before confirming.
+ * turn on this Host, with distinguishable `pending` vs `committed` token-bound reservations so
+ * settlement after `afterGoWritten` re-verifies the exact token, lease, hold, approval, and fresh
+ * overlap before committing.
  */
 
 type Plan = NonNullable<AdmissionFacts["plan"]>;
@@ -54,9 +56,11 @@ function checkLeaseHeld(
   return null;
 }
 
-function clearPendingReservation(ledger: GraphLiveLedger, issue: number): void {
-  if (ledger.graphLiveGoReservations?.[issue]?.status !== "pending") return;
-  delete ledger.graphLiveGoReservations[issue];
+function clearPendingReservation(ledger: GraphLiveLedger, issue: number, token?: string): void {
+  const current = ledger.graphLiveGoReservations?.[issue];
+  if (current?.status !== "pending") return;
+  if (token !== undefined && current.token !== token) return;
+  delete ledger.graphLiveGoReservations?.[issue];
   if (ledger.runtimeGo) delete ledger.runtimeGo[issue];
 }
 
@@ -93,6 +97,33 @@ function findOverlappingIssue(
   return remote?.number ?? null;
 }
 
+function checkBuildPreconditions(
+  ledger: GraphLiveLedger,
+  input: {
+    issue: number;
+    here: Installation;
+    now: Date;
+    plan: Plan;
+    needsApproval: boolean;
+    admissions: readonly AdmissionFacts[];
+  },
+): Waiting | Failed | null {
+  const { issue, here, now, plan, needsApproval, admissions } = input;
+  const leaseProblem = checkLeaseHeld(ledger, issue, here, now.getTime());
+  if (leaseProblem) return leaseProblem;
+  if (isOnHold(ledger, issue, now)) {
+    return waiting("The issue is on hold in Factory, or a question about it is open.");
+  }
+  if (needsApproval && !isDeepStrictEqual(ledger.runtimePlanApproval?.[issue], plan)) {
+    return failed("This plan has to be judged before it is built, and nobody has approved it.");
+  }
+  const overlap = findOverlappingIssue(ledger, issue, here, plan, admissions);
+  if (overlap !== null) {
+    return waiting(`Issue #${overlap} is being built and changes some of the same files.`);
+  }
+  return null;
+}
+
 export function createAtomicClearToBuild({
   projectId,
   here,
@@ -113,27 +144,37 @@ export function createAtomicClearToBuild({
     return result;
   }
 
+  async function readSnapshot(issue: number, plan: Plan, passedLabels: readonly string[]) {
+    const [policy, admissions] = await Promise.all([
+      readPolicy(),
+      readAdmissions ? readAdmissions(issue) : Promise.resolve([] as AdmissionFacts[]),
+    ]);
+    const denied = protectedChanges(plan.files, policy.recipeFiles);
+    const admissionLabels = admissions.find((entry) => entry.number === issue)?.labels ?? [];
+    const labels = [...new Set([...passedLabels, ...admissionLabels])];
+    const needsApproval = planNeedsJudgment({
+      labels,
+      files: plan.files,
+      sensitivePaths: policy.sensitivePaths,
+    });
+    return { denied, admissions, needsApproval };
+  }
+
   return ({ issue, plan, labels: passedLabels = [] }) =>
     inTurn(async (): Promise<Waiting | Failed | null> => {
-      const [policy, admissions] = await Promise.all([
-        readPolicy(),
-        readAdmissions ? readAdmissions(issue) : Promise.resolve([] as AdmissionFacts[]),
-      ]);
-      const denied = protectedChanges(plan.files, policy.recipeFiles);
-      if (denied.length) {
-        return failed(`The plan changes files only the owner may change: ${named(denied)}.`);
+      const initial = await readSnapshot(issue, plan, passedLabels);
+      if (initial.denied.length) {
+        return failed(
+          `The plan changes files only the owner may change: ${named(initial.denied)}.`,
+        );
       }
-      const admissionLabels = admissions.find((entry) => entry.number === issue)?.labels ?? [];
-      const labels = [...new Set([...passedLabels, ...admissionLabels])];
-      const needsApproval = planNeedsJudgment({
-        labels,
-        files: plan.files,
-        sensitivePaths: policy.sensitivePaths,
-      });
 
+      const token = randomUUID();
       const verdict = await state.mutate(
         projectId,
-        (rawLedger): { kind: "reserved"; at: string } | "committed" | Waiting | Failed => {
+        (
+          rawLedger,
+        ): { kind: "reserved"; at: string; token: string } | "committed" | Waiting | Failed => {
           const ledger = rawLedger as GraphLiveLedger;
           const currentNow = now();
           const leaseProblem = checkLeaseHeld(ledger, issue, here, currentNow.getTime());
@@ -148,26 +189,28 @@ export function createAtomicClearToBuild({
           const existing = classifyExistingGo(ledger, issue, plan, Boolean(afterGoWritten));
           if (existing === "committed") return "committed";
           if (existing && existing !== "pending") return existing;
-          if (needsApproval && !isDeepStrictEqual(ledger.runtimePlanApproval?.[issue], plan)) {
+
+          const blocked = checkBuildPreconditions(ledger, {
+            issue,
+            here,
+            now: currentNow,
+            plan,
+            needsApproval: initial.needsApproval,
+            admissions: initial.admissions,
+          });
+          if (blocked) {
             clearPendingReservation(ledger, issue);
-            return failed(
-              "This plan has to be judged before it is built, and nobody has approved it.",
-            );
-          }
-          const overlap = findOverlappingIssue(ledger, issue, here, plan, admissions);
-          if (overlap !== null) {
-            clearPendingReservation(ledger, issue);
-            return waiting(`Issue #${overlap} is being built and changes some of the same files.`);
+            return blocked;
           }
           const at = currentNow.toISOString();
-          const snapshot = structuredClone(plan);
-          (ledger.runtimeGo ??= {})[issue] = { plan: snapshot, at };
+          (ledger.runtimeGo ??= {})[issue] = { plan: structuredClone(plan), at };
           (ledger.graphLiveGoReservations ??= {})[issue] = {
             plan: structuredClone(plan),
             status: afterGoWritten ? "pending" : "committed",
             at,
+            token,
           };
-          return afterGoWritten ? { kind: "reserved", at } : "committed";
+          return afterGoWritten ? { kind: "reserved", at, token } : "committed";
         },
       );
 
@@ -175,18 +218,48 @@ export function createAtomicClearToBuild({
       if (verdict.kind !== "reserved") return verdict;
 
       await afterGoWritten?.(issue, plan);
-      await state.mutate(projectId, (rawLedger) => {
+
+      const settlement = await readSnapshot(issue, plan, passedLabels);
+      if (settlement.denied.length) {
+        await state.mutate(projectId, (rawLedger) => {
+          clearPendingReservation(rawLedger as GraphLiveLedger, issue, verdict.token);
+        });
+        return failed(
+          `The plan changes files only the owner may change: ${named(settlement.denied)}.`,
+        );
+      }
+
+      return state.mutate(projectId, (rawLedger): Waiting | Failed | null => {
         const ledger = rawLedger as GraphLiveLedger;
         const reservations = ledger.graphLiveGoReservations;
         const current = reservations?.[issue];
-        if (reservations && current?.status === "pending" && samePlanIdentity(current.plan, plan)) {
-          reservations[issue] = {
-            plan: current.plan,
-            status: "committed",
-            at: verdict.at,
-          };
+        if (
+          !reservations ||
+          current?.status !== "pending" ||
+          current.token !== verdict.token ||
+          !samePlanIdentity(current.plan, plan)
+        ) {
+          return failed("Clear to build reservation changed before settlement.");
         }
+        const blocked = checkBuildPreconditions(ledger, {
+          issue,
+          here,
+          now: now(),
+          plan,
+          needsApproval: settlement.needsApproval,
+          admissions: settlement.admissions,
+        });
+        if (blocked) {
+          clearPendingReservation(ledger, issue, verdict.token);
+          return blocked;
+        }
+        reservations[issue] = {
+          plan: current.plan,
+          status: "committed",
+          at: verdict.at,
+          token: verdict.token,
+        };
+        return null;
       });
-      return null;
     });
 }

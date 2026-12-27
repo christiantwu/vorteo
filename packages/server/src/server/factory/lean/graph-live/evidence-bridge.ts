@@ -28,6 +28,8 @@ export interface LiveGoReservation {
   plan: Plan;
   status: "pending" | "committed";
   at: string;
+  /** Unique token binding a pending reservation to the exact settlement call. */
+  token?: string;
 }
 
 export interface LiveBuildEvidenceRecord {
@@ -113,7 +115,7 @@ export interface EvidenceBridgeOptions {
   now(): Date;
 }
 
-function isRepoRelativePath(value: string): boolean {
+export function isRepoRelativePath(value: string): boolean {
   if (!value || value.startsWith("/") || value.includes("\0") || /[\r\n]/u.test(value)) {
     return false;
   }
@@ -122,13 +124,26 @@ function isRepoRelativePath(value: string): boolean {
     .every((part) => part && part !== "." && part !== ".." && part.toLowerCase() !== ".git");
 }
 
+export function validatePlanFiles(
+  files: readonly string[],
+): { ok: true; files: string[] } | { ok: false; reason: string } {
+  const uniqueFiles = [...new Set(files.map((file) => file.trim()).filter(Boolean))];
+  if (!uniqueFiles.length || !uniqueFiles.every(isRepoRelativePath)) {
+    return {
+      ok: false,
+      reason: "Plan must list at least one valid repository-relative file path.",
+    };
+  }
+  return { ok: true, files: uniqueFiles };
+}
+
 function samePathSet(left: readonly string[], right: readonly string[]): boolean {
   const a = [...new Set(left)].sort();
   const b = [...new Set(right)].sort();
   return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
-function validateTrustedRunner(
+export function validateTrustedRunner(
   runner: RunnerRef,
   here: Installation,
   expectedRole: RunnerRole,
@@ -152,7 +167,7 @@ function validateTrustedRunner(
   return null;
 }
 
-function checkExistingRunnerConsistency(
+export function checkExistingRunnerConsistency(
   existing: GraphLiveLedger["runners"][string],
   issue: number,
   here: Installation,
@@ -364,13 +379,9 @@ export function createFactoryEvidenceBridge({
       heavy?: boolean;
       postedAt?: string;
     }): Promise<EvidenceVerdict> {
-      const uniqueFiles = [...new Set(input.files.map((file) => file.trim()).filter(Boolean))];
-      if (!uniqueFiles.length || !uniqueFiles.every(isRepoRelativePath)) {
-        return Promise.resolve({
-          ok: false,
-          reason: "Plan must list at least one valid repository-relative file path.",
-        });
-      }
+      const validated = validatePlanFiles(input.files);
+      if (!validated.ok) return Promise.resolve(validated);
+      const uniqueFiles = validated.files;
       return mutate((ledger) => {
         const postedAt = input.postedAt ?? now().toISOString();
         const revision =

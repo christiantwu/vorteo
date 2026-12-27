@@ -17,6 +17,7 @@ import {
   createRunDriver,
   stopsOwed,
   type PauseVerdict,
+  type ResumeCondition,
   type RunDriver,
   type StepToStart,
 } from "./engine/driver.js";
@@ -111,6 +112,10 @@ export interface RunFacts {
   limitEnd(runId: string, since: number, limitMs: number): Promise<number>;
   /** Resolves once no other open step of any run has the turn this step needs. */
   waitForTurn(start: StepToStart, signal: AbortSignal): Promise<void>;
+  /** Triggers due next-step dispatch for one run without blocking the caller. */
+  advanceRun(runId: string): void;
+  /** Recovers only the specified run IDs without scanning or touching unrelated runs. */
+  recoverRuns(runIds: readonly string[]): Promise<void>;
 }
 
 export interface RunOutside {
@@ -321,7 +326,7 @@ export interface RunService {
    * started. Whoever passes "owner" must already know that the owner asked for it.
    */
   pauseRun(runId: string, by: PressedBy): Promise<PauseVerdict>;
-  resumeRun(runId: string, by: PressedBy): Promise<PauseVerdict>;
+  resumeRun(runId: string, by: PressedBy, condition?: ResumeCondition): Promise<PauseVerdict>;
   finishStep(thread: StepThread, finish: StepFinish): Promise<StepFinishVerdict>;
   /**
    * Serializes turning Lean Factory on for a repository against graph runs taking or holding
@@ -605,6 +610,13 @@ export function createRunService(options: RunServiceOptions): RunService {
       const request = { key, turn, isPaused: () => clock.isPaused(run.runId) };
       await queue.waitForTurn(request, signal);
     },
+    advanceRun(runId) {
+      if (closed) return;
+      void built()
+        .advance(runId)
+        .catch((error: unknown) => failed(runId, error));
+    },
+    recoverRuns: (runIds) => recoverRunsList(runIds),
   };
   const outside = options.outside(report, records.stepDirectory, facts);
   async function recordedIssueItems(): Promise<WorkItem[]> {
@@ -855,6 +867,18 @@ export function createRunService(options: RunServiceOptions): RunService {
       if (error instanceof RunNotFoundError) return null;
       throw error;
     }
+  }
+
+  async function recoverRunsList(runIds: readonly string[]): Promise<void> {
+    await Promise.all(
+      runIds.map(async (runId) => {
+        try {
+          await recoverRun(runId);
+        } catch (error) {
+          failed(runId, error);
+        }
+      }),
+    );
   }
 
   async function recoverRun(runId: string): Promise<void> {
@@ -1251,9 +1275,9 @@ export function createRunService(options: RunServiceOptions): RunService {
       return reason ? { kind: "refused", reason } : runs.pause(runId, by);
     },
 
-    async resumeRun(runId, by) {
+    async resumeRun(runId, by, condition) {
       const reason = await whyNotControl(runId, by, "pause or resume");
-      return reason ? { kind: "refused", reason } : runs.resume(runId, by);
+      return reason ? { kind: "refused", reason } : runs.resume(runId, by, condition);
     },
 
     async finishStep(thread, finish) {
@@ -1294,15 +1318,7 @@ export function createRunService(options: RunServiceOptions): RunService {
         const { runs: runIds, damaged } = await records.list();
         for (const { runId, problem } of damaged)
           onProblem({ kind: "run-damaged", runId, problem });
-        await Promise.all(
-          runIds.map(async (runId) => {
-            try {
-              await recoverRun(runId);
-            } catch (error) {
-              failed(runId, error);
-            }
-          }),
-        );
+        await recoverRunsList(runIds);
       } catch (error) {
         onProblem({ kind: "run-failed", runId: "", error });
       }

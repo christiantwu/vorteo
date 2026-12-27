@@ -7,7 +7,7 @@ import {
   ticketOfLabel,
 } from "../../../runs/daemon/labels.js";
 import { decide, judgeFinish, stepAt } from "../../../runs/engine/decide.js";
-import type { StepToStart } from "../../../runs/engine/driver.js";
+import type { PauseVerdict, StepToStart } from "../../../runs/engine/driver.js";
 import type { OverlapCheck } from "../../../runs/locks/overlap.js";
 import type { WorkClaims } from "../../../runs/locks/work-claims.js";
 import type { WorkItem } from "../../../runs/locks/work-item.js";
@@ -41,8 +41,12 @@ import { createBuildThreadReusePort, type BuildThreadReuseOptions } from "./buil
 import { createAtomicClearToBuild, type AtomicClearToBuildOptions } from "./clear-to-build-go.js";
 import { createFactoryActions, type FactoryActionsOptions } from "./doer.js";
 import {
+  checkExistingRunnerConsistency,
   createFactoryEvidenceBridge,
   deterministicPlanRevision,
+  isRepoRelativePath,
+  validatePlanFiles,
+  validateTrustedRunner,
   type EvidenceVerdict,
   type GraphLiveLedger,
   type LiveIssueRunRecord,
@@ -78,13 +82,18 @@ export interface LiveFactoryRunBridgeControls {
   authorizeRun(runId: string): void;
   revokeRun(runId: string): void;
   clearAuthorizedRuns(): void;
+  markEvidencePending(runId: string): void;
+  clearEvidencePending(runId: string): void;
+  hasEvidencePending(runId: string): boolean;
   withPendingStart<T>(
     issue: number,
     graph: { id: string; version: number },
     work: () => Promise<T>,
   ): Promise<T>;
-  inEvidenceCommit<T>(runId: string, work: () => Promise<T>): Promise<T>;
-  recoverAuthorized(): Promise<void>;
+  /** Triggers due next-step dispatch after evidence commits without blocking the caller. */
+  advanceRun(runId: string): void;
+  /** Scoped recovery for only the exact run IDs owned by this Factory live service. */
+  recoverRuns(runIds: readonly string[]): Promise<void>;
 }
 
 export interface LiveFactoryRunServiceHandle {
@@ -304,6 +313,32 @@ function isLiveAgentStep(name: string | undefined): name is LiveAgentStepName {
   );
 }
 
+function isPlanStep(name: LiveAgentStepName): boolean {
+  return name === "Plan" || name === "Judge the plan";
+}
+
+/** Collects only the current-try accepted moves (latest planning try + latest building try). */
+function currentTryAgentMoves(graph: SavedGraph, moves: readonly Move[]): FinishedMove[] {
+  let lastPlanAgainN = 0;
+  let lastBuildAgainN = 0;
+  for (const move of moves) {
+    if (move.move !== "again") continue;
+    const fromName = stepAt(graph, move.from.place)?.name;
+    if (fromName === "Judge the plan" || fromName === "Clear to build") {
+      lastPlanAgainN = move.n;
+    } else {
+      lastBuildAgainN = move.n;
+    }
+  }
+  return moves.filter((move): move is FinishedMove => {
+    if (move.move !== "finished") return false;
+    const stepName = stepAt(graph, move.ticket.place)?.name;
+    if (!isLiveAgentStep(stepName)) return false;
+    const threshold = isPlanStep(stepName) ? lastPlanAgainN : lastBuildAgainN;
+    return move.n > threshold;
+  });
+}
+
 interface PreparedStepEvidence {
   stepName: LiveAgentStepName;
   issue: number;
@@ -339,6 +374,86 @@ function createTurnSerializer() {
   };
 }
 
+function validateRunnerAgainstLedger(
+  ledger: GraphLiveLedger,
+  issue: number,
+  here: Installation,
+  runner: RunnerRef,
+  role: RunnerRole,
+): string | null {
+  const shape = validateTrustedRunner(runner, here, role);
+  if (shape) return shape;
+  const existing = ledger.runners[runner.agentId];
+  return existing ? checkExistingRunnerConsistency(existing, issue, here, runner, role) : null;
+}
+
+function checkActorSeparation(
+  stepName: "Review" | "Security review" | "Test-change review" | "Accept",
+  ledger: GraphLiveLedger,
+  issue: number,
+  leadAgentId: string,
+  runnerAgentId: string,
+): string | null {
+  if (leadAgentId === runnerAgentId) {
+    return `${stepName} must be a separate thread from Build.`;
+  }
+  const primaryReviewer = ledger.localVerdicts?.[issue]?.reviewer.agentId;
+  if (
+    (stepName === "Security review" || stepName === "Accept") &&
+    primaryReviewer &&
+    primaryReviewer === runnerAgentId
+  ) {
+    return `${stepName} must be separate from Review.`;
+  }
+  return null;
+}
+
+function readRequiredReviewPaths(
+  stepName: "Review" | "Security review" | "Test-change review" | "Accept",
+  snapshot: LiveRunRecordSnapshot,
+  input: { expectedHead: string; tryNumber: number; afterN: number; beforeN: number },
+):
+  | { ok: true; sensitivePaths: string[] | null; changedTests: string[] | null }
+  | { ok: false; reason: string } {
+  if (stepName === "Security review") {
+    const sensitivePaths = verifiedActionList(snapshot.graph, snapshot.moves, {
+      action: "factory-sensitive-files",
+      expectedOutcome: "some",
+      headSha: input.expectedHead,
+      tryNumber: input.tryNumber,
+      afterN: input.afterN,
+      beforeN: input.beforeN,
+      key: "sensitive_files",
+    });
+    if (!sensitivePaths?.length || !sensitivePaths.every(isRepoRelativePath)) {
+      return {
+        ok: false,
+        reason: `No verified Sensitive files result exists for ${input.expectedHead} on try ${input.tryNumber}.`,
+      };
+    }
+    return { ok: true, sensitivePaths, changedTests: null };
+  }
+  if (stepName === "Test-change review") {
+    const changedTests = verifiedActionList(snapshot.graph, snapshot.moves, {
+      action: "factory-existing-tests",
+      expectedOutcome: "changed",
+      headSha: input.expectedHead,
+      tryNumber: input.tryNumber,
+      afterN: input.afterN,
+      beforeN: input.beforeN,
+      key: "changed_tests",
+    });
+    if (!changedTests?.length || !changedTests.every(isRepoRelativePath)) {
+      return {
+        ok: false,
+        reason: `No verified Existing tests result exists for ${input.expectedHead} on try ${input.tryNumber}.`,
+      };
+    }
+    return { ok: true, sensitivePaths: null, changedTests };
+  }
+  return { ok: true, sensitivePaths: null, changedTests: null };
+}
+
 export function createLiveFactoryGraphRunner({
   project,
   here,
@@ -354,6 +469,7 @@ export function createLiveFactoryGraphRunner({
   const { runs, readRunRecord, listRunStarts, bridge } = service;
   const evidence = createFactoryEvidenceBridge({ projectId, here, state, now });
   const serviceActor = { kind: "service" as const, service: serviceName };
+  const inIssueStartTurn = createTurnSerializer();
   const inFinishTurn = createTurnSerializer();
   const inPauseTurn = createTurnSerializer();
   const withheldAtRecovery = new Set<string>();
@@ -368,6 +484,7 @@ export function createLiveFactoryGraphRunner({
     agentId: string,
     issue: number,
     runId: string,
+    ledger: GraphLiveLedger,
   ): Promise<{ ok: true; runner: RunnerRef | null } | { ok: false; reason: string }> {
     const role = STEP_ROLES[stepName];
     if (!role) return { ok: true, runner: null };
@@ -378,12 +495,11 @@ export function createLiveFactoryGraphRunner({
         reason: `No trusted ${role} runner record exists for thread ${agentId}.`,
       };
     }
-    if (resolved.agentId !== agentId || resolved.role !== role) {
+    if (resolved.agentId !== agentId) {
       return { ok: false, reason: `Trusted runner record does not match ${stepName} thread.` };
     }
-    if (resolved.installation !== here || resolved.serverId !== null) {
-      return { ok: false, reason: `Runner ${agentId} is not bound to local installation ${here}.` };
-    }
+    const runnerProblem = validateRunnerAgainstLedger(ledger, issue, here, resolved, role);
+    if (runnerProblem) return { ok: false, reason: runnerProblem };
     return { ok: true, runner: resolved };
   }
 
@@ -421,43 +537,19 @@ export function createLiveFactoryGraphRunner({
         reason: `${stepName} reported commit ${reportedCommit}, which does not match verified head ${expectedHead}.`,
       };
     }
-    let sensitivePaths: string[] | null = null;
-    if (stepName === "Security review") {
-      sensitivePaths = verifiedActionList(snapshot.graph, snapshot.moves, {
-        action: "factory-sensitive-files",
-        expectedOutcome: "some",
-        headSha: expectedHead,
-        tryNumber: ticket.try,
-        afterN: checksMove.n,
-        beforeN,
-        key: "sensitive_files",
-      });
-      if (!sensitivePaths?.length) {
-        return {
-          ok: false,
-          reason: `No verified Sensitive files result exists for ${expectedHead} on try ${ticket.try}.`,
-        };
-      }
-    }
-    let changedTests: string[] | null = null;
-    if (stepName === "Test-change review") {
-      changedTests = verifiedActionList(snapshot.graph, snapshot.moves, {
-        action: "factory-existing-tests",
-        expectedOutcome: "changed",
-        headSha: expectedHead,
-        tryNumber: ticket.try,
-        afterN: checksMove.n,
-        beforeN,
-        key: "changed_tests",
-      });
-      if (!changedTests?.length) {
-        return {
-          ok: false,
-          reason: `No verified Existing tests result exists for ${expectedHead} on try ${ticket.try}.`,
-        };
-      }
-    }
-    return { ok: true, expectedHead, sensitivePaths, changedTests };
+    const paths = readRequiredReviewPaths(stepName, snapshot, {
+      expectedHead,
+      tryNumber: ticket.try,
+      afterN: checksMove.n,
+      beforeN,
+    });
+    if (!paths.ok) return paths;
+    return {
+      ok: true,
+      expectedHead,
+      sensitivePaths: paths.sensitivePaths,
+      changedTests: paths.changedTests,
+    };
   }
 
   function prepareBuildEvidence(
@@ -531,20 +623,20 @@ export function createLiveFactoryGraphRunner({
         },
       };
     }
-    const runnerResult = await resolveTrustedRunner(stepName, input.agentId, issue, runId);
-    if (!runnerResult.ok) return runnerResult;
     const ledger = (await state.read(projectId)) as GraphLiveLedger;
+    const runnerResult = await resolveTrustedRunner(stepName, input.agentId, issue, runId, ledger);
+    if (!runnerResult.ok) return runnerResult;
 
     if (stepName === "Plan") {
-      const files = stringListValue(input.values, "files");
-      if (!files.length) return { ok: false, reason: "Plan must name at least one file." };
+      const validated = validatePlanFiles(stringListValue(input.values, "files"));
+      if (!validated.ok) return validated;
       return {
         ok: true,
         prepared: {
           ...input,
           runner: null,
           expectedHead: null,
-          planRevision: deterministicPlanRevision(issue, files, stepKey(runId, ticket)),
+          planRevision: deterministicPlanRevision(issue, validated.files, stepKey(runId, ticket)),
           sensitivePaths: null,
           changedTests: null,
         },
@@ -581,6 +673,16 @@ export function createLiveFactoryGraphRunner({
         ok: false,
         reason: `No verified Build record matches run ${runId} and head ${facts.expectedHead}.`,
       };
+    }
+    if (runnerResult.runner) {
+      const separation = checkActorSeparation(
+        stepName,
+        ledger,
+        issue,
+        verifiedBuild.leadAgentId,
+        runnerResult.runner.agentId,
+      );
+      if (separation) return { ok: false, reason: separation };
     }
     return {
       ok: true,
@@ -676,31 +778,38 @@ export function createLiveFactoryGraphRunner({
   async function reconcileAcceptedMoves(
     issue: number,
     snapshot: LiveRunRecordSnapshot,
-  ): Promise<void> {
+  ): Promise<EvidenceVerdict> {
     const { start, moves, graph } = snapshot;
-    for (const move of moves) {
-      if (move.move !== "finished") continue;
+    const toReplay = currentTryAgentMoves(graph, moves);
+    for (const move of toReplay) {
       const stepName = stepAt(graph, move.ticket.place)?.name;
       if (!isLiveAgentStep(stepName)) continue;
       const agentId = threadOfLink(linkOf(moves, move.ticket));
-      if (!agentId) continue;
-      const prepared = await prepareStepEvidence({
-        issue,
-        runId: start.runId,
-        stepName,
-        ticket: move.ticket,
-        agentId,
-        outcome: move.outcome,
-        summary: move.result.summary,
-        values: move.result.values,
-        commit: move.result.commit,
-        snapshot,
-        beforeN: move.n,
-      });
-      if (prepared.ok) {
-        await commitPreparedEvidence(prepared.prepared);
+      if (!agentId) {
+        return { ok: false, reason: `Accepted ${stepName} move has no linked thread.` };
+      }
+      try {
+        const prepared = await prepareStepEvidence({
+          issue,
+          runId: start.runId,
+          stepName,
+          ticket: move.ticket,
+          agentId,
+          outcome: move.outcome,
+          summary: move.result.summary,
+          values: move.result.values,
+          commit: move.result.commit,
+          snapshot,
+          beforeN: move.n,
+        });
+        if (!prepared.ok) return prepared;
+        const committed = await commitPreparedEvidence(prepared.prepared);
+        if (!committed.ok) return committed;
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
       }
     }
+    return { ok: true };
   }
 
   async function updatePauseRecord(
@@ -757,6 +866,50 @@ export function createLiveFactoryGraphRunner({
     }
   }
 
+  async function replayIfWithheld(runId: string): Promise<void> {
+    if (!withheldAtRecovery.has(runId)) return;
+    withheldAtRecovery.delete(runId);
+    try {
+      await bridge.recoverRuns([runId]);
+    } catch (error) {
+      withheldAtRecovery.add(runId);
+      throw error;
+    }
+  }
+
+  async function finishOwnedResume(
+    issue: number,
+    runId: string,
+    ownedMoveN: number,
+    verdict: PauseVerdict,
+  ): Promise<void> {
+    const clearOwned = () =>
+      updatePauseRecord(issue, runId, { factoryPauseMoveN: null, pendingFactoryPause: false });
+
+    if (verdict.kind === "done") {
+      await clearOwned();
+      await replayIfWithheld(runId);
+      return;
+    }
+    const after = activePauseMove((await readRunRecord(runId)).moves);
+    if (verdict.kind === "already") {
+      if (!after) {
+        await clearOwned();
+        await replayIfWithheld(runId);
+      }
+      return;
+    }
+    // Refused: if the active pause changed (e.g. owner resumed & manually paused), clear stale
+    // ownership and restore withheld checks without overriding the owner's pause.
+    if (!after || after.n !== ownedMoveN || !isFactoryPause(after)) {
+      await clearOwned();
+      await replayIfWithheld(runId);
+      return;
+    }
+    // Transient refusal while Factory still owns move `ownedMoveN`: keep ownership intact.
+    bridge.revokeRun(runId);
+  }
+
   async function resumeIfOwned(
     latestRecord: LiveIssueRunRecord,
     active: PausedMove | null,
@@ -766,25 +919,19 @@ export function createLiveFactoryGraphRunner({
       latestRecord.pendingFactoryPause && isFactoryPause(active)
         ? active.n
         : latestRecord.factoryPauseMoveN;
+    const hasStaleMark =
+      latestRecord.factoryPauseMoveN !== null || Boolean(latestRecord.pendingFactoryPause);
 
-    const clearOwned = () =>
-      updatePauseRecord(issue, runId, { factoryPauseMoveN: null, pendingFactoryPause: false });
-
-    if (!active) {
-      if (latestRecord.factoryPauseMoveN !== null || latestRecord.pendingFactoryPause) {
-        await clearOwned();
+    if (!active || ownedMoveN === null || active.n !== ownedMoveN || !isFactoryPause(active)) {
+      if (hasStaleMark) {
+        await updatePauseRecord(issue, runId, {
+          factoryPauseMoveN: null,
+          pendingFactoryPause: false,
+        });
       }
+      // Run is qualified and unheld; keep any owner manual pause intact and restore withheld checks.
       bridge.authorizeRun(runId);
-      return;
-    }
-
-    // Only resume when the exact durable pause move Factory owns is STILL the active pause.
-    if (ownedMoveN === null || active.n !== ownedMoveN || !isFactoryPause(active)) {
-      if (latestRecord.factoryPauseMoveN !== null || latestRecord.pendingFactoryPause) {
-        await clearOwned();
-      }
-      // Run is qualified and not held; keep owner's manual pause intact, but allow resume if owner unpauses.
-      bridge.authorizeRun(runId);
+      await replayIfWithheld(runId);
       return;
     }
 
@@ -796,27 +943,17 @@ export function createLiveFactoryGraphRunner({
     }
 
     bridge.authorizeRun(runId);
-    let verdict;
+    let verdict: PauseVerdict;
     try {
-      verdict = await runs.resumeRun(runId, serviceActor);
+      verdict = await runs.resumeRun(runId, serviceActor, {
+        expectedPauseMoveN: ownedMoveN,
+        expectedPauseBy: serviceActor,
+      });
     } catch (error) {
       bridge.revokeRun(runId);
       throw error;
     }
-    if (verdict.kind === "done") {
-      await clearOwned();
-      if (withheldAtRecovery.delete(runId)) await bridge.recoverAuthorized();
-      return;
-    }
-    if (verdict.kind === "already") {
-      if (!activePauseMove((await readRunRecord(runId)).moves)) {
-        await clearOwned();
-        if (withheldAtRecovery.delete(runId)) await bridge.recoverAuthorized();
-      }
-      return;
-    }
-    // Refused: keep factoryPauseMoveN intact and withhold authorization while paused.
-    bridge.revokeRun(runId);
+    await finishOwnedResume(issue, runId, ownedMoveN, verdict);
   }
 
   async function syncOneRun(record: LiveIssueRunRecord, allowRun: boolean): Promise<void> {
@@ -835,7 +972,7 @@ export function createLiveFactoryGraphRunner({
       const latestRecord = freshLedger.graphLiveRuns?.[record.issue];
       if (latestRecord?.runId !== record.runId) return;
       const active = activePauseMove((await readRunRecord(record.runId)).moves);
-      if (!allowRun) {
+      if (!allowRun || bridge.hasEvidencePending(record.runId)) {
         await pauseForFactory(latestRecord, active);
         return;
       }
@@ -862,120 +999,197 @@ export function createLiveFactoryGraphRunner({
     return !isOnHold(rawLedger as GraphLiveLedger, issue, now());
   }
 
+  async function isRunActive(runId: string): Promise<boolean> {
+    try {
+      const snapshot = await readRunRecord(runId);
+      return decide(snapshot.graph, snapshot.moves).ended === null;
+    } catch {
+      return false;
+    }
+  }
+
+  async function inspectAlreadyRun(
+    runId: string,
+    issue: number,
+    graph: { id: string; version: number },
+  ): Promise<{ kind: "refused"; reason: string } | { kind: "keep-existing" } | { kind: "record" }> {
+    let snapshot: LiveRunRecordSnapshot;
+    try {
+      snapshot = await readRunRecord(runId);
+    } catch {
+      return { kind: "refused", reason: "Existing run record could not be verified." };
+    }
+    const mismatch = verifyExistingStartMatches(snapshot.start, {
+      serviceName,
+      repository,
+      issue,
+      graph,
+    });
+    if (mismatch) return { kind: "refused", reason: mismatch };
+    if (decide(snapshot.graph, snapshot.moves).ended !== null) {
+      return { kind: "keep-existing" };
+    }
+    const currentTracked = await runOfIssue(issue);
+    if (
+      currentTracked &&
+      currentTracked.runId !== runId &&
+      (await isRunActive(currentTracked.runId))
+    ) {
+      return { kind: "keep-existing" };
+    }
+    return { kind: "record" };
+  }
+
+  async function recoverSingleStart(
+    start: RunStart,
+  ): Promise<{ entry: LiveIssueRunRecord; evidenceOk: boolean } | null> {
+    if (start.workItem?.kind !== "issue") return null;
+    const issue = start.workItem.number;
+    let snapshot: LiveRunRecordSnapshot;
+    try {
+      snapshot = await readRunRecord(start.runId);
+    } catch {
+      return null;
+    }
+    if (decide(snapshot.graph, snapshot.moves).ended !== null) return null;
+
+    let entry: LiveIssueRunRecord;
+    try {
+      entry = await state.mutate(projectId, (raw): LiveIssueRunRecord => {
+        const liveLedger = raw as GraphLiveLedger;
+        const existing = liveLedger.graphLiveRuns?.[issue];
+        if (existing?.runId === start.runId) return structuredClone(existing);
+        const created: LiveIssueRunRecord = {
+          issue,
+          runId: start.runId,
+          graph: start.graph,
+          startedAt: start.startedAt,
+          factoryPauseMoveN: null,
+        };
+        (liveLedger.graphLiveRuns ??= {})[issue] = created;
+        return structuredClone(created);
+      });
+    } catch {
+      bridge.revokeRun(start.runId);
+      bridge.markEvidencePending(start.runId);
+      withheldAtRecovery.add(start.runId);
+      return null;
+    }
+    const reconciled = await reconcileAcceptedMoves(issue, snapshot);
+    if (reconciled.ok) {
+      bridge.clearEvidencePending(start.runId);
+    } else {
+      bridge.markEvidencePending(start.runId);
+    }
+    return { entry, evidenceOk: reconciled.ok };
+  }
+
+  async function resolveFinishTicket(
+    input: FinishLiveIssueStepInput,
+  ): Promise<{ ok: true; runId: string; ticket: Ticket } | { ok: false; reason: string }> {
+    const tracked = await runOfIssue(input.issue);
+    if (!tracked) {
+      return { ok: false, reason: `No live graph run is tracked for issue #${input.issue}.` };
+    }
+    if (input.thread.labels[GRAPH_RUN_LABEL] !== tracked.runId) {
+      return {
+        ok: false,
+        reason: `Thread ${input.thread.agentId} does not belong to issue #${input.issue}'s live run.`,
+      };
+    }
+    const labelTicket = ticketOfLabel(input.thread.labels[GRAPH_TICKET_LABEL]);
+    if (!labelTicket) {
+      return { ok: false, reason: "Thread is missing a valid graph step ticket label." };
+    }
+    if (input.finish.step !== null && input.finish.step !== stepKey(tracked.runId, labelTicket)) {
+      return { ok: false, reason: "Finish step id does not match the thread's open ticket." };
+    }
+    return { ok: true, runId: tracked.runId, ticket: labelTicket };
+  }
+
   return {
     evidence,
     runOfIssue,
 
     async startIssueRun(input: StartLiveIssueRunInput): Promise<StartRunVerdict> {
-      const qualified = await bindings.read(project);
-      if (qualified.kind !== "live") {
-        if (qualified.kind === "refused") return { kind: "refused", reason: qualified.reason };
-        const reason =
-          qualified.kind === "practice"
-            ? "Project is in practice mode and has not been switched to qualified live mode."
-            : "No qualified live graph is bound for this project.";
-        return { kind: "refused", reason };
-      }
-      if (await isProjectPaused()) {
-        return { kind: "refused", reason: "Factory is paused for this project." };
-      }
-      const ledger = (await state.read(projectId)) as GraphLiveLedger;
-      if (isOnHold(ledger, input.issue, now())) {
-        return {
-          kind: "refused",
-          reason: `Issue #${input.issue} is on hold in Factory.`,
-        };
-      }
-      const { graph, setAt } = qualified.binding;
-      const runKey = scopedRunKey({
-        projectId,
-        repository,
-        issue: input.issue,
-        graph,
-        setAt,
-        suffix: input.runKey,
-      });
-
-      const verdict = await bridge.withPendingStart(input.issue, graph, () =>
-        runs.startServiceRun({
-          service: serviceName,
-          graphId: graph.id,
-          graphVersion: graph.version,
-          request: input.request,
-          runKey,
-          directory: input.directory,
-          ...(input.allowedRootDirectory !== undefined
-            ? { allowedRootDirectory: input.allowedRootDirectory }
-            : {}),
-          ...(input.questionAgentId ? { questionAgentId: input.questionAgentId } : {}),
-          runsCommandsFreely: true,
-          allowBuiltInActions: true,
-          workItem: { kind: "issue", repository, number: input.issue },
-          ...(input.expectedFiles ? { expectedFiles: input.expectedFiles } : {}),
-        }),
-      );
-
-      if (verdict.kind === "refused") return verdict;
-
-      if (verdict.kind === "already") {
-        let existingStart: RunStart;
-        try {
-          existingStart = (await readRunRecord(verdict.runId)).start;
-        } catch {
-          return { kind: "refused", reason: "Existing run record could not be verified." };
+      return inIssueStartTurn(String(input.issue), async () => {
+        const qualified = await bindings.read(project);
+        if (qualified.kind !== "live") {
+          if (qualified.kind === "refused") return { kind: "refused", reason: qualified.reason };
+          const reason =
+            qualified.kind === "practice"
+              ? "Project is in practice mode and has not been switched to qualified live mode."
+              : "No qualified live graph is bound for this project.";
+          return { kind: "refused", reason };
         }
-        const mismatch = verifyExistingStartMatches(existingStart, {
-          serviceName,
+        if (await isProjectPaused()) {
+          return { kind: "refused", reason: "Factory is paused for this project." };
+        }
+        const ledger = (await state.read(projectId)) as GraphLiveLedger;
+        if (isOnHold(ledger, input.issue, now())) {
+          return { kind: "refused", reason: `Issue #${input.issue} is on hold in Factory.` };
+        }
+        const { graph, setAt } = qualified.binding;
+        const runKey = scopedRunKey({
+          projectId,
           repository,
           issue: input.issue,
           graph,
+          setAt,
+          suffix: input.runKey,
         });
-        if (mismatch) return { kind: "refused", reason: mismatch };
-      }
 
-      bridge.authorizeRun(verdict.runId);
-      await state.mutate(projectId, (raw) => {
-        const liveLedger = raw as GraphLiveLedger;
-        const existing = liveLedger.graphLiveRuns?.[input.issue];
-        if (existing?.runId === verdict.runId) return;
-        (liveLedger.graphLiveRuns ??= {})[input.issue] = {
-          issue: input.issue,
-          runId: verdict.runId,
-          graph,
-          startedAt: now().toISOString(),
-          factoryPauseMoveN: null,
-        };
+        const verdict = await bridge.withPendingStart(input.issue, graph, () =>
+          runs.startServiceRun({
+            service: serviceName,
+            graphId: graph.id,
+            graphVersion: graph.version,
+            request: input.request,
+            runKey,
+            directory: input.directory,
+            ...(input.allowedRootDirectory !== undefined
+              ? { allowedRootDirectory: input.allowedRootDirectory }
+              : {}),
+            ...(input.questionAgentId ? { questionAgentId: input.questionAgentId } : {}),
+            runsCommandsFreely: true,
+            allowBuiltInActions: true,
+            workItem: { kind: "issue", repository, number: input.issue },
+            ...(input.expectedFiles ? { expectedFiles: input.expectedFiles } : {}),
+          }),
+        );
+
+        if (verdict.kind === "refused") return verdict;
+        if (verdict.kind === "already") {
+          const check = await inspectAlreadyRun(verdict.runId, input.issue, graph);
+          if (check.kind === "refused") return check;
+          if (check.kind === "keep-existing") return verdict;
+        }
+
+        bridge.authorizeRun(verdict.runId);
+        await state.mutate(projectId, (raw) => {
+          const liveLedger = raw as GraphLiveLedger;
+          const existing = liveLedger.graphLiveRuns?.[input.issue];
+          if (existing?.runId === verdict.runId) return;
+          (liveLedger.graphLiveRuns ??= {})[input.issue] = {
+            issue: input.issue,
+            runId: verdict.runId,
+            graph,
+            startedAt: now().toISOString(),
+            factoryPauseMoveN: null,
+          };
+        });
+        return verdict;
       });
-      return verdict;
     },
 
     async finishIssueStep(input: FinishLiveIssueStepInput): Promise<StepFinishVerdict> {
-      const tracked = await runOfIssue(input.issue);
-      if (!tracked) {
-        return {
-          kind: "refused",
-          reason: `No live graph run is tracked for issue #${input.issue}.`,
-        };
-      }
-      if (input.thread.labels[GRAPH_RUN_LABEL] !== tracked.runId) {
-        return {
-          kind: "refused",
-          reason: `Thread ${input.thread.agentId} does not belong to issue #${input.issue}'s live run.`,
-        };
-      }
-      const labelTicket = ticketOfLabel(input.thread.labels[GRAPH_TICKET_LABEL]);
-      if (!labelTicket) {
-        return { kind: "refused", reason: "Thread is missing a valid graph step ticket label." };
-      }
-      if (input.finish.step !== null && input.finish.step !== stepKey(tracked.runId, labelTicket)) {
-        return {
-          kind: "refused",
-          reason: "Finish step id does not match the thread's open ticket.",
-        };
-      }
+      const turnKey = input.thread.labels[GRAPH_RUN_LABEL] || `issue:${input.issue}`;
+      return inFinishTurn(turnKey, async (): Promise<StepFinishVerdict> => {
+        const resolved = await resolveFinishTicket(input);
+        if (!resolved.ok) return { kind: "refused", reason: resolved.reason };
+        const { runId, ticket: labelTicket } = resolved;
 
-      return inFinishTurn(tracked.runId, async (): Promise<StepFinishVerdict> => {
-        const snapshot = await readRunRecord(tracked.runId);
+        const snapshot = await readRunRecord(runId);
         const actualStepName = stepAt(snapshot.graph, labelTicket.place)?.name;
         if (actualStepName !== input.stepName) {
           return {
@@ -1016,7 +1230,7 @@ export function createLiveFactoryGraphRunner({
 
         const preValidated = await prepareStepEvidence({
           issue: input.issue,
-          runId: tracked.runId,
+          runId,
           stepName: input.stepName,
           ticket: labelTicket,
           agentId: input.thread.agentId,
@@ -1032,33 +1246,52 @@ export function createLiveFactoryGraphRunner({
           return { kind: "refused", reason: preValidated.reason };
         }
 
-        return bridge.inEvidenceCommit(tracked.runId, async () => {
-          const verdict = await runs.finishStep(input.thread, input.finish);
-          if (verdict.kind !== "accepted") return verdict;
-
-          const afterSnapshot = await readRunRecord(tracked.runId);
-          const acceptedMove = finishedOf(afterSnapshot.moves, labelTicket);
-          if (!acceptedMove) return verdict;
-
-          const authoritative = await prepareStepEvidence({
-            issue: input.issue,
-            runId: tracked.runId,
-            stepName: input.stepName,
-            ticket: labelTicket,
-            agentId: input.thread.agentId,
-            outcome: acceptedMove.outcome,
-            summary: acceptedMove.result.summary,
-            values: acceptedMove.result.values,
-            commit: acceptedMove.result.commit,
-            snapshot: afterSnapshot,
-            beforeN: acceptedMove.n,
-            improvements: input.improvements,
-          });
-          if (authoritative.ok) {
-            await commitPreparedEvidence(authoritative.prepared);
-          }
+        // Withhold ALL dependent step dispatch (agents + actions) via mayWork until evidence commits.
+        const hadPending = bridge.hasEvidencePending(runId);
+        bridge.markEvidencePending(runId);
+        const verdict = await runs.finishStep(input.thread, input.finish);
+        if (verdict.kind !== "accepted") {
+          if (!hadPending) bridge.clearEvidencePending(runId);
           return verdict;
+        }
+
+        const afterSnapshot = await readRunRecord(runId);
+        const acceptedMove = finishedOf(afterSnapshot.moves, labelTicket);
+        if (!acceptedMove) {
+          return {
+            kind: "refused",
+            reason: "Accepted finish move could not be verified on disk.",
+          };
+        }
+
+        const authoritative = await prepareStepEvidence({
+          issue: input.issue,
+          runId,
+          stepName: input.stepName,
+          ticket: labelTicket,
+          agentId: input.thread.agentId,
+          outcome: acceptedMove.outcome,
+          summary: acceptedMove.result.summary,
+          values: acceptedMove.result.values,
+          commit: acceptedMove.result.commit,
+          snapshot: afterSnapshot,
+          beforeN: acceptedMove.n,
+          improvements: input.improvements,
         });
+        if (!authoritative.ok) {
+          // Keep evidence pending so NO dependent agent or action step dispatches.
+          return { kind: "refused", reason: authoritative.reason };
+        }
+
+        // If commitPreparedEvidence throws or returns !ok, keep unresolvedEvidence SET fail-closed!
+        const committed = await commitPreparedEvidence(authoritative.prepared);
+        if (!committed.ok) {
+          return { kind: "refused", reason: committed.reason };
+        }
+
+        bridge.clearEvidencePending(runId);
+        bridge.advanceRun(runId);
+        return verdict;
       });
     },
 
@@ -1074,12 +1307,13 @@ export function createLiveFactoryGraphRunner({
     },
 
     /**
-     * Factory-owned recovery: reconciles stranded run starts and accepted moves on disk, enforces
-     * current live qualification, project pauses, and issue holds BEFORE allowing step dispatch,
-     * and pauses/withholds any unqualified or held runs instead of dispatching them.
+     * Factory-owned recovery scoped strictly to this Factory service's runs for this repository:
+     * discovers stranded starts, reconciles accepted moves fail-closed, enforces live qualification
+     * and holds BEFORE dispatching, and never touches unrelated runs in a shared home.
      */
     async recover(): Promise<void> {
       bridge.clearAuthorizedRuns();
+      withheldAtRecovery.clear();
       const { starts } = await listRunStarts();
       const ours = starts
         .filter(
@@ -1090,45 +1324,30 @@ export function createLiveFactoryGraphRunner({
         )
         .toSorted((left, right) => left.startedAt.localeCompare(right.startedAt));
 
-      const activeEntries: LiveIssueRunRecord[] = [];
+      const ownedRunIds: string[] = [];
+      const activeEntries: { entry: LiveIssueRunRecord; evidenceOk: boolean }[] = [];
       for (const start of ours) {
-        if (start.workItem?.kind !== "issue") continue;
-        const issue = start.workItem.number;
-        let snapshot: LiveRunRecordSnapshot;
-        try {
-          snapshot = await readRunRecord(start.runId);
-        } catch {
-          continue;
+        ownedRunIds.push(start.runId);
+        const recovered = await recoverSingleStart(start);
+        if (recovered) activeEntries.push(recovered);
+      }
+
+      for (const { entry, evidenceOk } of activeEntries) {
+        const allow = evidenceOk && (await liveBindingAllows(entry.graph, entry.issue));
+        if (!allow) {
+          bridge.revokeRun(entry.runId);
+          withheldAtRecovery.add(entry.runId);
         }
-        const decision = decide(snapshot.graph, snapshot.moves);
-        if (decision.ended !== null) continue;
-
-        const entry = await state.mutate(projectId, (raw): LiveIssueRunRecord => {
-          const liveLedger = raw as GraphLiveLedger;
-          const existing = liveLedger.graphLiveRuns?.[issue];
-          if (existing?.runId === start.runId) return structuredClone(existing);
-          const created: LiveIssueRunRecord = {
-            issue,
-            runId: start.runId,
-            graph: start.graph,
-            startedAt: start.startedAt,
-            factoryPauseMoveN: null,
-          };
-          (liveLedger.graphLiveRuns ??= {})[issue] = created;
-          return structuredClone(created);
-        });
-        await reconcileAcceptedMoves(issue, snapshot);
-        activeEntries.push(entry);
+        try {
+          await syncOneRun(entry, allow);
+        } catch {
+          bridge.revokeRun(entry.runId);
+          withheldAtRecovery.add(entry.runId);
+        }
       }
 
-      withheldAtRecovery.clear();
-      for (const entry of activeEntries) {
-        const allow = await liveBindingAllows(entry.graph, entry.issue);
-        if (!allow) withheldAtRecovery.add(entry.runId);
-        await syncOneRun(entry, allow);
-      }
-
-      await bridge.recoverAuthorized();
+      // Recover ONLY this Factory service's runs (never unrelated runs in a shared home).
+      await bridge.recoverRuns(ownedRunIds);
     },
 
     async stopIssueRun(issue: number): Promise<StopRunVerdict> {
@@ -1185,7 +1404,7 @@ export function createLiveFactoryRunService(
   let factsRef: RunFacts | null = null;
   const authorizedRuns = new Set<string>();
   const pendingStarts = new Map<number, { id: string; version: number }>();
-  const evidenceCommits = new Map<string, Promise<void>>();
+  const unresolvedEvidence = new Set<string>();
 
   const commitClearToBuildGo = createAtomicClearToBuild({
     projectId: options.project.projectId,
@@ -1201,6 +1420,7 @@ export function createLiveFactoryRunService(
   };
 
   function isRunAuthorized(run: RunStart): boolean {
+    if (unresolvedEvidence.has(run.runId)) return false;
     if (authorizedRuns.has(run.runId)) return true;
     if (run.workItem?.kind !== "issue") return false;
     if (run.workItem.repository.toLowerCase() !== options.project.repository.toLowerCase()) {
@@ -1251,21 +1471,9 @@ export function createLiveFactoryRunService(
           return facts.limitEnd(input.run.runId, since, input.step.timeLimitMinutes * 60_000);
         },
       });
-      const gatedActions: DoerPort = {
-        start(start) {
-          const waiting = evidenceCommits.get(start.run.runId);
-          return waiting ? waiting.then(() => actions.start(start)) : actions.start(start);
-        },
-        async check(check) {
-          const waiting = evidenceCommits.get(check.run.runId);
-          if (waiting) await waiting;
-          await actions.check(check);
-        },
-        stop: (stop) => actions.stop(stop),
-      };
       return {
         doers: { ...base.doers, agent: agentWithReuse },
-        action: gatedActions,
+        action: actions,
         questions: base.questions,
         hasBegun: base.hasBegun,
         noticeBriefs: base.noticeBriefs,
@@ -1276,7 +1484,8 @@ export function createLiveFactoryRunService(
     },
   });
 
-  const { recover: rawRecover, ...publicRuns } = rawRuns;
+  const { recover: _withheldRecover, ...publicRuns } = rawRuns;
+  void _withheldRecover;
 
   return {
     runs: publicRuns,
@@ -1300,6 +1509,15 @@ export function createLiveFactoryRunService(
       clearAuthorizedRuns() {
         authorizedRuns.clear();
       },
+      markEvidencePending(runId) {
+        unresolvedEvidence.add(runId);
+      },
+      clearEvidencePending(runId) {
+        unresolvedEvidence.delete(runId);
+      },
+      hasEvidencePending(runId) {
+        return unresolvedEvidence.has(runId);
+      },
       async withPendingStart(issue, graph, work) {
         pendingStarts.set(issue, graph);
         try {
@@ -1308,24 +1526,14 @@ export function createLiveFactoryRunService(
           pendingStarts.delete(issue);
         }
       },
-      async inEvidenceCommit(runId, work) {
-        let release = () => {};
-        const gate = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        const previous = evidenceCommits.get(runId);
-        const chained = previous ? previous.then(() => gate) : gate;
-        evidenceCommits.set(runId, chained);
-        try {
-          return await work();
-        } finally {
-          release();
-          if (evidenceCommits.get(runId) === chained) {
-            evidenceCommits.delete(runId);
-          }
-        }
+      advanceRun(runId) {
+        if (!factsRef) throw new Error("Run service is not initialized.");
+        factsRef.advanceRun(runId);
       },
-      recoverAuthorized: () => rawRecover(),
+      async recoverRuns(runIds) {
+        if (!factsRef) throw new Error("Run service is not initialized.");
+        await factsRef.recoverRuns(runIds);
+      },
     },
   };
 }
