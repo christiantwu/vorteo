@@ -129,6 +129,8 @@ function managedWorkspaceIds(
   return byKey;
 }
 
+const NO_TOP_PINS: ReadonlySet<string> = new Set();
+
 /**
  * The edits, which stay the same objects and read what is shown when they are used. A hook of its
  * own, because the React Compiler skips a hook that writes a ref while it renders.
@@ -145,7 +147,7 @@ function useFolderSidebarActions(shown: {
     const editable = createFolderSidebarActions({
       tree: () => readTreeState(useSidebarFolderStore.getState()),
       entries: (folderId) => folderTreeEntries(latest.current.tree, folderId),
-      pinned: () => latest.current.tree.pinned,
+      pinned: () => (latest.current.tree.pinsAtTop ? latest.current.tree.pinned : NO_TOP_PINS),
       keepsSpots: threadSpotsSupported,
       sorts: () => latest.current.tree.sorted,
       folderOfThread: (ref) =>
@@ -281,8 +283,11 @@ export function useBuiltFolderSidebar({
   const seenRunKeys = useSeenRunsStore((state) => state.seen);
   const seenRuns = useMemo(() => new Set(seenRunKeys), [seenRunKeys]);
   const [keepUnchangedThreads] = useState(createThreadKeeper);
-  // The standard themes group a starter's threads by what they need; the docked ones keep theirs.
-  const groupsByNeed = !useIsDockedChrome();
+  // Docked (Strata) themes keep pinned items locked to the top of each list and keep their own
+  // starter grouping. Standard themes have a dedicated Pinned section, so Threads orders and
+  // drags pinned rows freely alongside every other row (including slot 0) and groups by need.
+  const docked = useIsDockedChrome();
+  const groupsByNeed = !docked;
   // The agent map is replaced by every update of any thread; most change nothing drawn here.
   const threads = useMemo(
     () =>
@@ -336,11 +341,12 @@ export function useBuiltFolderSidebar({
         tree: drawnState,
         threads,
         pinnedThreads,
+        pinsAtTop: docked,
         threadOrder,
         helperOrder: groupsByNeed ? byThreadNeed : byNeedThenNewest,
         keepsSpots,
       }),
-    [drawnState, groupsByNeed, keepsSpots, pinnedThreads, threadOrder, threads],
+    [docked, drawnState, groupsByNeed, keepsSpots, pinnedThreads, threadOrder, threads],
   );
   const filterKey = JSON.stringify(resolvedProjectFilters);
   const { madeFolderIds, onFolderMade } = useFoldersMadeUnder(filterKey);

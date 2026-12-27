@@ -482,4 +482,44 @@ describe("the folder sidebar's rows", () => {
       [key("coordinator"), key("helper")].toSorted(),
     );
   });
+
+  test("pinsAtTop false keeps pinned flags while letting unpinned entries sit at slot 0", () => {
+    const pinnedThreads = new Set([key("t1")]);
+    const tree = treeOf([folder("a")], {
+      treePinned: { a: true },
+      treeOrder: { root: [key("t2"), key("t1"), "folder:a"] },
+      treeSpots: {
+        [key("t2")]: { container: "root", below: null, at: 0 },
+        [key("t1")]: { container: "root", below: null, at: 1 },
+      },
+    });
+    const threads = [thread("t1"), thread("t2"), thread("t3")];
+
+    const manual = buildFolderTree({ tree, threads, pinnedThreads, pinsAtTop: false });
+    expect(manual.pinsAtTop).toBe(false);
+    expect(manual.pinned).toEqual(new Set([key("t1"), "folder:a"]));
+    expect(manual.threads.get(key("t1"))?.pinned).toBe(true);
+    expect(manual.folders.get("a")?.pinned).toBe(true);
+    expect(flattenFolderTree(manual).map((row) => row.key)).toEqual([
+      key("t3"),
+      key("t2"),
+      key("t1"),
+      "folder:a",
+    ]);
+
+    const sorted = buildFolderTree({
+      tree,
+      threads,
+      pinnedThreads,
+      pinsAtTop: false,
+      keepsSpots: true,
+      threadOrder: (left, right) => left.id.localeCompare(right.id),
+    });
+    expect(flattenFolderTree(sorted).map((row) => row.key)).toEqual([
+      key("t2"),
+      key("t1"),
+      key("t3"),
+      "folder:a",
+    ]);
+  });
 });

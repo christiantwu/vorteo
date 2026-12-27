@@ -8,6 +8,7 @@ export interface UndoLastTidyPorts extends Pick<
   | "isStored"
   | "currentTitle"
   | "takesPlace"
+  | "pinsAtTop"
   | "readState"
   | "newEditId"
   | "whenSetupSettled"
@@ -41,6 +42,7 @@ export async function undoLastTidy(
         undo: record,
         currentTitle: ports.currentTitle,
         takesPlace: ports.takesPlace,
+        pinsAtTop: ports.pinsAtTop?.(),
         editId: ports.newEditId(),
         effects: ports.effects,
       });

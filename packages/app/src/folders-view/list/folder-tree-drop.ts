@@ -87,6 +87,8 @@ async function dropAndReport<T extends FolderViewThread>(input: {
   }
 }
 
+const STANDARD_EDGE_DROP_BUFFER = 20;
+
 /**
  * Binds the folder sidebar's rows to the draggable list's drop by position. The existing
  * sidebar's drag session is left alone: it folds today's folders, which this list does not draw.
@@ -95,19 +97,21 @@ export function useFolderTreeDrop<T extends FolderViewThread>(
   input: FolderTreeDropInput<T>,
 ): DraggableListTreeDrop<{ depth: number }, SidebarDropPlacement> {
   const { baseLevel } = input;
+  const { pinsAtTop } = input.tree;
   const rows = useMemo(() => input.rows.filter(isTreeRow), [input.rows]);
   const latest = useRef(input);
   useLayoutEffect(() => {
     latest.current = input;
   });
   return useMemo(() => {
-    const index = folderDropIndex(rows);
+    const index = folderDropIndex(rows, { pinsAtTop });
     const byKey = new Map(rows.map((row) => [row.key, row]));
     return {
       indentUnit: SIDEBAR_INDENT_UNIT,
       baseInset: sidebarIndent(baseLevel),
       depthOf: (row) => row.depth,
       outside: "cancel",
+      edgeBuffer: pinsAtTop ? 0 : STANDARD_EDGE_DROP_BUFFER,
       resolve: (drop) => folderDropPlacement({ index, drop }),
       onOver: (placement) => {
         const into = placement?.mode === "into" ? placement.container : null;
@@ -128,6 +132,7 @@ export function useFolderTreeDrop<T extends FolderViewThread>(
           topFolderId,
           threadsStay:
             !tree.sorted || useSidebarSyncStatus.getState().threadSpotSupport !== "unsupported",
+          pinsAtTop: tree.pinsAtTop,
         });
         if (drop === null) return;
         const ports: DropUndoPorts = {
@@ -146,5 +151,5 @@ export function useFolderTreeDrop<T extends FolderViewThread>(
       onDragStart: () => {},
       onDragEnd: () => latest.current.onDragEnd(),
     };
-  }, [rows, baseLevel]);
+  }, [rows, baseLevel, pinsAtTop]);
 }

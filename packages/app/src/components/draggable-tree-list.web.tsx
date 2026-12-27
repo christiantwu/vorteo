@@ -182,8 +182,9 @@ function locatePointer(input: {
   activeKey: string;
   nodes: ReadonlyMap<string, HTMLElement>;
   container: HTMLElement;
+  edgeBuffer: number;
 }): PointerTarget {
-  const { y, keys, activeKey, nodes, container } = input;
+  const { y, keys, activeKey, nodes, container, edgeBuffer } = input;
   const activeNode = nodes.get(activeKey);
   const containerTop = container.getBoundingClientRect().top;
   const slotTop = containerTop + (activeNode?.offsetTop ?? 0);
@@ -206,10 +207,12 @@ function locatePointer(input: {
       };
     }
   }
-  if (y < Math.min(first.rect.top, slotTop))
-    return { overKey: first.key, overFraction: 0, outside: true };
-  if (y >= Math.max(last.rect.bottom, slotBottom)) {
-    return { overKey: last.key, overFraction: 1, outside: true };
+  const topEdge = Math.min(first.rect.top, slotTop);
+  if (y < topEdge)
+    return { overKey: first.key, overFraction: 0, outside: y < topEdge - edgeBuffer };
+  const bottomEdge = Math.max(last.rect.bottom, slotBottom);
+  if (y >= bottomEdge) {
+    return { overKey: last.key, overFraction: 1, outside: y >= bottomEdge + edgeBuffer };
   }
   const nearest = rows.reduce((best, row) => {
     const distance = Math.min(Math.abs(y - row.rect.top), Math.abs(y - row.rect.bottom));
@@ -334,7 +337,13 @@ function ExternalDropTarget({ id, element }: DraggableListDropTarget) {
   return null;
 }
 
-function TreeDropIndicator({ indicator }: { indicator: TreeIndicator }) {
+function TreeDropIndicator({
+  indicator,
+  clampTop,
+}: {
+  indicator: TreeIndicator;
+  clampTop: boolean;
+}) {
   if (indicator.kind === "into") {
     return (
       <View
@@ -344,10 +353,11 @@ function TreeDropIndicator({ indicator }: { indicator: TreeIndicator }) {
       />
     );
   }
+  const rawTop = indicator.top - LINE_THICKNESS / 2;
   return (
     <View
       pointerEvents="none"
-      style={[styles.line, { top: indicator.top - LINE_THICKNESS / 2, left: indicator.left }]}
+      style={[styles.line, { top: clampTop ? Math.max(0, rawTop) : rawTop, left: indicator.left }]}
       testID="draggable-tree-line"
     />
   );
@@ -420,6 +430,7 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
       activeKey: gesture.activeKey,
       nodes: nodes.current,
       container,
+      edgeBuffer: drop.edgeBuffer ?? 0,
     });
     const left = container.getBoundingClientRect().left;
     const rowContentStartX = left + drop.baseInset;
@@ -683,7 +694,9 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
               />
             );
           })}
-          {indicator ? <TreeDropIndicator indicator={indicator} /> : null}
+          {indicator ? (
+            <TreeDropIndicator indicator={indicator} clampTop={Boolean(treeDrop.edgeBuffer)} />
+          ) : null}
         </div>
       </DndContext>
       {ListFooterComponent}

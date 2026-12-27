@@ -11,7 +11,7 @@ import { create } from "zustand";
 import { useShallow } from "zustand/shallow";
 import { useToast } from "@/contexts/toast-context";
 import type { ToastApi } from "@/components/toast-host";
-import { useIsDockedChrome } from "@/appearance/shape";
+import { readThemeChrome, useIsDockedChrome } from "@/appearance/shape";
 import { useSidebarModel } from "@/components/sidebar/sidebar-model";
 import { FolderMenu, type FolderMenuState } from "@/folders-view/dialogs/folder-menu";
 import { spacesByFolderId } from "@/folders-view/dialogs/folder-menu-model";
@@ -262,9 +262,14 @@ function currentTitle(thread: ThreadRef): string | null {
   return agent?.title ?? null;
 }
 
+function pinsAtTopNow(): boolean {
+  return readThemeChrome() === "docked";
+}
+
 function takesPlace({ serverId, threadId }: ThreadRef): boolean {
   const agent = useSessionStore.getState().sessions[serverId]?.agents.get(threadId);
   if (!agent || agent.archivedAt) return false;
+  if (!pinsAtTopNow()) return true;
   const pinnedAt = resolveEffectiveThreadPinnedAt({
     serverId,
     agentId: threadId,
@@ -293,6 +298,7 @@ const liveUndoPorts: UndoLastTidyPorts = {
   isStored: isStoredFolder,
   currentTitle,
   takesPlace,
+  pinsAtTop: pinsAtTopNow,
   readState: () => readTreeState(useSidebarFolderStore.getState()),
   newEditId,
   whenSetupSettled: whenFolderSetupSettled,
@@ -319,6 +325,7 @@ function tidyRunPorts(toast: ToastApi, actions: FolderSidebarActions): TidyRunPo
     isStored: liveUndoPorts.isStored,
     currentTitle: liveUndoPorts.currentTitle,
     takesPlace: liveUndoPorts.takesPlace,
+    pinsAtTop: liveUndoPorts.pinsAtTop,
     readState: liveUndoPorts.readState,
     newEditId: liveUndoPorts.newEditId,
     whenSetupSettled: liveUndoPorts.whenSetupSettled,
@@ -617,8 +624,9 @@ export function useFolderRowControls({
   const isPlacedByHand = useCallback(
     ({ serverId, id }: FolderSidebarThread) => {
       const entry = treeThreadEntry(serverId, id);
-      // A pinned thread stands first whatever its spot; the spot waits until it is unpinned.
-      if (tree.pinned.has(entry)) return false;
+      // When pins stay at the top (docked themes), a pinned thread stands first whatever its spot;
+      // the spot waits until it is unpinned. On standard themes, pinned threads use spots normally.
+      if (tree.pinsAtTop && tree.pinned.has(entry)) return false;
       const container = treeContainerKey(tree.folderOfThread.get(entry) ?? null);
       return treeSpots[entry]?.container === container;
     },

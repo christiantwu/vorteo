@@ -481,4 +481,51 @@ describe("tidy: fold away folders that hold one thread", () => {
       "arrangement",
     ]);
   });
+
+  test("undo with pinsAtTop false counts pinned threads and folders when adjusting spots", () => {
+    const P = "pinned-thread";
+    const D = "dragged-thread";
+    const T = "tidied-thread";
+    const F = "f-restored";
+    const PF = "f-pinned";
+    const state: TreeState = {
+      ...readTreeState(emptySidebarState()),
+      treeFolders: { [PF]: { id: PF, name: "Pinned", parentId: null, createdAt: AT } },
+      treePinned: { [PF]: true },
+      treeOrder: {
+        root: [`folder:${PF}`, `thread:host:${P}`, `thread:host:${T}`, `thread:host:${D}`],
+      },
+      treeSpots: {
+        [`thread:host:${P}`]: { container: "root", below: PF, at: 0 },
+        [`thread:host:${D}`]: { container: "root", below: PF, at: 2 },
+      },
+    };
+    const undo = planTidyUndo({
+      state,
+      undo: {
+        at: "2026-12-27T00:00:00.000Z",
+        folders: [
+          {
+            folder: { id: F, name: "Bath", parentId: null, createdAt: AT },
+            thread: { serverId: "host", threadId: T },
+            pinned: false,
+            collapsed: false,
+            place: null,
+            before: `thread:host:${D}`,
+            title: null,
+          },
+        ],
+      },
+      currentTitle: () => null,
+      takesPlace: () => true,
+      pinsAtTop: false,
+      editId: "undo-standard",
+    });
+    const spotPatch = undo.patches.find((patch) => patch.treeSpots !== undefined);
+    expect(spotPatch?.treeSpots?.[`thread:host:${D}`]).toEqual({
+      container: "root",
+      below: F,
+      at: 0,
+    });
+  });
 });

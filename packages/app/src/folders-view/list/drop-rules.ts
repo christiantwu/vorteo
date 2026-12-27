@@ -47,11 +47,13 @@ export interface FolderDropIndex {
 
 export function folderDropIndex<T extends FolderViewThread>(
   rows: readonly FolderViewRow<T>[],
+  options?: { pinsAtTop?: boolean },
 ): FolderDropIndex {
+  const pinsAtTop = options?.pinsAtTop ?? true;
   const pinned = new Set<string>();
   const dropRows: SidebarDropRow[] = [];
   for (const row of rows) {
-    if (row.node.pinned) pinned.add(row.key);
+    if (pinsAtTop && row.node.pinned) pinned.add(row.key);
     dropRows.push({
       key: row.key,
       kind: row.kind === "folder" ? "projectFolder" : "workspace",
@@ -139,6 +141,39 @@ function afterLastDrawn(
   return every.slice(every.indexOf(last) + 1).find((entry) => entry !== key) ?? null;
 }
 
+function planThreadDrop<T extends FolderViewThread>(input: {
+  dragged: Extract<FolderViewRow<T>, { kind: "thread" }>;
+  placement: SidebarDropPlacement;
+  parents: ReadonlyMap<string, string | null>;
+  entries: (folderId: string | null) => readonly string[];
+  to: string | null;
+  position: { before: string | null };
+  threadsStay: boolean;
+  pinsAtTop: boolean;
+}): FolderDrop | null {
+  const { dragged, placement, parents, to, position } = input;
+  const { node, under } = dragged;
+  if (node.thread.isRun) return null;
+  if (under !== null) return { kind: "refused", words: MOVE_HELPER_STAYS };
+  const refusal = checkMove({ parents, moving: { kind: "thread" }, from: node.folderId, to });
+  if (refusal === "target-gone") return { kind: "refused", words: REFUSAL_WORDS[refusal] };
+  // Dropped on a folder's own row, the thread was given a folder and no place in it.
+  const placed = placement.mode === "between";
+  const back = placed && staysPut(input.entries(to), dragged.key, placement.beforeKey);
+  if (to === node.folderId && back) return null;
+  const pinnedInPlace = input.pinsAtTop && node.pinned;
+  if (placed && to === node.folderId && !pinnedInPlace && !input.threadsStay) {
+    return { kind: "refused", words: DROP_HOST_KEEPS_NO_SPOTS };
+  }
+  const move: MoveThreadInput = {
+    thread: { serverId: node.thread.serverId, threadId: node.thread.id },
+    targetFolderId: to,
+    position,
+  };
+  if (!placed) move.sorts = true;
+  return { kind: "thread", moves: [move] };
+}
+
 /**
  * What a drop does, judged against the tree as it is when the row lands, which may have changed
  * while it was dragged. A thread dropped in another folder is re-filed by its label and then
@@ -161,6 +196,8 @@ export function planFolderDrop<T extends FolderViewThread>(input: {
   topFolderId: string | null;
   /** False when threads are sorted and the Host cannot store where the owner puts one. */
   threadsStay: boolean;
+  /** Whether pinned rows stay first and bypass spots (default true, for docked themes). */
+  pinsAtTop?: boolean;
 }): FolderDrop | null {
   const { dragged, placement, parents } = input;
   const to = landingFolder(placement.container, input.topFolderId);
@@ -170,25 +207,16 @@ export function planFolderDrop<T extends FolderViewThread>(input: {
       placement.beforeKey ?? afterLastDrawn(input.entries(to), input.everyEntry(to), dragged.key),
   };
   if (dragged.kind === "thread") {
-    const { node, under } = dragged;
-    if (node.thread.isRun) return null;
-    if (under !== null) return { kind: "refused", words: MOVE_HELPER_STAYS };
-    const refusal = checkMove({ parents, moving: { kind: "thread" }, from: node.folderId, to });
-    if (refusal === "target-gone") return { kind: "refused", words: REFUSAL_WORDS[refusal] };
-    // Dropped on a folder's own row, the thread was given a folder and no place in it.
-    const placed = placement.mode === "between";
-    const back = placed && staysPut(input.entries(to), dragged.key, placement.beforeKey);
-    if (to === node.folderId && back) return null;
-    if (placed && to === node.folderId && !node.pinned && !input.threadsStay) {
-      return { kind: "refused", words: DROP_HOST_KEEPS_NO_SPOTS };
-    }
-    const move: MoveThreadInput = {
-      thread: { serverId: node.thread.serverId, threadId: node.thread.id },
-      targetFolderId: to,
+    return planThreadDrop({
+      dragged,
+      placement,
+      parents,
+      entries: input.entries,
+      to,
       position,
-    };
-    if (!placed) move.sorts = true;
-    return { kind: "thread", moves: [move] };
+      threadsStay: input.threadsStay,
+      pinsAtTop: input.pinsAtTop ?? true,
+    });
   }
   const folderId = dragged.node.folder.id;
   const parent = parents.get(folderId) ?? null;
