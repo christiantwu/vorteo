@@ -107,7 +107,7 @@ export const ko: TranslationResources = {
       daemonClientUnavailable: "데몬 클라이언트를 사용할 수 없습니다",
       daemonClientDisconnected: "데몬 클라이언트 연결이 끊어졌습니다",
       noFileFound: "{{token}}에 해당하는 파일을 찾을 수 없습니다",
-      folderOutsideWorkspace: "{{path}}은(는) 이 워크스페이스 밖에 있습니다",
+      folderOutsideWorkspace: "{{path}}은(는) 이 스레드 밖에 있습니다",
       unexpectedDictationError: "받아쓰기를 처리하는 중 예기치 않은 오류가 발생했습니다.",
       hostConnectionLost: "호스트와의 연결이 끊어졌습니다. 다시 연결되면 다시 시도하세요.",
       hostRequestTimeout: "호스트가 제시간에 응답하지 않았습니다. 연결을 확인하고 다시 시도하세요.",
@@ -129,13 +129,13 @@ export const ko: TranslationResources = {
       close: "메뉴 닫기",
     },
     commandCenter: {
-      placeholder: "명령, 파일, 워크스페이스 및 에이전트 검색...",
+      placeholder: "명령, 파일 및 스레드 검색...",
       filePlaceholder: "파일 검색...",
       searchingFiles: "파일 검색 중...",
       noMatches: "일치 항목 없음",
       actions: "작업",
       files: "파일",
-      workspaces: "워크스페이스",
+      workspaces: "최상위 스레드",
       agents: "스레드",
       newAgent: "새 스레드",
       open: "{{name}} 열기",
@@ -438,9 +438,9 @@ export const ko: TranslationResources = {
       copyMessage: "메시지 복사",
       forkMenu: "여기에서 스레드 분기",
       forkInNewTab: "새 탭으로 분기",
-      forkInNewWorkspace: "새 워크스페이스로 분기",
+      forkInNewWorkspace: "새 스레드로 분기",
       forkUnavailable: "이를 사용하려면 호스트를 업데이트하세요.",
-      forkMissingWorkspace: "이 에이전트는 워크스페이스에 속해 있지 않습니다.",
+      forkMissingWorkspace: "이 스레드는 여기에서 분기할 수 없습니다.",
       forkFailed: "스레드를 분기하지 못했습니다.",
       openFile: "파일 열기",
       copied: "복사됨",
@@ -985,7 +985,7 @@ export const ko: TranslationResources = {
     searchPlaceholder: "세션 검색...",
     scope: {
       host: "{{host}}의 세션",
-      workspace: "이 워크스페이스",
+      workspace: "이 스레드",
     },
     filters: {
       all: "전체",
@@ -1019,15 +1019,15 @@ export const ko: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "워크스페이스 불러오는 중",
+      loading: "스레드 불러오는 중",
       connecting: "연결 중",
       hostOffline: "{{hostName}}이(가) 오프라인입니다",
       cannotReachHost: "{{hostName}}에 연결할 수 없습니다",
       hostStatus: "호스트 상태: {{status}}",
-      needsHostUpgrade: "이 워크스페이스를 복원하려면 호스트를 업데이트하세요.",
+      needsHostUpgrade: "이 스레드를 복원하려면 호스트를 업데이트하세요.",
       manageHost: "호스트 관리",
       recovery: {
-        archivedTitle: "워크스페이스가 보관되었습니다",
+        archivedTitle: "스레드가 보관되었습니다",
         restoreDescription:
           "{{workspaceName}}를 복원하여 에이전트로 돌아갑니다. 워크트리는 {{branch}} 브랜치를 사용합니다.",
         restoreWithoutBranchDescription:
@@ -1037,14 +1037,14 @@ export const ko: TranslationResources = {
         keptNamedFiles: "파일은 보존되었습니다: {{files}}",
         restoreAction: "복원",
         unarchiveAction: "보관 취소",
-        restoringTitle: "워크스페이스 복원 중",
+        restoringTitle: "스레드 복원 중",
         restoringAction: "복원 중...",
-        unavailableTitle: "워크스페이스를 사용할 수 없습니다",
-        checkFailedTitle: "워크스페이스를 확인하지 못했습니다",
+        unavailableTitle: "스레드를 사용할 수 없습니다",
+        checkFailedTitle: "스레드를 확인하지 못했습니다",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "워크스페이스 스크립트",
+      scriptsAccessibility: "스레드 스크립트",
       copyPath: "경로 복사",
       copyBranchName: "브랜치 이름 복사",
       copied: "복사됨",
@@ -1104,7 +1104,7 @@ export const ko: TranslationResources = {
         noVisibleFiles: "표시되는 파일이 없습니다.",
       },
       states: {
-        unavailable: "워크스페이스를 사용할 수 없습니다",
+        unavailable: "스레드를 사용할 수 없습니다",
         loading: "파일 불러오는 중...",
       },
       errors: {
@@ -1126,7 +1126,7 @@ export const ko: TranslationResources = {
         label: "설정",
         completed: "설정 완료",
         failed: "설정 실패",
-        workspace: "워크스페이스 설정",
+        workspace: "스레드 설정",
         blocked: "설정 차단됨",
       },
       status: {
@@ -1136,20 +1136,20 @@ export const ko: TranslationResources = {
         waiting: "설정 출력을 기다리는 중",
         blocked: "차단됨",
       },
-      waiting: "워크스페이스 설정 중...",
+      waiting: "스레드 설정 중...",
       blocked: {
         title: "설정이 실행되지 않았습니다",
         description:
           "이 PR은 다른 저장소인 {{repository}}에서 왔습니다. 설정과 스크립트가 검토하지 않은 코드를 실행할 수 있습니다.",
         run: "설정 실행",
-        runFailed: "워크스페이스 설정 실행 실패",
+        runFailed: "스레드 설정 실행 실패",
       },
       empty: {
-        noCommands: "이 워크스페이스에서 실행된 설정 명령이 없습니다.",
+        noCommands: "이 스레드에서 실행된 설정 명령이 없습니다.",
       },
       accessibility: {
-        noCommands: "이 워크스페이스에서 실행된 설정 명령이 없습니다",
-        log: "워크스페이스 설정 로그",
+        noCommands: "이 스레드에서 실행된 설정 명령이 없습니다",
+        log: "스레드 설정 로그",
       },
       log: {
         noOutput: "출력 없음",
@@ -1158,7 +1158,7 @@ export const ko: TranslationResources = {
     browser: {
       unavailable: {
         title: "브라우저는 데스크톱 전용입니다",
-        subtitle: "내장 브라우저를 사용하려면 이 워크스페이스를 Electron에서 여세요.",
+        subtitle: "내장 브라우저를 사용하려면 이 스레드를 Electron에서 여세요.",
       },
       session: "브라우저 세션 {{browserId}}",
       controls: {
@@ -1213,15 +1213,15 @@ export const ko: TranslationResources = {
       fallback: {
         newAgent: "새 스레드",
         setup: "설정",
-        workspaceSetup: "워크스페이스 설정",
+        workspaceSetup: "스레드 설정",
         terminal: "터미널",
         browser: "브라우저",
         agent: "스레드",
-        workspace: "워크스페이스",
+        workspace: "스레드",
       },
       switcher: {
         trigger: "탭 전환 ({{count}}개 열림)",
-        title: "워크스페이스 탭",
+        title: "스레드 탭",
         searchPlaceholder: "탭 검색",
       },
       menu: {
@@ -1318,24 +1318,24 @@ export const ko: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "워크스페이스 작업",
-        workspaceTools: "워크스페이스 도구",
-        workspaceActionsUnhealthy: "워크스페이스 작업, 비정상 서비스가 있습니다",
-        workspaceActionsRunning: "워크스페이스 작업, 스크립트가 실행 중입니다",
-        workspaceActionsChanged: "워크스페이스 작업, 변경된 파일이 있습니다",
+        workspaceActions: "스레드 작업",
+        workspaceTools: "스레드 도구",
+        workspaceActionsUnhealthy: "스레드 작업, 비정상 서비스가 있습니다",
+        workspaceActionsRunning: "스레드 작업, 스크립트가 실행 중입니다",
+        workspaceActionsChanged: "스레드 작업, 변경된 파일이 있습니다",
         newAgent: "새 스레드",
         newTerminal: "새 터미널",
         newBrowser: "새 브라우저 탭",
         importSession: "세션 가져오기",
-        copyPath: "워크스페이스 경로 복사",
+        copyPath: "스레드 경로 복사",
         copyBranchName: "브랜치 이름 복사",
         showSetup: "설정 표시",
       },
       toasts: {
-        workspacePathUnavailable: "워크스페이스 경로를 아직 사용할 수 없습니다",
+        workspacePathUnavailable: "스레드 경로를 아직 사용할 수 없습니다",
         branchNameUnavailable: "브랜치 이름을 사용할 수 없습니다",
-        terminalQueued: "워크스페이스 준비 중, 준비되면 터미널을 엽니다...",
-        workspacePathCopiedLabel: "워크스페이스 경로",
+        terminalQueued: "스레드 준비 중, 준비되면 터미널을 엽니다...",
+        workspacePathCopiedLabel: "스레드 경로",
         branchNameCopiedLabel: "브랜치 이름",
       },
     },
@@ -1351,7 +1351,7 @@ export const ko: TranslationResources = {
         view: "터미널 보기",
       },
       accessibility: {
-        trigger: "워크스페이스 스크립트",
+        trigger: "스레드 스크립트",
         openService: "{{scriptName}} 서비스 보기",
         viewTerminal: "{{scriptName}} 터미널 보기",
         runScript: "{{scriptName}} 스크립트 실행",
@@ -1423,7 +1423,7 @@ export const ko: TranslationResources = {
           success: "업데이트됨",
         },
         archive: {
-          label: "워크스페이스 보관",
+          label: "스레드 보관",
           pending: "보관하는 중...",
           success: "보관됨",
         },
@@ -1479,7 +1479,7 @@ export const ko: TranslationResources = {
             "이 브랜치가 이미 {{baseRef}}와 최신 상태이므로 업데이트를 사용할 수 없습니다",
           mergePrNoGithub: "GitHub가 연결되어 있지 않아 지금은 PR 병합을 사용할 수 없습니다",
           archiveNotWorktree:
-            "이 워크스페이스가 Vorteo 워크트리로 생성되지 않아 여기서 보관을 사용할 수 없습니다",
+            "이 스레드가 Vorteo 워크트리로 생성되지 않아 여기서 보관을 사용할 수 없습니다",
           mergePrNoForge:
             "{{brand}}가 연결되어 있지 않기 때문에 지금은 {{noun}} 병합을 사용할 수 없습니다.",
           mergePrMissing: "아직 풀 리퀘스트가 없어 PR 병합을 사용할 수 없습니다",
@@ -1576,7 +1576,7 @@ export const ko: TranslationResources = {
         modifiedFile: "수정됨",
         commits: {
           title: "커밋",
-          countLabel: "워크스페이스 커밋 {{count}}개",
+          countLabel: "스레드 커밋 {{count}}개",
           noneAhead: "아직 {{baseRef}}보다 앞서 커밋이 없습니다.",
           fileDiffEmpty: "표시할 변경사항이 없습니다.",
           fileDiffError: "파일 diff를 불러오지 못했습니다.",
@@ -1588,9 +1588,9 @@ export const ko: TranslationResources = {
       openInEditor: {
         open: "열기",
         chooseEditor: "편집기 선택",
-        openIn: "{{target}}에서 워크스페이스 열기",
+        openIn: "{{target}}에서 스레드 열기",
         openFileIn: "{{target}}에서 {{fileName}} 열기",
-        failedOpen: "워크스페이스를 열지 못했습니다",
+        failedOpen: "스레드를 열지 못했습니다",
       },
       pr: {
         actions: {
@@ -1749,8 +1749,8 @@ export const ko: TranslationResources = {
       save: "저장",
       delete: "삭제",
       deleteTitle: "{{name}}을(를) 삭제할까요?",
-      deleteMessage_one: "이 호스트의 워크스페이스 {{count}}개에서 레이블을 제거합니다.",
-      deleteMessage_other: "이 호스트의 워크스페이스 {{count}}개에서 레이블을 제거합니다.",
+      deleteMessage_one: "이 호스트의 스레드 {{count}}개에서 레이블을 제거합니다.",
+      deleteMessage_other: "이 호스트의 스레드 {{count}}개에서 레이블을 제거합니다.",
       offline: "이 호스트는 오프라인입니다.",
       updateHost: "레이블을 관리하려면 호스트를 업데이트하세요.",
     },
@@ -1855,7 +1855,7 @@ export const ko: TranslationResources = {
       show: "스레드 {{count}}개 보기",
       hide: "스레드 숨기기",
       untitled: "제목 없는 스레드",
-      foldHint: "스레드 {{count}}개. 숫자를 누르면 이 워크스페이스 아래에 펼쳐집니다.",
+      foldHint: "스레드 {{count}}개. 숫자를 누르면 이 스레드 아래에 펼쳐집니다.",
       openQuestions: "열린 질문 {{count}}개",
       migratedFromDevBadge: "가져옴",
       migratedFromDevTooltip: "가져온 대화",
@@ -1921,8 +1921,8 @@ export const ko: TranslationResources = {
       },
     },
     filterEmpty: {
-      title: "일치하는 워크스페이스가 없습니다",
-      description: "워크스페이스를 보려면 사이드바 필터를 변경하거나 지우세요.",
+      title: "일치하는 스레드가 없습니다",
+      description: "스레드를 보려면 사이드바 필터를 변경하거나 지우세요.",
       clear: "필터 지우기",
     },
     pinned: {
@@ -1942,7 +1942,7 @@ export const ko: TranslationResources = {
     },
     actions: {
       addProject: "프로젝트 추가",
-      newWorkspace: "새 워크스페이스",
+      newWorkspace: "새 스레드",
       hosts: "호스트",
       settings: "설정",
       closeSidebar: "사이드바 닫기",
@@ -1977,7 +1977,7 @@ export const ko: TranslationResources = {
         collapse: "{{name}} 접기",
         expand: "{{name}} 펼치기",
         newFolder: "새 폴더",
-        newWorkspaceFolder: "새 워크스페이스 폴더",
+        newWorkspaceFolder: "새 스레드 폴더",
         newSubfolder: "안에 새 폴더",
         rename: "폴더 이름 변경",
         delete: "폴더 삭제",
@@ -2013,7 +2013,7 @@ export const ko: TranslationResources = {
         remove: "프로젝트 제거",
         removing: "제거하는 중...",
         removeBlockedSystem:
-          "Vorteo System에는 이 설치의 소스와 유지 관리 워크스페이스가 들어 있으므로 제거할 수 없습니다.",
+          "Vorteo System에는 이 설치의 소스와 유지 관리 스레드가 들어 있으므로 제거할 수 없습니다.",
       },
       confirmations: {
         removeTitle: "프로젝트를 제거할까요?",
@@ -2024,7 +2024,7 @@ export const ko: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "호스트가 연결되어 있지 않습니다",
-        removeFailed: "일부 워크스페이스를 제거하지 못했습니다",
+        removeFailed: "일부 스레드를 제거하지 못했습니다",
         updateHostToRemove: "프로젝트를 제거하려면 호스트를 업데이트하세요.",
       },
       empty: {
@@ -2047,46 +2047,46 @@ export const ko: TranslationResources = {
         pending: "대기 중: {{count}}개",
       },
       actions: {
-        menu: "워크스페이스 작업",
-        newWorkspace: "새 워크스페이스",
+        menu: "스레드 작업",
+        newWorkspace: "새 스레드",
         showMore: "더 보기",
         showLess: "간략히 보기",
-        createWorkspaceFor: "{{projectName}}을(를) 위한 새 워크스페이스 생성",
+        createWorkspaceFor: "{{projectName}}을(를) 위한 새 스레드 생성",
         copyPath: "경로 복사",
         copyBranchName: "브랜치 이름 복사",
-        rename: "워크스페이스 이름 변경",
+        rename: "스레드 이름 변경",
         pin: "상단에 고정",
         unpin: "고정 해제",
         archive: "보관",
-        archiveWorkspace: "워크스페이스 보관",
+        archiveWorkspace: "스레드 보관",
         hideFromSidebar: "사이드바에서 숨기기",
         archiving: "보관하는 중...",
         hiding: "숨기는 중...",
       },
       confirmations: {
-        hideTitle: "워크스페이스를 숨길까요?",
+        hideTitle: "스레드를 숨길까요?",
         hideMessage:
           '"{{workspaceName}}"을(를) 사이드바에서 숨길까요?\n\n디스크의 파일은 변경되지 않습니다.',
         hideConfirm: "숨기기",
         cancel: "취소",
       },
       rename: {
-        title: "워크스페이스 이름 변경",
+        title: "스레드 이름 변경",
         submit: "이름 변경",
         invalidBranchName: "잘못된 브랜치 이름",
       },
       toasts: {
-        workspacePathUnavailable: "워크스페이스 경로를 사용할 수 없습니다",
+        workspacePathUnavailable: "스레드 경로를 사용할 수 없습니다",
         pathCopied: "경로가 복사되었습니다",
         branchNameCopied: "브랜치 이름이 복사되었습니다",
         hostDisconnected: "호스트가 연결되어 있지 않습니다",
-        hideFailed: "워크스페이스를 숨기지 못했습니다",
-        archiveFailed: "워크스페이스를 보관하지 못했습니다.",
+        hideFailed: "스레드를 숨기지 못했습니다",
+        archiveFailed: "스레드를 보관하지 못했습니다.",
       },
     },
   },
   newWorkspace: {
-    title: "새 워크스페이스",
+    title: "새 스레드",
     create: "생성",
     isolation: {
       local: "로컬",
@@ -2342,7 +2342,7 @@ export const ko: TranslationResources = {
     openPath: "경로 열기",
   },
   branchSwitcher: {
-    triggerTooltip: "워크스페이스 브랜치 전환",
+    triggerTooltip: "스레드 브랜치 전환",
     currentBranch: "현재 브랜치: {{branchName}}. 브랜치를 전환하려면 누르세요.",
     placeholder: "브랜치 전환...",
     searchPlaceholder: "브랜치 필터...",
@@ -2361,7 +2361,7 @@ export const ko: TranslationResources = {
     stashRestored: "스태시된 변경 사항이 복원되었습니다",
   },
   agentAutocomplete: {
-    searchingWorkspace: "워크스페이스 검색 중...",
+    searchingWorkspace: "스레드 검색 중...",
     loadingCommands: "명령 불러오는 중...",
     noFiles: "파일 또는 디렉터리를 찾을 수 없습니다",
     noCommands: "명령을 찾을 수 없습니다",
@@ -2381,14 +2381,14 @@ export const ko: TranslationResources = {
     dialogFilterName: "이미지",
   },
   workspaceSetup: {
-    title: "워크스페이스 생성",
+    title: "스레드 생성",
     errors: {
       failedCreateWorktree: "워크트리를 생성하지 못했습니다",
       failedOpenProject: "프로젝트를 열지 못했습니다",
       selectModel: "모델을 선택하세요",
       hostDisconnected: "호스트가 연결되어 있지 않습니다",
-      pendingRequired: "대기 중인 워크스페이스 설정이 없습니다",
-      composerStateRequired: "워크스페이스 설정 작성기 상태가 필요합니다",
+      pendingRequired: "대기 중인 스레드 설정이 없습니다",
+      composerStateRequired: "스레드 설정 작성기 상태가 필요합니다",
     },
   },
   onboarding: {
@@ -2429,7 +2429,7 @@ export const ko: TranslationResources = {
         orchestration: {
           label: "오케스트레이션",
           title: "에이전트가 Vorteo를 사용하도록 허용",
-          description: "에이전트가 워크스페이스를 만들고 다른 에이전트와 대화하게 하세요",
+          description: "에이전트가 스레드를 만들고 다른 에이전트와 대화하게 하세요",
         },
         phone: {
           label: "모바일",
@@ -2517,7 +2517,7 @@ export const ko: TranslationResources = {
       modelDefaultsLoading: "모델 기본값을 아직 불러오는 중입니다",
       waitingForModels: "모델을 모두 불러오면 메시지가 전송됩니다.",
       noModelAvailable: "선택한 프로바이더에 사용 가능한 모델이 없습니다",
-      workspaceDirectoryNotFound: "워크스페이스 디렉터리를 찾을 수 없습니다",
+      workspaceDirectoryNotFound: "스레드 디렉터리를 찾을 수 없습니다",
       hostDisconnected: "호스트가 연결되어 있지 않습니다",
     },
   },
@@ -2821,7 +2821,7 @@ export const ko: TranslationResources = {
           source: "소스",
         },
       },
-      directoryMissing: "워크스페이스 디렉터리를 찾을 수 없습니다.",
+      directoryMissing: "스레드 디렉터리를 찾을 수 없습니다.",
       loading: "파일 불러오는 중...",
       noPreview: "사용 가능한 미리보기가 없습니다",
       binaryPreviewUnavailable: "바이너리 미리보기를 사용할 수 없습니다",
@@ -2855,15 +2855,15 @@ export const ko: TranslationResources = {
     },
     files: {
       label: "파일",
-      subtitle: "워크스페이스 파일",
-      tooltip: "워크스페이스 파일 탐색",
+      subtitle: "스레드 파일",
+      tooltip: "스레드 파일 탐색",
       chooseFile: "파일 선택",
     },
     sharedFiles: {
       incomplete: "일부 스레드 기록을 읽을 수 없습니다.",
       label: "공유 파일",
-      subtitle: "이 워크스페이스에서 공유된 파일",
-      tooltip: "이 워크스페이스의 스레드에서 공유된 파일 탐색",
+      subtitle: "이 스레드에서 공유된 파일",
+      tooltip: "이 스레드에서 공유된 파일 탐색",
       filterLabel: "종류",
       filterAll: "전체",
       filterImages: "이미지",
@@ -2898,7 +2898,7 @@ export const ko: TranslationResources = {
       commitSubtitle: "커밋 diff",
       uncommittedSubtitle: "커밋되지 않은 변경 사항",
       baseSubtitle: "{{baseRef}}와 비교",
-      directoryMissing: "워크스페이스 디렉터리를 찾을 수 없습니다.",
+      directoryMissing: "스레드 디렉터리를 찾을 수 없습니다.",
       empty: "변경사항 없음",
       loadError: "Diff를 불러오지 못했습니다.",
       capabilityMissing: "커밋 diff를 보려면 호스트를 업데이트하세요.",
@@ -3237,7 +3237,7 @@ export const ko: TranslationResources = {
       agents: "에이전트",
       metadata: "메타데이터",
       voice: "음성",
-      workspaces: "워크스페이스",
+      workspaces: "스레드",
       providers: "프로바이더",
       usage: "사용량",
       terminals: "터미널",
@@ -3248,7 +3248,7 @@ export const ko: TranslationResources = {
     metadataGeneration: {
       title: "스레드 이름 자동 지정",
       description:
-        "워크스페이스 제목, 브랜치 이름, 커밋 메시지 및 풀 리퀘스트 초안에 사용할 모델을 선택하세요",
+        "스레드 제목, 브랜치 이름, 커밋 메시지 및 풀 리퀘스트 초안에 사용할 모델을 선택하세요",
       selection: "모델 선택",
       automatic: "자동",
       preferred: "수동",
@@ -3603,7 +3603,7 @@ export const ko: TranslationResources = {
       },
       sections: {
         general: "일반",
-        workspaces: "프로젝트 및 워크스페이스",
+        workspaces: "프로젝트 및 스레드",
         tabsPanes: "탭 및 창",
         layout: "레이아웃",
         agentInput: "에이전트 입력",
@@ -3611,15 +3611,15 @@ export const ko: TranslationResources = {
       help: {
         toggleFocusMode: "집중 모드 토글",
         openProject: "프로젝트 열기",
-        newWorkspace: "새 워크스페이스",
+        newWorkspace: "새 스레드",
         newWorktree: "새 워크트리",
-        archiveWorkspace: "워크스페이스 보관",
+        archiveWorkspace: "스레드 보관",
         newTab: "새 탭",
         closeCurrentTab: "현재 탭 닫기",
-        jumpToWorkspace: "워크스페이스로 이동",
+        jumpToWorkspace: "스레드로 이동",
         jumpToTab: "탭으로 이동",
-        previousWorkspace: "이전 워크스페이스",
-        nextWorkspace: "다음 워크스페이스",
+        previousWorkspace: "이전 스레드",
+        nextWorkspace: "다음 스레드",
         previousTab: "이전 탭",
         nextTab: "다음 탭",
         splitPaneRight: "창을 오른쪽으로 분할",
@@ -3726,7 +3726,7 @@ export const ko: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "내-워크스페이스",
+          workspaceName: "my-thread",
         },
       },
       notFound: "호스트를 찾을 수 없습니다",
@@ -3842,7 +3842,7 @@ export const ko: TranslationResources = {
         },
       },
       workspaces: {
-        unavailable: "워크스페이스를 관리하려면 이 호스트에 연결하세요",
+        unavailable: "스레드를 관리하려면 이 호스트에 연결하세요",
       },
       terminalProfiles: {
         unavailable: "터미널 프로필을 관리하려면 이 호스트에 연결하세요",
@@ -4080,7 +4080,7 @@ export const ko: TranslationResources = {
       system: {
         title: "Vorteo System 정보",
         description:
-          "이 프로젝트는 이 Vorteo 설치를 발전시키기 위한 곳입니다. 설치를 빌드한 체크아웃을 기반으로 하며, Vorteo :: Mechanic처럼 데몬이 관리하는 유지 관리 워크스페이스도 담고 있습니다. 데몬이 다시 만들고 의존하므로 제거하거나 이름을 바꿀 수 없습니다.",
+          "이 프로젝트는 이 Vorteo 설치를 발전시키기 위한 곳입니다. 설치를 빌드한 체크아웃을 기반으로 하며, Vorteo :: Mechanic처럼 데몬이 관리하는 유지 관리 스레드도 담고 있습니다. 데몬이 다시 만들고 의존하므로 제거하거나 이름을 바꿀 수 없습니다.",
       },
       readFailures: {
         invalidTitle: "{{file}}을 파싱할 수 없습니다",
