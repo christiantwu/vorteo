@@ -234,10 +234,12 @@ export function planTidy<T extends FolderViewThread>(
     const title = chosenTitle(now, choices);
     if (title !== null) titles.push({ thread: now.thread, title });
     const folderEntry = treeFolderEntry(folder.id);
-    // The neighbour as it is drawn: the removal saves that order first. Pinned rows stand apart.
-    const siblings = tree.pinned.has(folderEntry)
+    // The neighbour as it is drawn: the removal saves that order first. Pinned rows stand apart
+    // only while the tree pins them to the top.
+    const topPinned = (entry: string) => tree.pinsAtTop && tree.pinned.has(entry);
+    const siblings = topPinned(folderEntry)
       ? (state.treeOrder[treeContainerKey(folder.parentId)] ?? [])
-      : folderTreeEntries(tree, folder.parentId).filter((entry) => !tree.pinned.has(entry));
+      : folderTreeEntries(tree, folder.parentId).filter((entry) => !topPinned(entry));
     const place = siblings.indexOf(folderEntry);
     undo.folders.push({
       folder,
@@ -296,12 +298,13 @@ function undoneSpots(input: {
   treeOrder: NonNullable<TreePatch["treeOrder"]>;
   refiled: ReadonlyMap<string, string>;
   takesPlace: (thread: ThreadRef) => boolean;
+  pinsAtTop: boolean;
 }): TreePatch[] {
-  const { state, treeOrder, refiled } = input;
+  const { state, treeOrder, refiled, pinsAtTop } = input;
   function standsAside(entry: string): boolean {
     const thread = parseTreeThreadEntry(entry);
     if (thread) return !input.takesPlace(thread);
-    return state.treePinned[parseTreeFolderEntry(entry) ?? ""] === true;
+    return pinsAtTop && state.treePinned[parseTreeFolderEntry(entry) ?? ""] === true;
   }
   const treeSpots: NonNullable<TreePatch["treeSpots"]> = {};
   const moved = new Set(refiled.values());
@@ -389,8 +392,10 @@ export function planTidyUndo(input: {
   state: TreeState;
   undo: TidyUndo;
   currentTitle: (thread: ThreadRef) => string | null;
-  /** Whether the thread is shown now and not pinned: the others take no place among the threads. */
+  /** Whether the thread takes a place among the threads now (shown, and not top-pinned). */
   takesPlace: (thread: ThreadRef) => boolean;
+  /** Whether pinned folders stand apart at the top of each list (default true, for docked themes). */
+  pinsAtTop?: boolean;
   /** The restore's identity as a structural edit, from the caller's id source. */
   editId: string;
 }): TidyUndoPlan {
@@ -446,6 +451,12 @@ export function planTidyUndo(input: {
   if (Object.keys(folderPlaces).length > 0) patch.folderPlaces = folderPlaces;
   if (Object.keys(folderPlacesByServer).length > 0)
     patch.folderPlacesByServer = folderPlacesByServer;
-  const spots = undoneSpots({ state, treeOrder, refiled, takesPlace: input.takesPlace });
+  const spots = undoneSpots({
+    state,
+    treeOrder,
+    refiled,
+    takesPlace: input.takesPlace,
+    pinsAtTop: input.pinsAtTop ?? true,
+  });
   return { patches: [patch, ...arrangements, ...spots], titles };
 }

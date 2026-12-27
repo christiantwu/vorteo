@@ -83,6 +83,8 @@ export interface FolderTree<T extends FolderViewThread> {
   folderOfThread: ReadonlyMap<FolderViewThreadKey, string | null>;
   /** Every pinned entry, threads and folders. */
   pinned: ReadonlySet<string>;
+  /** Pinned entries stay first in every container and block crossing drops (docked themes). */
+  pinsAtTop: boolean;
   /** The threads are sorted, so only a spot holds one in place. */
   sorted: boolean;
 }
@@ -92,6 +94,12 @@ export interface BuildFolderTreeInput<T extends FolderViewThread> {
   threads: readonly T[];
   /** Pinned threads, as thread keys. The storage is the sidebar's own pin store. */
   pinnedThreads?: ReadonlySet<FolderViewThreadKey>;
+  /**
+   * Pinned entries move ahead of unpinned ones in every container (default true, for docked
+   * themes). When false, entries keep their `pinned` flag for menus and the Pinned section,
+   * while ordering and dragging freely with the rest of the list.
+   */
+  pinsAtTop?: boolean;
   /**
    * The thread-order setting. A comparator sorts every thread except the pinned ones and those
    * the owner dragged, which keep their spots. Absent, the order given is the sorted one.
@@ -239,6 +247,7 @@ export function buildFolderTree<T extends FolderViewThread>(
   input: BuildFolderTreeInput<T>,
 ): FolderTree<T> {
   const { tree, threadOrder, pinnedThreads } = input;
+  const pinsAtTop = input.pinsAtTop ?? true;
   const sorted = sortsThreads(input);
   const parents = drawnFolderParents(tree);
   const threadByKey = new Map<FolderViewThreadKey, T>();
@@ -266,11 +275,17 @@ export function buildFolderTree<T extends FolderViewThread>(
   function isPinnedThread(key: FolderViewThreadKey): boolean {
     return pinnedThreads?.has(key) === true;
   }
+  function isTopPinnedThread(key: FolderViewThreadKey): boolean {
+    return pinsAtTop && isPinnedThread(key);
+  }
   function sortThreads(
     keys: readonly FolderViewThreadKey[],
     order = threadOrder,
   ): FolderViewThreadKey[] {
     if (!order) return [...keys];
+    if (!pinsAtTop) {
+      return keys.toSorted((left, right) => order(threadByKey.get(left)!, threadByKey.get(right)!));
+    }
     const unpinned = keys
       .filter((key) => !isPinnedThread(key))
       .toSorted((left, right) => order(threadByKey.get(left)!, threadByKey.get(right)!));
@@ -298,7 +313,7 @@ export function buildFolderTree<T extends FolderViewThread>(
   for (const [starterKey, keys] of helperKeys) {
     const helpers = pinnedFirst(
       sortThreads(keys, input.helperOrder ?? threadOrder),
-      isPinnedThread,
+      isTopPinnedThread,
     );
     threadNodes.get(starterKey)!.helpers = helpers.map((key) => threadNodes.get(key)!);
   }
@@ -323,6 +338,9 @@ export function buildFolderTree<T extends FolderViewThread>(
     const folderId = parseTreeFolderEntry(entry);
     return folderId === null ? isPinnedThread(entry) : tree.treePinned[folderId] === true;
   }
+  function isTopPinnedEntry(entry: string): boolean {
+    return pinsAtTop && isPinnedEntry(entry);
+  }
   function entriesOf(parentId: string | null): string[] {
     const container = treeContainerKey(parentId);
     const saved = tree.treeOrder[container] ?? [];
@@ -333,19 +351,20 @@ export function buildFolderTree<T extends FolderViewThread>(
       folders: (childFolders.get(parentId) ?? [])
         .toSorted(byAge)
         .map((folder) => treeFolderEntry(folder.id)),
-      isPinned: isPinnedEntry,
+      isPinned: isTopPinnedEntry,
     });
     if (!sorted) return ordered;
     const mentioned = new Set(saved);
     return [
-      ...ordered.filter(isPinnedEntry),
+      ...ordered.filter(isTopPinnedEntry),
       ...sortAroundSpots({
         container,
         arranged: ordered.filter(
           (entry) =>
-            !isPinnedEntry(entry) && (mentioned.has(entry) || parseTreeFolderEntry(entry) !== null),
+            !isTopPinnedEntry(entry) &&
+            (mentioned.has(entry) || parseTreeFolderEntry(entry) !== null),
         ),
-        threads: threads.filter((key) => !isPinnedThread(key)),
+        threads: threads.filter((key) => !isTopPinnedThread(key)),
         spots: tree.treeSpots,
       }),
     ];
@@ -367,6 +386,7 @@ export function buildFolderTree<T extends FolderViewThread>(
     pinned: new Set(
       [...threadNodes.keys(), ...[...folders.keys()].map(treeFolderEntry)].filter(isPinnedEntry),
     ),
+    pinsAtTop,
     sorted,
   };
 }
