@@ -354,7 +354,7 @@ export function runtimeGoMatchesReservation(
 export function goReservationProblem(
   ledger: GraphLiveLedger,
   issue: number,
-  options: { allowUnreservedStandalone?: boolean } = {},
+  options: { allowUnreservedStandalone?: boolean; expectedPlanRevision?: string } = {},
 ): string | null {
   const reservation = ledger.graphLiveGoReservations?.[issue];
   if (!reservation) {
@@ -367,6 +367,10 @@ export function goReservationProblem(
   }
   if (!runtimeGoMatchesReservation(ledger, issue, reservation)) {
     return "Clear to build go record is missing or does not match the committed reservation.";
+  }
+  const expected = options.expectedPlanRevision?.trim();
+  if (expected && reservation.plan.revision !== expected) {
+    return `Plan revision "${expected}" does not match the committed Clear to build reservation.`;
   }
   return null;
 }
@@ -478,6 +482,7 @@ export function createFactoryEvidenceBridge({
       return mutate((ledger) => {
         const goProblem = goReservationProblem(ledger, input.issue, {
           allowUnreservedStandalone: input.allowUnreservedStandalone,
+          expectedPlanRevision: input.planRevision,
         });
         if (goProblem) return { ok: false, reason: goProblem };
         const planRevision = resolvePlanRevision(ledger, input.issue, input.planRevision);
@@ -860,6 +865,7 @@ export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): M
 
   const goProblem = goReservationProblem(ledger, issue, {
     allowUnreservedStandalone: input.allowUnreservedStandalone,
+    expectedPlanRevision: input.expectedPlanRevision,
   });
   if (goProblem) return { kind: "unavailable", reason: goProblem };
 

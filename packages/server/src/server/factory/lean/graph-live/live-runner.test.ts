@@ -3207,4 +3207,116 @@ describe("live Factory runner bridge", () => {
       }),
     ).toMatchObject({ kind: "unavailable" });
   });
+
+  it("R5d: Clear to build never clears an orphaned runtimeGo without establishing a reservation, and explicit plan pins must match it", async () => {
+    const state = createLeanStateStore(home);
+    const planA = { revision: "rev-a", files: ["src/a.ts"], heavy: false, postedAt: START_ISO };
+    const planB = { revision: "rev-b", files: ["src/b.ts"], heavy: false, postedAt: START_ISO };
+    await state.mutate(PROJECT.projectId, (raw) => {
+      const ledger = raw as GraphLiveLedger;
+      ledger.leases[1] = leaseFor(1);
+      ledger.leases[2] = leaseFor(2);
+      // Issue #1: orphaned runtimeGo with NO reservation and a missing sensitive-path plan approval.
+      (ledger.runtimeGo ??= {})[1] = { plan: planA, at: START_ISO };
+      // Issue #2: orphaned runtimeGo with NO reservation and valid preconditions.
+      ledger.runtimeGo[2] = { plan: planB, at: START_ISO };
+    });
+
+    const clearToBuild = createAtomicClearToBuild({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+      readPolicy: async () => ({ sensitivePaths: ["src/a.ts"], recipeFiles: [] }),
+    });
+
+    // 1a. Orphaned runtimeGo + unmet precondition -> MUST refuse (never clear without a committed reservation)!
+    expect(await clearToBuild({ issue: 1, plan: planA, labels: [] })).toMatchObject({
+      kind: "failed",
+    });
+    expect(
+      ((await state.read(PROJECT.projectId)) as GraphLiveLedger).graphLiveGoReservations?.[1],
+    ).toBeUndefined();
+
+    // 1b. Orphaned runtimeGo + valid preconditions -> atomically establishes a committed reservation!
+    expect(await clearToBuild({ issue: 2, plan: planB, labels: [] })).toBeNull();
+    const after2 = (await state.read(PROJECT.projectId)) as GraphLiveLedger;
+    expect(after2.graphLiveGoReservations?.[2]).toMatchObject({
+      status: "committed",
+      plan: planB,
+    });
+
+    // 2. Explicit planRevision on recordBuild & expectedPlanRevision on buildMergeEvidenceFromLedger
+    //    MUST match the committed reservation (planB); pinning "rev-a" fails closed on both!
+    const bridge = createFactoryEvidenceBridge({
+      projectId: PROJECT.projectId,
+      here: HERE,
+      state,
+      now: () => new Date(START_ISO),
+    });
+    expect(
+      await bridge.recordBuild({
+        issue: 2,
+        runId: "run-r5d",
+        headSha: HEAD_1,
+        planRevision: "rev-a",
+        runner: runnerRef("builder-r5d", "lead", "acct-builder"),
+      }),
+    ).toMatchObject({ ok: false });
+
+    // Record valid Build for rev-b, then prove buildMergeEvidenceFromLedger refuses expectedPlanRevision: "rev-a".
+    expect(
+      await bridge.recordBuild({
+        issue: 2,
+        runId: "run-r5d",
+        headSha: HEAD_1,
+        planRevision: "rev-b",
+        runner: runnerRef("builder-r5d", "lead", "acct-builder"),
+      }),
+    ).toEqual({ ok: true });
+
+    const ledger2 = (await state.read(PROJECT.projectId)) as GraphLiveLedger;
+    const pull2: PullFacts = {
+      number: 72,
+      head: HEAD_1,
+      branch: "factory/issue-2",
+      sameRepo: true,
+      checks: "passing",
+      reviewEligible: true,
+      mergeable: true,
+      trustedThreadsOpen: 0,
+      labels: [],
+      files: ["src/b.ts"],
+      changes: [{ path: "src/b.ts", previousPath: null, status: "modified" }],
+    };
+    // Even if ledger Build/runtimeBuilderHead were tampered to rev-a while reservation is rev-b,
+    // buildMergeEvidenceFromLedger with expectedPlanRevision: "rev-a" MUST still fail closed!
+    const tamperedLedger = structuredClone(ledger2);
+    if (tamperedLedger.graphLiveBuilds?.[2]) {
+      tamperedLedger.graphLiveBuilds[2].planRevision = "rev-a";
+    }
+    if (tamperedLedger.runtimeBuilderHead?.[2]) {
+      tamperedLedger.runtimeBuilderHead[2].planId = "rev-a";
+    }
+    expect(
+      buildMergeEvidenceFromLedger({
+        ledger: tamperedLedger,
+        issue: 2,
+        here: HERE,
+        pull: pull2,
+        trust: { trusted: true },
+        blocked: false,
+        lease: tamperedLedger.leases[2] ?? null,
+        ownerOnly: { checkedHeadSha: HEAD_1, touched: [] },
+        checksHeadSha: HEAD_1,
+        trustedThreadsOpen: 0,
+        sensitivePaths: [],
+        changedTests: [],
+        expectedPlanRevision: "rev-a",
+      }),
+    ).toMatchObject({
+      kind: "unavailable",
+      reason: expect.stringContaining("does not match the committed Clear to build reservation"),
+    });
+  });
 });

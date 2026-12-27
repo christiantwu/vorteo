@@ -70,7 +70,6 @@ function classifyExistingGo(
   ledger: GraphLiveLedger,
   issue: number,
   plan: Plan,
-  hasExternalMirror: boolean,
 ): "committed" | "pending" | Failed | null {
   const existing = ledger.runtimeGo?.[issue];
   const reservation = ledger.graphLiveGoReservations?.[issue];
@@ -86,7 +85,9 @@ function classifyExistingGo(
     }
     return "committed";
   }
-  return hasExternalMirror ? "pending" : "committed";
+  // Orphaned `runtimeGo` with no reservation: never clear without rechecking preconditions and
+  // atomically establishing a committed reservation.
+  return "pending";
 }
 
 function findOverlappingIssue(
@@ -193,7 +194,7 @@ export function createAtomicClearToBuild({
             clearPendingReservation(ledger, issue);
             return waiting("The issue is on hold in Factory, or a question about it is open.");
           }
-          const existing = classifyExistingGo(ledger, issue, plan, Boolean(afterGoWritten));
+          const existing = classifyExistingGo(ledger, issue, plan);
           if (existing === "committed") return "committed";
           if (existing && existing !== "pending") return existing;
 
