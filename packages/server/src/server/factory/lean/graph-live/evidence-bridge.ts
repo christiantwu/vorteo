@@ -290,10 +290,10 @@ function requireVerifiedBuild(
   ) {
     return { ok: false, reason: "Verified Build head does not match Factory's builder record." };
   }
-  if (scope?.runId && build.runId !== scope.runId) {
+  if (scope?.runId !== undefined && build.runId !== scope.runId) {
     return { ok: false, reason: "Verified Build belongs to a different graph run." };
   }
-  if (scope?.planRevision && build.planRevision !== scope.planRevision) {
+  if (scope?.planRevision !== undefined && build.planRevision !== scope.planRevision) {
     return { ok: false, reason: "Verified Build belongs to a different plan revision." };
   }
   const lead = findBoundRunner(ledger, issue, here, build.leadAgentId, "lead");
@@ -356,6 +356,9 @@ export function goReservationProblem(
   issue: number,
   options: { allowUnreservedStandalone?: boolean; expectedPlanRevision?: string } = {},
 ): string | null {
+  if (options.expectedPlanRevision !== undefined && !options.expectedPlanRevision.trim()) {
+    return "Explicit plan revision cannot be blank.";
+  }
   const reservation = ledger.graphLiveGoReservations?.[issue];
   if (!reservation) {
     return options.allowUnreservedStandalone
@@ -368,9 +371,15 @@ export function goReservationProblem(
   if (!runtimeGoMatchesReservation(ledger, issue, reservation)) {
     return "Clear to build go record is missing or does not match the committed reservation.";
   }
-  const expected = options.expectedPlanRevision?.trim();
-  if (expected && reservation.plan.revision !== expected) {
-    return `Plan revision "${expected}" does not match the committed Clear to build reservation.`;
+  const committedRevision = reservation.plan.revision?.trim() ?? "";
+  if (!committedRevision) {
+    return "Committed Clear to build reservation is missing a plan revision.";
+  }
+  if (
+    options.expectedPlanRevision !== undefined &&
+    committedRevision !== options.expectedPlanRevision.trim()
+  ) {
+    return `Plan revision "${options.expectedPlanRevision.trim()}" does not match the committed Clear to build reservation.`;
   }
   return null;
 }
@@ -849,6 +858,20 @@ function resolveScopedAcceptance(
   return { acceptance: raw, acceptanceSession };
 }
 
+function mergeBuildScope(input: LedgerMergeEvidenceInput): {
+  runId?: string;
+  planRevision?: string;
+} {
+  const { ledger, issue } = input;
+  return {
+    runId: input.expectedRunId ?? ledger.graphLiveRuns?.[issue]?.runId,
+    planRevision:
+      input.expectedPlanRevision?.trim() ??
+      ledger.graphLiveGoReservations?.[issue]?.plan.revision?.trim() ??
+      ledger.runtimeGo?.[issue]?.plan.revision?.trim(),
+  };
+}
+
 /**
  * Constructs `MergeEvidence` for untouched `merge-gate.ts` strictly from persisted ledger
  * evidence bound to one verified Build `(issue, runId, planRevision, headSha)`. Any missing Build,
@@ -869,10 +892,7 @@ export function buildMergeEvidenceFromLedger(input: LedgerMergeEvidenceInput): M
   });
   if (goProblem) return { kind: "unavailable", reason: goProblem };
 
-  const verified = requireVerifiedBuild(ledger, issue, here, pull.head, {
-    runId: input.expectedRunId ?? ledger.graphLiveRuns?.[issue]?.runId,
-    planRevision: input.expectedPlanRevision ?? ledger.runtimeGo?.[issue]?.plan.revision,
-  });
+  const verified = requireVerifiedBuild(ledger, issue, here, pull.head, mergeBuildScope(input));
   if (!verified.ok) return { kind: "unavailable", reason: verified.reason };
   const { build, lead } = verified;
 

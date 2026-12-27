@@ -3318,5 +3318,33 @@ describe("live Factory runner bridge", () => {
       kind: "unavailable",
       reason: expect.stringContaining("does not match the committed Clear to build reservation"),
     });
+
+    // An explicitly supplied blank revision pin MUST also fail closed, never bypass verification!
+    expect(
+      buildMergeEvidenceFromLedger({
+        ledger: tamperedLedger,
+        issue: 2,
+        here: HERE,
+        pull: pull2,
+        trust: { trusted: true },
+        blocked: false,
+        lease: tamperedLedger.leases[2] ?? null,
+        ownerOnly: { checkedHeadSha: HEAD_1, touched: [] },
+        checksHeadSha: HEAD_1,
+        trustedThreadsOpen: 0,
+        sensitivePaths: [],
+        changedTests: [],
+        expectedPlanRevision: "",
+      }),
+    ).toMatchObject({ kind: "unavailable" });
+    expect(
+      await bridge.recordBuild({
+        issue: 2,
+        runId: "run-r5d",
+        headSha: HEAD_1,
+        planRevision: "   ",
+        runner: runnerRef("builder-r5d", "lead", "acct-builder"),
+      }),
+    ).toMatchObject({ ok: false });
   });
 });
