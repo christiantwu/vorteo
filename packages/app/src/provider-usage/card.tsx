@@ -95,12 +95,13 @@ export function ProviderUsageCard({
         serverId={serverId ?? null}
         name={usage.displayName}
         offered={
-          !compact ||
-          providerConnectionAction({
-            providerId: usage.providerId,
-            providers: undefined,
-            usage,
-          }) !== null
+          compact
+            ? providerConnectionAction({
+                providerId: usage.providerId,
+                providers: undefined,
+                usage,
+              }) !== null
+            : undefined
         }
       />
       {usage.error ? (

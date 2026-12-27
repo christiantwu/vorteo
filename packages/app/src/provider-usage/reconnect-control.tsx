@@ -66,7 +66,10 @@ export function ProviderReconnectControl({
   withdrawn,
   offered,
 }: {
-  /** False leaves the button out until the caller has a reason to offer a connection. */
+  /**
+   * Set by a caller that shows only a needed Connect or Reconnect: whether it sees a need. The
+   * button then never becomes "Connection" or "Add account".
+   */
   offered?: boolean;
   /**
    * The account is switched off, perhaps from another window while the dialog is open. The Host is
@@ -625,10 +628,13 @@ function ConnectionButton({
   providerId: string;
   onPress(event: GestureResponderEvent): void;
 }) {
-  // A used button stays, so signing in from an open dialog does not remove it.
-  if (offered === false && !keep) return null;
-  if (claude && shared && serverId && !claudeProviderConnectsToInstallation(providerId))
+  if (offered !== undefined) {
+    // Only what the usage asks for and the Host confirms. A used button stays, so signing in from
+    // an open dialog does not remove it.
+    if (!keep && (!offered || !action)) return null;
+  } else if (claude && shared && serverId && !claudeProviderConnectsToInstallation(providerId)) {
     return <AddClaudeAccountButton serverId={serverId} label="Add account" />;
+  }
   if (!action && !shared && !keep && !genericAccount) return null;
   const label = action ?? "Connection";
   return (
