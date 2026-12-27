@@ -452,6 +452,23 @@ export function prepareTag({
   return plan;
 }
 
+/** Reads back a published tag so a release page can follow it. It never creates or moves a tag. */
+export function publishedTag({ cwd, channel, commit, remote = "origin" }) {
+  assertChannel(channel);
+  if (!commit) throw new ReleaseRefusal("Name the tagged commit with --commit.");
+  const root = repositoryRoot(cwd);
+  const sha = git(root, ["rev-parse", "--verify", `${commit}^{commit}`]);
+  const version = JSON.parse(git(root, ["show", `${sha}:package.json`])).version;
+  const name = tagName(channel, version);
+  const tag = remoteTags(root, remote).find((entry) => entry.name === name);
+  if (tag?.commit !== sha) {
+    throw new ReleaseRefusal(
+      `${remote} has ${name} at ${tag?.commit ?? "no commit"}, not at ${sha}. A release page needs its tag first.`,
+    );
+  }
+  return { root, remote, channel, commit: sha, version, name };
+}
+
 /**
  * Creates and pushes an annotated tag, then proves the remote tag resolves to the commit.
  * When another installation tags the same name first, its tag stands: the same commit is
@@ -720,8 +737,19 @@ function main() {
     console.log(JSON.stringify(receipt, null, 2));
     return;
   }
+  if (command === "page") {
+    if (!args["notes-file"])
+      throw new ReleaseRefusal("A release page requires curated notes via --notes-file.");
+    const notes = curatedReleaseNotes(readFileSync(args["notes-file"], "utf8"));
+    const plan = publishedTag({ cwd: root, channel: args.channel, commit: args.commit, remote });
+    assertReleaseTagger("Publishing release pages");
+    const repository = resolveRepository({ root, remote, explicit: args.repo });
+    createRelease(plan, { repository, notes });
+    console.log(`Published the GitHub Release for ${plan.name} on ${repository}.`);
+    return;
+  }
   if (command !== "tag") {
-    throw new ReleaseRefusal("Usage: vorteo-release.mjs prepare|list|latest|tag …");
+    throw new ReleaseRefusal("Usage: vorteo-release.mjs prepare|list|latest|tag|page …");
   }
   if (!args["upgrade-from"])
     throw new ReleaseRefusal(
