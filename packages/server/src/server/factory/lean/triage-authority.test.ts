@@ -636,15 +636,23 @@ it("keeps a failed owner configuration read during delivery attachment a handled
       });
       await new Promise((resolve) => setTimeout(resolve, 100));
 
-      armed = true;
-      await harness.capturedRuntimeOptions[0]!.operationActions.retryWait("project", 1);
-      await vi.waitFor(() => expect(injected).toBe(1));
-      await vi.waitFor(() => {
+      // On a busy machine another read of the repository can come first and take the failure.
+      // That pass is a handled retry too, so arm the next one until the attachment is hit.
+      const attachmentFailed = () =>
         expect(warn).toHaveBeenCalledWith(
           expect.objectContaining({ projectId }),
           "Lean Factory delivery initialization failed",
         );
-      });
+      await vi.waitFor(
+        async () => {
+          const before = injected;
+          armed = true;
+          await harness.capturedRuntimeOptions[0]!.operationActions.retryWait("project", 1);
+          await vi.waitFor(() => expect(injected).toBeGreaterThan(before));
+          await vi.waitFor(attachmentFailed);
+        },
+        { timeout: 15_000 },
+      );
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(unhandled).toEqual([]);
     } finally {

@@ -1,6 +1,6 @@
 # Agent lifecycle
 
-How an agent is created, runs, becomes a subagent, gets archived, and disappears from the UI. The model spans the daemon (lifecycle, archive) and the client (tabs, the subagents track).
+How an agent is created, runs, becomes a subagent, gets archived, and disappears from the UI. The model spans the daemon (lifecycle, archive) and the client (tabs, the sidebar's list of started threads).
 
 ## Creation retries
 
@@ -342,8 +342,8 @@ Agents can launch other agents via the agent-scoped `create_agent` MCP tool. Age
 
 `create_workspace` files a workspace under `projectId` when you pass one. Without it, a worktree belongs to its source repository's project, and a local workspace joins the deepest registered project whose root contains its folder, which may be the caller's. Two cases stay with the caller: a checkout whose main repository root is the caller's own root, such as a manual worktree, and a folder inside one of the caller's worktree workspaces when no project contains it. Projects of equal depth reached through different paths, such as a symlink, resolve to the caller, then to the earliest created. Directory workspaces never claim the folders beneath them, so a thread opened on a parent folder such as the Projects folder does not swallow its siblings. A folder that is itself a git repository root inside a plain directory project, the caller's included, becomes its own project, as does any folder no project contains, under the same Projects folder rule as adding a project from the interface. Registration never restores a project the owner archived, never takes the daemon's own home or a folder containing it, and every refusal tells the agent to pass `projectId`. `newProject` cannot be sent to another host. `newProject: true` registers the folder as its own project explicitly, which suits a repository nested inside another project. Only workspaces that stay in the caller's project keep its sidebar membership. Ownership logic lives in [workspace-ownership.ts](../packages/server/src/server/agent/tools/workspace-ownership.ts).
 
-- **Subagents** — exist as part of the creating agent's work, appear in that agent's subagent track, and are archived with it.
-- **Detached agents** — stand on their own after an explicit detach transition, do not appear in the former parent's subagent track, and are not archived with it.
+- **Subagents** — exist as part of the creating agent's work, appear under that agent in the sidebar, and are archived with it.
+- **Detached agents** — stand on their own after an explicit detach transition, do not appear under the former parent, and are not archived with it.
 
 Parent archive detaches a subagent instead of archiving it when either condition holds:
 
@@ -361,7 +361,7 @@ Runtime ownership is resolved from explicit workspace ID and caller context, nev
 
 Setup belongs to the workspace, including combined workspace-plus-agent creation and the supported agent `worktree` request. Run setup through the workspace workflow before launching configured terminals or scripts. Setup output is read in the Setup panel from per-command snapshots; never produce setup chat timeline rows or concatenate command logs. Legacy agent `git`/`worktreeName` inputs remain supported, but cannot be combined with the new `worktree` field. Hidden MCP worktree placement is rejected with workspace-creation guidance. Existing wire schemas retain an empty combined-log string for parsing compatibility.
 
-Users can also detach an existing subagent from the subagents track. Detach is deliberately a manual lifecycle gesture, not an agent-facing MCP tool. It removes the parent and open-tab lifecycle labels: it does not stop, archive, move, or restart the agent. The agent keeps its current `cwd` and `workspaceId`, leaves the former parent's track, and behaves like a root agent for tab close, workspace activity, and future parent archive.
+Users can also detach an existing subagent from its row's menu in the sidebar. Detach is deliberately a manual lifecycle gesture, not an agent-facing MCP tool. It removes the parent and open-tab lifecycle labels: it does not stop, archive, move, or restart the agent. The agent keeps its current `cwd` and `workspaceId`, leaves the former parent's rows, and behaves like a root agent for tab close, workspace activity, and future parent archive.
 
 `notifyOnFinish` defaults to `true` for agent-scoped creation and prompt follow-ups because most delegated work needs to report back to the creating agent. Set it to `false` for explicit reporting or no completion callback.
 
@@ -419,7 +419,7 @@ A watched child that closes before its finish event also notifies the caller so 
 
 ## Provider-managed child agents
 
-Some providers can create their own child sessions inside one provider runtime. OMP's task tool reports these with `child_session` events; `AgentManager` imports the live provider handle, stamps `paseo.parent-agent-id`, and surfaces the result as a normal subagent in the parent's subagents track.
+Some providers can create their own child sessions inside one provider runtime. OMP's task tool reports these with `child_session` events; `AgentManager` imports the live provider handle, stamps `paseo.parent-agent-id`, and surfaces the result as a normal subagent under its parent.
 
 The provider still owns the underlying runtime. Vorteo keeps an agent record so the child can be opened, tracked, archived, and cascaded with the parent, but prompts and history hydration route through the provider adapter for that native child handle.
 
@@ -516,15 +516,15 @@ Closing a tab on a **root agent** still archives — the tab is the agent's home
 
 Closing a tab on a **subagent** (any agent with `parentAgentId`) is **layout-only**. The app clears the current client's open-tab label before removing the tab. Another client's open tab remains protected. The agent stays unarchived and stays in its parent's track, so a later parent archive cascades to it when no client still has it open. The user can re-open the tab from the track at any time. Single and bulk tab close apply the same policy.
 
-The asymmetry is intentional: a subagent's persistent relationship lives in the parent's track. Same-workspace subagents are not auto-opened as tabs; the user opens one from that track when needed. A cross-workspace subagent is also auto-opened as a tab in its own workspace so opening that workspace does not appear empty. It remains in the parent's track until it is actually detached.
+The asymmetry is intentional: a subagent's persistent relationship lives in the sidebar, under its parent. Same-workspace subagents are not auto-opened as tabs; the user opens one from there when needed. A cross-workspace subagent is also auto-opened as a tab in its own workspace so opening that workspace does not appear empty. It remains in the parent's track until it is actually detached.
 
 ## Workspace activity
 
 Agent lifecycle status stays literal: a parent agent is `idle` when its own turn is idle, even if a child is running.
 
-Workspace status is an aggregate activity signal computed **per `workspaceId`**. Ownership is never derived from `cwd` — many workspaces may share one directory, and same-`cwd` siblings do not clump under one status. Root agents and cross-workspace subagents contribute their normal state bucket to their own workspace. Same-workspace descendants contribute `running` to the nearest ancestor in that workspace; their non-running attention, permission, and error states stay in the parent's subagents track. This makes a cross-workspace subagent behave like a detached agent for workspace visibility and status without removing its parent relationship.
+Workspace status is an aggregate activity signal computed **per `workspaceId`**. Ownership is never derived from `cwd` — many workspaces may share one directory, and same-`cwd` siblings do not clump under one status. Root agents and cross-workspace subagents contribute their normal state bucket to their own workspace. Same-workspace descendants contribute `running` to the nearest ancestor in that workspace; their non-running attention, permission, and error states stay on its own row under the parent. This makes a cross-workspace subagent behave like a detached agent for workspace visibility and status without removing its parent relationship.
 
-Running provider-native subagents contribute `running` to the workspace owned by their parent agent. Their completed, failed, and canceled states stay in the parent's subagents track.
+Running provider-native subagents contribute `running` to the workspace owned by their parent agent. Their completed, failed, and canceled states stay on the parent's **System sub-agents** line.
 
 A finished workspace can be marked unread after it has been reviewed. The daemon restores
 `finished` attention on its newest eligible workspace-root agent without sending a new completion
@@ -539,7 +539,7 @@ agent worked in it just now, which rewrites the sidebar timestamp permanently �
 
 ## The subagents track
 
-Subagent rows and actions live in a card at the bottom of the scrolling conversation. Plugin pills come first, followed by agents, task progress, queued messages, and goals. Plugin pills scroll with the cards. The cards share their frame and header styles through `packages/app/src/agent-stream/task-card-styles.ts`. Provider-owned child timelines use the same scrolling agents card.
+The sidebar lists what a thread started: Vorteo subagents as threads under it, provider subagents behind a separate **System sub-agents** line. A conversation has no card for them. On compact layouts one line above the cards counts them and opens the sidebar there. The subagents track (`packages/app/src/subagents/track.tsx`) is the one card left: it sits in a provider subagent's own activity and lists the helpers that one started.
 
 The rows combine two kinds of children:
 
@@ -549,11 +549,11 @@ The rows combine two kinds of children:
 parentAgentId === thisAgent.id  AND  !archivedAt
 ```
 
-- **Provider subagents** are child executions owned by Claude, Codex, or OpenCode. They are not inserted into `AgentManager` as managed agents. Providers emit a separate descriptor and timeline stream through `agent.provider_subagents.*`; the client keeps that state outside the normal agent store and merges only the presentation rows into the track. A descriptor's optional `parentSubagentId` identifies its direct provider-subagent parent; an absent value identifies a direct child of the managed agent.
+- **Provider subagents** are child executions owned by Claude, Codex, or OpenCode. They are not inserted into `AgentManager` as managed agents. Providers emit a separate descriptor and timeline stream through `agent.provider_subagents.*`; the client keeps that state outside the normal agent store and shows only presentation rows for them. A descriptor's optional `parentSubagentId` identifies its direct provider-subagent parent; an absent value identifies a direct child of the managed agent.
 
 Vorteo subagent tabs are interactive agent panes. Provider subagent tabs are read-only timelines with no composer, archive, detach, rewind or fork actions, and show their own direct children. Desktop opens follow the saved main or side-pane preference. Children in another workspace or host open in their owning workspace.
 
-On compact layouts, a child in the current workspace can open in a standalone workspace sheet above the supporting card. The sheet shows a read-only conversation, Close and **Open as tab**; opening a managed subagent as a tab restores its composer. Dismissal or system Back returns to the underlying card. This standalone sheet has no visible Back header button. Supporting cards retain their separate managed and provider groups, archive and retry controls, and touch details. Both pane types use `AgentStreamView` for message, reasoning and tool rendering.
+On compact layouts, a child in the current workspace can open in a standalone workspace sheet above the supporting card. The sheet shows a read-only conversation, Close and **Open as tab**; opening a managed subagent as a tab restores its composer. Dismissal or system Back returns to the underlying card. This standalone sheet has no visible Back header button. Both pane types use `AgentStreamView` for message, reasoning and tool rendering.
 
 Provider timelines use the same structural timeline item format but deliberately have a separate lifecycle and transport. A provider thread/session identifier is not a Vorteo agent identifier, and closing its tab is always layout-only.
 
@@ -563,7 +563,7 @@ Provider descriptors may include one compact subtitle. The provider owns its con
 
 Claude Code announces subagent lifecycle on the SDK stream (`task_started` / `task_updated` / `task_notification` / `task_progress`), and Vorteo reads those announcements rather than reconstructing them from sidechain frames. The live source (`subagents/live-source.ts`) and the replay source (`subagents/replay-source.ts`) both translate into one observation vocabulary (`subagents/observation.ts`), so a fact is derived once for both paths instead of once per path. Gotchas that are not obvious from the SDK types:
 
-- **Not every announced task belongs in the track.** Task subagents announce as `local_agent` and workflows as `local_workflow`; a backgrounded shell announces as `local_bash` with the same `tool_use_id` shape, and ambient housekeeping sets `skip_transcript`. The Claude provider normalizes a workflow to a generic provider-subagent descriptor titled `Workflow`, using Claude's summary as its description and timeline opener. Shared storage, protocol, and UI do not distinguish it from another provider subagent.
+- **Not every announced task gets a row.** Task subagents announce as `local_agent` and workflows as `local_workflow`; a backgrounded shell announces as `local_bash` with the same `tool_use_id` shape, and ambient housekeeping sets `skip_transcript`. The Claude provider normalizes a workflow to a generic provider-subagent descriptor titled `Workflow`, using Claude's summary as its description and timeline opener. Shared storage, protocol, and UI do not distinguish it from another provider subagent.
 - **A task that was never declared gets no descriptor, by any route.** Filtered tasks still emit `task_notification`s carrying a `tool_use_id`, and still emit frames carrying `parent_tool_use_id`. Attributing either produces a descriptor with no identity and a defaulted `running` status — a nameless row that never finishes. Status, presentation updates, and sidechain frames all route through the declaration table.
 - **Task ids are session-scoped, not turn-scoped.** Cancelling a turn must not clear the routing table: a backgrounded child settles after the interrupt and needs its descriptor to still exist. Cancellation instead terminalizes the declared children that were running in the foreground, and a later `task_notification` is free to correct that guess. Backgrounded children are identified by `is_backgrounded` on `task_started` (set at spawn; a resumed subagent is always background) or, when moved there later, on `task_updated.patch`.
 - **A resumed task can be announced again with a new `tool_use_id`.** The first Task tool id remains the canonical descriptor and later ids are routing aliases for the same session-scoped task. The resumed prompt is added to that child timeline.
@@ -574,13 +574,13 @@ Claude Code announces subagent lifecycle on the SDK stream (`task_started` / `ta
 - **On replay, `<session>/subagents/` holds every descendant beside the root.** Resolve the tree one proven generation at a time: the root transcript admits direct children, then each admitted sidechain transcript admits its children by `toolUseId`. `spawnDepth` orders candidates but does not establish ownership. Unresolved sidecars remain excluded as ambient or unrelated work.
 - **Replay `totalTokens` is a context-size reading, not cumulative spend.** Claude Code finalizes a subagent by summing the _last_ assistant message's usage block and shipping that as `usage.total_tokens`. Summing per-entry usage instead multiplies the cached prefix by the turn count and reports a number several times larger than the live path.
 
-Archived Vorteo subagents disappear from the track, by design. To remove one from the track without closing its tab, use the **archive button** on the row — it opens a confirm dialog and archives the subagent on confirm. Provider-owned rows have no individual Vorteo lifecycle controls.
+Archived Vorteo subagents leave the sidebar, by design. To remove one without closing its tab, use **Archive** in its row's menu. Provider-owned rows have no individual Vorteo lifecycle controls.
 
-The **Clear finished** action in the card header archives the managed workers the card counts as finished. The app and the daemon's guarded archive decide this with one rule (`workerHold` in the protocol package): the worker stopped without an error, no permission prompt, async question or open question waits for the owner, nothing on its record will wake it (a blocked or review checklist item, an answer not yet delivered, a usage or quota hold, an active goal), and every worker it started that the archive would take is finished too. A worker whose idle session the daemon released after 30 minutes and saved as `closed` is finished like any other. A worker below in another workspace or with an open tab is detached rather than archived, so it does not keep its parent. The heading badge, the folded line, the button and the confirmation all count this one group. Workers that need input or failed stay visible for inspection, including one released after a failed turn, and can still be archived individually. When multiple workers qualify, the app asks for confirmation. A row leaves only once its host has archived it. When Clear keeps or cannot archive anything, one line under the heading says how many were cleared and names each worker it kept or could not archive, with the reason. It covers every worker you confirmed, including one that changed while the confirmation was open, and it stays until you dismiss it, press Clear again or leave the thread, even if no rows remain. A worker the card would keep, or no longer has, is read again from its host first; one whose host cannot be asked is reported as unconfirmed, never counted as cleared. The daemon checks the worker’s current parent, the rule and the workers below it before archiving. The separate provider action hides completed or canceled provider rows in the current app session; failed ones stay. Native sessions and timelines are untouched. If a hidden provider child starts running again, the app brings it back to the track.
+A starter's finished threads fold into one line, and that line's archive button archives them all after a confirmation. Each request says `refuseIfBusy`, so the daemon keeps one that started working again and the app says how many stayed. For provider subagents, **Clear finished** and **Clear failed** in the parent's menu hide the rows in the current app session. Native sessions and timelines are untouched. If a hidden provider child starts running again, the app brings it back.
 
-Compatibility exception: all of this needs a daemon that advertises `finishedWorkerArchive`. Against an older daemon, the card groups workers as main does: a worker is finished once its turn ended, a released one included. Clear finished takes exactly that finished group, so every count agrees and a worker in `error` stays, and archives each worker with main's plain archive. Main's grouping does not read `lastError`, so there a worker released after a failed turn reads as finished, as on main. While the app is connecting or reconnecting to a host, Clear finished is disabled and sends nothing: until the handshake arrives it is not known which archive the host takes. Each request sends only the archive it was selected under, checked against the handshake of the connection open when it runs. If the daemon was updated or rolled back meanwhile, for example while a request was paused offline, it sends nothing and Clear can be pressed again.
+Compatibility: apps before 26.12.2603 had a card in the conversation with its own **Clear finished** and bulk archive, and the daemon still answers their requests (`finishedWorkerArchive`, `bulkWorkerArchive`). It decides them with one rule (`workerHold` in the protocol package): the worker stopped without an error, no permission prompt, async question or open question waits for the owner, nothing on its record will wake it (a blocked or review checklist item, an answer not yet delivered, a usage or quota hold, an active goal), and every worker it started that the archive would take is finished too. A worker whose idle session the daemon released after 30 minutes and saved as `closed` is finished like any other. A worker below in another workspace or with an open tab is detached rather than archived, so it does not keep its parent. The daemon checks the worker's current parent, the rule and the workers below it before archiving.
 
-To keep the agent alive but remove it from the parent's track, use **detach**. The daemon clears the relationship lifecycle labels, emits the normal agent update, and every client reclassifies the agent from subagent to root/sibling from that updated snapshot.
+To keep the agent alive but remove it from under its parent, use **Detach** in its row's menu. The daemon clears the relationship lifecycle labels, emits the normal agent update, and every client reclassifies the agent from subagent to root/sibling from that updated snapshot.
 
 ## Why this shape
 
@@ -588,8 +588,8 @@ The decision was to **decouple "close tab" from "archive" only for subagents**, 
 
 - **Closing a tab on a root agent still archives** — preserves the existing UX users are trained on
 - **Closing a tab on a subagent is layout-only** — fixes the lossy "click to read, close to dismiss view, lose the row" flow
-- **Archive button on track rows** — gives subagents an explicit lifecycle gesture in their home surface
-- **Detach button on track rows** — lets a subagent continue independently without killing its work
+- **Archive in the row's menu** — gives subagents an explicit lifecycle gesture in their home surface
+- **Detach in the row's menu** — lets a subagent continue independently without killing its work
 - **Cascade archive on parent** — keeps subagents from leaking when the parent is archived
 
 We considered universal decoupling (no tab close ever archives, archive is always explicit) but rejected it: it changes a behavior root-agent users rely on.
@@ -598,7 +598,7 @@ We considered universal decoupling (no tab close ever archives, archive is alway
 
 ### Subagent accumulation under long-lived parents
 
-The pill counts subagents as the list grows. Managed workers can be archived individually or with **Clear finished** when eligible. Dismissing a provider row hides it until the app restarts.
+A starter's row counts its threads as the list grows. They can be archived one at a time or together from the finished line. Hiding a provider row lasts until the app restarts.
 
 ### Cross-client tab dismissal
 

@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -223,10 +224,10 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
     triageQuestions.length +
     subOpenCount +
     subWaitingApprovals.length;
-  // Auto-minimize when arriving on a thread with 0 open questions OR when the last open question
-  // finishes (`> 0 -> 0`), and auto-expand when open questions are waiting (`0 -> > 0` or arrival
-  // with open questions).
-  useEffect(() => {
+  // Auto-minimize before paint when arriving on a thread with 0 open questions OR when the last
+  // open question finishes (`> 0 -> 0`) so answered questions never flash open, and auto-expand
+  // when open questions are waiting (`0 -> > 0` or arrival with open questions).
+  useLayoutEffect(() => {
     const threadKey = questionDisclosureThreadKey(serverId, agentId);
     const previousTracker = disclosureTrackerRef.current;
     const isArrival = !previousTracker || previousTracker.threadKey !== threadKey;
@@ -267,6 +268,8 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
   if ((!supported && subApprovals.length === 0) || totalCount === 0) {
     return null;
   }
+  const hiddenInline =
+    visibleTriage.length < triageQuestions.length || open.length < waiting.length;
   return (
     <OpenQuestionsContent
       serverId={serverId}
@@ -275,6 +278,7 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
       expanded={expanded}
       setExpanded={setExpanded}
       autoCollapseNonce={autoCollapseNonce}
+      hiddenInline={hiddenInline}
       open={open}
       allOpen={groups.open}
       triageQuestions={visibleTriage}
@@ -328,12 +332,13 @@ function QuestionsExpandAction({ onPress }: { onPress: () => void }) {
 
 function buildQuestionsHeadingAction(input: {
   hasUnanswered: boolean;
+  bodyVisible: boolean;
   postponedCount: number;
   answeredCount: number;
   sendingCount: number;
   onOpenModal: () => void;
 }): ReactNode {
-  if (input.hasUnanswered) {
+  if (input.hasUnanswered || input.bodyVisible) {
     return <QuestionsExpandAction onPress={input.onOpenModal} />;
   }
   if (input.postponedCount > 0) {
@@ -365,6 +370,27 @@ function buildQuestionsHeadingAction(input: {
     );
   }
   return null;
+}
+
+/** Postponed questions stay in the full-screen modal; inside the card a single line opens it. */
+function PostponedSummaryLine({ count, onPress }: { count: number; onPress: () => void }) {
+  return (
+    <View style={styles.answered}>
+      <Button
+        variant="ghost"
+        size="md"
+        leftIcon={Maximize2}
+        onPress={onPress}
+        style={styles.answeredToggle}
+        accessibilityLabel={`Open full view for ${count} postponed ${
+          count === 1 ? "question" : "questions"
+        }`}
+        testID="open-questions-postponed-summary"
+      >
+        {`${count} postponed · Open full view`}
+      </Button>
+    </View>
+  );
 }
 
 /**
@@ -424,6 +450,7 @@ function OpenQuestionsContent({
   expanded,
   setExpanded,
   autoCollapseNonce,
+  hiddenInline,
   open,
   allOpen,
   triageQuestions,
@@ -442,6 +469,8 @@ function OpenQuestionsContent({
   expanded: boolean;
   setExpanded: (update: SupportingCardUpdate) => void;
   autoCollapseNonce: number;
+  /** True when the bottom dock hid one or more triage/waiting questions already visible inline. */
+  hiddenInline: boolean;
   open: AgentQuestion[];
   allOpen: AgentQuestion[];
   triageQuestions: AgentQuestion[];
@@ -456,9 +485,6 @@ function OpenQuestionsContent({
   readOnly: boolean;
   forgeContext?: QuestionForgeContext | null;
 }) {
-  const toggle = useCallback(() => {
-    setExpanded(!expanded);
-  }, [expanded, setExpanded]);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalFocusedKey, setModalFocusedKey] = useState<string | null>(null);
   const openPostponedInModal = useCallback((questionId: string) => {
@@ -489,15 +515,16 @@ function OpenQuestionsContent({
     setModalOpen(false);
     setModalFocusedKey(null);
   }, [agentId, modalFocusedKey, serverId]);
-  const [showAnswered, setShowAnswered] = useState(false);
-  const toggleAnswered = useCallback(() => setShowAnswered((value) => !value), []);
+  const [answeredOverride, setAnsweredOverride] = useState<boolean | null>(null);
+  const [openedWhileHiddenInline, setOpenedWhileHiddenInline] = useState(false);
   const lastCollapseNonceRef = useRef(autoCollapseNonce);
   useEffect(() => {
     if (autoCollapseNonce === lastCollapseNonceRef.current) return;
     lastCollapseNonceRef.current = autoCollapseNonce;
     setModalOpen(false);
     setModalFocusedKey(null);
-    setShowAnswered(false);
+    setAnsweredOverride(null);
+    setOpenedWhileHiddenInline(false);
   }, [autoCollapseNonce]);
   const { canAnswer, answer } = useQuestionAnswer(serverId, agentId, readOnly);
   const {
@@ -569,8 +596,6 @@ function OpenQuestionsContent({
     allOpen.filter(isPostponed).length +
     subThreads.reduce((count, thread) => count + thread.open.filter(isPostponed).length, 0) +
     (subApprovals.length - subWaitingApprovals.length);
-  // Postponed questions and approvals stay in the expanded modal only and never unfold inside the
-  // card.
   const unansweredCount =
     open.length + triageQuestions.length + subOpenCount + subWaitingApprovals.length;
   const waitingSubThreads = useMemo(
@@ -599,12 +624,32 @@ function OpenQuestionsContent({
     () => (summary.pills.length > 0 ? <CardTriageStrip summary={summary} /> : null),
     [summary],
   );
-  // With nothing waiting there is nothing to unfold: the heading stays, without arrow. Postponed
-  // and answered questions stay reachable through a quiet heading button that opens the full view.
   const hasUnanswered = unansweredCount > 0;
-  const bodyVisible = expanded && hasUnanswered;
+  // When every active question in this dock is already visible inline in the chat above, keep the
+  // dock collapsed while scrolling instead of popping open answered/postponed rows, while still
+  // letting the owner open the card manually.
+  const hiddenInlineOnly = !hasUnanswered && hiddenInline;
+  useEffect(() => {
+    if (!hiddenInlineOnly) setOpenedWhileHiddenInline(false);
+  }, [hiddenInlineOnly]);
+  const hasBodyContent = hasUnanswered || postponedCount > 0 || allAnswered.length > 0;
+  const isExpanded = hiddenInlineOnly ? openedWhileHiddenInline : expanded;
+  const bodyVisible = isExpanded && hasBodyContent;
+  const toggle = useCallback(() => {
+    if (hiddenInlineOnly) setOpenedWhileHiddenInline((value) => !value);
+    else setExpanded(!expanded);
+  }, [expanded, hiddenInlineOnly, setExpanded]);
+  const defaultAnsweredOpen = !hasUnanswered;
+  const showAnswered = answeredOverride ?? defaultAnsweredOpen;
+  const toggleAnswered = useCallback(
+    () => setAnsweredOverride((current) => !(current ?? defaultAnsweredOpen)),
+    [defaultAnsweredOpen],
+  );
+  // TaskCardActions hides itself automatically when the collapsed card shrinks into a compact
+  // tile (width < 320), while full-width collapsed rows keep their right-hand modal button.
   const headingAction = buildQuestionsHeadingAction({
     hasUnanswered,
+    bodyVisible,
     postponedCount,
     answeredCount: allAnswered.length,
     sendingCount,
@@ -619,8 +664,8 @@ function OpenQuestionsContent({
               icon={hasUnanswered || postponedCount > 0 ? HEADING_ICON : ANSWERED_ICON}
               title="Questions"
               expanded={bodyVisible}
-              onPress={hasUnanswered ? toggle : openModal}
-              actionOnly={!hasUnanswered}
+              onPress={toggle}
+              fixed={!hasBodyContent}
               count={triage}
               testID="open-questions-toggle"
             />
@@ -676,11 +721,15 @@ function OpenQuestionsContent({
                   }
                 />
               ))}
+              {postponedCount > 0 ? (
+                <PostponedSummaryLine count={postponedCount} onPress={openModal} />
+              ) : null}
               <AnswersOnTheirWay scope={scope} />
-              {answered.length > 0 ? (
+              {allAnswered.length > 0 ? (
                 <AnsweredQuestions
                   serverId={serverId}
-                  answered={answered}
+                  answered={allAnswered}
+                  origins={lent.origins}
                   visible={showAnswered}
                   onToggle={toggleAnswered}
                 />

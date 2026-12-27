@@ -291,12 +291,21 @@ const orderedThreads = [
   thread("pinned", 1, 1, { labels: { [THREAD_PINNED_AT_LABEL]: day(5).toISOString() } }),
 ];
 
-it("sorts a folder's threads newest first, or by recent activity, below pins and around a thread dragged to third", async () => {
+it("sorts a folder's threads newest first, or by recent activity, around a thread dragged to third", async () => {
   const container = mountSidebar(orderedThreads, { threadOrder: "newest" });
+  // On standard themes, Pinned has its own section, so pinned threads sort normally in Threads.
   // The one that stopped with a problem leads either order: need comes before the clock.
-  expect(drawnThreads(container)).toEqual(["pinned", "asking", "newest", "placed", "busy"]);
+  expect(drawnThreads(container)).toEqual(["asking", "newest", "placed", "busy", "pinned"]);
   await setClock("recent");
-  expect(drawnThreads(container)).toEqual(["pinned", "asking", "busy", "placed", "newest"]);
+  expect(drawnThreads(container)).toEqual(["asking", "busy", "placed", "newest", "pinned"]);
+});
+
+it("keeps pinned threads first on docked themes", async () => {
+  dockLook();
+  const container = mountSidebar(orderedThreads, { threadOrder: "newest" });
+  expect(drawnThreads(container)).toEqual(["pinned", "newest", "busy", "placed", "asking"]);
+  await setClock("recent");
+  expect(drawnThreads(container)).toEqual(["pinned", "busy", "asking", "placed", "newest"]);
 });
 
 it.each([
@@ -328,7 +337,7 @@ it.each([
     expect(await sortItem("busy")).toBeNull();
     const item = await sortItem("placed");
     await act(async () => item!.click());
-    expect(drawnThreads(container)).toEqual(["pinned", "asking", "placed", "newest", "busy"]);
+    expect(drawnThreads(container)).toEqual(["asking", "placed", "newest", "busy", "pinned"]);
   },
 );
 
@@ -373,7 +382,7 @@ it("opens a folder's own menu at the mouse on a right click, and leaves a held f
 it("keeps the most urgent thread first until the setting asks for newest first", async () => {
   const container = mountSidebar(orderedThreads, {});
   await setClock("recent");
-  expect(drawnThreads(container)).toEqual(["pinned", "asking", "busy", "placed", "newest"]);
+  expect(drawnThreads(container)).toEqual(["asking", "busy", "placed", "newest", "pinned"]);
 });
 
 it("sorts By directory's threads by the same setting", () => {

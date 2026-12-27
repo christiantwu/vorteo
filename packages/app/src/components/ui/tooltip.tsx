@@ -438,11 +438,14 @@ export function TooltipTrigger({
   useEffect(() => {
     if (!ctx.open) touchPressedRef.current = false;
   }, [ctx.open]);
+  // A press puts the label away until the mouse leaves. When the press swaps the icon under the
+  // mouse, the browser reports the mouse as entering again, which would bring the label back.
+  const dismissedUntilLeaveRef = useRef(false);
   const handleHoverIn = useCallback(
     (e?: unknown) => {
       if (isCallable(onHoverIn)) onHoverIn(e);
       const hovering = ctx.interactive ? !ctx.touch || isHoverPointer(e) : isMousePointer(e);
-      if (hovering) {
+      if (hovering && !dismissedUntilLeaveRef.current) {
         openedByHoverRef.current = true;
         scheduleOpen();
       }
@@ -454,6 +457,7 @@ export function TooltipTrigger({
     (e?: unknown) => {
       if (isCallable(onHoverOut)) onHoverOut(e);
       openedByHoverRef.current = false;
+      dismissedUntilLeaveRef.current = false;
       const left = touchPressedRef.current ? isMousePointer(e) : isHoverPointer(e);
       if (!ctx.touch || left) close();
     },
@@ -482,6 +486,8 @@ export function TooltipTrigger({
   const handlePress = useCallback(
     (e: unknown) => {
       if (isCallable(onPress)) onPress(e);
+      const dismisses = !ctx.interactive || disabled || !ctx.openOnPress;
+      if (dismisses) dismissedUntilLeaveRef.current = openedByHoverRef.current;
       if (!ctx.interactive || disabled) {
         // A press dismisses the label even if the hover delay hasn't elapsed.
         if (ctx.open) close();

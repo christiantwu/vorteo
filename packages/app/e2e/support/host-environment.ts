@@ -18,9 +18,12 @@ const HOST_VARIABLES = new Set([
   "PASEO_LISTEN",
 ]);
 const HOST_VARIABLE_PREFIXES = ["PASEO_AGENT_"];
+// Without this exception the prefix filter strips the opt-in and Playwright skips both tests.
+const SPEC_SWITCHES = new Set(["PASEO_AGENT_STREAM_PERF_E2E"]);
 
 export function stripHostEnvironment(env: NodeJS.ProcessEnv = process.env): void {
   for (const key of Object.keys(env)) {
+    if (SPEC_SWITCHES.has(key)) continue;
     if (HOST_VARIABLES.has(key) || HOST_VARIABLE_PREFIXES.some((p) => key.startsWith(p))) {
       delete env[key];
     }
