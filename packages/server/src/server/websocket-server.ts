@@ -728,20 +728,45 @@ function agentMessageDisposition(
  */
 function keptAtFloor(
   messageQueue: Pick<MessageQueueService, "queueFollowedMessage">,
-  batch: { recipientId: string; prompt: AgentPromptInput; lastAttempt: boolean },
+  batch: {
+    recipientId: string;
+    prompt: AgentPromptInput;
+    lastAttempt: boolean;
+    onDispatch?: (disposition: PromptDispatchDisposition, acceptanceToken?: unknown) => void;
+  },
   logger: Pick<pino.Logger, "warn">,
 ) {
   return async (
     error: unknown,
-  ): Promise<{ disposition: "deferred"; skipped?: true } | { savedInQueue: Promise<boolean> }> => {
+  ): Promise<
+    | { disposition: "deferred"; skipped?: true }
+    | { savedInQueue: Promise<boolean>; takeAcceptanceToken?: () => unknown }
+  > => {
     if (!isAccountOrderHoldError(error) || error.billingCause !== "floor") throw error;
     if (typeof batch.prompt === "string") {
       try {
-        return await messageQueue.queueFollowedMessage(
+        let initialToken: unknown;
+        const { savedInQueue } = await messageQueue.queueFollowedMessage(
           batch.recipientId,
           automaticQueueItemId(),
           batch.prompt,
+          batch.onDispatch
+            ? {
+                onAccepted: (token) => {
+                  initialToken = token;
+                },
+                onRetryAccepted: (token) => batch.onDispatch?.("turn_started", token),
+              }
+            : undefined,
         );
+        return {
+          savedInQueue,
+          takeAcceptanceToken: () => {
+            const token = initialToken;
+            initialToken = undefined;
+            return token;
+          },
+        };
       } catch (saveError) {
         logger.warn(
           { err: saveError, agentId: batch.recipientId },

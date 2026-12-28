@@ -924,6 +924,433 @@ it("follows a saved message until a turn takes it or it is removed unsent", asyn
   }
 });
 
+it("notifies quota requeue and re-arms followed delivery when a requeued message runs productively", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-requeue-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  let attempt = 0;
+  let quotaHeld = false;
+  const requeuedIds: string[] = [];
+  let retryAcceptedCount = 0;
+  try {
+    service.onMessageQuotaRequeued((_agentId, item) => requeuedIds.push(item.id));
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => !quotaHeld,
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              attempt += 1;
+              yield { type: "turn_started", provider: "codex", turnId: `${prompt}-${attempt}` };
+              if (attempt === 1) {
+                quotaHeld = true;
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit reached",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: `${prompt}-${attempt}` };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    const followed = await service.queueFollowedMessage("agent", "auto-stop", "helper finished", {
+      onRetryAccepted: () => {
+        retryAcceptedCount += 1;
+      },
+    });
+    expect(await followed.savedInQueue).toBe(true);
+    await expect.poll(() => requeuedIds).toEqual(["auto-stop"]);
+    expect((await service.read("agent")).items.map((item) => item.id)).toEqual(["auto-stop"]);
+    expect(retryAcceptedCount).toBe(0);
+
+    // Release the quota hold: the requeued message delivers productively and fires onRetryAccepted.
+    quotaHeld = false;
+    service.wake("agent");
+    await expect.poll(() => retryAcceptedCount).toBe(1);
+    await expect.poll(async () => (await service.read("agent")).items).toEqual([]);
+  } finally {
+    service.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps followers alive across uncertain attempts until history repair, retry, or discard", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-uncertain-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  let mode: "uncertain" | "quota" | "ok" = "uncertain";
+  let retryAcceptedCount = 0;
+  try {
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => true,
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              if (mode === "uncertain") {
+                throw new Error("Stream ended before acceptance");
+              }
+              yield { type: "turn_started", provider: "codex", turnId: prompt };
+              if (mode === "quota") {
+                mode = "uncertain";
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: prompt };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    // 1) Uncertain initial attempt resolved via history acceptance settles savedInQueue(true).
+    const repaired = await service.queueFollowedMessage("agent", "uncertain-repair", "notice 1");
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    const repairedAttempt = (await service.read("agent")).items[0]!;
+    await store.settle({
+      agentId: "agent",
+      messageId: repairedAttempt.id,
+      attemptId:
+        repairedAttempt.delivery.status === "uncertain" ? repairedAttempt.delivery.attemptId : "",
+      outcome: { status: "accepted", turnId: "repaired-turn" },
+    });
+    expect(await repaired.savedInQueue).toBe(true);
+
+    // 2) Uncertain initial attempt discarded by owner settles savedInQueue(false).
+    const discarded = await service.queueFollowedMessage("agent", "uncertain-discard", "notice 2");
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    const snap = await service.read("agent");
+    await service.mutate("agent", {
+      kind: "resolve",
+      action: "discard",
+      operationId: "discard-uncertain",
+      messageId: "uncertain-discard",
+      expectedRevision: snap.items[0]!.revision,
+    });
+    expect(await discarded.savedInQueue).toBe(false);
+
+    // 3) Uncertain initial attempt retried by owner settles savedInQueue(true) on retry acceptance.
+    const retriedInitial = await service.queueFollowedMessage(
+      "agent",
+      "uncertain-retry",
+      "notice 2b",
+    );
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    mode = "ok";
+    const retrySnap = await service.read("agent");
+    await service.mutate("agent", {
+      kind: "resolve",
+      action: "retry",
+      operationId: "retry-uncertain",
+      messageId: "uncertain-retry",
+      expectedRevision: retrySnap.items[0]!.revision,
+    });
+    expect(await retriedInitial.savedInQueue).toBe(true);
+    await expect.poll(async () => (await service.read("agent")).items).toEqual([]);
+
+    // 4) Quota requeue followed by an uncertain retry still fires onRetryAccepted when repaired.
+    mode = "quota";
+    const retried = await service.queueFollowedMessage(
+      "agent",
+      "quota-then-uncertain",
+      "notice 3",
+      {
+        onRetryAccepted: () => {
+          retryAcceptedCount += 1;
+        },
+      },
+    );
+    expect(await retried.savedInQueue).toBe(true);
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("queued");
+    service.wake("agent");
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    const uncertainRetry = (await service.read("agent")).items[0]!;
+    await store.settle({
+      agentId: "agent",
+      messageId: uncertainRetry.id,
+      attemptId:
+        uncertainRetry.delivery.status === "uncertain" ? uncertainRetry.delivery.attemptId : "",
+      outcome: { status: "accepted", turnId: "repaired-retry" },
+    });
+    expect(retryAcceptedCount).toBe(1);
+  } finally {
+    service.close();
+    await service.read("agent").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("does not fire onRetryAccepted when a requeued followed notice is edited to unrelated text", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-edited-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  let attempt = 0;
+  let quotaHeld = false;
+  let retryAcceptedCount = 0;
+  try {
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => !quotaHeld,
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              attempt += 1;
+              yield { type: "turn_started", provider: "codex", turnId: `${prompt}-${attempt}` };
+              if (attempt === 1) {
+                quotaHeld = true;
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: `${prompt}-${attempt}` };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    const followed = await service.queueFollowedMessage("agent", "auto-edit", "helper finished", {
+      onRetryAccepted: () => {
+        retryAcceptedCount += 1;
+      },
+    });
+    expect(await followed.savedInQueue).toBe(true);
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("queued");
+
+    // Owner replaces the requeued notification with unrelated text while keeping the same ID.
+    const snap = await service.read("agent");
+    await service.mutate("agent", {
+      kind: "edit",
+      operationId: "edit-requeued",
+      messageId: "auto-edit",
+      text: "Unrelated owner prompt",
+      attachments: [],
+      expectedRevision: snap.items[0]!.revision,
+    });
+
+    quotaHeld = false;
+    service.wake("agent");
+    await expect.poll(async () => (await service.read("agent")).items).toEqual([]);
+    expect(retryAcceptedCount).toBe(0);
+  } finally {
+    service.close();
+    await service.read("agent").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("binds queued acceptance tokens before settlement across immediate rejection and immediate completion", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-token-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  interface Token {
+    outcome: "open" | "completed" | "canceled";
+  }
+  let activeToken: Token | null = null;
+  let releaseSettle!: () => void;
+  let settleEntered!: () => void;
+  let delayNextSettle = false;
+  const originalSettle = store.settle.bind(store);
+  vi.spyOn(store, "settle").mockImplementation(async (input) => {
+    if (delayNextSettle && input.outcome.status === "accepted") {
+      delayNextSettle = false;
+      settleEntered();
+      await new Promise<void>((resolve) => {
+        releaseSettle = resolve;
+      });
+    }
+    return originalSettle(input);
+  });
+  let mode: "reject-full" | "complete" = "reject-full";
+  const observedTokens: Token[] = [];
+  try {
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => true,
+          captureStopNoticeToken: () => {
+            activeToken = { outcome: "open" };
+            return activeToken;
+          },
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              yield { type: "turn_started", provider: "codex", turnId: `${prompt}-turn` };
+              if (mode === "reject-full") {
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: `${prompt}-turn` };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    // 1) Delayed settlement with immediate unproductive rejection while requeue is refused:
+    // the token captured at turn_started transitions to "canceled" before settlement finishes.
+    delayNextSettle = true;
+    const entered1 = new Promise<void>((resolve) => {
+      settleEntered = resolve;
+    });
+    const rejected = await service.queueFollowedMessage("agent", "late-reject", "notice 1", {
+      onAccepted: (token) => {
+        if (token) observedTokens.push(token as Token);
+      },
+    });
+    await entered1;
+    expect(activeToken).toEqual({ outcome: "open" });
+    // Simulate unproductive quota rejection occurring before store.settle commits.
+    activeToken!.outcome = "canceled";
+    // Refused requeue (e.g. queue full) leaves no second clearing callback; token still carries "canceled".
+    vi.spyOn(store, "requeueQuotaRejected").mockResolvedValueOnce(null);
+    releaseSettle();
+    expect(await rejected.savedInQueue).toBe(true);
+    expect(observedTokens[0]).toEqual({ outcome: "canceled" });
+
+    // 2) Delayed settlement with immediate normal turn completion before settlement commits:
+    // the token captured at turn_started carries "completed" when acceptance fires.
+    mode = "complete";
+    delayNextSettle = true;
+    const entered2 = new Promise<void>((resolve) => {
+      settleEntered = resolve;
+    });
+    const completed = await service.queueFollowedMessage("agent", "late-complete", "notice 2", {
+      onAccepted: (token) => {
+        if (token) observedTokens.push(token as Token);
+      },
+    });
+    await entered2;
+    activeToken!.outcome = "completed";
+    releaseSettle();
+    expect(await completed.savedInQueue).toBe(true);
+    expect(observedTokens[1]).toEqual({ outcome: "completed" });
+  } finally {
+    vi.restoreAllMocks();
+    service.close();
+    await service.read("agent").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("persists followed messages after close without registering leaked listeners", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-closed-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  const subscribeSpy = vi.spyOn(service, "subscribe");
+  const acceptedSpy = vi.spyOn(service, "onMessageAccepted");
+  const attemptSpy = vi.spyOn(service, "onAttemptEnded");
+  try {
+    service.close();
+    await service.queueFollowedMessage("agent", "after-close", "late notice", {
+      onRetryAccepted: () => {},
+    });
+    // Durable shutdown delivery semantics preserved: item is persisted on disk.
+    const snapshot = await service.read("agent");
+    expect(snapshot.items.map((item) => ({ id: item.id, text: item.text }))).toEqual([
+      { id: "after-close", text: "late notice" },
+    ]);
+    // Zero listeners registered after close().
+    expect(subscribeSpy).not.toHaveBeenCalled();
+    expect(acceptedSpy).not.toHaveBeenCalled();
+    expect(attemptSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 it.each(["switch first", "floor first"])(
   "a message held by a waiting switch and a floor goes out once, in order, after both (%s)",
   async (order) => {

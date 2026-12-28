@@ -73,6 +73,10 @@ export interface QueueDeliveryPort {
   turnRunning?(agentId: string): boolean;
   /** A restart ended the switch this thread had asked for; it stays on its account. */
   switchDropped?(agentId: string): void;
+  /** Captures an opaque per-turn token synchronously at `turn_started` before settlement writes. */
+  captureAcceptanceToken?(agentId: string, turnId?: string): unknown;
+  /** A delivery stream finished for `messageId`; `requeued` is true when returned on quota limit. */
+  onAttemptEnded?(agentId: string, messageId: string, requeued: boolean): void;
   changed(snapshot: QueueSnapshot): void;
   failed(error: unknown, agentId: string): void;
 }
@@ -143,6 +147,21 @@ export class QueueDeliveryWorker {
   private readonly admissionVersions = new Map<string, number>();
   private readonly stopVersions = new Map<string, number>();
   private readonly holdWakes = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly delivering = new Map<string, number>();
+  private readonly pendingAcceptanceTokens = new Map<string, unknown>();
+
+  /** True while a delivery stream is actively consuming events for `(agentId, messageId)`. */
+  isDelivering(agentId: string, messageId: string): boolean {
+    return (this.delivering.get(`${agentId}:${messageId}`) ?? 0) > 0;
+  }
+
+  /** Consumes the acceptance token captured at `turn_started` for `(agentId, messageId)`. */
+  takeAcceptanceToken(agentId: string, messageId: string): unknown {
+    const key = `${agentId}:${messageId}`;
+    const token = this.pendingAcceptanceTokens.get(key);
+    this.pendingAcceptanceTokens.delete(key);
+    return token;
+  }
 
   private unavailable(agentId: string): boolean {
     return (
@@ -683,63 +702,86 @@ export class QueueDeliveryWorker {
     attemptId: string,
     stream: AsyncGenerator<AgentStreamEvent>,
   ): Promise<boolean> {
+    const key = `${agentId}:${item.id}`;
+    this.delivering.set(key, (this.delivering.get(key) ?? 0) + 1);
     let accepted = false;
     let hadToolCall = false;
+    let requeued = false;
     let turnFailure: { error: string; code?: string; unproductive: boolean } | null = null;
     try {
-      for await (const event of stream) {
-        if (event.type === "timeline" && event.item.type === "tool_call") {
-          hadToolCall = true;
+      try {
+        for await (const event of stream) {
+          if (event.type === "timeline" && event.item.type === "tool_call") {
+            hadToolCall = true;
+          }
+          if (event.type === "turn_failed") {
+            turnFailure = {
+              error: event.error,
+              code: event.code,
+              unproductive: event.usageLimit?.unproductive === true,
+            };
+          }
+          if (event.type !== "turn_started" || accepted) continue;
+          const acceptanceToken = this.port.captureAcceptanceToken?.(agentId, event.turnId);
+          if (acceptanceToken !== undefined) {
+            this.pendingAcceptanceTokens.set(key, acceptanceToken);
+          }
+          const snapshot = await this.store.settle({
+            agentId,
+            messageId: item.id,
+            attemptId,
+            outcome: { status: "accepted", turnId: event.turnId ?? null },
+          });
+          accepted = true;
+          this.port.changed(snapshot);
         }
-        if (event.type === "turn_failed") {
-          turnFailure = {
-            error: event.error,
-            code: event.code,
-            unproductive: event.usageLimit?.unproductive === true,
-          };
+      } catch (error) {
+        if (accepted) {
+          this.port.failed(error, agentId);
+          return false;
         }
-        if (event.type !== "turn_started" || accepted) continue;
-        const snapshot = await this.store.settle({
-          agentId,
-          messageId: item.id,
-          attemptId,
-          outcome: { status: "accepted", turnId: event.turnId ?? null },
-        });
-        accepted = true;
-        this.port.changed(snapshot);
-      }
-    } catch (error) {
-      if (accepted) {
-        this.port.failed(error, agentId);
+        this.port.changed(
+          await this.store.settle({
+            agentId,
+            messageId: item.id,
+            attemptId,
+            outcome: unacceptedOutcome(error),
+          }),
+        );
         return false;
       }
-      this.port.changed(
-        await this.store.settle({
+      if (accepted && turnFailure !== null) {
+        const result = await this.handleAcceptedTurnFailure(
           agentId,
-          messageId: item.id,
+          item.id,
           attemptId,
-          outcome: unacceptedOutcome(error),
-        }),
-      );
-      return false;
+          turnFailure,
+          hadToolCall,
+        );
+        requeued = result.requeued;
+        return false;
+      }
+      if (!accepted) {
+        this.port.changed(
+          await this.store.settle({
+            agentId,
+            messageId: item.id,
+            attemptId,
+            outcome: {
+              status: "uncertain",
+              reason: "The provider stream ended without confirming acceptance.",
+            },
+          }),
+        );
+      }
+      return accepted;
+    } finally {
+      this.pendingAcceptanceTokens.delete(key);
+      const remaining = (this.delivering.get(key) ?? 1) - 1;
+      if (remaining > 0) this.delivering.set(key, remaining);
+      else this.delivering.delete(key);
+      this.port.onAttemptEnded?.(agentId, item.id, requeued);
     }
-    if (accepted && turnFailure !== null) {
-      return this.handleAcceptedTurnFailure(agentId, item.id, attemptId, turnFailure, hadToolCall);
-    }
-    if (!accepted) {
-      this.port.changed(
-        await this.store.settle({
-          agentId,
-          messageId: item.id,
-          attemptId,
-          outcome: {
-            status: "uncertain",
-            reason: "The provider stream ended without confirming acceptance.",
-          },
-        }),
-      );
-    }
-    return accepted;
   }
 
   private async handleAcceptedTurnFailure(
@@ -748,24 +790,24 @@ export class QueueDeliveryWorker {
     attemptId: string,
     turnFailure: { error: string; code?: string; unproductive: boolean },
     hadToolCall: boolean,
-  ): Promise<boolean> {
+  ): Promise<{ requeued: boolean }> {
     if (turnFailure.code === "quota_exhausted" && turnFailure.unproductive && !hadToolCall) {
       // An unproductive quota rejection never reached model work; return it cleanly to the queue.
       const requeued = await this.store.requeueQuotaRejected({ agentId, messageId, attemptId });
       if (requeued) {
         this.port.changed(requeued);
-        return false;
+        return { requeued: true };
       }
       await this.reportFailure(new Error(turnFailure.error), agentId);
-      return false;
+      return { requeued: false };
     }
     if (turnFailure.code === "quota_exhausted") {
       // Productive work ran before hitting quota: keep accepted, and let the quota hold pause remaining items.
-      return false;
+      return { requeued: false };
     }
     // Acceptance records delivery, not successful work. Keep dependent messages queued
     // until the agent can accept work again; never replay an already accepted prompt.
     await this.reportFailure(new Error(turnFailure.error), agentId);
-    return false;
+    return { requeued: false };
   }
 }
