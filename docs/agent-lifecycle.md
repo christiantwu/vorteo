@@ -539,7 +539,7 @@ agent worked in it just now, which rewrites the sidebar timestamp permanently â€
 
 ## The subagents track
 
-The sidebar lists what a thread started: Vorteo subagents as threads under it, provider subagents behind a separate **System sub-agents** line. A conversation has no card for them. On compact layouts one line above the cards counts them and opens the sidebar there. The subagents track (`packages/app/src/subagents/track.tsx`) is the one card left: it sits in a provider subagent's own activity and lists the helpers that one started.
+The sidebar lists what a thread started: Vorteo subagents as threads under it, provider subagents behind a separate **System sub-agents** line. A conversation has no card or strip for them; tapping the sidebar open reaches them on compact layouts as well. The subagents track (`packages/app/src/subagents/track.tsx`) is the one card left: it sits in a provider subagent's own activity and lists the helpers that one started.
 
 The rows combine two kinds of children:
 
