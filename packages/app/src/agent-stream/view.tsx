@@ -2534,6 +2534,11 @@ const stylesheet = StyleSheet.create((theme) => ({
   },
   bottomCardStack: {
     gap: CARD_GAP,
+    // Keep inline thread cards, Queue, and approval cards anchored right above the composer
+    // when the loaded transcript is shorter than the viewport height (native FlatList is inverted).
+    _web: {
+      marginTop: "auto",
+    },
   },
   syncingIndicator: {
     flexDirection: "row",
