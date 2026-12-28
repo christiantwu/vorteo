@@ -1,0 +1,7 @@
+### Fixed
+
+- Cleaned up the Open Questions modal top row across portrait, foldable, landscape, and desktop widths: the header now shows only waiting and postponed counts (dropping preview, timed, and answered totals) and replaces inline filter radio pills with a single header filter icon button that opens a dropdown menu.
+
+## Maintenance review
+
+Scope: `packages/app/src/open-questions/expanded-modal.tsx`, `packages/app/src/open-questions/expanded-modal-sections.browser.test.tsx`, and `packages/app/test-stubs/react-native-unistyles.ts`. `computeExpandedQuestionsSubtitle` now returns only waiting and postponed counts across every viewport width. `FilterPill` and `FilterStrip` are replaced by `FilterDropdownButton`, a single header icon button (`ListFilter`) with an active indicator dot and a `DropdownMenu` listing each narrowing filter with counts and checkmarks, keeping the header strictly on one row with zero second-row filter strips in portrait or unfolded foldable widths. Also added missing `StyleSheet.absoluteFill` and `absoluteFillObject` to `test-stubs/react-native-unistyles.ts` so desktop modal and menu overlays stay `position: absolute` during browser tests. Verified with 104 `open-questions` tests (including new Chromium landscape and portrait/Fold single-row tests), 10 `menu-overlay` Chromium tests, `oxlint`, `oxfmt`, and full 12-workspace `typecheck`. Not verified: live signed-in browser check on M2 until static web publication. README unchanged.
