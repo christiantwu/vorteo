@@ -16,6 +16,43 @@ export function git(repository, args) {
 const APP_MANIFEST = "packages/app/package.json";
 
 /**
+ * `live-dev sync` moves the live branch onto main when main already contains its changes. The
+ * first prefix keeps the commit it replaced, the second, under the same name, the main commit.
+ */
+export const LIVE_SYNC_BACKUP_PREFIX = "refs/vorteo/live-sync-backups/";
+export const LIVE_SYNC_LANDING_PREFIX = "refs/vorteo/live-sync-landings/";
+
+/** `run` executes Git with these arguments in the repository to check and throws when it fails. */
+function assertDeployedSourceIncluded(run, deployed, source) {
+  function succeeds(args) {
+    try {
+      run(args);
+      return true;
+    } catch (error) {
+      if (error.status === 1) return false;
+      throw error;
+    }
+  }
+  const isAncestor = (older, newer) => succeeds(["merge-base", "--is-ancestor", older, newer]);
+  if (isAncestor(deployed, source)) return;
+  // An interface published from the live branch keeps its lineage through the syncs that replaced it.
+  const replaced = run([
+    "for-each-ref",
+    "--format=%(refname)",
+    `--contains=${deployed}`,
+    LIVE_SYNC_BACKUP_PREFIX,
+  ]);
+  for (const backup of replaced.split("\n").filter(Boolean)) {
+    const landing = LIVE_SYNC_LANDING_PREFIX + backup.slice(LIVE_SYNC_BACKUP_PREFIX.length);
+    if (succeeds(["show-ref", "--verify", "--quiet", landing]) && isAncestor(landing, source))
+      return;
+  }
+  throw new Error(
+    `The deployed interface was built from ${deployed.slice(0, 12)}, which this source does not include. Integrate it and rebuild.`,
+  );
+}
+
+/**
  * How many commits `commit` carries after the commit that set its current version: the
  * release preparation commit, which is the one a `release-<version>` tag names. This is the
  * `+N` the interface shows beside a version, and the same count Live dev records
@@ -91,12 +128,8 @@ export function assertIntegratedSource(repository, integrationRef, previousCommi
     throw new Error("Primary builds require clean, committed integration source.");
   }
   const commit = git(repository, ["rev-parse", "HEAD"]);
-  if (previousCommit) {
-    execFileSync("git", ["merge-base", "--is-ancestor", previousCommit, commit], {
-      cwd: repository,
-      stdio: "pipe",
-    });
-  }
+  if (previousCommit)
+    assertDeployedSourceIncluded((args) => git(repository, args), previousCommit, commit);
   return commit;
 }
 
@@ -377,7 +410,11 @@ export async function verifyPublicationSource({
     const { gitDirectory } = await inspect(repository, { complete: requireComplete });
     run(["--git-dir", gitDirectory, "cat-file", "-e", `${sourceCommit}^{commit}`]);
     if (previousCommit)
-      run(["--git-dir", gitDirectory, "merge-base", "--is-ancestor", previousCommit, sourceCommit]);
+      assertDeployedSourceIncluded(
+        (args) => run(["--git-dir", gitDirectory, ...args]),
+        previousCommit,
+        sourceCommit,
+      );
   });
 }
 
