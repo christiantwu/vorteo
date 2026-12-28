@@ -4,6 +4,8 @@ Sharing lets the owner give other people, signed in with Google, authority over 
 
 Status on 2026-12-28: read-only sharing is built and off by default. The policy engine, store, session guard, Google sign-in, gateway, the owner's Sharing screen and the guest's reading page exist and are tested in isolation; see "Running it" for how an operator switches it on. No daemon has run with sharing on, and no live Google sign-in has been made. Sending messages, execution isolation, groups management and everything beyond reading are decisions, not shipped behavior.
 
+Sharing runs on macOS and Linux Hosts only: the daemon and gateway talk over a Unix socket file protected by its mode. On a Windows Host the configuration is refused and sharing stays off.
+
 ## Decisions
 
 Owner decisions of 2026-12-22 and 2026-12-23:

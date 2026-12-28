@@ -822,6 +822,8 @@ describe("relay external socket reconnect behavior", () => {
       // Enabled without a credential hash, then a complete file anyone in the group
       // could rewrite: each is off, with one warning.
       const file = join(paseoHome, "sharing", "config.json");
+      // Sharing needs a Unix socket path and file modes, so a Windows Host stays off.
+      if (process.platform === "win32") return;
       const complete = {
         enabled: true,
         googleClientId: "client.apps.googleusercontent.com",

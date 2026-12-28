@@ -42,68 +42,74 @@ function gatewayClient(socketPath: string, credential: string): GatewayLinkClien
   return client;
 }
 
-test("the link over a real Unix socket admits the gateway credential and closes any other", async () => {
-  const socketPath = join(socketHome(), "link.sock");
-  // A daemon that died left its socket file behind: bound, renamed aside so closing
-  // cannot unlink it, and put back with nothing listening.
-  const dead = createServer();
-  await new Promise<void>((resolve) => dead.listen(socketPath, resolve));
-  renameSync(socketPath, `${socketPath}.kept`);
-  await new Promise((resolve) => dead.close(resolve));
-  renameSync(`${socketPath}.kept`, socketPath);
+// The link is a Unix socket file with a mode; a Windows Host cannot run sharing.
+const unixOnly = test.skipIf(process.platform === "win32");
 
-  const events: ShareLinkEvent[] = [];
-  const admission: ShareLinkAdmission = {
-    beginSignIn: () => ({
-      status: "issued",
-      nonce: "pvsn.nonce",
-      expiresAt: "2030-01-01T00:00:00Z",
-    }),
-    completeSignIn: async () => ({ status: "refused", code: "sign_in_refused" }),
-    resolveSession: async () => ({ status: "refused", code: "sign_in_refused" }),
-    endSession: () => false,
-    dropLink: () => {},
-  };
-  const endpoint = new ShareLinkEndpoint({
-    admission,
-    credentialHash: hashGatewayCredential(CREDENTIAL),
-    attach: async () => {},
-    now: Date.now,
-    timers: systemTimers,
-    randomBytes,
-    onEvent: (event) => events.push(event),
-  });
-  const listener = new ShareLinkListener({ socketPath, socketMode: 0o600, endpoint });
-  cleanups.push(async () => {
+unixOnly(
+  "the link over a real Unix socket admits the gateway credential and closes any other",
+  async () => {
+    const socketPath = join(socketHome(), "link.sock");
+    // A daemon that died left its socket file behind: bound, renamed aside so closing
+    // cannot unlink it, and put back with nothing listening.
+    const dead = createServer();
+    await new Promise<void>((resolve) => dead.listen(socketPath, resolve));
+    renameSync(socketPath, `${socketPath}.kept`);
+    await new Promise((resolve) => dead.close(resolve));
+    renameSync(`${socketPath}.kept`, socketPath);
+
+    const events: ShareLinkEvent[] = [];
+    const admission: ShareLinkAdmission = {
+      beginSignIn: () => ({
+        status: "issued",
+        nonce: "pvsn.nonce",
+        expiresAt: "2030-01-01T00:00:00Z",
+      }),
+      completeSignIn: async () => ({ status: "refused", code: "sign_in_refused" }),
+      resolveSession: async () => ({ status: "refused", code: "sign_in_refused" }),
+      endSession: () => false,
+      dropLink: () => {},
+    };
+    const endpoint = new ShareLinkEndpoint({
+      admission,
+      credentialHash: hashGatewayCredential(CREDENTIAL),
+      attach: async () => {},
+      now: Date.now,
+      timers: systemTimers,
+      randomBytes,
+      onEvent: (event) => events.push(event),
+    });
+    const listener = new ShareLinkListener({ socketPath, socketMode: 0o600, endpoint });
+    cleanups.push(async () => {
+      endpoint.close();
+      await listener.close();
+    });
+    await listener.start();
+    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+
+    // A second listener finds this one answering and leaves its socket alone.
+    await expect(
+      new ShareLinkListener({ socketPath, socketMode: 0o600, endpoint }).start(),
+    ).rejects.toThrow("Another process is listening");
+
+    const gateway = gatewayClient(socketPath, CREDENTIAL);
+    await vi.waitFor(() => expect(gateway.isUp()).toBe(true));
+    await expect(gateway.beginSignIn("a".repeat(64))).resolves.toMatchObject({ status: "issued" });
+
+    const stranger = gatewayClient(socketPath, "not-the-gateway-credential-0123456789");
+    await vi.waitFor(() =>
+      expect(events).toContainEqual(
+        expect.objectContaining({ kind: "link_closed", reason: "bad_credential", wasReady: false }),
+      ),
+    );
+    expect(stranger.isUp()).toBe(false);
+    // The stranger's attempt did not disturb the gateway's link.
+    expect(gateway.isUp()).toBe(true);
+
     endpoint.close();
     await listener.close();
-  });
-  await listener.start();
-  expect(statSync(socketPath).mode & 0o777).toBe(0o600);
-
-  // A second listener finds this one answering and leaves its socket alone.
-  await expect(
-    new ShareLinkListener({ socketPath, socketMode: 0o600, endpoint }).start(),
-  ).rejects.toThrow("Another process is listening");
-
-  const gateway = gatewayClient(socketPath, CREDENTIAL);
-  await vi.waitFor(() => expect(gateway.isUp()).toBe(true));
-  await expect(gateway.beginSignIn("a".repeat(64))).resolves.toMatchObject({ status: "issued" });
-
-  const stranger = gatewayClient(socketPath, "not-the-gateway-credential-0123456789");
-  await vi.waitFor(() =>
-    expect(events).toContainEqual(
-      expect.objectContaining({ kind: "link_closed", reason: "bad_credential", wasReady: false }),
-    ),
-  );
-  expect(stranger.isUp()).toBe(false);
-  // The stranger's attempt did not disturb the gateway's link.
-  expect(gateway.isUp()).toBe(true);
-
-  endpoint.close();
-  await listener.close();
-  expect(() => statSync(socketPath)).toThrow();
-});
+    expect(() => statSync(socketPath)).toThrow();
+  },
+);
 
 test("the gateway process refuses to start without its secrets and names no value", async () => {
   const env = {
