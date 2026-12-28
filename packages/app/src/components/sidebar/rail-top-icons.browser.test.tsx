@@ -2,6 +2,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
+import { clearQuestionFocusRequest, useQuestionFocusRequest } from "@/open-questions/focus-request";
 import { usePanelStore } from "@/stores/panel-store";
 import { isSectionExpanded } from "./global-card-shell";
 import { SidebarRailTopIcons } from "./rail-top-icons";
@@ -62,6 +63,7 @@ beforeEach(() => {
   mocks.navigate.mockReset();
   mocks.openGraphs.mockReset();
   mocks.openBuildQueue.mockReset();
+  clearQuestionFocusRequest();
   mocks.questions = { count: 105, fault: true, postponed: 1, state: "error" };
 });
 
@@ -139,6 +141,13 @@ describe("SidebarRailTopIcons", () => {
       // Very short window keeps Questions under Search while leaving room for projects.
       await page.viewport(1280, 500);
       await expect.poll(ids).toEqual(["sidebar-rail-questions"]);
+
+      // Clicking Questions in the collapsed rail opens the global modal instead of navigating to /questions.
+      act(() => {
+        container.querySelector<HTMLElement>('[data-testid="sidebar-rail-questions"]')?.click();
+      });
+      expect(useQuestionFocusRequest.getState()).toEqual({ open: true, requestedKey: null });
+      expect(mocks.navigate).not.toHaveBeenCalledWith("/questions");
 
       // Zero open questions swaps the count bubble for the rounder checkmark icon.
       mocks.questions = { count: 0, fault: false, postponed: 2, state: null };

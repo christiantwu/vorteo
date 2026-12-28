@@ -1,4 +1,3 @@
-import { router } from "expo-router";
 import { ArrowUpRight, Maximize2 } from "lucide-react-native";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Text, View, type GestureResponderEvent } from "react-native";
@@ -695,30 +694,6 @@ function useGlobalQuestionList(
   return { list, views, entries, ...globalListSummary(list), next, overlay };
 }
 
-const renderLargeFullPageIcon = (color: string) => <Maximize2 size={19} color={color} />;
-
-/** Opens the full-page Open questions view from the modal header. */
-function FullPageQuestionsButton({ onPress }: { onPress: () => void }) {
-  const docked = useIsDockedChrome();
-  return (
-    <Tooltip enabledOnDesktop enabledOnMobile={false}>
-      <TooltipTrigger asChild>
-        <Button
-          variant="ghost"
-          size="sm"
-          leftIcon={docked ? Maximize2 : renderLargeFullPageIcon}
-          onPress={onPress}
-          accessibilityLabel="Open all open questions as a full page"
-          testID="global-open-questions-full-page"
-        />
-      </TooltipTrigger>
-      <TooltipContent side="bottom">
-        <TooltipText label="Full page" />
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
 /** The All open questions modal over the global list, optionally opened on one question. */
 function GlobalOpenQuestionsModal({
   threads,
@@ -740,14 +715,6 @@ function GlobalOpenQuestionsModal({
     onBeforeNavigate?.();
   }, [onBeforeNavigate, onClose]);
   const { entries, overlay } = useGlobalQuestionList(threads, approvals, beforeModalNavigate);
-  const openFullPage = useCallback(() => {
-    beforeModalNavigate();
-    router.navigate("/questions");
-  }, [beforeModalNavigate]);
-  const headerActions = useMemo(
-    () => <FullPageQuestionsButton onPress={openFullPage} />,
-    [openFullPage],
-  );
   return (
     <ExpandedOpenQuestionsModal
       visible={visible}
@@ -758,13 +725,12 @@ function GlobalOpenQuestionsModal({
       postponedOpen={false}
       leadingContent={overlay}
       initialFocusedKey={initialFocusedKey}
-      headerActions={headerActions}
       testID="global-open-questions-modal"
     />
   );
 }
 
-function RequestedQuestionModalBody({ focusedKey }: { focusedKey: string }) {
+function RequestedQuestionModalBody({ focusedKey }: { focusedKey: string | null }) {
   const threads = useThreadQuestions();
   const approvals = useThreadApprovals();
   return (
@@ -779,12 +745,14 @@ function RequestedQuestionModalBody({ focusedKey }: { focusedKey: string }) {
 }
 
 /**
- * Opens All open questions on the question a notification tap named. Mounted at the app root,
- * because the sidebar card is not rendered on every screen. The list is read only while open.
+ * Opens All open questions from anywhere in the app (such as the collapsed sidebar rail or a
+ * notification tap). Mounted at the app root, because the sidebar card is not rendered on every
+ * screen. The list is read only while open.
  */
 export function RequestedQuestionModal() {
+  const open = useQuestionFocusRequest((state) => state.open);
   const requestedKey = useQuestionFocusRequest((state) => state.requestedKey);
-  return requestedKey ? <RequestedQuestionModalBody focusedKey={requestedKey} /> : null;
+  return open ? <RequestedQuestionModalBody focusedKey={requestedKey} /> : null;
 }
 
 export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate?: () => void }) {
