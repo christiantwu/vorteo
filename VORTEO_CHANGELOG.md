@@ -1,21 +1,24 @@
 # Vorteo changelog
 
-## 26.12.2701 - 2026-12-27
+## 26.12.2702 - 2026-12-27
 
 ### Maintenance
 
+- Browser tests that start a thread from a project's row open the row's menu first on touch screens and in narrow windows, where New thread now lives.
+- The terminal drawing test that compares hundreds of frames gets 90 seconds instead of 30, because it takes longer beside other test jobs.
 - The browser test of a phone's workspace menu confirms a rename with the Host, because the standard themes' phone header no longer shows the workspace's name.
 - The test that reads every app source file for unsafe style code gets 30 seconds instead of five, so it no longer fails on a busy computer.
 - The test of the Factory board waits until the board has its layout instead of a fixed 60 ms, so it no longer fails on a busy computer.
 
-### Fixes
-
-- `live-dev sync` records where the live work went before it rebuilds anything, so an interrupted rebuild cannot leave the published page stuck.
-- An interface published from the live branch can still be replaced after `live-dev sync` moves that branch onto main. Before, the publisher refused every later page because the published commit was no longer in the branch's history.
-- A button's label appears again when you point at it after pressing it. On buttons that change their icon while they work, such as **Refresh** in Usage, it could stay away once.
-
 ### Live tweaks
 
+- Hide sidebar Tasks flower on narrow touch sidebars (<360px) and fix touch expandable thread row indentation
+- Update demo-workspace and workspace-tab-switcher-rename Playwright expectations for shared card state and unified mobile menu
+- Enlarge Vorteo mark in mobile top toolbar (28px on standard themes, Strata unchanged) to optically match neighboring 20px icons
+- Overhaul mobile top toolbar on standard themes: tight margins, Vorteo logo, desktop tab icon, Search/Questions buttons, and move tab switcher into triple-dot menu
+- Raise raw mobile breakpoint to 800px (zoom-independent), restore 2-column Settings on unfolded Fold, resync Android status bar color on unfold, and unify card disclosure state across layout transitions
+- Add modal X hover state, align Questions columns, match inline Answered/Postponed headings, and hide Voice button when off
+- Fade sidebar section headings instead of ellipses, fix touch Pinned heading inset, align Active/All flush right, and record fade-over-ellipsis UX rule
 - In web conversations whose loaded messages are shorter than the viewport, inline thread cards, the Queue card, and permission cards now stay anchored directly above the message box instead of floating mid-screen. Applies across all themes including Strata.
 - On standard themes, the Questions modal now shows a compact rounded Filters search field right beside the header icons on both desktop and mobile instead of a separate toggleable search bar. Pressing Escape clears a non-empty filter before closing the modal; Strata themes keep their existing search header.
 - On standard-theme touch layouts, sidebar rows now show only the far-right menu button while placing New thread and Focus at the top of each row's menu (keeping inline Focus on running graph runs whose menu only offers Stop). ThreadSectionHeading hides Threads and centers Active/All when narrow without flickering on sticky mount, SidebarStickyShortcuts appears as soon as scrolling reaches Active/All, and the sticky shortcut bar stays strictly single-row prioritizing Dashboard, Graphs, Pinned, and Questions.
@@ -36,9 +39,16 @@
 
 ### Documentation
 
+- The feature list describes the phone toolbar with its tab menu, the phone layout up to 800 pixels, two-column Settings on an unfolded foldable, cards that keep their state across layouts, and fading section headings.
 - The feature list now says that Questions always opens as one window, that the standard themes use a one-line phone header without the tools button, that a phone conversation has no line for its started threads, and that the phone layout applies below 640 points.
 - The feature list describes the single-column Questions page, the Postponed part inside a thread's card, the one-button touch rows, the one-line shortcut row and the Android app that turns with the device.
 - The feature list says correctly where postponed questions wait, where Terminal and Scripts are on a phone, how a phone conversation shows sub-threads at work, when the Filters field appears, and how tall the dictation bar's fade is.
+
+### Fixes
+
+- `live-dev sync` records where the live work went before it rebuilds anything, so an interrupted rebuild cannot leave the published page stuck.
+- An interface published from the live branch can still be replaced after `live-dev sync` moves that branch onto main. Before, the publisher refused every later page because the published commit was no longer in the branch's history.
+- A button's label appears again when you point at it after pressing it. On buttons that change their icon while they work, such as **Refresh** in Usage, it could stay away once.
 
 ## 26.12.2700 - 2026-12-27
 

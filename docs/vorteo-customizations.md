@@ -1,6 +1,26 @@
 # Vorteo customizations beyond Paseo
 
-Maintenance review (2026-12-27): Scope: preparation of the beta after 26.12.2700 from the batch this Lab installs first. It carries Questions as one window in one column, with its Filters field, thread names and folded Postponed part; the phone layout up to 640 points for a foldable's front screen; the one-line phone header of the standard themes; one menu button on touch sidebar rows and the one-line shortcut row; cards kept above the message box; the dictation and attachment repairs; the Android install manifests without a portrait lock; the repair of button labels after a press; and page publishing that survives a live sync. The preparation itself changes only versions, the changelog and this inventory.
+Maintenance review (2026-12-27): Scope: preparation of the beta after 26.12.2700 from the batch this Lab installs first. It takes the place of 26.12.2701, which was prepared but never installed or released. It carries Questions as one window in one column; the phone layout below 800 pixels; the phone toolbar of the standard themes with its tab menu; one menu button on touch sidebar rows; section headings that fade; cards that keep one open or closed state across layouts, with panel storage version 22; cards kept above the message box; the dictation and attachment repairs; the Android install manifests without a portrait lock and the status bar color after a fold; the repair of button labels after a press; and page publishing that survives a live sync. The preparation itself changes only versions, the changelog and this inventory.
+
+Maintenance review (2026-12-27): Scope: one shared browser test helper. The app is unchanged; the menu change that made the old lookup fail is in this same release.
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-batch2-sidebar-touch: Hide sidebar Tasks flower on narrow touch sidebars (<360px) and fix touch expandable thread row indentation
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-test-updates: Update demo-workspace and workspace-tab-switcher-rename Playwright expectations for shared card state and unified mobile menu
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-vorteo-mark-size: Enlarge Vorteo mark in mobile top toolbar (28px on standard themes, Strata unchanged) to optically match neighboring 20px icons
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-batch4-mobile-toolbar: Overhaul mobile top toolbar on standard themes: tight margins, Vorteo logo, desktop tab icon, Search/Questions buttons, and move tab switcher into triple-dot menu
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-batch3-breakpoint-cards: Raise raw mobile breakpoint to 800px (zoom-independent), restore 2-column Settings on unfolded Fold, resync Android status bar color on unfold, and unify card disclosure state across layout transitions
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-batch1-modals-voice: Add modal X hover state, align Questions columns, match inline Answered/Postponed headings, and hide Voice button when off
+
+Maintenance review (2026-12-27): Live tweak by 007c3dd3-batch5-sidebar-fades: Fade sidebar section headings instead of ellipses, fix touch Pinned heading inset, align Active/All flush right, and record fade-over-ellipsis UX rule
+
+Maintenance review (2026-12-27): Scope: one test's time limit. The terminal is unchanged.
+
+Maintenance review (2026-12-27): Scope: documentation only. Six feature entries follow the evening's seven interface changes of December 27.
 
 Maintenance review (2026-12-27): Scope: one browser test. The app is unchanged; the header change that made the old lookup fail is in this same release.
 
