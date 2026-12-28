@@ -113,8 +113,8 @@ test.describe("Workspace file change conflicts", () => {
     expect(new Uint8Array(await readFile(savedPath))).toEqual(content);
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(button).toBeVisible();
-    const bounds = await button.boundingBox();
-    expect(bounds?.height).toBeGreaterThanOrEqual(44);
+    // The touch size follows a frame after the window narrows.
+    await expect.poll(async () => (await button.boundingBox())?.height).toBeGreaterThanOrEqual(44);
     await page.screenshot({ path: testInfo.outputPath("binary-download-mobile.png") });
   });
 

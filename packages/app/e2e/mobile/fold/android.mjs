@@ -40,9 +40,11 @@ function stateId(name) {
 }
 
 async function expectLayout(posture) {
+  // Compact layout applies below 800dp raw width, so OPENED requires an AVD at least 800dp wide.
   const compact = posture === "CLOSED";
-  const expectedId = compact ? "workspace-tab-switcher-trigger" : "workspace-tabs-scroll";
-  const unexpectedId = compact ? "workspace-tabs-scroll" : "workspace-tab-switcher-trigger";
+  const expectedId = compact ? "workspace-header-menu-trigger" : "workspace-tabs-scroll";
+  // Wide native headers also render workspace-header-menu-trigger, so only CLOSED forbids tabs-scroll.
+  const unexpectedId = compact ? "workspace-tabs-scroll" : null;
   const deadline = Date.now() + 15_000;
   let nodes = [];
   do {
@@ -59,7 +61,7 @@ async function expectLayout(posture) {
     nodes = data.nodes;
     if (
       nodes.some((node) => node.identifier === expectedId) &&
-      !nodes.some((node) => node.identifier === unexpectedId)
+      (!unexpectedId || !nodes.some((node) => node.identifier === unexpectedId))
     ) {
       writeFileSync(resolve(artifacts, `${posture}.json`), JSON.stringify(data, null, 2));
       console.log(`PASS: ${posture} uses ${compact ? "compact" : "wide"} workspace controls`);

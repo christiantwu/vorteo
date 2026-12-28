@@ -196,7 +196,8 @@ export const messageOutbox = new QueueOutbox(createOutboxStorage(), {
       attachment: attachment.metadata,
     });
     const binary = atob(base64);
-    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
     const result = await requireQueueClient(serverId).uploadFile({
       fileName: attachment.metadata.fileName ?? `${attachment.metadata.id}.bin`,
       mimeType: attachment.metadata.mimeType,

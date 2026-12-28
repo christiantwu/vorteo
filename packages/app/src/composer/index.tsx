@@ -2353,7 +2353,7 @@ function ComposerContentImpl({
         isAgentRunning={isAgentRunning}
         hasSendableContent={hasSendableContent}
         isCompact={isCompactLayout}
-        showVoice={mode.showVoice}
+        showVoice={mode.showVoice && voiceUnavailableMessage === null}
         buttonIconSize={buttonIconSize}
         handleToggleRealtimeVoice={handleToggleRealtimeVoice}
         isConnected={isConnected}
@@ -2377,6 +2377,7 @@ function ComposerContentImpl({
       realtimeVoiceButtonStyle,
       t,
       voiceToggleKeys,
+      voiceUnavailableMessage,
     ],
   );
 

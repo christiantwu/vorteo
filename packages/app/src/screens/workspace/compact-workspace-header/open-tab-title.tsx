@@ -3,10 +3,12 @@ import { View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { isTabTurnActive, resolveAgentLabel } from "@/agent-presentation";
 import { StatusMark } from "@/components/status-mark";
 import { FadingSingleLineText } from "@/components/ui/fading-single-line-text";
 import {
+  WorkspaceTabIcon,
   WorkspaceTabPresentationResolver,
   type WorkspaceTabPresentation,
 } from "@/screens/workspace/workspace-tab-presentation";
@@ -38,14 +40,38 @@ export function useTitleRepeatsWorkspace(
   });
 }
 
-/** What is open on a phone: the thread's title with its state, or the draft's, file's or tool's. */
+/** What is open on a phone: desktop tab icon + title on standard themes; status mark + title on Strata. */
 export function OpenTabTitle({ tab, serverId, workspaceId, testID }: OpenTabTitleProps) {
-  const renderPresentation = useCallback(
+  const { t } = useTranslation();
+  const docked = useIsDockedChrome();
+  const untitledLabel = t("sidebar.threads.untitled");
+  const renderDesktopStylePresentation = useCallback(
+    (presentation: WorkspaceTabPresentation) => {
+      const label = presentation.label.trim().length > 0 ? presentation.label : untitledLabel;
+      return (
+        <View style={styles.line}>
+          <WorkspaceTabIcon presentation={presentation} active size={16} backdrop="surface1" />
+          <FadingSingleLineText containerStyle={styles.clip} style={styles.title} testID={testID}>
+            {label}
+          </FadingSingleLineText>
+        </View>
+      );
+    },
+    [testID, untitledLabel],
+  );
+  const renderDockedPresentation = useCallback(
     ({ label, statusBucket }: WorkspaceTabPresentation) => (
       <TitleLine title={label} state={statusBucket} testID={testID} />
     ),
     [testID],
   );
+  if (!docked) {
+    return (
+      <WorkspaceTabPresentationResolver tab={tab} serverId={serverId} workspaceId={workspaceId}>
+        {renderDesktopStylePresentation}
+      </WorkspaceTabPresentationResolver>
+    );
+  }
   if (tab.target.kind === "agent") {
     return (
       <ThreadTitle
@@ -57,7 +83,7 @@ export function OpenTabTitle({ tab, serverId, workspaceId, testID }: OpenTabTitl
   }
   return (
     <WorkspaceTabPresentationResolver tab={tab} serverId={serverId} workspaceId={workspaceId}>
-      {renderPresentation}
+      {renderDockedPresentation}
     </WorkspaceTabPresentationResolver>
   );
 }

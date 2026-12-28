@@ -1611,15 +1611,20 @@ function MobileSidebar({
       placement.footerGlobals ? (
         <SidebarNavRows style={styles.scrollingNavGroup} onBeforeNavigate={closeSidebar} />
       ) : (
-        <View
-          style={styles.scrollingNavGroup}
-          onLayout={threadSections ? reportScrollingTopBlock : undefined}
-          testID="home-globals-panel"
-        >
-          <SidebarNavRows onBeforeNavigate={closeSidebar} />
-          <SidebarGlobalCards onBeforeNavigate={closeSidebar} />
+        <>
+          <View
+            style={[
+              styles.scrollingNavGroup,
+              threadSections && styles.scrollingNavGroupFlushBottom,
+            ]}
+            onLayout={threadSections ? reportScrollingTopBlock : undefined}
+            testID="home-globals-panel"
+          >
+            <SidebarNavRows onBeforeNavigate={closeSidebar} />
+            <SidebarGlobalCards onBeforeNavigate={closeSidebar} />
+          </View>
           {threadSections ? <ThreadSectionHeading /> : null}
-        </View>
+        </>
       ),
     [closeSidebar, placement.footerGlobals, threadSections],
   );
@@ -2112,15 +2117,17 @@ function DesktopSidebar({
     if (placement.fixedPanel) return undefined;
     if (placement.footerGlobals) return <SidebarNavRows style={styles.scrollingNavGroup} />;
     return (
-      <View
-        style={styles.scrollingNavGroup}
-        onLayout={reportScrollingTopBlock}
-        testID="home-globals-panel"
-      >
-        <SidebarNavRows />
-        <SidebarGlobalCards />
+      <>
+        <View
+          style={[styles.scrollingNavGroup, styles.scrollingNavGroupFlushBottom]}
+          onLayout={reportScrollingTopBlock}
+          testID="home-globals-panel"
+        >
+          <SidebarNavRows />
+          <SidebarGlobalCards />
+        </View>
         <ThreadSectionHeading />
-      </View>
+      </>
     );
   }, [placement.fixedPanel, placement.footerGlobals]);
   // Only this floating layout scrolls every page row and global section away with the list.
@@ -2424,6 +2431,9 @@ const styles = StyleSheet.create((theme) => ({
     gap: 2,
     paddingTop: theme.docked ? 0 : 2,
     paddingBottom: theme.spacing[1.5],
+  },
+  scrollingNavGroupFlushBottom: {
+    paddingBottom: 0,
   },
   // Guarantees the top workspace switcher always keeps at least 25% of vertical sidebar height.
   workspaceSection: {

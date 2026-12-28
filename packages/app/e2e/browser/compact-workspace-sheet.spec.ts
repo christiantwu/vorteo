@@ -5,12 +5,8 @@ import { expectComposerVisible } from "../support/helpers/composer";
 import { expectCompactSidebarOpen } from "../support/helpers/usage-sidebar-item";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
-import {
-  closeMobileAgentSidebar,
-  openMobileAgentSidebar,
-  selectSidebarStatusGrouping,
-} from "../support/helpers/sidebar";
-import { seedSubagent, showFinishedThread, sidebarThreadRow } from "../support/helpers/subagents";
+import { openMobileAgentSidebar } from "../support/helpers/sidebar";
+import { seedSubagent, showStartedThread, sidebarThreadRow } from "../support/helpers/subagents";
 import {
   closeSheet,
   expectOpenTabCount,
@@ -67,8 +63,8 @@ test("compact opens files in a sheet and started threads from the sidebar", asyn
       await expect(
         sheetHeader(page, "linked.ts").getByRole("button", { name: "Open as tab" }),
       ).toHaveCount(0);
-      await expectOpenTabCount(page, 1);
       await closeSheet(page, "linked.ts");
+      await expectOpenTabCount(page, 1);
     });
 
     await test.step("a sheet with unsaved edits closes only through the guarded close", async () => {
@@ -90,15 +86,11 @@ test("compact opens files in a sheet and started threads from the sidebar", asyn
       await closeSheet(page, "linked.ts");
     });
 
-    await test.step("the line for the threads it started opens the sidebar at them", async () => {
-      // Active lists no started threads, so the tap has to bring the folder list back.
+    await test.step("started threads open from the sidebar", async () => {
       await openMobileAgentSidebar(page);
-      await selectSidebarStatusGrouping(page);
-      await closeMobileAgentSidebar(page);
-      await page.getByTestId("threads-strip").filter({ visible: true }).click();
       await expectCompactSidebarOpen(page);
       const row = sidebarThreadRow(page, child.id);
-      await showFinishedThread(page, workspace.agentId, row);
+      await showStartedThread(page, workspace.agentId, row);
       await expect(row).toBeInViewport();
       await row.click();
       await expect(sheet(page, child.title)).toBeVisible();

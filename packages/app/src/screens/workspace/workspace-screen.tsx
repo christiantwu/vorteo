@@ -53,6 +53,8 @@ import { StreamTopOverlayProvider, supportsStreamTopOverlay } from "@/agent-stre
 import { workspaceMenuMark } from "@/screens/workspace/workspace-menu-mark";
 import {
   CompactWorkspaceHeader,
+  MobileHeaderQuickActions,
+  MobileHeaderTabsMenuSection,
   MobileWorkspaceTabSwitcher,
 } from "@/screens/workspace/compact-workspace-header";
 import { PhoneToolsButton } from "@/screens/workspace/compact-workspace-header/phone-tools-button";
@@ -3602,6 +3604,7 @@ function WorkspaceScreenContent({
     ],
   );
 
+  const showDockedPhoneTools = !commitInToolbar;
   const { activeTool: activePhoneTool, selectTool: handleSelectPhoneTool } = usePhoneTools({
     workspaceKey: persistenceKey,
     tabs: uiTabs,
@@ -3610,6 +3613,63 @@ function WorkspaceScreenContent({
     onCreateThread: handleCreateDraftTab,
     onCreateTerminal: handleCreateTerminal,
   });
+
+  const mobileTabMenuActions = useMemo(
+    () => ({
+      onCopyResumeCommand: handleCopyResumeCommand,
+      onCopyAgentId: handleCopyAgentId,
+      onCopyTerminalId: handleCopyTerminalId,
+      onCopyFilePath: handleCopyFilePath,
+      onReloadAgent: handleReloadAgent,
+      onRenameTab: handleRenameTab,
+      onCloseTab: handleCloseTabById,
+      onCloseTabsAbove: handleCloseTabsToLeft,
+      onCloseTabsBelow: handleCloseTabsToRight,
+      onCloseOtherTabs: handleCloseOtherTabs,
+    }),
+    [
+      handleCloseOtherTabs,
+      handleCloseTabById,
+      handleCloseTabsToLeft,
+      handleCloseTabsToRight,
+      handleCopyAgentId,
+      handleCopyFilePath,
+      handleCopyResumeCommand,
+      handleCopyTerminalId,
+      handleReloadAgent,
+      handleRenameTab,
+    ],
+  );
+
+  const mobileTabsSection = useMemo(
+    () =>
+      isMobile && !showDockedPhoneTools ? (
+        <MobileHeaderTabsMenuSection
+          tabs={tabs}
+          activeTabKey={activeTabKey}
+          serverId={normalizedServerId}
+          workspaceId={normalizedWorkspaceId}
+          createTerminalDisabled={createTerminalDisabled}
+          onCreateDraftTab={handleCreateDraftTab}
+          onCreateTerminal={handleCreateTerminal}
+          onSelectTab={handleSelectSwitcherTab}
+          actions={mobileTabMenuActions}
+        />
+      ) : undefined,
+    [
+      activeTabKey,
+      createTerminalDisabled,
+      handleCreateDraftTab,
+      handleCreateTerminal,
+      handleSelectSwitcherTab,
+      isMobile,
+      mobileTabMenuActions,
+      normalizedServerId,
+      normalizedWorkspaceId,
+      showDockedPhoneTools,
+      tabs,
+    ],
+  );
 
   const compactWorkspaceHeader = useMemo(
     () =>
@@ -3623,37 +3683,44 @@ function WorkspaceScreenContent({
           workspaceId={normalizedWorkspaceId}
           activeTab={activeTabDescriptor}
         >
-          <MobileWorkspaceTabSwitcher
-            tabs={tabs}
-            activeTabKey={activeTabKey}
-            normalizedServerId={normalizedServerId}
-            normalizedWorkspaceId={normalizedWorkspaceId}
-            onSelectSwitcherTab={handleSelectSwitcherTab}
-            createTerminalDisabled={createTerminalDisabled}
-            onCreateDraftTab={handleCreateDraftTab}
-            onCreateTerminal={handleCreateTerminal}
-            onCopyResumeCommand={handleCopyResumeCommand}
-            onCopyAgentId={handleCopyAgentId}
-            onCopyTerminalId={handleCopyTerminalId}
-            onCopyFilePath={handleCopyFilePath}
-            onReloadAgent={handleReloadAgent}
-            onRenameTab={handleRenameTab}
-            onCloseTab={handleCloseTabById}
-            onCloseTabsAbove={handleCloseTabsToLeft}
-            onCloseTabsBelow={handleCloseTabsToRight}
-            onCloseOtherTabs={handleCloseOtherTabs}
-          />
-          <PhoneToolsButton
-            serverId={normalizedServerId}
-            workspaceId={normalizedWorkspaceId}
-            activeTool={activePhoneTool}
-            showChanges={isGitCheckout}
-            createTerminalDisabled={createTerminalDisabled}
-            onSelectTool={handleSelectPhoneTool}
-          />
+          {showDockedPhoneTools ? (
+            <>
+              <MobileWorkspaceTabSwitcher
+                tabs={tabs}
+                activeTabKey={activeTabKey}
+                normalizedServerId={normalizedServerId}
+                normalizedWorkspaceId={normalizedWorkspaceId}
+                onSelectSwitcherTab={handleSelectSwitcherTab}
+                createTerminalDisabled={createTerminalDisabled}
+                onCreateDraftTab={handleCreateDraftTab}
+                onCreateTerminal={handleCreateTerminal}
+                onCopyResumeCommand={handleCopyResumeCommand}
+                onCopyAgentId={handleCopyAgentId}
+                onCopyTerminalId={handleCopyTerminalId}
+                onCopyFilePath={handleCopyFilePath}
+                onReloadAgent={handleReloadAgent}
+                onRenameTab={handleRenameTab}
+                onCloseTab={handleCloseTabById}
+                onCloseTabsAbove={handleCloseTabsToLeft}
+                onCloseTabsBelow={handleCloseTabsToRight}
+                onCloseOtherTabs={handleCloseOtherTabs}
+              />
+              <PhoneToolsButton
+                serverId={normalizedServerId}
+                workspaceId={normalizedWorkspaceId}
+                activeTool={activePhoneTool}
+                showChanges={isGitCheckout}
+                createTerminalDisabled={createTerminalDisabled}
+                onSelectTool={handleSelectPhoneTool}
+              />
+            </>
+          ) : (
+            <MobileHeaderQuickActions />
+          )}
           <WorkspaceHeaderMenuMobile
             normalizedServerId={normalizedServerId}
             normalizedWorkspaceId={normalizedWorkspaceId}
+            tabsSection={mobileTabsSection}
             showCreateBrowserTab={showCreateBrowserTab}
             createTerminalDisabled={createTerminalDisabled}
             onCreateTerminalWithProfile={handleCreateTerminalWithProfile}
@@ -3690,9 +3757,11 @@ function WorkspaceScreenContent({
       isMobile,
       isWorkspaceHeaderLoading,
       isWorkspaceHeaderSubtitleDistinct,
+      mobileTabsSection,
       normalizedServerId,
       normalizedWorkspaceId,
       showCreateBrowserTab,
+      showDockedPhoneTools,
       tabs,
       workspaceHeaderSubtitle,
       workspaceHeaderTitle,

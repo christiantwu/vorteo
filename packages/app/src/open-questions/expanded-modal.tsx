@@ -24,6 +24,9 @@ import { Button } from "@/components/ui/button";
 import { FadeText } from "@/components/ui/fade-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
+import { SearchField } from "@/components/ui/search-field";
+import { useIsWindowNarrowerThan, useWindowDimensions } from "@/appearance/interface-geometry";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
 import { i18n } from "@/i18n/i18next";
@@ -57,7 +60,17 @@ import {
   questionMediaCount,
 } from "./question-meta";
 
-const MODAL_ICON = <TaskCardIcon kind="question" />;
+/**
+ * Width of the desktop outline rail, plus the minimum window width (laptop-class >= 1080, keeping
+ * phones, tablets, and the unfolded Galaxy Fold single-column) and minimum workspace container
+ * width (>= 800 beside a sidebar) before showing the left rail.
+ */
+const RAIL_WIDTH = 300;
+export const QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH = 1080;
+export const QUESTIONS_RAIL_MIN_WIDTH = 800;
+
+const MODAL_ICON_DOCKED = <TaskCardIcon kind="question" />;
+const MODAL_ICON_STANDARD = <TaskCardIcon kind="question" size={20} />;
 const ThemedImageIcon = withUnistyles(ImageIcon);
 const ThemedClockIcon = withUnistyles(Clock);
 const ThemedTodoIcon = withUnistyles(ListTodo);
@@ -719,13 +732,17 @@ export function computeExpandedQuestionsSubtitle({
   entries,
   leadingCount = 0,
   answeredCount = 0,
+  compact = false,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   leadingCount?: number;
   answeredCount?: number;
+  compact?: boolean;
 }): string {
+  const base = computeCompactSubtitle(entries, leadingCount);
+  if (compact) return base;
   const bucketCounts = computeBucketCounts(entries);
-  const parts = [computeCompactSubtitle(entries, leadingCount)];
+  const parts = [base];
   if (bucketCounts.media > 0) parts.push(`${bucketCounts.media} with previews`);
   if (bucketCounts.timed > 0) parts.push(`${bucketCounts.timed} timed`);
   if (answeredCount > 0) parts.push(`${answeredCount} answered`);
@@ -750,6 +767,7 @@ function EmptyQuestionsState({
   answersLead,
   answeredCount,
   postponedCount,
+  balancedPadding = false,
   sendingScope,
   onResetFilters,
   emptyAction,
@@ -761,6 +779,8 @@ function EmptyQuestionsState({
   answersLead: boolean;
   answeredCount: number;
   postponedCount: number;
+  /** Use symmetric vertical padding when an outer container centers the illustration vertically. */
+  balancedPadding?: boolean;
   sendingScope?: AnswerScope;
   onResetFilters: () => void;
   emptyAction?: ReactNode;
@@ -785,7 +805,10 @@ function EmptyQuestionsState({
       ? `No open questions waiting · ${postponedCountLabel(postponedCount)}.`
       : "No open questions waiting.";
   return (
-    <View style={styles.emptyBox} testID="open-questions-empty">
+    <View
+      style={[styles.emptyBox, balancedPadding && styles.emptyBoxBalanced]}
+      testID="open-questions-empty"
+    >
       <AllCaughtUpIllustration />
       <View style={styles.emptyCopy}>
         <Text style={styles.emptyTitle}>All caught up</Text>
@@ -800,6 +823,7 @@ function EmptyQuestionsState({
 function EmptyWorkspaceSlot({
   showEmpty,
   centerEmpty,
+  viewportHeight = 0,
   hasEntries,
   hasSearchFilter,
   answersLead,
@@ -811,6 +835,8 @@ function EmptyWorkspaceSlot({
 }: {
   showEmpty: boolean;
   centerEmpty: boolean;
+  /** Measured scroll viewport height; reserves >=50% so secondary sections start halfway down. */
+  viewportHeight?: number;
   hasEntries: boolean;
   hasSearchFilter: boolean;
   answersLead: boolean;
@@ -820,15 +846,27 @@ function EmptyWorkspaceSlot({
   onResetFilters: () => void;
   emptyAction?: ReactNode;
 }) {
+  const docked = useIsDockedChrome();
+  const splitHalfHeight =
+    !docked && !centerEmpty && viewportHeight > 0 ? Math.round(viewportHeight * 0.5) : 0;
+  const splitHalfStyle = useMemo(
+    () =>
+      splitHalfHeight > 0
+        ? [styles.emptyHalfWrap, inlineUnistylesStyle({ minHeight: splitHalfHeight })]
+        : undefined,
+    [splitHalfHeight],
+  );
   if (!showEmpty) return null;
+  const wrapStyle = centerEmpty ? styles.emptyCenterWrap : splitHalfStyle;
   return (
-    <View style={centerEmpty ? styles.emptyCenterWrap : undefined}>
+    <View style={wrapStyle}>
       <EmptyQuestionsState
         hasEntries={hasEntries}
         hasSearchFilter={hasSearchFilter}
         answersLead={answersLead}
         answeredCount={answeredCount}
         postponedCount={postponedCount}
+        balancedPadding={!docked && (centerEmpty || splitHalfHeight > 0)}
         sendingScope={sendingScope}
         onResetFilters={onResetFilters}
         emptyAction={emptyAction}
@@ -1091,6 +1129,7 @@ function useQuestionJumps({
     registerCardNode,
     handleCardLayout,
     handleListLayout,
+    viewportHeight,
     endSpace,
     jumpToEntry,
     handleScroll,
@@ -1104,16 +1143,18 @@ function useQuestionJumps({
 function PostponedList({
   entries,
   open,
+  onToggle,
   activeKey,
   onOpen,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   open: boolean;
+  onToggle?: () => void;
   activeKey: string | null;
   onOpen: (key: string) => void;
 }) {
   return (
-    <PostponedSection count={entries.length} open={open}>
+    <PostponedSection count={entries.length} open={open} onToggle={onToggle}>
       {entries.map((entry) => (
         <RailItem
           key={entry.key}
@@ -1127,8 +1168,44 @@ function PostponedList({
   );
 }
 
-function showsRail(compact: boolean, queued: number, postponed: number, answered: number): boolean {
-  return !compact && (queued > 1 || postponed > 0 || answered > 0);
+export function useWorkspaceSingleColumn(): {
+  width: number;
+  singleColumn: boolean;
+  handleRootLayout: (event: LayoutChangeEvent) => void;
+} {
+  const compact = useIsCompactFormFactor();
+  const { width: windowWidth } = useWindowDimensions();
+  const [workspaceWidth, setWorkspaceWidth] = useState<number | null>(null);
+  const handleRootLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next > 0) setWorkspaceWidth((current) => (current === next ? current : next));
+  }, []);
+  const width = workspaceWidth ?? windowWidth;
+  return {
+    width,
+    singleColumn:
+      compact ||
+      windowWidth < QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH ||
+      width < QUESTIONS_RAIL_MIN_WIDTH,
+    handleRootLayout,
+  };
+}
+
+function showsChipsInList(
+  headerShowsFilters: boolean | undefined,
+  singleColumn: boolean,
+  hasFilterProp: boolean,
+): boolean {
+  return headerShowsFilters === undefined ? singleColumn || !hasFilterProp : !headerShowsFilters;
+}
+
+function showsRail(
+  singleColumn: boolean,
+  queued: number,
+  postponed: number,
+  answered: number,
+): boolean {
+  return !singleColumn && (queued > 1 || postponed > 0 || answered > 0);
 }
 
 function resolveEmptyLayout(input: {
@@ -1246,6 +1323,7 @@ function QuestionsRail({
   testID,
   filtered,
   postponed,
+  postponedVisible,
   answered,
   answeredOrigins,
   needle,
@@ -1253,11 +1331,13 @@ function QuestionsRail({
   activeAnsweredId,
   onJump,
   onOpenPostponed,
+  onTogglePostponed,
   onOpenAnswered,
 }: {
   testID: string;
   filtered: readonly ExpandedQuestionEntry[];
   postponed: readonly ExpandedQuestionEntry[];
+  postponedVisible: boolean;
   answered: readonly AgentQuestion[];
   answeredOrigins?: ReadonlyMap<string, string>;
   needle: string;
@@ -1265,6 +1345,7 @@ function QuestionsRail({
   activeAnsweredId: string | null;
   onJump: (key: string) => void;
   onOpenPostponed: (key: string) => void;
+  onTogglePostponed: () => void;
   onOpenAnswered: (questionId: string) => void;
 }) {
   return (
@@ -1283,12 +1364,15 @@ function QuestionsRail({
             onJump={onJump}
           />
         ))}
-        <PostponedList
-          entries={postponed}
-          open={needle !== ""}
-          activeKey={resolvedActiveKey}
-          onOpen={onOpenPostponed}
-        />
+        {postponedVisible ? (
+          <PostponedList
+            entries={postponed}
+            open
+            onToggle={onTogglePostponed}
+            activeKey={resolvedActiveKey}
+            onOpen={onOpenPostponed}
+          />
+        ) : null}
         <AnsweredRailList
           answered={answered}
           origins={answeredOrigins}
@@ -1311,7 +1395,6 @@ function useWorkspaceLists({
   initialFocusedKey,
   postponedOpen,
   answeredOpen,
-  leadingCount,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   answered: readonly AgentQuestion[];
@@ -1322,7 +1405,6 @@ function useWorkspaceLists({
   initialFocusedKey?: string | null;
   postponedOpen?: boolean;
   answeredOpen: boolean;
-  leadingCount: number;
 }) {
   const filtered = useMemo(
     () =>
@@ -1343,8 +1425,9 @@ function useWorkspaceLists({
       ),
     [answered, answeredOrigins, needle],
   );
-  const defaultPostponedOpen =
-    postponedOpen ?? (waitingCount(entries) === 0 && leadingCount === 0 && postponed.length > 0);
+  // Keep postponed questions collapsed by default even when zero waiting questions remain;
+  // explicit clicks, search matches, and postponed deep links still unfold them.
+  const defaultPostponedOpen = postponedOpen ?? false;
   const accordions = useSectionAccordions({
     active,
     initialFocusedKey,
@@ -1395,6 +1478,7 @@ export function ExpandedOpenQuestionsWorkspace({
   onResetFilterText,
   emptyAction,
   filter: filterProp,
+  headerShowsFilters,
   testID = "open-questions-modal",
 }: {
   serverId?: string;
@@ -1420,16 +1504,18 @@ export function ExpandedOpenQuestionsWorkspace({
    * workspace owns the filter and draws the chips at the top of its list.
    */
   filter?: QuestionFilter;
+  /** Explicit override from a modal header so filter chips are neither duplicated nor dropped. */
+  headerShowsFilters?: boolean;
   testID?: string;
 }) {
   const answeredServerId = serverId ?? entries[0]?.serverId;
-  const compact = useIsCompactFormFactor();
+  const { singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
   const fullScreenSheet = useIsInsideFullScreenSheet();
   const ownFilter = useQuestionFilter(entries);
   const filter = filterProp ?? ownFilter;
   // Wide layouts with a header put the chips there; otherwise they lead the list and scroll
   // away with it, so they never hold a fixed band above the first question.
-  const chipsInList = compact || !filterProp;
+  const chipsInList = showsChipsInList(headerShowsFilters, singleColumn, Boolean(filterProp));
   const needle = filterText.trim().toLowerCase();
   const {
     filtered,
@@ -1452,7 +1538,6 @@ export function ExpandedOpenQuestionsWorkspace({
     initialFocusedKey,
     postponedOpen,
     answeredOpen: answeredOpen === true,
-    leadingCount,
   });
 
   const resetBucket = filter.reset;
@@ -1466,6 +1551,7 @@ export function ExpandedOpenQuestionsWorkspace({
     registerCardNode,
     handleCardLayout,
     handleListLayout,
+    viewportHeight,
     endSpace,
     jumpToEntry,
     handleScroll,
@@ -1503,10 +1589,15 @@ export function ExpandedOpenQuestionsWorkspace({
       handleCardLayout(answeredJumpKey(questionId), y, height),
     [handleCardLayout],
   );
-  const showRail = showsRail(compact, filtered.length, postponed.length, filteredAnswered.length);
+  const showRail = showsRail(
+    singleColumn,
+    filtered.length,
+    postponedVisible ? postponed.length : 0,
+    filteredAnswered.length,
+  );
   const activeRailKey = showRail ? resolvedActiveKey : null;
   const activeAnsweredId = parseAnsweredJumpKey(activeRailKey);
-  const showPager = compact && filtered.length > 1;
+  const showPager = singleColumn && filtered.length > 1;
   const { hasWaitingEntries, showEmpty, centerEmpty, sendingInEmpty } = resolveEmptyLayout({
     entries,
     filteredCount: filtered.length,
@@ -1524,13 +1615,14 @@ export function ExpandedOpenQuestionsWorkspace({
     [centerEmpty, showPager],
   );
   return (
-    <View style={styles.root}>
+    <View style={styles.root} onLayout={handleRootLayout}>
       <View style={styles.workspace}>
         {showRail ? (
           <QuestionsRail
             testID={testID}
             filtered={filtered}
             postponed={postponed}
+            postponedVisible={postponedVisible}
             answered={filteredAnswered}
             answeredOrigins={answeredOrigins}
             needle={needle}
@@ -1538,6 +1630,7 @@ export function ExpandedOpenQuestionsWorkspace({
             activeAnsweredId={activeAnsweredId}
             onJump={jumpToEntry}
             onOpenPostponed={openPostponed}
+            onTogglePostponed={togglePostponed}
             onOpenAnswered={openAnswered}
           />
         ) : null}
@@ -1572,6 +1665,7 @@ export function ExpandedOpenQuestionsWorkspace({
             <EmptyWorkspaceSlot
               showEmpty={showEmpty}
               centerEmpty={centerEmpty}
+              viewportHeight={viewportHeight}
               hasEntries={hasWaitingEntries}
               hasSearchFilter={needle !== "" || filter.bucket !== "all"}
               answersLead={answeredOpen === true}
@@ -1618,15 +1712,48 @@ export function ExpandedOpenQuestionsWorkspace({
   );
 }
 
+/** Compact rounded filter pill placed on the right side of the modal header beside the close X. */
+function ModalFilterField({
+  value,
+  onChangeText,
+  testID,
+}: {
+  value: string;
+  onChangeText: (text: string) => void;
+  testID: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const expanded = focused || value !== "";
+  const fieldStyle = useMemo(
+    () => [styles.modalFilterField, expanded && styles.modalFilterFieldActive],
+    [expanded],
+  );
+  return (
+    <SearchField
+      value={value}
+      onChangeText={onChangeText}
+      onFocusChange={setFocused}
+      placeholder="Filters"
+      accessibilityLabel="Filter questions"
+      clearAccessibilityLabel="Clear filter"
+      style={fieldStyle}
+      testID={testID}
+      clearTestID={`${testID}-clear`}
+    />
+  );
+}
+
 /**
  * Large floating focus modal for working through many or complex Open Questions without
- * sidebar crowding. Pairs a header search bar and capability filter pills with a desktop
+ * sidebar crowding. Pairs a compact header filter field and capability filter pills with a desktop
  * jump-index rail and spacious decision cards.
  */
 export function ExpandedOpenQuestionsModal({
   visible,
   onClose,
   title = "Questions",
+  compactTitle,
+  threadTitle,
   serverId,
   entries,
   answered = EMPTY_ANSWERED,
@@ -1643,6 +1770,10 @@ export function ExpandedOpenQuestionsModal({
   visible: boolean;
   onClose: () => void;
   title?: string;
+  /** Short title used on narrow/compact modal headers instead of `title`. */
+  compactTitle?: string;
+  /** Thread title when opened for a single thread, distinguishing it from global All questions. */
+  threadTitle?: string;
   /** Extra header buttons, such as opening the full-page view. */
   headerActions?: ReactNode;
   serverId?: string;
@@ -1662,12 +1793,25 @@ export function ExpandedOpenQuestionsModal({
   const [filterText, setFilterText] = useState("");
   const [filterResetKey, setFilterResetKey] = useState(0);
   const compact = useIsCompactFormFactor();
+  const narrow = useIsWindowNarrowerThan(QUESTIONS_RAIL_MIN_WIDTH);
+  const compactHeader = compact || narrow;
   const filter = useQuestionFilter(entries);
 
   const resetFilterText = useCallback(() => {
     setFilterText("");
     setFilterResetKey((n) => n + 1);
   }, []);
+
+  useEffect(() => {
+    if (!visible) resetFilterText();
+  }, [resetFilterText, visible]);
+
+  const handleModalEscape = useCallback(() => {
+    if (filterText === "") return false;
+    setFilterText("");
+    setFilterResetKey((n) => n + 1);
+    return true;
+  }, [filterText]);
 
   const subtitleText = useMemo(
     () =>
@@ -1679,21 +1823,87 @@ export function ExpandedOpenQuestionsModal({
     [answered.length, entries, leadingCount],
   );
 
-  // One row: the counts sit beside the title, the chips fill the middle on a wide window, and
-  // search is an icon until it is wanted. With one question there is nothing to search or filter.
-  const searchable = entries.length + answered.length > 1;
+  // One row: the title and counts sit on the left, filter chips fill the middle on wide windows,
+  // and a compact rounded Filters field sits on the right beside the close X.
+  const searchable = entries.length + answered.length > 1 || filterText !== "";
   const compactSubtitle = computeCompactSubtitle(entries, leadingCount);
-  const inlineChips = !compact && filter.hasFilters ? filter.strip() : null;
+  const inlineChips = !compactHeader && filter.hasFilters ? filter.strip() : null;
+  const docked = useIsDockedChrome();
+  const resolvedSubtitle = compactHeader ? compactSubtitle : subtitleText;
+  const resolvedTitle = compactHeader ? (compactTitle ?? title) : title;
+  const hasInlineChips = Boolean(inlineChips);
+  const modalTitleContent = useMemo(() => {
+    if (threadTitle) {
+      return (
+        <View
+          style={[
+            styles.modalThreadTitleStack,
+            hasInlineChips && styles.modalThreadTitleStackWithChips,
+          ]}
+        >
+          <View style={styles.modalThreadTitleRow}>
+            <Text style={styles.modalHeaderTitle} numberOfLines={1}>
+              {title}
+            </Text>
+            {resolvedSubtitle ? (
+              <Text style={styles.modalHeaderSubtitle} numberOfLines={1}>
+                {resolvedSubtitle}
+              </Text>
+            ) : null}
+          </View>
+          <Text
+            style={styles.modalHeaderThreadName}
+            numberOfLines={1}
+            testID={`${testID}-thread-title`}
+          >
+            {threadTitle}
+          </Text>
+        </View>
+      );
+    }
+    if (!compactHeader) return undefined;
+    // Keep the compact global title ("All questions") intact and let only the count shrink.
+    return (
+      <View style={styles.modalThreadTitleRow}>
+        <Text style={styles.modalHeaderTitle} numberOfLines={1}>
+          {resolvedTitle}
+        </Text>
+        {resolvedSubtitle ? (
+          <Text style={styles.modalHeaderSubtitle} numberOfLines={1}>
+            {resolvedSubtitle}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }, [compactHeader, hasInlineChips, resolvedSubtitle, resolvedTitle, testID, threadTitle, title]);
+  const resolvedHeaderActions = useMemo(() => {
+    const showInlineFilter = !docked && searchable;
+    if (!showInlineFilter && !headerActions) return undefined;
+    return (
+      <>
+        {showInlineFilter ? (
+          <ModalFilterField
+            value={filterText}
+            onChangeText={setFilterText}
+            testID={`${testID}-search`}
+          />
+        ) : null}
+        {headerActions}
+      </>
+    );
+  }, [docked, filterText, headerActions, searchable, testID]);
   const header = useMemo(
     () => ({
       layout: "compact" as const,
-      leading: MODAL_ICON,
-      // A phone's row has room for the name and one count; the cards carry the rest.
-      title: compact ? "Questions" : title,
-      subtitle: compact ? compactSubtitle : subtitleText,
+      leading: docked ? MODAL_ICON_DOCKED : MODAL_ICON_STANDARD,
+      // Thread modals show the thread name under Questions; global modals keep "All questions"
+      // on narrow headers so thread-specific and global views are always distinct.
+      title: threadTitle ? `${title} · ${threadTitle}` : resolvedTitle,
+      ...(modalTitleContent ? { titleContent: modalTitleContent } : { subtitle: resolvedSubtitle }),
       ...(inlineChips ? { inline: inlineChips } : {}),
-      ...(headerActions ? { actions: headerActions } : {}),
-      ...(searchable
+      ...(resolvedHeaderActions ? { actions: resolvedHeaderActions } : {}),
+      // Strata (docked) keeps its original toggleable header search.
+      ...(docked && searchable
         ? {
             search: {
               placeholder: "Filter questions",
@@ -1705,14 +1915,16 @@ export function ExpandedOpenQuestionsModal({
         : {}),
     }),
     [
-      compact,
-      compactSubtitle,
+      docked,
       filterResetKey,
-      headerActions,
       inlineChips,
+      modalTitleContent,
+      resolvedHeaderActions,
+      resolvedSubtitle,
+      resolvedTitle,
       searchable,
-      subtitleText,
       testID,
+      threadTitle,
       title,
     ],
   );
@@ -1734,6 +1946,7 @@ export function ExpandedOpenQuestionsModal({
     <AdaptiveModalSheet
       visible={visible}
       onClose={onClose}
+      onEscape={docked ? undefined : handleModalEscape}
       header={header}
       compactFullScreen
       snapPoints={FULL_SHEET_SNAP_POINTS}
@@ -1760,6 +1973,7 @@ export function ExpandedOpenQuestionsModal({
         filterText={filterText}
         onResetFilterText={resetFilterText}
         filter={filter}
+        headerShowsFilters={Boolean(inlineChips)}
         testID={testID}
       />
     </AdaptiveModalSheet>
@@ -1774,6 +1988,55 @@ const styles = StyleSheet.create((theme) => ({
     gap: 0,
     flex: 1,
     minHeight: 0,
+  },
+  modalThreadTitleStack: {
+    flexShrink: 1,
+    minWidth: 0,
+    justifyContent: "center",
+  },
+  // Cap the title column when inline filter chips share the row so long thread names never hide them.
+  modalThreadTitleStackWithChips: {
+    maxWidth: 360,
+  },
+  modalThreadTitleRow: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: theme.spacing[2],
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  modalHeaderTitle: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+    flexShrink: 0,
+  },
+  modalHeaderSubtitle: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+    flexShrink: 1,
+  },
+  modalHeaderThreadName: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+    marginTop: 1,
+  },
+  modalFilterField: {
+    ...(isWeb ? {} : { flex: 0 }),
+    flexGrow: 0,
+    flexBasis: "auto",
+    flexShrink: 1,
+    width: { xs: 112, md: 180 },
+    minWidth: 96,
+    paddingVertical: theme.spacing[1],
+    paddingHorizontal: theme.spacing[3],
+    gap: theme.spacing[1.5],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.surface2,
+  },
+  // Give phone typing room when focused or non-empty while keeping the desktop width steady.
+  modalFilterFieldActive: {
+    width: { xs: 156, md: 180 },
   },
   root: {
     flex: 1,
@@ -1826,7 +2089,7 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
   },
   rail: {
-    width: 300,
+    width: RAIL_WIDTH,
     flexShrink: 0,
     borderRightWidth: theme.docked ? 1 : 0,
     borderRightColor: theme.colors.divider,
@@ -1929,8 +2192,13 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.medium,
   },
   // Phones give the question the screen: a narrow gutter, and the first card starts at the top.
+  // On wide standard themes, match the left rail's spacing[3] top inset so both columns align.
   mainContent: {
     padding: { xs: theme.spacing[2], md: theme.spacing[4] },
+    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.docked ? theme.spacing[4] : theme.spacing[3],
+    },
     paddingBottom: theme.spacing[8],
   },
   mainContentCentered: {
@@ -1938,6 +2206,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   mainContentWithPager: {
     padding: { xs: theme.spacing[2], md: theme.spacing[4] },
+    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.docked ? theme.spacing[4] : theme.spacing[3],
+    },
     // Clears the floating pager, so the last card's buttons are never under it.
     paddingBottom: theme.spacing[16],
   },
@@ -1983,6 +2255,10 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "center",
     alignItems: "center",
   },
+  emptyHalfWrap: {
+    justifyContent: "center",
+    alignItems: "center",
+  },
   decisionCard: {
     borderRadius: theme.borderRadius.lg,
     borderWidth: 1,
@@ -2013,6 +2289,10 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: theme.spacing[4],
     alignItems: "center",
     gap: theme.spacing[6],
+  },
+  emptyBoxBalanced: {
+    paddingTop: { xs: theme.spacing[12], md: theme.spacing[20] },
+    paddingBottom: { xs: theme.spacing[12], md: theme.spacing[20] },
   },
   emptyCopy: {
     alignItems: "center",

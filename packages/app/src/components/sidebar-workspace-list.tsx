@@ -103,6 +103,7 @@ import { getSidebarRowBackdrop } from "@/components/sidebar/sidebar-row-backdrop
 import { type GestureType } from "react-native-gesture-handler";
 import { WorkspaceRenameModal } from "@/components/workspace-rename-modal";
 import {
+  ChevronsRight,
   ExternalLink,
   Settings,
   MoreVertical,
@@ -249,6 +250,7 @@ import {
 } from "@/components/sidebar/indent";
 import { PinnedSectionRow } from "@/components/sidebar/pinned-section-row";
 import { SidebarFocusButton } from "@/sidebar-focus/focus-button";
+import { FOCUS_LABEL, NEW_THREAD_TITLE } from "@/folders-view/dialogs/words";
 import { reorderKeys, useSidebarTreeDrop } from "@/sidebar-drop/tree-drop";
 import {
   describeRootRow,
@@ -320,6 +322,7 @@ const WORKSPACE_STATUS_DOT_WIDTH = 14;
 // workspaces inside Factory and project folders sit one level further per step.
 const ThemedExternalLink = withUnistyles(ExternalLink);
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
+const ThemedChevronsRight = withUnistyles(ChevronsRight);
 const ThemedPlus = withUnistyles(Plus);
 const ThemedMoreVertical = withUnistyles(MoreVertical);
 const ThemedTrash2 = withUnistyles(Trash2);
@@ -578,6 +581,45 @@ const prBadgeStyles = StyleSheet.create((theme) => ({
   },
 }));
 
+function resolveProjectRowTrailingPlan(input: {
+  docked: boolean;
+  vortonTouch: boolean;
+  isMobileBreakpoint: boolean;
+  expanded: boolean;
+  hasWorktreeTarget: boolean;
+  hasRemoveProject: boolean;
+  onBeginWorkspaceSetup: () => void;
+  focusAction: (() => void) | null;
+}) {
+  const {
+    docked,
+    vortonTouch,
+    isMobileBreakpoint,
+    expanded,
+    hasWorktreeTarget,
+    hasRemoveProject,
+    onBeginWorkspaceSetup,
+    focusAction,
+  } = input;
+  const fillRow = !vortonTouch && !docked;
+  const menuAlwaysShown = platformIsNative || isMobileBreakpoint || vortonTouch;
+  const actionsAlwaysShown = expanded || menuAlwaysShown;
+  const collapseTouchActions = !docked && vortonTouch;
+  const menuNewThread =
+    collapseTouchActions && hasWorktreeTarget ? onBeginWorkspaceSetup : undefined;
+  const menuFocus = collapseTouchActions ? (focusAction ?? undefined) : undefined;
+  return {
+    fillRow,
+    menuAlwaysShown,
+    actionsAlwaysShown,
+    showInlineNew: hasWorktreeTarget && !collapseTouchActions,
+    showInlineFocus: focusAction !== null && !collapseTouchActions,
+    showKebab: Boolean(hasRemoveProject || menuNewThread || menuFocus),
+    menuNewThread,
+    menuFocus,
+  };
+}
+
 function ProjectRowTrailingActions({
   projectViewKey,
   displayName,
@@ -611,28 +653,32 @@ function ProjectRowTrailingActions({
 }) {
   const vortonTouch = useVortonTouch();
   const docked = useIsDockedChrome();
-  const fillRow = !vortonTouch && !docked;
-
-  // Touch and compact layouts have no hover, so their actions always show. Elsewhere CSS reveals
-  // them while the project row is hovered; an expanded project keeps New workspace shown.
-  const menuAlwaysShown = platformIsNative || isMobileBreakpoint || vortonTouch;
-  const actionsAlwaysShown = expanded || menuAlwaysShown;
+  const plan = resolveProjectRowTrailingPlan({
+    docked,
+    vortonTouch,
+    isMobileBreakpoint,
+    expanded,
+    hasWorktreeTarget: worktreeTarget !== null,
+    hasRemoveProject: onRemoveProject !== undefined,
+    onBeginWorkspaceSetup,
+    focusAction: focus.buttonAction,
+  });
   const buttons = (
     <>
-      {worktreeTarget ? (
+      {plan.showInlineNew ? (
         <NewWorktreeButton
           displayName={displayName}
           onPress={onBeginWorkspaceSetup}
-          revealOnHover={!actionsAlwaysShown}
+          revealOnHover={!plan.actionsAlwaysShown}
           showShortcutHint={isProjectActive}
           testID={`sidebar-project-new-worktree-${projectViewKey}`}
         />
       ) : null}
-      {onRemoveProject ? (
+      {plan.showKebab ? (
         <View
           style={[
-            fillRow && styles.projectActionSlotFullHeight,
-            !menuAlwaysShown && styles.projectActionReveal,
+            plan.fillRow && styles.projectActionSlotFullHeight,
+            !plan.menuAlwaysShown && styles.projectActionReveal,
           ]}
         >
           <ProjectKebabMenu
@@ -641,13 +687,15 @@ function ProjectRowTrailingActions({
             settingsTarget={settingsTarget}
             factoryNotice={factoryNotice}
             projectPath={projectPath}
+            onNewThread={plan.menuNewThread}
+            onFocus={plan.menuFocus}
             onRemoveProject={onRemoveProject}
             removeProjectStatus={removeProjectStatus}
             removeProjectBlockedReason={removeProjectBlockedReason}
           />
         </View>
       ) : null}
-      {focus.buttonAction ? (
+      {plan.showInlineFocus && focus.buttonAction ? (
         <SidebarFocusButton
           name={displayName}
           onPress={focus.buttonAction}
@@ -660,14 +708,22 @@ function ProjectRowTrailingActions({
     <View
       style={[
         styles.projectTrailingActions,
-        fillRow ? styles.projectTrailingActionsFullHeight : styles.projectTrailingActionsVorton,
+        plan.fillRow
+          ? styles.projectTrailingActionsFullHeight
+          : styles.projectTrailingActionsVorton,
       ]}
     >
-      {fillRow ? <SidebarRowFullHeightActions>{buttons}</SidebarRowFullHeightActions> : buttons}
+      {plan.fillRow ? (
+        <SidebarRowFullHeightActions>{buttons}</SidebarRowFullHeightActions>
+      ) : (
+        buttons
+      )}
     </View>
   );
 }
 
+const newThreadLeadingIcon = <ThemedPlus size={14} uniProps={foregroundMutedColorMapping} />;
+const focusLeadingIcon = <ThemedChevronsRight size={14} uniProps={foregroundMutedColorMapping} />;
 const trash2LeadingIcon = <ThemedTrash2 size={14} uniProps={foregroundMutedColorMapping} />;
 const lockedLeadingIcon = <ThemedLock size={14} uniProps={foregroundMutedColorMapping} />;
 const settingsLeadingIcon = <ThemedSettings size={14} uniProps={foregroundMutedColorMapping} />;
@@ -689,6 +745,8 @@ function ProjectKebabMenu({
   settingsTarget,
   factoryNotice,
   projectPath,
+  onNewThread,
+  onFocus,
   onRemoveProject,
   removeProjectStatus,
   removeProjectBlockedReason,
@@ -698,7 +756,9 @@ function ProjectKebabMenu({
   settingsTarget: { serverId: string; projectId: string } | null;
   factoryNotice: ProjectFactoryNotice;
   projectPath: string;
-  onRemoveProject: () => void;
+  onNewThread?: () => void;
+  onFocus?: () => void;
+  onRemoveProject?: () => void;
   removeProjectStatus: "idle" | "pending" | "success";
   removeProjectBlockedReason?: string | null;
 }) {
@@ -738,6 +798,8 @@ function ProjectKebabMenu({
           settingsTarget={settingsTarget}
           factoryNotice={factoryNotice}
           projectPath={projectPath}
+          onNewThread={onNewThread}
+          onFocus={onFocus}
           onRemoveProject={onRemoveProject}
           removeProjectStatus={removeProjectStatus}
           removeProjectBlockedReason={removeProjectBlockedReason}
@@ -806,6 +868,46 @@ function ProjectFactoryNoticeItem({
   );
 }
 
+function ProjectTouchTopMenuItems({
+  surface,
+  projectViewKey,
+  insideFolderMenu,
+  onNewThread,
+  onFocus,
+}: {
+  surface: ProjectMenuSurface;
+  projectViewKey: string;
+  insideFolderMenu: boolean;
+  onNewThread?: () => void;
+  onFocus?: () => void;
+}) {
+  if (insideFolderMenu) return null;
+  return (
+    <>
+      {onNewThread ? (
+        <ProjectMenuItem
+          surface={surface}
+          testID={`sidebar-project-menu-new-thread-${projectViewKey}`}
+          leading={newThreadLeadingIcon}
+          onSelect={onNewThread}
+        >
+          {NEW_THREAD_TITLE}
+        </ProjectMenuItem>
+      ) : null}
+      {onFocus ? (
+        <ProjectMenuItem
+          surface={surface}
+          testID={`sidebar-project-menu-focus-${projectViewKey}`}
+          leading={focusLeadingIcon}
+          onSelect={onFocus}
+        >
+          {FOCUS_LABEL}
+        </ProjectMenuItem>
+      ) : null}
+    </>
+  );
+}
+
 function ProjectMenuItems({
   surface,
   insideFolderMenu = false,
@@ -814,6 +916,8 @@ function ProjectMenuItems({
   settingsTarget,
   factoryNotice,
   projectPath,
+  onNewThread,
+  onFocus,
   onRemoveProject,
   removeProjectStatus,
   removeProjectBlockedReason,
@@ -826,7 +930,9 @@ function ProjectMenuItems({
   settingsTarget: { serverId: string; projectId: string } | null;
   factoryNotice: ProjectFactoryNotice;
   projectPath: string;
-  onRemoveProject: () => void;
+  onNewThread?: () => void;
+  onFocus?: () => void;
+  onRemoveProject?: () => void;
   removeProjectStatus: "idle" | "pending" | "success";
   removeProjectBlockedReason?: string | null;
 }) {
@@ -872,6 +978,13 @@ function ProjectMenuItems({
 
   return (
     <>
+      <ProjectTouchTopMenuItems
+        surface={surface}
+        projectViewKey={projectViewKey}
+        insideFolderMenu={insideFolderMenu}
+        onNewThread={onNewThread}
+        onFocus={onFocus}
+      />
       {factoryScreenAvailable ? (
         <>
           <ProjectMenuItem
@@ -935,19 +1048,21 @@ function ProjectMenuItems({
           {t("sidebar.folders.actions.moveToFolder")}
         </ProjectMenuItem>
       ) : null}
-      <ProjectMenuItem
-        surface={surface}
-        testID={`sidebar-project-menu-remove-${projectViewKey}`}
-        leading={removeBlockedReason === null ? trash2LeadingIcon : lockedLeadingIcon}
-        disabled={removeBlockedReason !== null}
-        description={showRemoveHint ? (removeBlockedReason ?? undefined) : undefined}
-        tooltip={removeBlockedReason ?? undefined}
-        status={removeProjectStatus}
-        pendingLabel={t("sidebar.project.actions.removing")}
-        onSelect={removeBlockedReason === null ? onRemoveProject : undefined}
-      >
-        {t("sidebar.project.actions.remove")}
-      </ProjectMenuItem>
+      {onRemoveProject ? (
+        <ProjectMenuItem
+          surface={surface}
+          testID={`sidebar-project-menu-remove-${projectViewKey}`}
+          leading={removeBlockedReason === null ? trash2LeadingIcon : lockedLeadingIcon}
+          disabled={removeBlockedReason !== null}
+          description={showRemoveHint ? (removeBlockedReason ?? undefined) : undefined}
+          tooltip={removeBlockedReason ?? undefined}
+          status={removeProjectStatus}
+          pendingLabel={t("sidebar.project.actions.removing")}
+          onSelect={removeBlockedReason === null ? onRemoveProject : undefined}
+        >
+          {t("sidebar.project.actions.remove")}
+        </ProjectMenuItem>
+      ) : null}
     </>
   );
 }

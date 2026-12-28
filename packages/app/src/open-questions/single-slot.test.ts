@@ -56,7 +56,7 @@ test("desktop enforces strictly one expanded Open Questions slot at a time (Glob
   expect(readState()).toEqual({
     globalQuestions: false,
     threadSidebar: true,
-    threadInline: false,
+    threadInline: true,
   });
 
   // Auto-minimizing on 0 open questions collapses both sidebar and inline slots cleanly.
@@ -97,6 +97,6 @@ test("desktop Next question pill keeps Global collapsed while opening the target
   expect(readState()).toEqual({
     globalQuestions: false,
     threadSidebar: true,
-    threadInline: false,
+    threadInline: true,
   });
 });

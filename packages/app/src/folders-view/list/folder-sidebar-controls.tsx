@@ -455,6 +455,7 @@ function threadFamily({
     threadKey: key,
     foldsOut: fold !== null,
     startedNone: count === 0,
+    canFocus: count > 0,
     starter: starterTitle === null ? undefined : { title: starterTitle },
   };
 }
@@ -608,6 +609,7 @@ export function useFolderRowControls({
         collapsed={collapsed}
         actions={menuActions}
         onRequest={handlers.onMenuRequest}
+        onNew={handlers.onNew}
         onFailed={onFailed}
         project={project}
         space={space}

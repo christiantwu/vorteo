@@ -155,6 +155,7 @@ export function QuestionsRailSection({
   count,
   accessibilityLabel,
   open = false,
+  onToggle,
   sectionTestID,
   toggleTestID,
   children,
@@ -162,22 +163,24 @@ export function QuestionsRailSection({
   title: string;
   count: number;
   accessibilityLabel: string;
-  /** Unfolds it, such as while a search matches something inside. */
+  /** Unfolds it, such as while a search matches something inside, or when controlled via `onToggle`. */
   open?: boolean;
+  /** Optional controlled toggle handler; when provided, `open` controls expanded state directly. */
+  onToggle?: () => void;
   sectionTestID?: string;
   toggleTestID?: string;
   children: ReactNode;
 }) {
   const touch = useVortonTouch();
   const [unfolded, setUnfolded] = useState(false);
-  const toggle = useCallback(() => setUnfolded((value) => !value), []);
+  const toggleLocal = useCallback(() => setUnfolded((value) => !value), []);
   if (count === 0) return null;
-  const expanded = unfolded || open;
+  const expanded = onToggle ? open : unfolded || open;
   const Chevron = expanded ? ThemedChevronDown : ThemedChevronRight;
   return (
     <View testID={sectionTestID}>
       <PressHighlight
-        onPress={toggle}
+        onPress={onToggle ?? toggleLocal}
         style={[styles.header, touch ? styles.headerTouch : styles.headerDesktop]}
         accessibilityRole="button"
         aria-expanded={expanded}
@@ -197,11 +200,13 @@ export function QuestionsRailSection({
 export function PostponedSection({
   count,
   open = false,
+  onToggle,
   children,
 }: {
   count: number;
-  /** Unfolds it, such as while a search matches something inside. */
+  /** Unfolds it, such as while a search matches something inside, or when controlled via `onToggle`. */
   open?: boolean;
+  onToggle?: () => void;
   children: ReactNode;
 }) {
   return (
@@ -210,6 +215,7 @@ export function PostponedSection({
       count={count}
       accessibilityLabel={postponedCountLabel(count)}
       open={open}
+      onToggle={onToggle}
       sectionTestID="questions-postponed-section"
       toggleTestID="questions-postponed-toggle"
     >

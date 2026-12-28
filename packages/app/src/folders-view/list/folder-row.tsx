@@ -278,11 +278,13 @@ export function FolderRow({
       );
     }
     if (inlineActions) {
+      // On touch layouts, show only the far-right ⋮ menu so folder titles and counts keep maximum
+      // width; New thread and Focus move to the top of that menu.
       return (
         <View
           style={[sidebarTrailingActionStyles.rail, touch && sidebarTrailingActionStyles.railTouch]}
         >
-          {actionButtons}
+          {menuNode ?? actionButtons}
         </View>
       );
     }

@@ -185,7 +185,6 @@ import { useSettingsNavigation } from "@/screens/settings/use-settings-navigatio
 import {
   CombinedSettingsContext,
   EDITOR_MIN,
-  PROFILE_SPLIT,
   type CombinedLayout,
 } from "@/screens/settings/combined-layout";
 import { visibleSettingsSections } from "@/screens/settings/navigation-model";
@@ -1708,12 +1707,12 @@ function useSettingsLayout(
 ) {
   const { query, request } = navigation;
   const { width } = useWindowDimensions();
+  // Keep the 2-column Settings layout whenever both the Settings sidebar and detail editor fit
+  // (e.g. unfolded Galaxy Fold landscape at 933px); Profiles handles its own inner split.
   const foldMenu =
     view.kind === "section" &&
     !isCompactLayout &&
-    width <
-      SETTINGS_DESKTOP_SIDEBAR_WIDTH +
-        (request.section === "profiles" ? PROFILE_SPLIT : EDITOR_MIN);
+    width < SETTINGS_DESKTOP_SIDEBAR_WIDTH + EDITOR_MIN;
   const [menuRequest, setMenuRequest] = useState<typeof request | null>(null);
   if (menuRequest && (!foldMenu || menuRequest !== request)) setMenuRequest(null);
   const menuOpen = foldMenu && menuRequest === request;

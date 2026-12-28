@@ -12,7 +12,11 @@ import {
   SidebarTimestamp,
   useSidebarWorkspaceTrailing,
 } from "@/components/sidebar/workspace-trailing";
-import { SIDEBAR_OPTIONAL_MARKS_WIDTH, useSidebarWidth } from "@/components/sidebar/sidebar-width";
+import {
+  SIDEBAR_OPTIONAL_MARKS_WIDTH,
+  useShowSidebarTasksFlower,
+  useSidebarWidth,
+} from "@/components/sidebar/sidebar-width";
 import { QueueCountBadge } from "@/message-queue/workspace-queue-count";
 import { OpenQuestionCountBadge } from "@/open-questions/workspace-count";
 import { SubagentCountBadge } from "@/subagents/workspace-count";
@@ -92,13 +96,14 @@ export function FolderMarks({
 }) {
   const { activityBadges } = useSidebarRowItems();
   const wide = useSidebarWidth() >= SIDEBAR_OPTIONAL_MARKS_WIDTH;
+  const showFlower = useShowSidebarTasksFlower();
   const { openQuestions, queuedMessages, workingHelpers } = summary;
   const shown = activityBadges && wide;
   const counted = shown && openQuestions + queuedMessages + workingHelpers > 0;
   const { completed, total, active, blocked, credit } = summary;
   const marks = useMemo(
     () =>
-      shown && (counted || total > 0) ? (
+      shown && (counted || (showFlower && total > 0)) ? (
         <WholeMarks style={lit ? styles.litMarks : styles.calmMarks}>
           <OpenQuestionCountBadge
             count={openQuestions}
@@ -109,14 +114,16 @@ export function FolderMarks({
             count={workingHelpers}
             testID={`folder-sidebar-helpers-${folderId}`}
           />
-          <ChecklistProgressFlower
-            completed={completed}
-            total={total}
-            active={active}
-            blocked={blocked}
-            credit={credit}
-            testID={`folder-sidebar-progress-${folderId}`}
-          />
+          {showFlower ? (
+            <ChecklistProgressFlower
+              completed={completed}
+              total={total}
+              active={active}
+              blocked={blocked}
+              credit={credit}
+              testID={`folder-sidebar-progress-${folderId}`}
+            />
+          ) : null}
         </WholeMarks>
       ) : null,
     [
@@ -129,6 +136,7 @@ export function FolderMarks({
       lit,
       openQuestions,
       queuedMessages,
+      showFlower,
       shown,
       total,
       workingHelpers,

@@ -4,15 +4,15 @@ import { useWindowDimensions } from "react-native";
 export const BREAKPOINTS = {
   xs: 0,
   sm: 576,
-  md: 600,
+  md: 800,
   lg: 992,
   xl: 1200,
 };
 
 /**
  * Whether a `{ xs, md }` style value would take its `xs` side. For styles that cannot use such a
- * value, because it becomes an `@media` rule on the web. Like that rule it reads the window's own
- * width: `useIsCompactFormFactor` divides at 500 and takes the interface zoom into account.
+ * value, because it becomes an `@media` rule on the web. Reads the raw window width, matching
+ * `useIsCompactFormFactor` at 800 raw px.
  */
 export function useIsBelowMd(): boolean {
   return useWindowDimensions().width < BREAKPOINTS.md;

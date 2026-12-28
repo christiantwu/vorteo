@@ -107,7 +107,13 @@ test("touch workspace rows have no kebab and the title menu contains workspace a
     const input = page.getByTestId("workspace-header-rename-modal-input");
     await input.fill("Touch workspace menu");
     await page.getByTestId("workspace-header-rename-modal-submit").tap();
-    await expect(page.getByTestId("workspace-header-title")).toHaveText("Touch workspace menu");
+    // The standard themes' phone header names the open tab, not the workspace, so ask the Host.
+    await expect
+      .poll(async () => {
+        const { entries } = await seeded.client.fetchWorkspaces();
+        return entries.find((entry) => entry.id === seeded.workspaceId)?.name;
+      })
+      .toBe("Touch workspace menu");
     await page.getByTestId("workspace-header-menu-trigger").tap();
     await page.getByTestId("workspace-header-labels").tap();
     await expect(page.getByTestId("workspace-label-picker-create")).toBeVisible();

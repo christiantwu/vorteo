@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/context-menu";
 import type { MenuPageDefinition } from "@/components/ui/dropdown-menu";
 import { isWeb } from "@/constants/platform";
+import { VORTON_INLINE_PILL } from "@/vorton-touch";
 import { useStartTime } from "@/hooks/use-time-ago";
 import {
   useSidebarThreadPinController,
@@ -727,6 +728,11 @@ function RunStart({ row, time }: { row: WorkspaceThreadRow; time: string }) {
   ) : null;
 }
 
+/** Keeps the 24px fold-toggle box from inflating to 44px on touch web (shifting parent rows right). */
+function disclosureSlotDataSet(docked: boolean) {
+  return docked ? undefined : VORTON_INLINE_PILL;
+}
+
 function WorkspaceThreadLineBody({
   serverId,
   row,
@@ -813,6 +819,7 @@ function WorkspaceThreadLineBody({
           aria-expanded={disclosure.chevron === "collapse"}
           onPress={disclosure.onToggle}
           onLongPress={handleLongPress}
+          dataSet={disclosureSlotDataSet(docked)}
           style={styles.disclosureSlot}
           highlightStyle={styles.linePressed}
         >

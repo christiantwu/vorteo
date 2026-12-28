@@ -12,6 +12,8 @@ import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import { Code, Workflow, X } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
+import { MODAL_CLOSE_ICON_SIZE, MODAL_CLOSE_ICON_STROKE } from "@/components/adaptive-modal-sheet";
 import { HighlightedCodeBlock } from "@/components/highlighted-code-block";
 import type { Theme } from "@/styles/theme";
 import type { MarkdownFenceRendererProps } from "./types";
@@ -152,6 +154,7 @@ function MermaidDiagramViewer({
   textStyle,
 }: MermaidDiagramViewerProps) {
   const { t } = useTranslation();
+  const docked = useIsDockedChrome();
   const [showSource, setShowSource] = useState(false);
   const toggleSource = useCallback(() => setShowSource((current) => !current), []);
   const { request, rendered, renderFailed } = useMermaidRenderModel({
@@ -225,7 +228,17 @@ function MermaidDiagramViewer({
             accessibilityLabel={t("common.actions.close")}
             hitSlop={12}
           >
-            <ThemedCloseIcon size={20} uniProps={closeIconColor} />
+            {docked ? (
+              <ThemedCloseIcon size={20} uniProps={closeIconColor} />
+            ) : (
+              <View style={viewerStyles.closeGlyphFrame} pointerEvents="none">
+                <ThemedCloseIcon
+                  size={MODAL_CLOSE_ICON_SIZE}
+                  strokeWidth={MODAL_CLOSE_ICON_STROKE}
+                  uniProps={closeIconColor}
+                />
+              </View>
+            )}
           </Pressable>
         </View>
       </View>
@@ -240,6 +253,7 @@ const closeIconColor = (theme: Theme) => ({ color: theme.colors.foreground });
 
 const viewerStyles = StyleSheet.create((theme, runtime) => ({
   backdrop: { flex: 1, backgroundColor: theme.colors.surface0 },
+  closeGlyphFrame: { margin: -4 },
   webView: {
     flex: 1,
     marginTop: runtime.insets.top,

@@ -7,6 +7,7 @@ import {
 import type { PlaceDirectory } from "./set-place-dialog";
 
 export type FolderMenuItemId =
+  | "new-thread"
   | "new-folder"
   | "expand"
   | "collapse"
@@ -29,6 +30,8 @@ interface FolderMenuInput {
   hasPlace: boolean;
   /** The folder can be focused: it is not already the focused top of the list. */
   canFocus: boolean;
+  /** Touch layouts collapse inline + and >> into the menu, putting New thread and Focus first. */
+  canNewThread?: boolean;
   /** True when the folder has subfolders or threads that can expand/collapse. */
   hasChildren?: boolean;
   /** Current collapsed state of the folder (used when `hasChildren` is true). */
@@ -40,9 +43,14 @@ interface FolderMenuInput {
 }
 
 export function folderMenuItems(input: FolderMenuInput): FolderMenuEntry[] {
-  const items: FolderMenuEntry[] = ["new-folder"];
+  const items: FolderMenuEntry[] = [];
+  if (input.canNewThread) {
+    items.push("new-thread");
+    if (input.canFocus) items.push("focus");
+  }
+  items.push("new-folder");
   if (input.hasChildren) items.push(input.collapsed ? "expand" : "collapse");
-  if (input.canFocus) items.push("focus");
+  if (!input.canNewThread && input.canFocus) items.push("focus");
   if (input.projectSettings) items.push("project-settings");
   // A folder with a directory has that directory's settings.
   if (input.hasPlace) items.push("folder-settings");

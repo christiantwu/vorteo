@@ -7,6 +7,7 @@ import { gateNextAgentMessage } from "../support/helpers/agent-message-gate";
 import {
   fillComposerDraft,
   expectComposerDraft,
+  expectComposerVisible,
   attachFileFromMenu,
 } from "../support/helpers/composer";
 import { expectAgentTabActive } from "../support/helpers/launcher";
@@ -189,8 +190,10 @@ async function tapFirstAddedDiffLine(
 async function openReviewDiff(page: Page, workspace: Awaited<ReturnType<typeof seedChangedAgent>>) {
   await page.setViewportSize({ width: 1400, height: 900 });
   await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: workspace.agentId });
-  // The linked thread comes to the front once it has loaded, over a diff chosen before then.
+  // The linked thread comes to the front once it has loaded, over a diff chosen before then. A
+  // remembered layout shows its tab as active from the start, so wait for its message box too.
   await expectAgentTabActive(page, workspace.agentId);
+  await expectComposerVisible(page, { timeout: 30_000 });
   // The diff counter sits in the supporting cards' toolbar, which shows only while they are open.
   await ensureExplorerSidebar(page);
   await expect(composerChangesPill(page)).toBeVisible({ timeout: 30000 });

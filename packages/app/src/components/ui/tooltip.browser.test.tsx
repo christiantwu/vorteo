@@ -177,6 +177,23 @@ describe("Tooltip portal cleanup", () => {
     await expectVisible();
   });
 
+  it("comes back after a press when the browser never reports the mouse as leaving", async () => {
+    flushSync(() => root.render(<IconSwapHarness />));
+    const trigger = document.querySelector('[data-testid="tooltip-trigger"]')!;
+    await userEvent.hover(trigger);
+    await expectVisible();
+    await userEvent.click(trigger);
+    await expectRemoved();
+    // As when the icon under the mouse is replaced just before the mouse moves away.
+    const lost = ["pointerout", "pointerleave", "mouseout", "mouseleave"];
+    const swallow = (event: Event) => event.stopImmediatePropagation();
+    for (const type of lost) window.addEventListener(type, swallow, true);
+    await userEvent.unhover(trigger);
+    for (const type of lost) window.removeEventListener(type, swallow, true);
+    await userEvent.hover(trigger);
+    await expectVisible();
+  });
+
   it("keeps a disabled button inert while its wrapper exposes hover and keyboard guidance", async () => {
     const press = vi.fn();
     const longPress = vi.fn();

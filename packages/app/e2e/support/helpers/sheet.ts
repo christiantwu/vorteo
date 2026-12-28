@@ -26,9 +26,19 @@ export async function expectSheetCoversPage(page: Page, label: string): Promise<
 }
 
 export async function expectOpenTabCount(page: Page, count: number): Promise<void> {
-  await expect(
-    page.getByRole("button", { name: `Switch tabs (${count} open)` }).filter({ visible: true }),
-  ).toBeVisible();
+  const trigger = page
+    .getByTestId("workspace-header-menu-trigger")
+    .filter({ visible: true })
+    .first();
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  const rows = page.locator('[data-testid^="workspace-header-tab-item-"]');
+  await expect(rows).toHaveCount(count);
+  await page
+    .getByRole("button", { name: "Bottom sheet backdrop" })
+    .first()
+    .click({ position: { x: 12, y: 12 } });
+  await expect(rows).toHaveCount(0);
 }
 
 export async function closeSheet(page: Page, label: string): Promise<void> {

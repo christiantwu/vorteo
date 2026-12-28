@@ -11,7 +11,7 @@ import { addConnectedHostAndReload } from "../support/helpers/hosts";
 import { startIsolatedHostDaemon } from "../support/helpers/isolated-host-daemon";
 import { buildAgentRoute } from "../support/helpers/mock-agent";
 import { connectNewWorkspaceDaemonClient } from "../support/helpers/new-workspace";
-import { seedWorkspace } from "../support/helpers/seed-client";
+import { seedWorkspace, type SeedDaemonClient } from "../support/helpers/seed-client";
 import { getServerId } from "../support/helpers/server-id";
 import { expectMobileAgentSidebarHidden } from "../support/helpers/sidebar";
 import {
@@ -27,6 +27,25 @@ const COMPACT_VIEWPORT = { width: 390, height: 844 };
 
 function isSettledWorkspaceUrl(url: URL): boolean {
   return url.pathname.includes("/workspace/") && !url.searchParams.has("open");
+}
+
+async function readWorkspaceName(
+  client: SeedDaemonClient,
+  workspaceId: string,
+): Promise<string | null> {
+  const { entries } = await client.fetchWorkspaces();
+  for (const entry of entries) {
+    if (entry.id === workspaceId) return entry.name;
+  }
+  return null;
+}
+
+async function expectSeededWorkspaceName(
+  client: SeedDaemonClient,
+  workspaceId: string,
+  expected: string,
+): Promise<void> {
+  await expect.poll(() => readWorkspaceName(client, workspaceId)).toBe(expected);
 }
 
 function pluginClientSource(input: {
@@ -459,7 +478,11 @@ test.describe("plugin workspace panels and Command Center", () => {
         await expect(page.getByRole("button", { name: "Open composer review" })).toBeVisible();
         await capture(page, testInfo, "plugin-composer-pill-compact");
         await page.getByRole("button", { name: "Open composer review" }).click();
-        await expectWorkspaceTitle(page, "Opened from composer pill");
+        await expectSeededWorkspaceName(
+          primary.client,
+          primary.workspaceId,
+          "Opened from composer pill",
+        );
         await expect(page.getByText(`Agent bridge ${agent.id}`)).toBeVisible();
         await expect(page.getByText("Layout compact", { exact: true })).toBeVisible();
         await capture(page, testInfo, "plugin-agent-panel-compact");

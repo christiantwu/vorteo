@@ -3,7 +3,7 @@ import type { StyleProp, ViewStyle } from "react-native";
 import type { ViewportFitOptions, ViewportSize } from "./geometry";
 
 export interface ZoomableViewportAction {
-  icon: ComponentType<{ size?: number; color?: string }>;
+  icon: ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
   label: string;
   onPress: () => void;
   testID?: string;

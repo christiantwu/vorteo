@@ -8,7 +8,11 @@ import { WorkspaceStatusLine } from "./factory-status";
 import { useTranslation } from "react-i18next";
 import { useProjectFactory } from "./factory-instructions";
 import { isSystemFactoryRole } from "@/workspace/lifecycle/system-workspace";
-import { SIDEBAR_OPTIONAL_MARKS_WIDTH, useSidebarWidth } from "./sidebar-width";
+import {
+  SIDEBAR_OPTIONAL_MARKS_WIDTH,
+  useShowSidebarTasksFlower,
+  useSidebarWidth,
+} from "./sidebar-width";
 import { WorkspaceLifecycleIndicators } from "@/workspace/lifecycle/indicators";
 import {
   ExecutionEnvironmentIcon,
@@ -166,12 +170,14 @@ export function SidebarWorkspaceRowFrame({
   } = useAppSettings();
   const service = selectWorkspaceServiceSummary(workspace.scripts);
   const optional = width >= SIDEBAR_OPTIONAL_MARKS_WIDTH;
+  const showFlower = useShowSidebarTasksFlower();
   const checklist = useWorkspaceChecklistProgress(
     workspace.serverId,
     workspace.workspaceId,
     sidebarRowItems.activityBadges,
   );
-  const checklistShown = sidebarRowItems.activityBadges && checklist && checklist.total > 0;
+  const checklistShown =
+    sidebarRowItems.activityBadges && showFlower && checklist && checklist.total > 0;
   const optionalWidth = optional ? [service, checklistShown].filter(Boolean).length * 24 : 0;
   const depth = rootDepth.logical + indentLevel;
   const layout = useMemo(
@@ -758,6 +764,7 @@ export function SidebarWorkspaceTrailingDetails({
     settings: { sidebarRowItems },
   } = useAppSettings();
   const width = useSidebarWidth();
+  const showFlower = useShowSidebarTasksFlower();
   const budget = useSidebarWorkspaceBudget();
   const layout = budget?.layout;
   const pin = layout?.info.pin ?? showPinMarker;
@@ -801,7 +808,7 @@ export function SidebarWorkspaceTrailingDetails({
     return (
       <>
         {service ? <ServiceItem summary={service} iconOnly /> : null}
-        {activityBadges && checklist ? (
+        {activityBadges && showFlower && checklist ? (
           <WorkspaceChecklistProgress
             serverId={serverId}
             workspaceId={workspaceId}
@@ -810,7 +817,7 @@ export function SidebarWorkspaceTrailingDetails({
         ) : null}
       </>
     );
-  }, [activityBadges, checklist, scripts, serverId, showOptionalMarks, workspaceId]);
+  }, [activityBadges, checklist, scripts, serverId, showFlower, showOptionalMarks, workspaceId]);
 
   return (
     <SidebarWorkspaceTrailingMarks

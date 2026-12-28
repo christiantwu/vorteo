@@ -491,20 +491,20 @@ export async function switchComposerTabWithKeyboard(
   );
 }
 export async function expectWorkspaceHeaderHidden(page: Page): Promise<void> {
-  await expect(page.getByTestId("workspace-tab-switcher-trigger")).toHaveCount(0);
+  await expect(page.getByTestId("workspace-header-menu-trigger")).toHaveCount(0);
 }
 export async function expectWorkspaceHeaderVisible(page: Page): Promise<void> {
-  await expect(page.getByTestId("workspace-tab-switcher-trigger")).toBeVisible();
+  await expect(page.getByTestId("workspace-header-menu-trigger")).toBeVisible();
 }
 
 export async function activateRetainedComposerTab(page: Page, title: string): Promise<void> {
   await page
-    .getByTestId("workspace-tab-switcher-trigger")
+    .getByTestId("workspace-header-menu-trigger")
     .evaluate((element) => (element as HTMLElement).click());
-  // The conversation's Threads card names the same threads, so look in the tab sheet only.
   const option = page
-    .getByRole("slider", { name: "Bottom Sheet", exact: true })
-    .getByText(title, { exact: true });
+    .locator('[data-testid^="workspace-header-tab-item-"]')
+    .filter({ hasText: title })
+    .first();
   await expect(option).toBeVisible();
   await option.evaluate((element) => (element as HTMLElement).click());
   await expect(option).toHaveCount(0);

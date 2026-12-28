@@ -38,6 +38,7 @@ import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area
 import { AdaptiveTextInput } from "@/components/adaptive-text-input";
 import { FixedActionFooterContext } from "@/components/ui/action-footer";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { hoverStyle } from "@/styles/hover";
 export { AdaptiveTextInput, type AdaptiveTextInputProps } from "@/components/adaptive-text-input";
 
 // Horizontal indent token shared by the sheet header (title, back arrow,
@@ -243,6 +244,20 @@ const styles = StyleSheet.create((theme) => ({
     // Touch layouts raise every button to 44px; the glyph stays in the middle of that target.
     alignItems: "center",
     justifyContent: "center",
+  },
+  closeButtonHover: theme.docked
+    ? {}
+    : hoverStyle(
+        {
+          backgroundColor: theme.colors.interactionHighlight,
+          color: theme.colors.foreground,
+        },
+        { color: theme.colors.foregroundMuted },
+      ),
+  // Lets the 28px X SVG size itself without flex-shrinking on web while keeping a 20x20 layout box
+  // (28 - 4 - 4) so button hitboxes, hover pills, and header heights match neighboring 20px icons.
+  closeGlyphFrame: {
+    margin: -4,
   },
   // A full-screen sheet's header buttons are finger-sized everywhere, native apps included.
   fullScreenHeaderButton: {
@@ -457,6 +472,23 @@ function SheetContent({ style, children }: { style: StyleProp<ViewStyle>; childr
 }
 
 /**
+ * Optical size and stroke for Lucide's `X` glyph on standard themes: Lucide draws `X` inside
+ * 12/24 of its viewBox (vs 18/24 for `Search`), so 28px at strokeWidth 1.45 renders a ~15.7px
+ * visual glyph with the same ~1.69px stroke weight as 20px icons (1.67px).
+ */
+export const MODAL_CLOSE_ICON_SIZE = 28;
+export const MODAL_CLOSE_ICON_STROKE = 1.45;
+
+/** Optically matched modal close X glyph for standard themes (20x20 layout box, 28x28 SVG). */
+export function ModalCloseGlyph({ color }: { color: string }) {
+  return (
+    <View style={styles.closeGlyphFrame} pointerEvents="none">
+      <X size={MODAL_CLOSE_ICON_SIZE} strokeWidth={MODAL_CLOSE_ICON_STROKE} color={color} />
+    </View>
+  );
+}
+
+/**
  * An icon action in a sheet header's trailing rail, drawn like the Close button so a header's
  * actions line up with it at one size. Pass it through `SheetHeader.actions`.
  */
@@ -476,6 +508,7 @@ export function SheetHeaderIconButton({
 }) {
   const { theme } = useUnistyles();
   const fullScreen = useIsInsideFullScreenSheet();
+  const opticalClose = !theme.docked && Icon === X;
   return (
     <Pressable
       accessibilityRole="button"
@@ -485,15 +518,19 @@ export function SheetHeaderIconButton({
       disabled={busy}
       style={[
         styles.closeButton,
+        !busy && styles.closeButtonHover,
         fullScreen && styles.fullScreenHeaderButton,
         busy && styles.busyHeaderButton,
       ]}
       onPress={onPress}
       testID={testID}
     >
-      {({ pressed }) => (
-        <Icon size={16} color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted} />
-      )}
+      {({ pressed }) => {
+        let color = pressed ? theme.colors.foreground : theme.colors.foregroundMuted;
+        if (isWeb && !theme.docked && !pressed && !busy) color = "currentColor";
+        if (opticalClose) return <ModalCloseGlyph color={color} />;
+        return <Icon size={theme.docked ? 16 : 20} color={color} />;
+      }}
     </Pressable>
   );
 }
@@ -592,7 +629,10 @@ function CompactSheetHeaderView({
         ) : null}
         {search && searching ? (
           <View style={styles.compactSearchField}>
-            <Search size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
+            <Search
+              size={theme.docked ? theme.iconSize.sm : 18}
+              color={theme.colors.foregroundMuted}
+            />
             <AdaptiveTextInput
               // @ts-expect-error - outlineStyle is web-only
               style={[styles.compactSearchInput, isWeb && { outlineStyle: "none" }]}
@@ -694,7 +734,7 @@ function DefaultSheetHeaderView({
           >
             {({ pressed }) => (
               <ArrowLeft
-                size={18}
+                size={theme.docked ? 18 : 20}
                 color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted}
               />
             )}
@@ -838,6 +878,8 @@ export interface AdaptiveModalSheetProps {
   header?: SheetHeader;
   visible: boolean;
   onClose: () => void;
+  /** Optional Escape override; returning true consumes Escape without closing the modal. */
+  onEscape?: () => boolean;
   onDismiss?: () => void;
   children: ReactNode;
   /** Sticky footer rendered below the scrollable content. */
@@ -1050,6 +1092,7 @@ export function AdaptiveModalSheet({
   header,
   visible,
   onClose,
+  onEscape,
   onDismiss,
   children,
   footer,
@@ -1142,10 +1185,11 @@ export function AdaptiveModalSheet({
       if (event.key !== "Escape") return false;
       event.preventDefault();
       event.stopPropagation();
+      if (onEscape?.()) return true;
       onClose();
       return true;
     },
-    [onClose],
+    [onClose, onEscape],
   );
   const setOverlayScope = useOverlayRegistration({
     keys: ["Escape"],

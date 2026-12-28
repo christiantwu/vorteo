@@ -1,11 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
-import React, { act } from "react";
+import React, { act, useLayoutEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
+import { useInterfaceZoom } from "@/appearance/interface-zoom";
 import { AnsweredOptionMediaStrip } from "./answer-media-strip";
-import { ExpandedOpenQuestionsWorkspace, type ExpandedQuestionEntry } from "./expanded-modal";
+import {
+  ExpandedOpenQuestionsModal,
+  ExpandedOpenQuestionsWorkspace,
+  type ExpandedQuestionEntry,
+} from "./expanded-modal";
 
 vi.mock("expo-router", () => ({
   usePathname: () => "/",
@@ -174,14 +179,11 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      // Left rail has both Postponed and Answered accordions.
-      const railPostponedToggle = container.querySelector(
-        '[data-testid="questions-postponed-toggle"]',
-      ) as HTMLElement | null;
+      // Left rail hides Postponed while closed (avoiding duplicate accordions) and keeps Answered.
+      expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
       const railAnsweredToggle = container.querySelector(
         '[data-testid="questions-answered-rail-toggle"]',
       ) as HTMLElement | null;
-      expect(railPostponedToggle).not.toBeNull();
       expect(railAnsweredToggle).not.toBeNull();
 
       // Primary split region places Postponed (1) above Answered (1).
@@ -204,20 +206,28 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       ).toBeNull();
       expect(container.querySelector('[data-testid="answered-question-q-answered-1"]')).toBeNull();
 
-      // Unfold Postponed in the rail and click its item -> unfolds main Postponed accordion.
+      // Opening Postponed in the main pane reveals it open in the left rail; clicking its rail header folds it again.
       act(() => {
-        railPostponedToggle!.click();
+        mainPostponedToggle!.click();
       });
       const railPostponedItem = container.querySelector(
         '[data-testid="open-questions-modal-rail-q-postponed-1"]',
       ) as HTMLElement | null;
       expect(railPostponedItem).not.toBeNull();
-      act(() => {
-        railPostponedItem!.click();
-      });
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
       ).not.toBeNull();
+      const railPostponedToggle = container.querySelector(
+        '[data-testid="questions-postponed-toggle"]',
+      ) as HTMLElement | null;
+      expect(railPostponedToggle).not.toBeNull();
+      act(() => {
+        railPostponedToggle!.click();
+      });
+      expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+      ).toBeNull();
 
       // Unfold Answered in the rail and click its item -> unfolds main Answered accordion with original option previews.
       act(() => {
@@ -250,7 +260,7 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
     }
   });
 
-  it("unfolds Postponed by default when no waiting questions exist", () => {
+  it("keeps Postponed collapsed by default even when no waiting questions exist", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -271,6 +281,55 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
 
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+      ).toBeNull();
+      const mainToggle = container.querySelector(
+        '[data-testid="open-questions-postponed-main-toggle"]',
+      ) as HTMLElement | null;
+      expect(mainToggle).not.toBeNull();
+      act(() => {
+        mainToggle!.click();
+      });
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+      ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("hides the left rail and Postponed sidebar section while Postponed is closed on All caught up", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsWorkspace
+              serverId="srv-1"
+              entries={[makeEntry(POSTPONED_QUESTION)]}
+              postponedOpen={false}
+              active
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+      expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
+
+      const mainToggle = container.querySelector(
+        '[data-testid="open-questions-postponed-main-toggle"]',
+      ) as HTMLElement | null;
+      expect(mainToggle).not.toBeNull();
+      act(() => {
+        mainToggle!.click();
+      });
+
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-rail-q-postponed-1"]'),
       ).not.toBeNull();
     } finally {
       act(() => root.unmount());
@@ -333,8 +392,11 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      const pager = container.querySelector('[data-testid="open-questions-modal-pager"]');
-      expect(pager?.textContent).toContain("1 / 2");
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+        ).toContain("1 / 2");
+      });
 
       const mainPostponedToggle = container.querySelector(
         '[data-testid="open-questions-postponed-main-toggle"]',
@@ -381,7 +443,9 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         list!.dispatchEvent(new Event("scroll", { bubbles: true }));
       });
 
-      expect(pager?.textContent).toContain("2 / 2");
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+      ).toContain("2 / 2");
       expect(nextBtn?.getAttribute("aria-disabled")).toBe("true");
       const prevBtn = container.querySelector(
         '[data-testid="open-questions-modal-pager-previous"]',
@@ -468,6 +532,204 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
 
       const empty = container.querySelector('[data-testid="open-questions-empty"]');
       expect(empty?.textContent).toContain("No matching questions");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("eliminates the left rail on unfolded foldable and tablet widths below laptop size so all questions scroll in one column", async () => {
+    await page.viewport(933, 704);
+    const secondWaiting: AgentQuestion = {
+      ...WAITING_QUESTION,
+      id: "q-waiting-2",
+      question: "Which sidebar density should be default?",
+    };
+    const container = document.createElement("div");
+    container.style.width = "933px";
+    container.style.height = "700px";
+    container.style.display = "flex";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsWorkspace
+              serverId="srv-1"
+              entries={[
+                makeEntry(WAITING_QUESTION),
+                makeEntry(secondWaiting),
+                makeEntry(POSTPONED_QUESTION),
+              ]}
+              answered={[ANSWERED_WITH_MEDIA]}
+              active
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+        expect(
+          container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+        ).toContain("1 / 2");
+      });
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-2"]'),
+      ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("eliminates the left rail when the workspace container is narrowed beside a sidebar on a wider window", async () => {
+    await page.viewport(1280, 900);
+    const secondWaiting: AgentQuestion = {
+      ...WAITING_QUESTION,
+      id: "q-waiting-2",
+      question: "Which sidebar density should be default?",
+    };
+    const container = document.createElement("div");
+    container.style.width = "640px";
+    container.style.height = "700px";
+    container.style.display = "flex";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsWorkspace
+              serverId="srv-1"
+              entries={[makeEntry(WAITING_QUESTION), makeEntry(secondWaiting)]}
+              active
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+        expect(
+          container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+        ).toContain("1 / 2");
+      });
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-2"]'),
+      ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  function ZoomScope({ zoom, children }: { zoom: number; children: ReactNode }) {
+    const [, setZoom] = useInterfaceZoom();
+    useLayoutEffect(() => {
+      setZoom(zoom);
+      return () => setZoom(100);
+    }, [setZoom, zoom]);
+    return children;
+  }
+
+  it("distinguishes thread-specific modals with the thread name from compact global modals", async () => {
+    // 840px raw stays above the 800px phone bottom-sheet stub while 110% zoom (~764px layout)
+    // triggers compactHeader (< 800px) so compactTitle ("All questions") is exercised.
+    await page.viewport(840, 844);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ZoomScope zoom={110}>
+              <ExpandedOpenQuestionsModal
+                visible
+                onClose={NOOP}
+                serverId="srv-1"
+                threadTitle="Mira :: Pico Factory"
+                entries={[makeEntry(WAITING_QUESTION)]}
+                testID="thread-questions-modal"
+              />
+            </ZoomScope>
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        const threadTitleEl = document.body.querySelector(
+          '[data-testid="thread-questions-modal-thread-title"]',
+        );
+        expect(threadTitleEl?.textContent).toBe("Mira :: Pico Factory");
+      });
+
+      const onClose = vi.fn();
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ZoomScope zoom={110}>
+              <ExpandedOpenQuestionsModal
+                visible
+                onClose={onClose}
+                title="All open questions"
+                compactTitle="All questions"
+                entries={[makeEntry(WAITING_QUESTION), makeEntry(POSTPONED_QUESTION)]}
+                testID="global-questions-modal"
+              />
+            </ZoomScope>
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-testid="global-questions-modal-thread-title"]'),
+        ).toBeNull();
+        expect(document.body.textContent).toContain("All questions");
+        expect(
+          document.body.querySelector('[data-testid="global-questions-modal-search"]'),
+        ).not.toBeNull();
+      });
+
+      // Typing filters the list; first Escape clears the filter without closing, second closes.
+      const filterInput = document.body.querySelector(
+        '[data-testid="global-questions-modal-search"]',
+      ) as HTMLInputElement;
+      await userEvent.click(filterInput);
+      await userEvent.type(filterInput, "beta channel");
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+        ).not.toBeNull();
+        expect(
+          document.body.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+        ).toBeNull();
+      });
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      await vi.waitFor(() => {
+        expect(filterInput.value).toBe("");
+        expect(
+          document.body.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+        ).not.toBeNull();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
     } finally {
       act(() => root.unmount());
     }

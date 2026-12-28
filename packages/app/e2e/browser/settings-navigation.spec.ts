@@ -426,7 +426,7 @@ test.describe("Settings — compact master-detail", () => {
         agentId: workspace.agentId,
       });
 
-      const switcher = page.getByTestId("workspace-tab-switcher-trigger").filter({ visible: true });
+      const switcher = page.getByTestId("workspace-header-menu-trigger").filter({ visible: true });
       const newAgent = page.getByTestId("workspace-tab-switcher-new-agent");
       await switcher.click();
       await expect(newAgent).toBeInViewport();
@@ -585,7 +585,7 @@ async function measureSettingsSplit(page: import("@playwright/test").Page, width
 
 async function expectConsistentDockedNavigation(page: import("@playwright/test").Page) {
   const wide = await measureDockedNavigation(page, 951);
-  for (const width of [600, 669, 719, 720]) {
+  for (const width of [640, 669, 719, 720]) {
     const narrow = await measureDockedNavigation(page, width);
     expect
       .soft(narrow.history, `History keeps its wide-layout density at ${width}`)
@@ -598,7 +598,7 @@ async function expectConsistentDockedNavigation(page: import("@playwright/test")
 
 async function expectSettingsDetailKeepsReadingWidth(page: import("@playwright/test").Page) {
   const reference = await measureSettingsSplit(page, 720);
-  for (const width of [600, 669, 719]) {
+  for (const width of [640, 669, 719]) {
     const narrow = await measureSettingsSplit(page, width);
     expect
       .soft(narrow.detail, `Settings preserves its detail budget at ${width}`)
@@ -623,7 +623,7 @@ test("docked navigation keeps its density and Settings preserves reading width",
   await openSettingsSection(page, "appearance");
   await expectAppearanceContent(page);
   await expectSettingsDetailKeepsReadingWidth(page);
-  await page.setViewportSize({ width: 599, height: 951 });
+  await page.setViewportSize({ width: 639, height: 951 });
   await expectSettingsSidebarHidden(page);
   await expectAppearanceContent(page);
 });

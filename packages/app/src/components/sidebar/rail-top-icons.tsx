@@ -18,6 +18,10 @@ import type { StatusBadgeVariant } from "@/components/ui/status-badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isWeb } from "@/constants/platform";
 import { useGraphsLink } from "@/graph-flows/sidebar-row";
+import {
+  requestGlobalQuestionsModal,
+  useQuestionFocusRequest,
+} from "@/open-questions/focus-request";
 import { useGlobalQuestionsSummary } from "@/open-questions/global-card";
 import { useGlobalLivePreviewsSummary } from "@/previews/global-live-previews-card";
 import { followRowSurface, hoverStyle, rowSurface } from "@/styles/hover";
@@ -237,7 +241,7 @@ export function SidebarRailTopIcons({
   const livePreviews = useGlobalLivePreviewsSummary();
 
   const openQuestions = useCallback(() => {
-    router.navigate("/questions");
+    requestGlobalQuestionsModal();
   }, []);
   const openDashboard = useCallback(() => {
     router.navigate("/dashboard");
@@ -247,7 +251,7 @@ export function SidebarRailTopIcons({
     onExpand?.();
   }, [onExpand, railHeight]);
 
-  const questionsActive = pathname === "/questions";
+  const questionsActive = useQuestionFocusRequest((state) => state.open);
   const questionsLabel = formatQuestionsRailLabel(
     questions.count,
     questions.postponed,

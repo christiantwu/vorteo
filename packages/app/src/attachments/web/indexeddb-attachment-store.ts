@@ -97,11 +97,14 @@ async function sourceToBlob(input: SaveAttachmentInput): Promise<{ blob: Blob; m
 
   if (source.kind === "data_url") {
     const parsed = parseDataUrl(source.dataUrl);
-    const response = await fetch(source.dataUrl);
-    const blob = await response.blob();
-    const mimeType = normalizeMimeType(input.mimeType ?? parsed.mimeType ?? blob.type);
+    // Decode directly into a typed array rather than calling fetch(dataUrl) or Uint8Array.from,
+    // avoiding CSP connect-src rejections and intermediate array allocations on large screenshots.
+    const binary = atob(parsed.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    const mimeType = normalizeMimeType(input.mimeType ?? parsed.mimeType);
     return {
-      blob: blob.type === mimeType ? blob : blob.slice(0, blob.size, mimeType),
+      blob: new Blob([bytes], { type: mimeType }),
       mimeType,
     };
   }

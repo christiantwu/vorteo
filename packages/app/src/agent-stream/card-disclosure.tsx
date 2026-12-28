@@ -5,6 +5,7 @@ import {
   type CompactCountBadgeLayout,
 } from "@/components/ui/count-badge";
 import { DISCLOSURE_TITLE_AND_CHROME_RESERVE } from "./card-triage-strip";
+import { FadingSingleLineText } from "@/components/ui/fading-single-line-text";
 import { TruncatedText } from "@/components/ui/truncated-text";
 import { SidebarSurfaceContext } from "@/styles/surface-backdrop";
 import { useCallback, useMemo, useState, useContext, useEffect, type ReactNode } from "react";
@@ -273,7 +274,8 @@ function triggerStyle({
     sidebarRow && !touch && styles.sidebarRowTrigger,
     !hoverless && styles.hoverable,
     touch && taskCardStyles.touchAccordionTrigger,
-    touch && styles.touchTrigger,
+    touch && !sidebarRow && styles.touchTrigger,
+    sidebarRow && touch && !docked && styles.sidebarRowTouchInset,
     tight && !sidebarRow && styles.tightTrigger,
     compactTile && styles.compactTrigger,
     stacked && styles.stackedTrigger,
@@ -418,6 +420,73 @@ function disclosurePressProps(expanded: boolean, fixed: boolean | undefined) {
   };
 }
 
+function CardDisclosureTitle({
+  displayTitle,
+  status,
+  expanded,
+  label,
+  sidebarRow,
+  docked,
+  compactTile,
+  hideTitle,
+  hasTitleTag,
+  onActualLayout,
+  testID,
+}: {
+  displayTitle: string;
+  status: string | undefined;
+  expanded: boolean;
+  label: string;
+  sidebarRow: boolean | undefined;
+  docked: boolean;
+  compactTile: boolean;
+  hideTitle: boolean;
+  hasTitleTag: boolean;
+  onActualLayout?: (event: LayoutChangeEvent) => void;
+  testID: string;
+}) {
+  if (sidebarRow && !docked && !status && !hasTitleTag) {
+    return (
+      <FadingSingleLineText
+        containerStyle={[styles.sidebarTitleClip, hideTitle && styles.collapsed]}
+        style={[
+          taskCardStyles.heading,
+          styles.sidebarRowTitle,
+          compactTile && styles.compactTileTitle,
+          styles.title,
+          hideTitle && styles.collapsed,
+        ]}
+        testID={`${testID}-title`}
+      >
+        {displayTitle}
+      </FadingSingleLineText>
+    );
+  }
+  return (
+    <TruncatedText
+      tooltipLabel={expanded ? label : ""}
+      style={[
+        taskCardStyles.heading,
+        sidebarRow && styles.sidebarRowTitle,
+        compactTile && !docked && styles.compactTileTitle,
+        styles.title,
+        hideTitle && styles.collapsed,
+      ]}
+      numberOfLines={1}
+      onLayout={onActualLayout}
+      testID={`${testID}-title`}
+    >
+      {displayTitle}
+      {status ? (
+        <Text style={styles.status} testID={`${testID}-status`}>
+          {" "}
+          ({status})
+        </Text>
+      ) : null}
+    </TruncatedText>
+  );
+}
+
 export function CardDisclosure({
   title,
   collapsedTitle,
@@ -544,27 +613,19 @@ export function CardDisclosure({
           testID={testID}
         >
           {indicator ?? icon}
-          <TruncatedText
-            tooltipLabel={expanded ? label : ""}
-            style={[
-              taskCardStyles.heading,
-              sidebarRow && styles.sidebarRowTitle,
-              compactTile && !docked && styles.compactTileTitle,
-              styles.title,
-              hideTitle && styles.collapsed,
-            ]}
-            numberOfLines={1}
-            onLayout={tagFit.onActual}
-            testID={`${testID}-title`}
-          >
-            {displayTitle}
-            {status ? (
-              <Text style={styles.status} testID={`${testID}-status`}>
-                {" "}
-                ({status})
-              </Text>
-            ) : null}
-          </TruncatedText>
+          <CardDisclosureTitle
+            displayTitle={displayTitle}
+            status={status}
+            expanded={expanded}
+            label={label}
+            sidebarRow={sidebarRow}
+            docked={docked}
+            compactTile={compactTile}
+            hideTitle={hideTitle}
+            hasTitleTag={Boolean(activeTitleTag)}
+            onActualLayout={tagFit.onActual}
+            testID={testID}
+          />
           {beforeArrowCount ? (
             <View style={hideTitle && styles.collapsed}>
               {renderCountBadge(beforeArrowCount, countLayout)}
@@ -652,6 +713,7 @@ export function SidebarSectionButton({
                 touch,
                 compactTile: false,
                 stacked: false,
+                docked,
               }),
               selected && styles.selectedRow,
             ]}
@@ -728,6 +790,10 @@ const styles = StyleSheet.create((theme) => ({
     paddingLeft: theme.docked ? theme.spacing[2] : SIDEBAR_ROW_INSET,
     paddingRight: theme.spacing[2],
   },
+  // Keeps touch sidebar section headings (Pinned, Live previews) flush with rows above them.
+  sidebarRowTouchInset: {
+    paddingLeft: SIDEBAR_ROW_INSET,
+  },
   // A docked frame keeps the card heading's own size.
   sidebarRowTitle: {
     color: theme.colors.foregroundExtraMuted,
@@ -736,6 +802,10 @@ const styles = StyleSheet.create((theme) => ({
       ? Math.max(16, Math.round(theme.fontSize.sm * 1.4))
       : Math.max(18, Math.round(theme.fontSize.base * 1.4)),
     fontWeight: theme.fontWeight.normal,
+  },
+  sidebarTitleClip: {
+    flexShrink: 1,
+    minWidth: 0,
   },
   selectedRow: {
     backgroundColor: theme.colors.surfaceSidebarSelected,

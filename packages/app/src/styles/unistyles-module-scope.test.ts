@@ -406,18 +406,29 @@ function findHexParserCallsInStyleSheets(filePath: string): string[] {
   return findHexParserCallsInSource(filePath, source);
 }
 
+// Two tests parse every app source file, which passes five seconds on a busy computer.
+const ALL_SOURCES_TIMEOUT_MS = 30_000;
+
 describe("Unistyles module scope", () => {
-  it("does not materialize style proxies before the persisted theme loads", () => {
-    const violations = listSourceFiles(SOURCE_ROOT).flatMap(findEagerModuleStyleReads);
+  it(
+    "does not materialize style proxies before the persisted theme loads",
+    () => {
+      const violations = listSourceFiles(SOURCE_ROOT).flatMap(findEagerModuleStyleReads);
 
-    expect(violations).toEqual([]);
-  });
+      expect(violations).toEqual([]);
+    },
+    ALL_SOURCES_TIMEOUT_MS,
+  );
 
-  it("never calls hex-only colour helpers inside StyleSheet.create factories", () => {
-    const violations = listSourceFiles(SOURCE_ROOT).flatMap(findHexParserCallsInStyleSheets);
+  it(
+    "never calls hex-only colour helpers inside StyleSheet.create factories",
+    () => {
+      const violations = listSourceFiles(SOURCE_ROOT).flatMap(findHexParserCallsInStyleSheets);
 
-    expect(violations).toEqual([]);
-  });
+      expect(violations).toEqual([]);
+    },
+    ALL_SOURCES_TIMEOUT_MS,
+  );
 
   it("finds hex helpers through aliases, namespaces and local wrappers, but not precomputed tokens", () => {
     const aliasedNamedFactory = `

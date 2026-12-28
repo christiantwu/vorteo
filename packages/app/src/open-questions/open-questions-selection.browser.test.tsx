@@ -40,6 +40,7 @@ vi.mock("@/components/toast-host", () => ({
 vi.mock("./expanded-modal", () => ({
   ExpandedOpenQuestionsModal: (props: {
     visible: boolean;
+    threadTitle?: string;
     postponedOpen?: boolean;
     answeredOpen?: boolean;
     initialFocusedKey?: string | null;
@@ -47,6 +48,7 @@ vi.mock("./expanded-modal", () => ({
     props.visible ? (
       <div
         data-testid="mock-expanded-questions-modal"
+        data-thread-title={props.threadTitle ?? ""}
         data-postponed-open={String(Boolean(props.postponedOpen))}
         data-answered-open={String(Boolean(props.answeredOpen))}
         data-focused-key={props.initialFocusedKey ?? ""}
@@ -562,8 +564,9 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       expect(useConversationTargetStore.getState().target?.id).toBe(postponed.id);
       expect(container.querySelector('[data-testid="mock-expanded-questions-modal"]')).toBeNull();
 
-      // Clicking the Questions card title opens it in place with a one-line postponed summary (never
-      // listing postponed question bodies inside the card), without opening the modal.
+      // Clicking the Questions card title opens it in place with a folded inline Postponed accordion
+      // matching Answered, without opening the modal; clicking that accordion unfolds the postponed
+      // question right inside the card.
       const toggleBtnPostponed = container.querySelector<HTMLElement>(
         '[data-testid="open-questions-toggle"]',
       );
@@ -572,10 +575,20 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
         toggleBtnPostponed?.click();
       });
       expect(container.querySelector('[data-testid="mock-expanded-questions-modal"]')).toBeNull();
-      expect(
-        container.querySelector('[data-testid="open-questions-postponed-summary"]')?.textContent,
-      ).toContain("1 postponed");
+      const postponedAccordion = container.querySelector<HTMLElement>(
+        '[data-testid="open-questions-postponed-toggle"]',
+      );
+      expect(postponedAccordion?.textContent).toContain("Postponed (1)");
+      expect(postponedAccordion?.getAttribute("aria-expanded")).toBe("false");
       expect(container.querySelector(`[data-testid="open-question-${postponed.id}"]`)).toBeNull();
+
+      act(() => {
+        postponedAccordion?.click();
+      });
+      expect(postponedAccordion?.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        container.querySelector(`[data-testid="open-question-${postponed.id}"]`),
+      ).not.toBeNull();
 
       // Clicking the right-hand Expand button while the card is open launches the modal focused on that postponed question.
       const expandBtn = container.querySelector<HTMLElement>(
@@ -587,7 +600,7 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       });
       const modal = container.querySelector('[data-testid="mock-expanded-questions-modal"]');
       expect(modal).not.toBeNull();
-      expect(modal?.getAttribute("data-postponed-open")).toBe("true");
+      expect(modal?.getAttribute("data-postponed-open")).toBe("false");
       expect(modal?.getAttribute("data-focused-key")).toBe(postponed.id);
 
       // Highlight expiring after 30s must not close the manually opened modal or drop its focus.
@@ -772,7 +785,7 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       });
       const inlineModal = container2.querySelector('[data-testid="mock-expanded-questions-modal"]');
       expect(inlineModal).not.toBeNull();
-      expect(inlineModal?.getAttribute("data-postponed-open")).toBe("true");
+      expect(inlineModal?.getAttribute("data-postponed-open")).toBe("false");
       expect(inlineModal?.getAttribute("data-focused-key")).toBe(postponed.id);
     } finally {
       act(() => root2.unmount());
