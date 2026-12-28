@@ -766,6 +766,7 @@ function EmptyQuestionsState({
   answersLead,
   answeredCount,
   postponedCount,
+  balancedPadding = false,
   sendingScope,
   onResetFilters,
   emptyAction,
@@ -777,6 +778,8 @@ function EmptyQuestionsState({
   answersLead: boolean;
   answeredCount: number;
   postponedCount: number;
+  /** Use symmetric vertical padding when an outer container centers the illustration vertically. */
+  balancedPadding?: boolean;
   sendingScope?: AnswerScope;
   onResetFilters: () => void;
   emptyAction?: ReactNode;
@@ -801,7 +804,10 @@ function EmptyQuestionsState({
       ? `No open questions waiting · ${postponedCountLabel(postponedCount)}.`
       : "No open questions waiting.";
   return (
-    <View style={styles.emptyBox} testID="open-questions-empty">
+    <View
+      style={[styles.emptyBox, balancedPadding && styles.emptyBoxBalanced]}
+      testID="open-questions-empty"
+    >
       <AllCaughtUpIllustration />
       <View style={styles.emptyCopy}>
         <Text style={styles.emptyTitle}>All caught up</Text>
@@ -816,6 +822,7 @@ function EmptyQuestionsState({
 function EmptyWorkspaceSlot({
   showEmpty,
   centerEmpty,
+  viewportHeight = 0,
   hasEntries,
   hasSearchFilter,
   answersLead,
@@ -827,6 +834,8 @@ function EmptyWorkspaceSlot({
 }: {
   showEmpty: boolean;
   centerEmpty: boolean;
+  /** Measured scroll viewport height; reserves >=50% so secondary sections start halfway down. */
+  viewportHeight?: number;
   hasEntries: boolean;
   hasSearchFilter: boolean;
   answersLead: boolean;
@@ -836,15 +845,27 @@ function EmptyWorkspaceSlot({
   onResetFilters: () => void;
   emptyAction?: ReactNode;
 }) {
+  const docked = useIsDockedChrome();
+  const splitHalfHeight =
+    !docked && !centerEmpty && viewportHeight > 0 ? Math.round(viewportHeight * 0.5) : 0;
+  const splitHalfStyle = useMemo(
+    () =>
+      splitHalfHeight > 0
+        ? [styles.emptyHalfWrap, inlineUnistylesStyle({ minHeight: splitHalfHeight })]
+        : undefined,
+    [splitHalfHeight],
+  );
   if (!showEmpty) return null;
+  const wrapStyle = centerEmpty ? styles.emptyCenterWrap : splitHalfStyle;
   return (
-    <View style={centerEmpty ? styles.emptyCenterWrap : undefined}>
+    <View style={wrapStyle}>
       <EmptyQuestionsState
         hasEntries={hasEntries}
         hasSearchFilter={hasSearchFilter}
         answersLead={answersLead}
         answeredCount={answeredCount}
         postponedCount={postponedCount}
+        balancedPadding={!docked && (centerEmpty || splitHalfHeight > 0)}
         sendingScope={sendingScope}
         onResetFilters={onResetFilters}
         emptyAction={emptyAction}
@@ -1107,6 +1128,7 @@ function useQuestionJumps({
     registerCardNode,
     handleCardLayout,
     handleListLayout,
+    viewportHeight,
     endSpace,
     jumpToEntry,
     handleScroll,
@@ -1528,6 +1550,7 @@ export function ExpandedOpenQuestionsWorkspace({
     registerCardNode,
     handleCardLayout,
     handleListLayout,
+    viewportHeight,
     endSpace,
     jumpToEntry,
     handleScroll,
@@ -1641,6 +1664,7 @@ export function ExpandedOpenQuestionsWorkspace({
             <EmptyWorkspaceSlot
               showEmpty={showEmpty}
               centerEmpty={centerEmpty}
+              viewportHeight={viewportHeight}
               hasEntries={hasWaitingEntries}
               hasSearchFilter={needle !== "" || filter.bucket !== "all"}
               answersLead={answeredOpen === true}
@@ -2144,6 +2168,10 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "center",
     alignItems: "center",
   },
+  emptyHalfWrap: {
+    justifyContent: "center",
+    alignItems: "center",
+  },
   decisionCard: {
     borderRadius: theme.borderRadius.lg,
     borderWidth: 1,
@@ -2174,6 +2202,10 @@ const styles = StyleSheet.create((theme) => ({
     paddingHorizontal: theme.spacing[4],
     alignItems: "center",
     gap: theme.spacing[6],
+  },
+  emptyBoxBalanced: {
+    paddingTop: { xs: theme.spacing[12], md: theme.spacing[20] },
+    paddingBottom: { xs: theme.spacing[12], md: theme.spacing[20] },
   },
   emptyCopy: {
     alignItems: "center",
