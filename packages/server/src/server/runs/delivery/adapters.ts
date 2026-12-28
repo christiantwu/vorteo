@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   AgentUpdateStatusSchema,
   SourceUpgradeSchema,
@@ -10,6 +10,7 @@ import { z } from "zod";
 import { writeJsonFileAtomic } from "../../atomic-file.js";
 import type { RecoverableMergeGate } from "../../factory/lean/merge-gate.js";
 import type { PullRef } from "../../factory/lean/types.js";
+import { syncDirectory } from "../record/store.js";
 import type {
   DeliveryActionPorts,
   DeliveryInstallStatus,
@@ -31,7 +32,8 @@ import type {
  */
 
 const SHA_40 = /^[0-9a-f]{40}$/u;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const StrictUuidSchema = z.string().uuid();
+const HEADER_TOKEN_RE = /^[\x21-\x7e]+$/u;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
 export interface DeliveryPullFacts {
@@ -71,16 +73,15 @@ export interface InstallationUpgradeAdapterOptions {
   client: InstallationCoordinatorClientConfig;
   /** Durable private directory where per-ticket install submission receipts are fenced. */
   receiptDir: string;
-  /** Optional trusted parent directory beneath which every ancestor component is symlink-checked. */
-  trustedRoot?: string;
+  /** Explicit trusted parent directory beneath which every platform-native ancestor is symlink-checked. */
+  trustedRoot: string;
   /** Optional display label sent as `requester` (display only, never authority). */
   requester?: string;
   /** Optional custom reason string for `POST /api/installation/source-upgrades`. */
   reasonFor?: (input: { runId: string; commit: string }) => string;
   /**
-   * Optional served-interface verifier called after the coordinator reports `succeeded`.
-   * When omitted, the adapter reads `GET /api/installation/update-status` to verify the installed
-   * commit, coordinator alignment, and served version/release.
+   * Optional additional served-interface verifier called after coordinator step and
+   * `update-status` commit/coordinator alignment checks pass.
    */
   verifyServedInterface?: (input: {
     commit: string;
@@ -89,6 +90,8 @@ export interface InstallationUpgradeAdapterOptions {
   }) => Promise<string | null>;
   /** Optional fetch override for deterministic tests; defaults to global `fetch`. */
   fetchImpl?: typeof fetch;
+  /** Optional directory fsync override for deterministic tests; defaults to `syncDirectory`. */
+  syncDir?: (directory: string) => Promise<void>;
   /** Request timeout in milliseconds (defaults to 60_000). */
   requestTimeoutMs?: number;
   now?: () => string;
@@ -291,7 +294,7 @@ const SubmittedInstallReceiptSchema = z.strictObject({
   idempotencyKey: z.string().min(1),
   runId: z.string().min(1),
   commit: z.string().regex(SHA_40),
-  requestId: z.string().regex(UUID_RE),
+  requestId: StrictUuidSchema,
   startedAt: z.string().min(1),
   submittedAt: z.string().min(1),
 });
@@ -320,9 +323,11 @@ function validateCoordinatorClient(client: InstallationCoordinatorClientConfig):
       "Source upgrades require the trusted Host agent credential (kind: host-agent).",
     );
   }
-  const token = client.token.trim();
-  if (!token) {
-    throw new Error("Installation coordinator bearer token must be non-empty.");
+  const token = client.token;
+  if (!token || !HEADER_TOKEN_RE.test(token)) {
+    throw new Error(
+      "Installation coordinator bearer token must contain only printable non-whitespace ASCII characters.",
+    );
   }
   const base = new URL(client.origin);
   if (!isAllowedCoordinatorOrigin(base)) {
@@ -331,6 +336,35 @@ function validateCoordinatorClient(client: InstallationCoordinatorClientConfig):
     );
   }
   return { base, token };
+}
+
+function sanitizeCredentialText(text: string, token: string): string {
+  let cleaned = text.replace(/\bBearer\s+\S+/giu, "Bearer [redacted]");
+  if (token) {
+    cleaned = cleaned.split(token).join("[redacted]");
+  }
+  return cleaned;
+}
+
+function splitNativeRelativePath(rel: string): string[] {
+  return rel ? rel.split(sep).filter((segment) => segment.length > 0) : [];
+}
+
+function validateReceiptRoot(
+  receiptDir: string,
+  trustedRoot: string,
+): { root: string; dir: string; parts: string[] } {
+  if (!trustedRoot.trim()) {
+    throw new Error("Installation upgrade adapter requires an explicit trustedRoot directory.");
+  }
+  const root = resolve(trustedRoot);
+  const dir = resolve(receiptDir);
+  const rel = relative(root, dir);
+  const parts = splitNativeRelativePath(rel);
+  if (rel.startsWith("..") || isAbsolute(rel) || parts.includes("..")) {
+    throw new Error(`Delivery install receipt directory ${dir} escapes trusted root ${root}.`);
+  }
+  return { root, dir, parts };
 }
 
 async function assertNoSymlink(targetPath: string): Promise<void> {
@@ -353,17 +387,11 @@ function installReceiptPath(receiptDir: string, idempotencyKey: string): string 
 async function assertSafeReceiptHierarchy(
   receiptDir: string,
   filePath: string,
-  trustedRoot?: string,
+  trustedRoot: string,
 ): Promise<void> {
-  const dir = resolve(receiptDir);
-  const root = trustedRoot ? resolve(trustedRoot) : dirname(dir);
-  const rel = relative(root, dir);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    throw new Error(`Delivery install receipt directory ${dir} escapes trusted root ${root}.`);
-  }
+  const { root, parts } = validateReceiptRoot(receiptDir, trustedRoot);
   await assertNoSymlink(root);
   let cursor = root;
-  const parts = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
   for (const segment of parts) {
     cursor = join(cursor, segment);
     await assertNoSymlink(cursor);
@@ -371,10 +399,44 @@ async function assertSafeReceiptHierarchy(
   await assertNoSymlink(filePath);
 }
 
+async function ensureSafeReceiptDirectory(
+  receiptDir: string,
+  trustedRoot: string,
+  syncDir: (directory: string) => Promise<void>,
+): Promise<void> {
+  const { root, parts } = validateReceiptRoot(receiptDir, trustedRoot);
+  await assertNoSymlink(root);
+  let cursor = root;
+  for (const segment of parts) {
+    const parent = cursor;
+    cursor = join(cursor, segment);
+    await assertNoSymlink(cursor);
+    let existed = true;
+    try {
+      const info = await lstat(cursor);
+      if (!info.isDirectory()) {
+        throw new Error(`Delivery install receipt ancestor is not a directory: ${cursor}`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+      existed = false;
+    }
+    if (!existed) {
+      try {
+        await mkdir(cursor, { mode: 0o700 });
+        await syncDir(parent);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      }
+      await assertNoSymlink(cursor);
+    }
+  }
+}
+
 async function readInstallReceipt(
   receiptDir: string,
   expected: { idempotencyKey: string; commit: string },
-  trustedRoot?: string,
+  trustedRoot: string,
 ): Promise<InstallReceipt | null> {
   const dir = resolve(receiptDir);
   const filePath = installReceiptPath(dir, expected.idempotencyKey);
@@ -410,14 +472,14 @@ async function readInstallReceipt(
 async function claimSubmittingReceipt(
   receiptDir: string,
   receipt: Extract<InstallReceipt, { status: "submitting" }>,
-  trustedRoot?: string,
+  trustedRoot: string,
+  syncDir: (directory: string) => Promise<void>,
   beforeReceiptLink?: () => Promise<void>,
 ): Promise<{ kind: "claimed" } | { kind: "existing"; receipt: InstallReceipt }> {
   const validated = SubmittingInstallReceiptSchema.parse(receipt);
   const dir = resolve(receiptDir);
   const filePath = installReceiptPath(dir, validated.idempotencyKey);
-  await assertSafeReceiptHierarchy(dir, filePath, trustedRoot);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await ensureSafeReceiptDirectory(dir, trustedRoot, syncDir);
   await assertSafeReceiptHierarchy(dir, filePath, trustedRoot);
 
   const tempPath = join(dir, `.install-receipt.${randomUUID()}.tmp`);
@@ -436,6 +498,7 @@ async function claimSubmittingReceipt(
     }
     try {
       await link(tempPath, filePath);
+      await syncDir(dir);
       return { kind: "claimed" };
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
@@ -462,32 +525,58 @@ async function claimSubmittingReceipt(
 async function writeSubmittedReceipt(
   receiptDir: string,
   receipt: Extract<InstallReceipt, { status: "submitted" }>,
-  trustedRoot?: string,
+  trustedRoot: string,
+  syncDir: (directory: string) => Promise<void>,
 ): Promise<void> {
   const validated = SubmittedInstallReceiptSchema.parse(receipt);
   const dir = resolve(receiptDir);
   const filePath = installReceiptPath(dir, validated.idempotencyKey);
   await assertSafeReceiptHierarchy(dir, filePath, trustedRoot);
   await writeJsonFileAtomic(filePath, validated);
+  await syncDir(dir);
 }
 
-async function extractCoordinatorError(response: Response): Promise<string> {
+async function extractCoordinatorError(response: Response, token: string): Promise<string> {
   const payload = (await response.json().catch(() => null)) as { error?: unknown } | null;
-  const detail =
-    typeof payload?.error === "string" && payload.error.trim() ? `: ${payload.error.trim()}` : "";
-  return `Installation coordinator rejected request (${response.status})${detail}`;
+  const rawDetail = typeof payload?.error === "string" ? payload.error.trim() : "";
+  const safeDetail = rawDetail ? `: ${sanitizeCredentialText(rawDetail, token)}` : "";
+  return `Installation coordinator rejected request (${response.status})${safeDetail}`;
 }
 
 function verifySucceededSteps(
   steps: readonly { name: string; status: string; detail: string }[],
 ): string | null {
-  const hostStep = steps.find((step) => step.name === "host");
-  if (!hostStep || hostStep.status !== "succeeded") {
-    return `Source upgrade reported succeeded without a succeeded Host step (host=${hostStep?.status ?? "missing"}).`;
+  const hostSteps = steps.filter((step) => step.name === "host");
+  if (hostSteps.length !== 1 || hostSteps[0]!.status !== "succeeded") {
+    return `Source upgrade requires exactly one succeeded Host step (count=${hostSteps.length}, status=${hostSteps[0]?.status ?? "missing"}).`;
   }
-  const coordinatorStep = steps.find((step) => step.name === "coordinator");
-  if (coordinatorStep && coordinatorStep.status !== "succeeded") {
-    return `Source upgrade coordinator step did not succeed (coordinator=${coordinatorStep.status}).`;
+  const coordinatorSteps = steps.filter((step) => step.name === "coordinator");
+  if (coordinatorSteps.length !== 1 || coordinatorSteps[0]!.status !== "succeeded") {
+    return `Source upgrade requires exactly one succeeded coordinator step (count=${coordinatorSteps.length}, status=${coordinatorSteps[0]?.status ?? "missing"}).`;
+  }
+  return null;
+}
+
+function verifyCoordinatorAlignment(
+  follow: z.infer<typeof AgentUpdateStatusSchema>["coordinatorFollow"],
+): string | null {
+  if (!follow || follow.available !== false) {
+    return "Coordinator follow status is missing or indicates coordinator has not followed Host.";
+  }
+  const releases = follow.current;
+  if (
+    !releases ||
+    !releases.coordinatorRelease.trim() ||
+    !releases.runningRelease.trim() ||
+    !releases.hostRelease.trim()
+  ) {
+    return "Coordinator update-status is missing positive release alignment evidence.";
+  }
+  if (
+    releases.coordinatorRelease !== releases.hostRelease ||
+    releases.runningRelease !== releases.hostRelease
+  ) {
+    return `Coordinator releases do not match Host release (${releases.coordinatorRelease} / ${releases.runningRelease} vs ${releases.hostRelease}).`;
   }
   return null;
 }
@@ -499,14 +588,20 @@ async function resolveServedInterfaceFromUpdateStatus(input: {
   installedCommit: string;
   signal: AbortSignal;
 }): Promise<{ ok: true; servedInterface: string } | { ok: false; reason: string }> {
-  const response = await input.fetchImpl(new URL("/api/installation/update-status", input.base), {
-    method: "GET",
-    headers: { Authorization: `Bearer ${input.token}` },
-    redirect: "error",
-    signal: input.signal,
-  });
+  let response: Response;
+  try {
+    response = await input.fetchImpl(new URL("/api/installation/update-status", input.base), {
+      method: "GET",
+      headers: { Authorization: `Bearer ${input.token}` },
+      redirect: "error",
+      signal: input.signal,
+    });
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    return { ok: false, reason: sanitizeCredentialText(raw, input.token) };
+  }
   if (!response.ok) {
-    return { ok: false, reason: await extractCoordinatorError(response) };
+    return { ok: false, reason: await extractCoordinatorError(response, input.token) };
   }
   const parsed = AgentUpdateStatusSchema.safeParse(await response.json());
   if (!parsed.success) {
@@ -519,12 +614,8 @@ async function resolveServedInterfaceFromUpdateStatus(input: {
       reason: `Coordinator update-status reports installed commit ${current?.sourceCommit ?? "none"}, expected ${input.installedCommit}.`,
     };
   }
-  if (parsed.data.coordinatorFollow?.available === true) {
-    return {
-      ok: false,
-      reason: "Coordinator has not yet followed the installed Host release.",
-    };
-  }
+  const alignmentError = verifyCoordinatorAlignment(parsed.data.coordinatorFollow);
+  if (alignmentError) return { ok: false, reason: alignmentError };
   const served = current.version?.trim() || current.release?.trim() || "";
   if (!served) {
     return {
@@ -545,7 +636,9 @@ export function createInstallationUpgradeAdapter(
   options: InstallationUpgradeAdapterOptions,
 ): Pick<DeliveryActionPorts, "submitInstallRequest" | "inspectInstallRequest"> {
   const { base, token } = validateCoordinatorClient(options.client);
+  validateReceiptRoot(options.receiptDir, options.trustedRoot);
   const fetchImpl = options.fetchImpl ?? fetch;
+  const syncDir = options.syncDir ?? syncDirectory;
   const timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const now = options.now ?? (() => new Date().toISOString());
 
@@ -576,6 +669,7 @@ export function createInstallationUpgradeAdapter(
         startedAt,
       },
       options.trustedRoot,
+      syncDir,
       options.beforeReceiptLink,
     );
     if (claim.kind === "existing") {
@@ -597,18 +691,24 @@ export function createInstallationUpgradeAdapter(
     };
 
     // Never abort an in-flight POST on caller stop(); only bound with the coordinator timeout.
-    const response = await fetchImpl(new URL("/api/installation/source-upgrades", base), {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(requestBody),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let response: Response;
+    try {
+      response = await fetchImpl(new URL("/api/installation/source-upgrades", base), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(requestBody),
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      throw new Error(sanitizeCredentialText(raw, token), { cause: error });
+    }
     if (!response.ok) {
-      throw new Error(await extractCoordinatorError(response));
+      throw new Error(await extractCoordinatorError(response, token));
     }
     const parsed = SourceUpgradeSchema.safeParse(await response.json());
     if (!parsed.success) {
@@ -631,6 +731,7 @@ export function createInstallationUpgradeAdapter(
         submittedAt: now(),
       },
       options.trustedRoot,
+      syncDir,
     );
     return { requestId: parsed.data.id };
   }
@@ -650,7 +751,16 @@ export function createInstallationUpgradeAdapter(
         reason: `Source upgrade effectiveCommit ${effectiveCommit} differs from sourceCommit ${sourceCommit}.`,
       };
     }
-    let servedInterface: string;
+    // Always verify live commit and Host/coordinator alignment via update-status.
+    const aligned = await resolveServedInterfaceFromUpdateStatus({
+      base,
+      token,
+      fetchImpl,
+      installedCommit: effectiveCommit,
+      signal: inspectSignal,
+    });
+    if (!aligned.ok) return { kind: "failed", reason: aligned.reason };
+    let servedInterface = aligned.servedInterface;
     if (options.verifyServedInterface) {
       const verified = await options.verifyServedInterface({
         commit: effectiveCommit,
@@ -664,16 +774,6 @@ export function createInstallationUpgradeAdapter(
         };
       }
       servedInterface = verified.trim();
-    } else {
-      const resolved = await resolveServedInterfaceFromUpdateStatus({
-        base,
-        token,
-        fetchImpl,
-        installedCommit: effectiveCommit,
-        signal: inspectSignal,
-      });
-      if (!resolved.ok) return { kind: "failed", reason: resolved.reason };
-      servedInterface = resolved.servedInterface;
     }
     return {
       kind: "installed",
@@ -688,21 +788,24 @@ export function createInstallationUpgradeAdapter(
     signal: AbortSignal;
   }): Promise<DeliveryInstallStatus> {
     const requestId = input.requestId.trim();
-    if (!UUID_RE.test(requestId)) {
+    if (!StrictUuidSchema.safeParse(requestId).success) {
       return { kind: "failed", reason: `Invalid source upgrade requestId "${input.requestId}".` };
     }
     const inspectSignal = AbortSignal.any([input.signal, AbortSignal.timeout(timeoutMs)]);
-    const response = await fetchImpl(
-      new URL(`/api/installation/source-upgrades/${requestId}`, base),
-      {
+    let response: Response;
+    try {
+      response = await fetchImpl(new URL(`/api/installation/source-upgrades/${requestId}`, base), {
         method: "GET",
         headers: { Authorization: `Bearer ${token}` },
         redirect: "error",
         signal: inspectSignal,
-      },
-    );
+      });
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      return { kind: "failed", reason: sanitizeCredentialText(raw, token) };
+    }
     if (!response.ok) {
-      return { kind: "failed", reason: await extractCoordinatorError(response) };
+      return { kind: "failed", reason: await extractCoordinatorError(response, token) };
     }
     const parsed = SourceUpgradeSchema.safeParse(await response.json());
     if (!parsed.success) {

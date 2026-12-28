@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -94,6 +94,11 @@ function makeUpdateStatusPayload(overrides: Record<string, unknown> = {}) {
     coordinatorFollow: {
       available: false,
       detail: "The coordinator already runs the Host release.",
+      current: {
+        coordinatorRelease: `/releases/${MERGE_SHA}`,
+        runningRelease: `/releases/${MERGE_SHA}`,
+        hostRelease: `/releases/${MERGE_SHA}`,
+      },
       job: null,
     },
     ...overrides,
@@ -238,6 +243,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
       createInstallationUpgradeAdapter({
         client: { origin: "http://example.com:8787", token: "secret-tok", kind: "host-agent" },
         receiptDir,
+        trustedRoot: dir,
       }),
     ).toThrow(/https/i);
     expect(() =>
@@ -248,6 +254,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
           kind: "host-agent",
         },
         receiptDir,
+        trustedRoot: dir,
       }),
     ).toThrow(/credentials/i);
 
@@ -279,6 +286,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     const adapter = createInstallationUpgradeAdapter({
       client: { origin: "http://127.0.0.1:4789", token: "scoped-host-token", kind: "host-agent" },
       receiptDir,
+      trustedRoot: dir,
       requester: "Vorteo :: Builds",
       fetchImpl,
     });
@@ -334,6 +342,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     const crashingAdapter = createInstallationUpgradeAdapter({
       client: { origin: "https://vorteo.example.test", token: "scoped-token", kind: "host-agent" },
       receiptDir,
+      trustedRoot: dir,
       fetchImpl: async () => {
         postCount += 1;
         throw new Error("socket hang up");
@@ -379,6 +388,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     const adapterA = createInstallationUpgradeAdapter({
       client: { origin: "https://vorteo.example.test", token: "scoped-token", kind: "host-agent" },
       receiptDir: raceDir,
+      trustedRoot: dir,
       fetchImpl: raceFetch,
       beforeReceiptLink: async () => {
         pausedBeforeLink();
@@ -388,6 +398,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     const adapterB = createInstallationUpgradeAdapter({
       client: { origin: "https://vorteo.example.test", token: "scoped-token", kind: "host-agent" },
       receiptDir: raceDir,
+      trustedRoot: dir,
       fetchImpl: raceFetch,
     });
     const claimA = adapterA.submitInstallRequest({
@@ -416,6 +427,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     const symAdapter = createInstallationUpgradeAdapter({
       client: { origin: "https://vorteo.example.test", token: "scoped-token", kind: "host-agent" },
       receiptDir: symlinkDir,
+      trustedRoot: dir,
       fetchImpl: raceFetch,
     });
     await expect(
@@ -439,6 +451,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
           kind: "host-agent",
         },
         receiptDir,
+        trustedRoot: dir,
         fetchImpl: async (input) => {
           const url = requestUrl(input);
           if (url.includes("/update-status")) {
@@ -508,11 +521,235 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
       },
       install: {
         client: { origin: "http://127.0.0.1:4789", token: "tok", kind: "host-agent" },
-        receiptDir: "/tmp/unused",
+        receiptDir: "/tmp/unused/receipts",
+        trustedRoot: "/tmp/unused",
       },
     });
     expect(typeof ports.mergeThroughGate).toBe("function");
     expect(typeof ports.submitInstallRequest).toBe("function");
     expect(typeof ports.inspectInstallRequest).toBe("function");
+  });
+
+  it("enforces positive coordinator alignment, unique required steps, credential sanitization, pre-POST directory fsync, backslash ancestors, and strict UUID validation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vorteo-delivery-r2-"));
+    tempDirs.push(dir);
+    const receiptDir = join(dir, "nested", "receipts");
+    const controller = new AbortController();
+
+    // 1) Invalid bearer header syntax is rejected at construction.
+    expect(() =>
+      createInstallationUpgradeAdapter({
+        client: {
+          origin: "https://vorteo.example.test",
+          token: "bad token\r\nX-Injected: 1",
+          kind: "host-agent",
+        },
+        receiptDir,
+        trustedRoot: dir,
+      }),
+    ).toThrow(/printable/i);
+
+    // 2) Pre-POST directory fsync ordering: created ancestor and receiptDir both sync before POST.
+    const events: string[] = [];
+    const syncAdapter = createInstallationUpgradeAdapter({
+      client: {
+        origin: "https://vorteo.example.test",
+        token: "tok-sync-check",
+        kind: "host-agent",
+      },
+      receiptDir,
+      trustedRoot: dir,
+      syncDir: async (target) => {
+        events.push(`sync:${target}`);
+      },
+      fetchImpl: async () => {
+        events.push("post");
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+          status: 200,
+        });
+      },
+    });
+    await syncAdapter.submitInstallRequest({
+      idempotencyKey: "sync-order:1",
+      runId: "r-sync",
+      commit: MERGE_SHA,
+      signal: controller.signal,
+    });
+    const postIndex = events.indexOf("post");
+    expect(postIndex).toBeGreaterThan(0);
+    expect(events.slice(0, postIndex)).toContain(`sync:${receiptDir}`);
+    expect(events.slice(0, postIndex)).toContain(`sync:${dir}`);
+
+    // 3) POSIX literal-backslash directory name containing an ancestor symlink is rejected.
+    if (process.platform !== "win32") {
+      const outside = join(dir, "outside");
+      await mkdir(outside, { recursive: true });
+      const backslashLink = join(dir, "bad\\ancestor");
+      await symlink(outside, backslashLink);
+      const backslashAdapter = createInstallationUpgradeAdapter({
+        client: { origin: "https://vorteo.example.test", token: "tok-bs", kind: "host-agent" },
+        receiptDir: join(backslashLink, "leaf"),
+        trustedRoot: dir,
+        fetchImpl: async () =>
+          new Response(JSON.stringify(makeSourceUpgradePayload()), { status: 200 }),
+      });
+      await expect(
+        backslashAdapter.submitInstallRequest({
+          idempotencyKey: "bs:1",
+          runId: "r-bs",
+          commit: MERGE_SHA,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow(/symlinked/i);
+    }
+
+    // 4) Credential redaction: echoed bearer tokens in coordinator errors and fetch exceptions never leak.
+    const syntheticToken = "synthetic-host-cred-001";
+    const leakyErrorAdapter = createInstallationUpgradeAdapter({
+      client: { origin: "https://vorteo.example.test", token: syntheticToken, kind: "host-agent" },
+      receiptDir: join(dir, "err-receipts"),
+      trustedRoot: dir,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: `Unauthorized header Authorization: Bearer ${syntheticToken} rejected`,
+          }),
+          { status: 401 },
+        ),
+    });
+    const echoedInspect = await leakyErrorAdapter.inspectInstallRequest({
+      requestId: UPGRADE_ID,
+      signal: controller.signal,
+    });
+    expect(echoedInspect.kind).toBe("failed");
+    if (echoedInspect.kind === "failed") {
+      expect(echoedInspect.reason).not.toContain(syntheticToken);
+      expect(echoedInspect.reason).toContain("[redacted]");
+    }
+
+    const throwingAdapter = createInstallationUpgradeAdapter({
+      client: { origin: "https://vorteo.example.test", token: syntheticToken, kind: "host-agent" },
+      receiptDir: join(dir, "throw-receipts"),
+      trustedRoot: dir,
+      fetchImpl: async () => {
+        throw new Error(`fetch failed with Bearer ${syntheticToken}`);
+      },
+    });
+    const thrownInspect = await throwingAdapter.inspectInstallRequest({
+      requestId: UPGRADE_ID,
+      signal: controller.signal,
+    });
+    expect(thrownInspect.kind).toBe("failed");
+    if (thrownInspect.kind === "failed") {
+      expect(thrownInspect.reason).not.toContain(syntheticToken);
+    }
+    let postError: unknown = null;
+    try {
+      await throwingAdapter.submitInstallRequest({
+        idempotencyKey: "leak-post:1",
+        runId: "r-leak",
+        commit: MERGE_SHA,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      postError = error;
+    }
+    expect(postError).toBeInstanceOf(Error);
+    const postErrorMessage = postError instanceof Error ? postError.message : String(postError);
+    expect(postErrorMessage).not.toContain(syntheticToken);
+    expect(postErrorMessage).toContain("[redacted]");
+
+    // 5) Strict RFC-4122 UUID check refuses non-RFC UUID-shaped IDs before issuing any GET.
+    let getCalls = 0;
+    const strictUuidAdapter = createInstallationUpgradeAdapter({
+      client: { origin: "https://vorteo.example.test", token: "tok-uuid", kind: "host-agent" },
+      receiptDir,
+      trustedRoot: dir,
+      fetchImpl: async () => {
+        getCalls += 1;
+        return new Response(JSON.stringify(makeSourceUpgradePayload()), { status: 200 });
+      },
+    });
+    const badUuidResult = await strictUuidAdapter.inspectInstallRequest({
+      requestId: "11111111-1111-9111-f111-111111111111",
+      signal: controller.signal,
+    });
+    expect(badUuidResult.kind).toBe("failed");
+    expect(getCalls).toBe(0);
+
+    // 6) Positive coordinator alignment & unique required steps, including when verifyServedInterface is provided.
+    const makeCheckedInspector = (
+      upgradePayload: Record<string, unknown>,
+      updatePayload: Record<string, unknown>,
+      verifyServedInterface?: () => Promise<string | null>,
+    ) =>
+      createInstallationUpgradeAdapter({
+        client: { origin: "https://vorteo.example.test", token: "tok-align", kind: "host-agent" },
+        receiptDir,
+        trustedRoot: dir,
+        verifyServedInterface,
+        fetchImpl: async (input) => {
+          const url = requestUrl(input);
+          if (url.includes("/update-status")) {
+            return new Response(JSON.stringify(updatePayload), { status: 200 });
+          }
+          return new Response(JSON.stringify(upgradePayload), { status: 200 });
+        },
+      });
+
+    // Missing coordinatorFollow.current rejected even when available=false and custom verifier returns ok.
+    expect(
+      await makeCheckedInspector(
+        makeSourceUpgradePayload(),
+        makeUpdateStatusPayload({
+          coordinatorFollow: { available: false, detail: "no current", job: null },
+        }),
+        async () => "26.12.2700",
+      ).inspectInstallRequest({ requestId: UPGRADE_ID, signal: controller.signal }),
+    ).toMatchObject({ kind: "failed" });
+
+    // Mismatched runningRelease vs hostRelease rejected even when available=false and custom verifier returns ok.
+    expect(
+      await makeCheckedInspector(
+        makeSourceUpgradePayload(),
+        makeUpdateStatusPayload({
+          coordinatorFollow: {
+            available: false,
+            detail: "drifted",
+            current: {
+              coordinatorRelease: `/releases/${HEAD_1}`,
+              runningRelease: `/releases/${HEAD_1}`,
+              hostRelease: `/releases/${MERGE_SHA}`,
+            },
+            job: null,
+          },
+        }),
+        async () => "26.12.2700",
+      ).inspectInstallRequest({ requestId: UPGRADE_ID, signal: controller.signal }),
+    ).toMatchObject({ kind: "failed" });
+
+    // Missing coordinator step rejected.
+    expect(
+      await makeCheckedInspector(
+        makeSourceUpgradePayload({
+          steps: [{ name: "host", status: "succeeded", detail: "Host ok" }],
+        }),
+        makeUpdateStatusPayload(),
+      ).inspectInstallRequest({ requestId: UPGRADE_ID, signal: controller.signal }),
+    ).toMatchObject({ kind: "failed" });
+
+    // Contradictory duplicate coordinator steps (succeeded + rolled-back) rejected.
+    expect(
+      await makeCheckedInspector(
+        makeSourceUpgradePayload({
+          steps: [
+            { name: "host", status: "succeeded", detail: "Host ok" },
+            { name: "coordinator", status: "succeeded", detail: "ok" },
+            { name: "coordinator", status: "rolled-back", detail: "rolled back" },
+          ],
+        }),
+        makeUpdateStatusPayload(),
+      ).inspectInstallRequest({ requestId: UPGRADE_ID, signal: controller.signal }),
+    ).toMatchObject({ kind: "failed" });
   });
 });
