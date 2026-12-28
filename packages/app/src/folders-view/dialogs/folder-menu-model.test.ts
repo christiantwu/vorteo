@@ -146,6 +146,37 @@ describe("folderMenuItems", () => {
       }),
     ).toEqual(["new-folder", "focus", "rename", "move", "pin", "set-place", "remove"]);
   });
+
+  it("places New thread and Focus at the top of touch menus when canNewThread is set", () => {
+    expect(
+      folderMenuItems({
+        pinned: false,
+        hasPlace: false,
+        canFocus: true,
+        canNewThread: true,
+        hasChildren: true,
+        collapsed: true,
+      }),
+    ).toEqual([
+      "new-thread",
+      "focus",
+      "new-folder",
+      "expand",
+      "rename",
+      "move",
+      "pin",
+      "set-place",
+      "remove",
+    ]);
+    expect(
+      folderMenuItems({
+        pinned: false,
+        hasPlace: false,
+        canFocus: false,
+        canNewThread: true,
+      }),
+    ).toEqual(["new-thread", "new-folder", "rename", "move", "pin", "set-place", "remove"]);
+  });
 });
 
 describe("removing a folder from its menu", () => {

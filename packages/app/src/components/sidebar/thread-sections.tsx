@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { shallow } from "zustand/shallow";
 import { useStoreWithEqualityFn } from "zustand/traditional";
@@ -24,6 +24,11 @@ import { SIDEBAR_COUNTS_WIDTH, useSidebarWidth } from "./sidebar-width";
 
 export const THREAD_SECTION_HEADING_ID = "thread-section-heading";
 const HEADING_ICON = <TaskCardIcon kind="messages" sidebar />;
+const HEADING_RIGHT_PAD = 8;
+
+// Remember the latest measured heading widths so StickyThreadSectionHeading mounts centered
+// immediately without a right-to-center flash when the inline heading scrolls out of view.
+const lastHeadingMetrics = { rowWidth: 0, choiceWidth: 0, nameWidth: 0, docked: false };
 
 /** The lists' full names, for where the choice stands without its heading. */
 export const THREAD_SECTION_TITLES: Record<ThreadSection, string> = {
@@ -113,24 +118,70 @@ function useThreadSectionOptions(): SegmentedControlOption<ThreadSection>[] {
 
 /**
  * The one heading above the threads: a choice between the active ones and all of them, whose list
- * follows. The icon and word in front give way first where the sidebar, or a large text size,
- * leaves no room for both: they wrap to a second line that the row's height cuts off.
+ * follows. When the sidebar is too narrow to hold both the "Threads" label and the Active / All
+ * toggle on one line, the label hides and the toggle centers across the row.
  */
 export function ThreadSectionHeading({ inline = true }: { inline?: boolean } = {}) {
   const open = useOpenThreadSection();
   const options = useThreadSectionOptions();
   const touch = useVortonTouch();
+  const docked = useIsDockedChrome();
+  const [rowWidth, setRowWidth] = useState(lastHeadingMetrics.rowWidth);
+  const [choiceWidth, setChoiceWidth] = useState(lastHeadingMetrics.choiceWidth);
+  const [nameWidth, setNameWidth] = useState(
+    lastHeadingMetrics.docked === docked ? lastHeadingMetrics.nameWidth : 0,
+  );
+  useEffect(() => {
+    if (lastHeadingMetrics.docked !== docked) {
+      lastHeadingMetrics.docked = docked;
+      lastHeadingMetrics.nameWidth = 0;
+      setNameWidth(0);
+    }
+  }, [docked]);
+  const handleRowLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.floor(event.nativeEvent.layout.width);
+    if (next > 0) {
+      lastHeadingMetrics.rowWidth = next;
+      setRowWidth((current) => (current === next ? current : next));
+    }
+  }, []);
+  const handleChoiceLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.ceil(event.nativeEvent.layout.width);
+    if (next > 0) {
+      lastHeadingMetrics.choiceWidth = next;
+      setChoiceWidth((current) => (current === next ? current : next));
+    }
+  }, []);
+  const handleNameLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const next = Math.ceil(event.nativeEvent.layout.width);
+      if (next > 0) {
+        lastHeadingMetrics.docked = docked;
+        lastHeadingMetrics.nameWidth = next;
+        setNameWidth((current) => (current === next ? current : next));
+      }
+    },
+    [docked],
+  );
+  const availableWidth = Math.max(0, rowWidth - SIDEBAR_ROW_INSET - HEADING_RIGHT_PAD);
+  const showName =
+    rowWidth === 0 ||
+    choiceWidth === 0 ||
+    nameWidth === 0 ||
+    choiceWidth + nameWidth <= availableWidth;
   const cell = touch ? styles.cellTouch : styles.cell;
   return (
     <View
+      onLayout={handleRowLayout}
       style={[
         styles.heading,
+        !showName && styles.headingCentered,
         inline && styles.headingSpaced,
         touch ? styles.headingTouch : styles.headingDesktop,
       ]}
       testID={THREAD_SECTION_HEADING_ID}
     >
-      <View style={cell}>
+      <View style={cell} onLayout={handleChoiceLayout}>
         <SegmentedControl
           options={options}
           value={open}
@@ -140,11 +191,13 @@ export function ThreadSectionHeading({ inline = true }: { inline?: boolean } = {
           testID="thread-section-choice"
         />
       </View>
-      {/* The choice already carries this name. */}
-      <View style={[cell, styles.name]} aria-hidden>
-        {HEADING_ICON}
-        <Text style={styles.title}>Threads</Text>
-      </View>
+      {/* The choice already carries this name; omit it when centering so the toggle sits dead-center. */}
+      {showName ? (
+        <View style={[cell, styles.name]} onLayout={handleNameLayout} aria-hidden>
+          {HEADING_ICON}
+          <Text style={styles.title}>Threads</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -164,7 +217,8 @@ export function StickyThreadSectionHeading() {
 }
 
 const styles = StyleSheet.create((theme) => ({
-  // Reversed, so the choice is laid out first and the name is what wraps away.
+  // Reversed while measuring/showing both, so the choice lays out first and the name wraps away
+  // before measurement settles. Once narrow, `headingCentered` omits the name and centers the toggle.
   heading: {
     flexDirection: "row-reverse",
     flexWrap: "wrap",
@@ -174,16 +228,24 @@ const styles = StyleSheet.create((theme) => ({
     paddingLeft: SIDEBAR_ROW_INSET,
     paddingRight: theme.spacing[2],
   },
+  headingCentered: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    justifyContent: "center",
+    paddingLeft: theme.spacing[2],
+    paddingRight: theme.spacing[2],
+  },
   // Matches the visual breathing room between the collapse-sidebar toolbar button and Dashboard.
   headingSpaced: {
     marginTop: theme.docked ? 0 : theme.spacing[2],
+    marginBottom: theme.docked ? 0 : theme.spacing[1.5],
   },
   headingDesktop: { height: 36 },
   headingTouch: { height: 44 },
-  cell: { height: 36, justifyContent: "center" },
-  cellTouch: { height: 44, justifyContent: "center" },
+  cell: { height: 36, justifyContent: "center", flexShrink: 0 },
+  cellTouch: { height: 44, justifyContent: "center", flexShrink: 0 },
   // As the headings of the sections above it: the same icon column, gap and calm title.
-  name: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
+  name: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2], flexShrink: 0 },
   title: {
     color: theme.colors.foregroundExtraMuted,
     fontSize: theme.fontSize.base,
