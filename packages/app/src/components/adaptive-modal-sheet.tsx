@@ -866,6 +866,8 @@ export interface AdaptiveModalSheetProps {
   header?: SheetHeader;
   visible: boolean;
   onClose: () => void;
+  /** Optional Escape override; returning true consumes Escape without closing the modal. */
+  onEscape?: () => boolean;
   onDismiss?: () => void;
   children: ReactNode;
   /** Sticky footer rendered below the scrollable content. */
@@ -1078,6 +1080,7 @@ export function AdaptiveModalSheet({
   header,
   visible,
   onClose,
+  onEscape,
   onDismiss,
   children,
   footer,
@@ -1170,10 +1173,11 @@ export function AdaptiveModalSheet({
       if (event.key !== "Escape") return false;
       event.preventDefault();
       event.stopPropagation();
+      if (onEscape?.()) return true;
       onClose();
       return true;
     },
-    [onClose],
+    [onClose, onEscape],
   );
   const setOverlayScope = useOverlayRegistration({
     keys: ["Escape"],

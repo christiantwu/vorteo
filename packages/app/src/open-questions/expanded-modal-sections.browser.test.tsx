@@ -3,7 +3,7 @@ import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { AnsweredOptionMediaStrip } from "./answer-media-strip";
 import {
   ExpandedOpenQuestionsModal,
@@ -659,15 +659,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         expect(threadTitleEl?.textContent).toBe("Mira :: Pico Factory");
       });
 
+      const onClose = vi.fn();
       act(() => {
         root.render(
           <QueryClientProvider client={new QueryClient()}>
             <ExpandedOpenQuestionsModal
               visible
-              onClose={NOOP}
+              onClose={onClose}
               title="All open questions"
               compactTitle="All questions"
-              entries={[makeEntry(WAITING_QUESTION)]}
+              entries={[makeEntry(WAITING_QUESTION), makeEntry(POSTPONED_QUESTION)]}
               testID="global-questions-modal"
             />
           </QueryClientProvider>,
@@ -679,7 +680,41 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
           document.body.querySelector('[data-testid="global-questions-modal-thread-title"]'),
         ).toBeNull();
         expect(document.body.textContent).toContain("All questions");
+        expect(
+          document.body.querySelector('[data-testid="global-questions-modal-search"]'),
+        ).not.toBeNull();
       });
+
+      // Typing filters the list; first Escape clears the filter without closing, second closes.
+      const filterInput = document.body.querySelector(
+        '[data-testid="global-questions-modal-search"]',
+      ) as HTMLInputElement;
+      await userEvent.click(filterInput);
+      await userEvent.type(filterInput, "beta channel");
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+        ).not.toBeNull();
+        expect(
+          document.body.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+        ).toBeNull();
+      });
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      await vi.waitFor(() => {
+        expect(filterInput.value).toBe("");
+        expect(
+          document.body.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+        ).not.toBeNull();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
     } finally {
       act(() => root.unmount());
     }

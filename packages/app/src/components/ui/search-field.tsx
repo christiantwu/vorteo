@@ -11,6 +11,7 @@ import {
 import { Search, X } from "lucide-react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import type { Theme } from "@/styles/theme";
+import { VORTON_INLINE_PILL } from "@/vorton-touch";
 import {
   EditingTextInput as TextInput,
   type EditingTextInputHandle,
@@ -38,6 +39,7 @@ export interface SearchFieldProps {
   /** Arrow and Escape handling for a result list the field drives. */
   onKeyPress?: TextInputProps["onKeyPress"];
   onSubmitEditing?: TextInputProps["onSubmitEditing"];
+  onFocusChange?: (focused: boolean) => void;
   autoFocus?: boolean;
   style?: StyleProp<ViewStyle>;
   /** Size the field to its placeholder and icon instead of filling the row. */
@@ -71,6 +73,7 @@ export function SearchField({
   clearTestID,
   onKeyPress,
   onSubmitEditing,
+  onFocusChange,
   autoFocus,
   style,
   fitPlaceholder = false,
@@ -82,8 +85,14 @@ export function SearchField({
   const measurePlaceholder = useCallback((event: LayoutChangeEvent) => {
     setPlaceholderWidth(event.nativeEvent.layout.width);
   }, []);
-  const handleFocus = useCallback(() => setIsFocused(true), []);
-  const handleBlur = useCallback(() => setIsFocused(false), []);
+  const handleFocus = useCallback(() => {
+    setIsFocused(true);
+    onFocusChange?.(true);
+  }, [onFocusChange]);
+  const handleBlur = useCallback(() => {
+    setIsFocused(false);
+    onFocusChange?.(false);
+  }, [onFocusChange]);
   // The input is uncontrolled; follow a value the caller resets, such as
   // clearing the query after jumping to a result.
   useEffect(() => {
@@ -141,7 +150,8 @@ export function SearchField({
           onPress={handleClear}
           accessibilityRole="button"
           accessibilityLabel={clearAccessibilityLabel}
-          hitSlop={8}
+          dataSet={VORTON_INLINE_PILL}
+          hitSlop={10}
         >
           <ThemedX size={14} uniProps={mutedColorMapping} />
         </Pressable>

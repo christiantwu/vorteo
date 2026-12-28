@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { FadeText } from "@/components/ui/fade-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
+import { SearchField } from "@/components/ui/search-field";
 import { useIsWindowNarrowerThan, useWindowDimensions } from "@/appearance/interface-geometry";
 import { useIsDockedChrome } from "@/appearance/shape";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -1711,9 +1712,40 @@ export function ExpandedOpenQuestionsWorkspace({
   );
 }
 
+/** Compact rounded filter pill placed on the right side of the modal header beside the close X. */
+function ModalFilterField({
+  value,
+  onChangeText,
+  testID,
+}: {
+  value: string;
+  onChangeText: (text: string) => void;
+  testID: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const expanded = focused || value !== "";
+  const fieldStyle = useMemo(
+    () => [styles.modalFilterField, expanded && styles.modalFilterFieldActive],
+    [expanded],
+  );
+  return (
+    <SearchField
+      value={value}
+      onChangeText={onChangeText}
+      onFocusChange={setFocused}
+      placeholder="Filters"
+      accessibilityLabel="Filter questions"
+      clearAccessibilityLabel="Clear filter"
+      style={fieldStyle}
+      testID={testID}
+      clearTestID={`${testID}-clear`}
+    />
+  );
+}
+
 /**
  * Large floating focus modal for working through many or complex Open Questions without
- * sidebar crowding. Pairs a header search bar and capability filter pills with a desktop
+ * sidebar crowding. Pairs a compact header filter field and capability filter pills with a desktop
  * jump-index rail and spacious decision cards.
  */
 export function ExpandedOpenQuestionsModal({
@@ -1770,6 +1802,17 @@ export function ExpandedOpenQuestionsModal({
     setFilterResetKey((n) => n + 1);
   }, []);
 
+  useEffect(() => {
+    if (!visible) resetFilterText();
+  }, [resetFilterText, visible]);
+
+  const handleModalEscape = useCallback(() => {
+    if (filterText === "") return false;
+    setFilterText("");
+    setFilterResetKey((n) => n + 1);
+    return true;
+  }, [filterText]);
+
   const subtitleText = useMemo(
     () =>
       computeExpandedQuestionsSubtitle({
@@ -1780,9 +1823,9 @@ export function ExpandedOpenQuestionsModal({
     [answered.length, entries, leadingCount],
   );
 
-  // One row: the counts sit beside the title, the chips fill the middle on a wide window, and
-  // search is an icon until it is wanted. With one question there is nothing to search or filter.
-  const searchable = entries.length + answered.length > 1;
+  // One row: the title and counts sit on the left, filter chips fill the middle on wide windows,
+  // and a compact rounded Filters field sits on the right beside the close X.
+  const searchable = entries.length + answered.length > 1 || filterText !== "";
   const compactSubtitle = computeCompactSubtitle(entries, leadingCount);
   const inlineChips = !compactHeader && filter.hasFilters ? filter.strip() : null;
   const docked = useIsDockedChrome();
@@ -1833,6 +1876,22 @@ export function ExpandedOpenQuestionsModal({
       </View>
     );
   }, [compactHeader, hasInlineChips, resolvedSubtitle, resolvedTitle, testID, threadTitle, title]);
+  const resolvedHeaderActions = useMemo(() => {
+    const showInlineFilter = !docked && searchable;
+    if (!showInlineFilter && !headerActions) return undefined;
+    return (
+      <>
+        {showInlineFilter ? (
+          <ModalFilterField
+            value={filterText}
+            onChangeText={setFilterText}
+            testID={`${testID}-search`}
+          />
+        ) : null}
+        {headerActions}
+      </>
+    );
+  }, [docked, filterText, headerActions, searchable, testID]);
   const header = useMemo(
     () => ({
       layout: "compact" as const,
@@ -1842,8 +1901,9 @@ export function ExpandedOpenQuestionsModal({
       title: threadTitle ? `${title} · ${threadTitle}` : resolvedTitle,
       ...(modalTitleContent ? { titleContent: modalTitleContent } : { subtitle: resolvedSubtitle }),
       ...(inlineChips ? { inline: inlineChips } : {}),
-      ...(headerActions ? { actions: headerActions } : {}),
-      ...(searchable
+      ...(resolvedHeaderActions ? { actions: resolvedHeaderActions } : {}),
+      // Strata (docked) keeps its original toggleable header search.
+      ...(docked && searchable
         ? {
             search: {
               placeholder: "Filter questions",
@@ -1857,9 +1917,9 @@ export function ExpandedOpenQuestionsModal({
     [
       docked,
       filterResetKey,
-      headerActions,
       inlineChips,
       modalTitleContent,
+      resolvedHeaderActions,
       resolvedSubtitle,
       resolvedTitle,
       searchable,
@@ -1886,6 +1946,7 @@ export function ExpandedOpenQuestionsModal({
     <AdaptiveModalSheet
       visible={visible}
       onClose={onClose}
+      onEscape={docked ? undefined : handleModalEscape}
       header={header}
       compactFullScreen
       snapPoints={FULL_SHEET_SNAP_POINTS}
@@ -1959,6 +2020,23 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.sm,
     color: theme.colors.foregroundMuted,
     marginTop: 1,
+  },
+  modalFilterField: {
+    ...(isWeb ? {} : { flex: 0 }),
+    flexGrow: 0,
+    flexBasis: "auto",
+    flexShrink: 1,
+    width: { xs: 112, md: 180 },
+    minWidth: 96,
+    paddingVertical: theme.spacing[1],
+    paddingHorizontal: theme.spacing[3],
+    gap: theme.spacing[1.5],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.surface2,
+  },
+  // Give phone typing room when focused or non-empty while keeping the desktop width steady.
+  modalFilterFieldActive: {
+    width: { xs: 156, md: 180 },
   },
   root: {
     flex: 1,
