@@ -409,14 +409,16 @@ function PostponedQuestionsSection({
   visible: boolean;
   onToggle: () => void;
 }) {
+  const docked = useIsDockedChrome();
   return (
     <View style={styles.answered} testID="open-questions-postponed-section">
       <Button
         variant="ghost"
-        size="md"
+        size={docked ? "md" : "sm"}
         leftIcon={visible ? ChevronDown : ChevronRight}
         onPress={onToggle}
         style={styles.answeredToggle}
+        textStyle={docked ? undefined : taskCardStyles.heading}
         aria-expanded={visible}
         testID="open-questions-postponed-toggle"
       >
@@ -832,6 +834,7 @@ function OpenQuestionsContent({
                   origins={lent.origins}
                   visible={showAnswered}
                   onToggle={toggleAnswered}
+                  compactHeading
                 />
               ) : null}
             </View>
@@ -1325,6 +1328,7 @@ export function AnsweredQuestions({
   origins,
   visible,
   onToggle,
+  compactHeading = false,
   activeQuestionId,
   onRegisterRow,
   onLayoutRow,
@@ -1335,19 +1339,24 @@ export function AnsweredQuestions({
   origins?: ReadonlyMap<string, string>;
   visible: boolean;
   onToggle: () => void;
+  /** Matches the inline Questions card heading size on standard themes; modal stays md. */
+  compactHeading?: boolean;
   activeQuestionId?: string | null;
   onRegisterRow?: (questionId: string, node: View | null) => void;
   onLayoutRow?: (questionId: string, y: number, height: number) => void;
 }) {
   const heldCount = useHeldAnswerCount(serverId, answered);
+  const docked = useIsDockedChrome();
+  const useCompactHeading = compactHeading && !docked;
   return (
     <View style={styles.answered}>
       <Button
         variant="ghost"
-        size="md"
+        size={useCompactHeading ? "sm" : "md"}
         leftIcon={visible ? ChevronDown : ChevronRight}
         onPress={onToggle}
         style={styles.answeredToggle}
+        textStyle={useCompactHeading ? taskCardStyles.heading : undefined}
         aria-expanded={visible}
         testID="open-questions-answered-toggle"
       >

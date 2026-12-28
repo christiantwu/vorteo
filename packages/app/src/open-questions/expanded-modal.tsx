@@ -2192,8 +2192,13 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.medium,
   },
   // Phones give the question the screen: a narrow gutter, and the first card starts at the top.
+  // On wide standard themes, match the left rail's spacing[3] top inset so both columns align.
   mainContent: {
     padding: { xs: theme.spacing[2], md: theme.spacing[4] },
+    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.docked ? theme.spacing[4] : theme.spacing[3],
+    },
     paddingBottom: theme.spacing[8],
   },
   mainContentCentered: {
@@ -2201,6 +2206,10 @@ const styles = StyleSheet.create((theme) => ({
   },
   mainContentWithPager: {
     padding: { xs: theme.spacing[2], md: theme.spacing[4] },
+    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.docked ? theme.spacing[4] : theme.spacing[3],
+    },
     // Clears the floating pager, so the last card's buttons are never under it.
     paddingBottom: theme.spacing[16],
   },

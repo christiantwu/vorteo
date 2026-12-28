@@ -38,6 +38,7 @@ import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area
 import { AdaptiveTextInput } from "@/components/adaptive-text-input";
 import { FixedActionFooterContext } from "@/components/ui/action-footer";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { hoverStyle } from "@/styles/hover";
 export { AdaptiveTextInput, type AdaptiveTextInputProps } from "@/components/adaptive-text-input";
 
 // Horizontal indent token shared by the sheet header (title, back arrow,
@@ -244,6 +245,15 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
   },
+  closeButtonHover: theme.docked
+    ? {}
+    : hoverStyle(
+        {
+          backgroundColor: theme.colors.interactionHighlight,
+          color: theme.colors.foreground,
+        },
+        { color: theme.colors.foregroundMuted },
+      ),
   // Lets the 28px X SVG size itself without flex-shrinking on web while keeping a 20x20 layout box
   // (28 - 4 - 4) so button hitboxes, hover pills, and header heights match neighboring 20px icons.
   closeGlyphFrame: {
@@ -508,6 +518,7 @@ export function SheetHeaderIconButton({
       disabled={busy}
       style={[
         styles.closeButton,
+        !busy && styles.closeButtonHover,
         fullScreen && styles.fullScreenHeaderButton,
         busy && styles.busyHeaderButton,
       ]}
@@ -515,7 +526,8 @@ export function SheetHeaderIconButton({
       testID={testID}
     >
       {({ pressed }) => {
-        const color = pressed ? theme.colors.foreground : theme.colors.foregroundMuted;
+        let color = pressed ? theme.colors.foreground : theme.colors.foregroundMuted;
+        if (isWeb && !theme.docked && !pressed && !busy) color = "currentColor";
         if (opticalClose) return <ModalCloseGlyph color={color} />;
         return <Icon size={theme.docked ? 16 : 20} color={color} />;
       }}

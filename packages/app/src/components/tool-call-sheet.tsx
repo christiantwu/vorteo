@@ -18,6 +18,8 @@ import { useFullScreenSheet } from "@/components/ui/isolated-bottom-sheet-modal/
 import { OverlayLayerProvider } from "@/lib/overlay-root";
 import type { ToolCallIconComponent } from "@/utils/tool-call-icon";
 import { useIsDockedChrome } from "@/appearance/shape";
+import { isWeb } from "@/constants/platform";
+import { hoverStyle } from "@/styles/hover";
 import { MODAL_CLOSE_ICON_SIZE, MODAL_CLOSE_ICON_STROKE } from "./adaptive-modal-sheet";
 import { ToolCallDetailsContent } from "./tool-call-details";
 
@@ -106,7 +108,10 @@ export function ToolCallSheetCloseButton({
   return (
     <Pressable
       onPress={onClose}
-      style={fullScreen ? styles.fullScreenCloseButton : styles.closeButton}
+      style={[
+        fullScreen ? styles.fullScreenCloseButton : styles.closeButton,
+        styles.closeButtonHover,
+      ]}
       accessibilityRole="button"
       accessibilityLabel={t("common.actions.close")}
       testID={testID}
@@ -115,7 +120,15 @@ export function ToolCallSheetCloseButton({
         <ThemedCloseIcon size={20} />
       ) : (
         <View style={styles.closeGlyphFrame} pointerEvents="none">
-          <ThemedCloseIcon size={MODAL_CLOSE_ICON_SIZE} strokeWidth={MODAL_CLOSE_ICON_STROKE} />
+          {isWeb ? (
+            <X
+              size={MODAL_CLOSE_ICON_SIZE}
+              strokeWidth={MODAL_CLOSE_ICON_STROKE}
+              color="currentColor"
+            />
+          ) : (
+            <ThemedCloseIcon size={MODAL_CLOSE_ICON_SIZE} strokeWidth={MODAL_CLOSE_ICON_STROKE} />
+          )}
         </View>
       )}
     </Pressable>
@@ -265,13 +278,24 @@ const styles = StyleSheet.create((theme) => ({
   },
   closeButton: {
     padding: theme.spacing[2],
+    borderRadius: theme.borderRadius.lg,
   },
+  closeButtonHover: theme.docked
+    ? {}
+    : hoverStyle(
+        {
+          backgroundColor: theme.colors.interactionHighlight,
+          color: theme.colors.foreground,
+        },
+        { color: theme.colors.foregroundMuted },
+      ),
   closeGlyphFrame: {
     margin: -4,
   },
   fullScreenCloseButton: {
     width: 44,
     height: 44,
+    borderRadius: theme.borderRadius.lg,
     alignItems: "center",
     justifyContent: "center",
     // Keeps the glyph where the smaller button had it.
