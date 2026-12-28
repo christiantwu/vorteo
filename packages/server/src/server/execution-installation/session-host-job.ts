@@ -22,6 +22,7 @@ import {
 } from "../session-host/launchd.js";
 import {
   SESSION_HOST_ENTRYPOINT,
+  SESSION_HOST_RELEASE_FILE_NAME,
   SESSION_HOST_RESTART_MARKER_NAME,
   SESSION_HOST_UPGRADE_MARKER_NAME,
 } from "../session-host/host-files.js";
@@ -442,6 +443,9 @@ export async function removeSessionHost(input: {
   await ports.removeFile(plan.plistPath);
   // A marker left by an interrupted restart would make workers wait for a host that never comes.
   await ports.removeFile(restartMarkerPath(plan));
+  // Clear the retention receipt after verified removal so release pruning does not fail closed on
+  // a leftover receipt without a lock.
+  await ports.removeFile(releaseReceiptPath(plan));
   return {
     detail: forced
       ? "The session host did not answer for five minutes with the setting off, so it was stopped and its job removed."
@@ -497,6 +501,10 @@ export async function restartSessionHost(input: {
 
 function restartMarkerPath(plan: SessionHostPlan): string {
   return path.join(plan.paseoHome, "session-host", SESSION_HOST_RESTART_MARKER_NAME);
+}
+
+function releaseReceiptPath(plan: SessionHostPlan): string {
+  return path.join(plan.paseoHome, "session-host", SESSION_HOST_RELEASE_FILE_NAME);
 }
 
 /**
