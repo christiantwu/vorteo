@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { dependencyKey } from "./lib/dependency-cache.mjs";
+import { assertIntegratedSource, verifyPublicationSource } from "./instance-web-artifact.mjs";
 import { livePaths, promote, status, sync } from "./live-dev.mjs";
 
 const GIT_ENV = {
@@ -194,7 +195,7 @@ test("sync fast-forwards cleanly when live/main is behind origin/main", () => {
   }
 });
 
-test("sync realigns diverged live/main onto origin/main when all changes are already in origin/main", () => {
+test("sync realigns diverged live/main onto origin/main when all changes are already in origin/main", async () => {
   const fixture = makeLiveFixture();
   try {
     // Commit a fix on live/main, then cherry-pick the same fix onto origin/main plus an extra
@@ -227,6 +228,25 @@ test("sync realigns diverged live/main onto origin/main when all changes are alr
       new RegExp(`^refs/vorteo/live-sync-backups/\\d{8}T\\d{9}Z-${liveSha.slice(0, 12)}$`),
     );
     assert.equal(refSha, liveSha);
+    // An interface published from the replaced commit can still be followed by one built from main,
+    // but not by one built from source that never took its changes.
+    assert.equal(
+      assertIntegratedSource(fixture.checkout, "refs/heads/live/main", liveSha),
+      mainSha,
+    );
+    await verifyPublicationSource({
+      repository: fixture.checkout,
+      sourceCommit: mainSha,
+      previousCommit: liveSha,
+    });
+    await assert.rejects(
+      verifyPublicationSource({
+        repository: fixture.checkout,
+        sourceCommit: fixture.baseSha,
+        previousCommit: liveSha,
+      }),
+      /does not include/,
+    );
     assert.ok(
       logs.some(
         (line) => line.includes("Realigned live/main onto origin/main") && line.includes(refName),

@@ -36,9 +36,9 @@ import {
   summarizeLiveConsoleErrors,
 } from "./lib/live-dev-console-errors.mjs";
 import { checkServed, resolveDevServer } from "./lib/live-dev-served.mjs";
+import { LIVE_SYNC_BACKUP_PREFIX, LIVE_SYNC_LANDING_PREFIX } from "./instance-web-artifact.mjs";
 
 const LIVE_BRANCH = "live/main";
-const LIVE_SYNC_BACKUP_PREFIX = "refs/vorteo/live-sync-backups/";
 const MERGE_TREE_MAX_BUFFER = 16 * 1024 * 1024;
 /** A lock directory with no owner record is still being created, unless it is this old. */
 const ORPHAN_LOCK_MS = 10 * 60_000;
@@ -735,7 +735,8 @@ function fastForwardLocked(paths, oldHead, target, label, log) {
 }
 
 function realignLocked(paths, oldHead, mainSha, log) {
-  const backupRef = `${LIVE_SYNC_BACKUP_PREFIX}${compactTimestamp()}-${oldHead.slice(0, 12)}`;
+  const name = `${compactTimestamp()}-${oldHead.slice(0, 12)}`;
+  const backupRef = LIVE_SYNC_BACKUP_PREFIX + name;
   git(paths.checkout, ["update-ref", backupRef, oldHead]);
   let rebuilt = false;
   try {
@@ -756,6 +757,8 @@ function realignLocked(paths, oldHead, mainSha, log) {
     }
     throw new LiveDevRefusal(refusal);
   }
+  // Lets the publisher follow an interface built from the replaced commit onto main.
+  git(paths.checkout, ["update-ref", LIVE_SYNC_LANDING_PREFIX + name, mainSha]);
   rmSync(paths.mergeBuildPending, { force: true });
   if (rebuilt) requestDevRestart(paths);
   writeRevision(paths);
