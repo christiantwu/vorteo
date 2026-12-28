@@ -4,7 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DictationOverlay } from "./dictation-controls";
 
-const mode = vi.hoisted(() => ({ touch: false, compact: false }));
+const mode = vi.hoisted(() => ({ touch: false, compact: false, panelActive: true }));
+const bottomEdgeRelease = vi.hoisted(() => vi.fn());
+const coverShellBottomEdge = vi.hoisted(() => vi.fn(() => bottomEdgeRelease));
+vi.mock("@/appearance/apply-shell", () => ({ coverShellBottomEdge }));
+vi.mock("@/components/retained-panel", () => ({ useRetainedPanelActive: () => mode.panelActive }));
 vi.mock("@/vorton-touch", () => ({ useVortonTouch: () => mode.touch }));
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 34 }) }));
 vi.mock("@/constants/layout", () => ({
@@ -22,6 +26,9 @@ vi.mock("react-i18next", () => ({
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
+  mode.panelActive = true;
+  coverShellBottomEdge.mockClear();
+  bottomEdgeRelease.mockClear();
   vi.stubGlobal("React", React);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   host = document.createElement("div");
@@ -141,3 +148,93 @@ it.each([
     expect(discard).toHaveBeenCalledTimes(1);
   },
 );
+
+it("matches the document bottom edge to accent only during active mobile dictation and restores it on end", () => {
+  mode.touch = false;
+  mode.compact = false;
+  act(() =>
+    root.render(
+      <DictationOverlay
+        volume={0}
+        duration={1}
+        isRecording
+        isProcessing={false}
+        status="recording"
+        onCancel={vi.fn()}
+        onAccept={vi.fn()}
+        onAcceptAndSend={vi.fn()}
+      />,
+    ),
+  );
+  expect(coverShellBottomEdge).not.toHaveBeenCalled();
+
+  mode.touch = true;
+  mode.compact = true;
+  act(() =>
+    root.render(
+      <DictationOverlay
+        volume={0}
+        duration={1}
+        isRecording
+        isProcessing={false}
+        status="recording"
+        onCancel={vi.fn()}
+        onAccept={vi.fn()}
+        onAcceptAndSend={vi.fn()}
+      />,
+    ),
+  );
+  expect(coverShellBottomEdge).toHaveBeenCalledTimes(1);
+  expect(coverShellBottomEdge).toHaveBeenCalledWith("accent");
+  expect(bottomEdgeRelease).not.toHaveBeenCalled();
+
+  mode.panelActive = false;
+  act(() =>
+    root.render(
+      <DictationOverlay
+        volume={0}
+        duration={2}
+        isRecording
+        isProcessing={false}
+        status="recording"
+        onCancel={vi.fn()}
+        onAccept={vi.fn()}
+        onAcceptAndSend={vi.fn()}
+      />,
+    ),
+  );
+  expect(bottomEdgeRelease).toHaveBeenCalledTimes(1);
+
+  mode.panelActive = true;
+  act(() =>
+    root.render(
+      <DictationOverlay
+        volume={0}
+        duration={3}
+        isRecording
+        isProcessing={false}
+        status="recording"
+        onCancel={vi.fn()}
+        onAccept={vi.fn()}
+        onAcceptAndSend={vi.fn()}
+      />,
+    ),
+  );
+  expect(coverShellBottomEdge).toHaveBeenCalledTimes(2);
+
+  act(() =>
+    root.render(
+      <DictationOverlay
+        volume={0}
+        duration={0}
+        isRecording={false}
+        isProcessing={false}
+        status="idle"
+        onCancel={vi.fn()}
+        onAccept={vi.fn()}
+        onAcceptAndSend={vi.fn()}
+      />,
+    ),
+  );
+  expect(bottomEdgeRelease).toHaveBeenCalledTimes(2);
+});

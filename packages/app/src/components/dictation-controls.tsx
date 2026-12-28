@@ -1,4 +1,6 @@
 import { useMobileComposerLayout } from "@/composer/mobile-layout";
+import { coverShellBottomEdge } from "@/appearance/apply-shell";
+import { useRetainedPanelActive } from "@/components/retained-panel";
 import { EdgeFade } from "@/components/ui/edge-fade";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import {
@@ -507,6 +509,11 @@ export function DictationOverlay({
   const isFailed = status === "failed";
   const showActiveState = isRecording || isProcessing || isFailed;
   const actionsDisabled = isProcessing;
+  const panelActive = useRetainedPanelActive();
+  useEffect(() => {
+    if (!mobileComposer.enabled || !showActiveState || !panelActive) return;
+    return coverShellBottomEdge("accent");
+  }, [mobileComposer.enabled, showActiveState, panelActive]);
   const handleCancel = isFailed && onDiscard ? onDiscard : onCancel;
   const statusText = useOverlayStatusText({
     status,
@@ -550,9 +557,9 @@ export function DictationOverlay({
     () => [
       overlayStyles.mobileBackground,
       {
-        left: -windowEdges.edges.left,
-        right: -windowEdges.edges.right,
-        bottom: -windowEdges.edges.bottom,
+        left: -Math.ceil(windowEdges.edges.left + 1),
+        right: -Math.ceil(windowEdges.edges.right + 1),
+        bottom: -Math.ceil(windowEdges.edges.bottom + 2),
         backgroundColor: theme.colors.accent,
       },
     ],
@@ -561,7 +568,10 @@ export function DictationOverlay({
   const mobileFadeStyle = useMemo(
     () => [
       overlayStyles.mobileFade,
-      { left: -windowEdges.edges.left, right: -windowEdges.edges.right },
+      {
+        left: -Math.ceil(windowEdges.edges.left + 1),
+        right: -Math.ceil(windowEdges.edges.right + 1),
+      },
     ],
     [windowEdges.edges],
   );
@@ -638,7 +648,12 @@ export function DictationOverlay({
     >
       {mobileComposer.enabled ? (
         <>
-          <EdgeFade edge="bottom" solidFraction={0} backdrop="accent" style={mobileFadeStyle} />
+          <EdgeFade
+            edge="bottom"
+            solidFraction={MOBILE_FADE_SOLID_FRACTION}
+            backdrop="accent"
+            style={mobileFadeStyle}
+          />
           <View
             pointerEvents="none"
             testID="mobile-recording-background"
@@ -732,6 +747,9 @@ const styles = StyleSheet.create((theme) => ({
 const OVERLAY_BUTTON_SIZE = 44;
 const MOBILE_SOLID_OVERHANG = 4;
 const MOBILE_FADE_HEIGHT = 12;
+// Overlap the solid top of mobileBackground by 2px so fractional DPR never opens a dark seam.
+const MOBILE_FADE_OVERLAP = 2;
+const MOBILE_FADE_SOLID_FRACTION = MOBILE_FADE_OVERLAP / (MOBILE_FADE_HEIGHT + MOBILE_FADE_OVERLAP);
 
 const overlayStyles = StyleSheet.create((theme) => ({
   mobileContainer: {
@@ -748,7 +766,7 @@ const overlayStyles = StyleSheet.create((theme) => ({
   mobileFade: {
     position: "absolute",
     top: -MOBILE_SOLID_OVERHANG - MOBILE_FADE_HEIGHT,
-    height: MOBILE_FADE_HEIGHT,
+    height: MOBILE_FADE_HEIGHT + MOBILE_FADE_OVERLAP,
   },
   mobileStatusSlot: {
     alignItems: "center",
