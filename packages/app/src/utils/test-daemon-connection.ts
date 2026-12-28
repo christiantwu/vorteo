@@ -137,12 +137,17 @@ export function getConnectionAuthFailureReason(error: unknown): DaemonAuthFailur
 function resolveConnectionCredentials(
   connection: HostConnection,
   options:
-    | { password?: string; localCredential?: DaemonClientConfig["localCredential"] }
+    | {
+        password?: string;
+        desktopCredential?: DaemonClientConfig["desktopCredential"];
+        localCredential?: DaemonClientConfig["localCredential"];
+      }
     | undefined,
-): Pick<DaemonClientConfig, "password" | "localCredential"> {
+): Pick<DaemonClientConfig, "password" | "desktopCredential" | "localCredential"> {
   const password = options?.password;
   return {
     ...(password ? { password } : {}),
+    ...(options?.desktopCredential ? { desktopCredential: options.desktopCredential } : {}),
     ...(options?.localCredential ? { localCredential: options.localCredential } : {}),
   };
 }
@@ -155,6 +160,7 @@ export async function buildClientConfig(
     trace?: DaemonClientConfig["trace"];
     createPluginClientBundleStore?: DaemonClientConfig["createPluginClientBundleStore"];
     password?: string;
+    desktopCredential?: DaemonClientConfig["desktopCredential"];
     localCredential?: DaemonClientConfig["localCredential"];
   } = {},
   deps: Pick<
@@ -307,6 +313,7 @@ interface ProbeOptions {
   serverId?: string;
   timeoutMs?: number;
   password?: string;
+  desktopCredential?: DaemonClientConfig["desktopCredential"];
   localCredential?: DaemonClientConfig["localCredential"];
   capabilities?: DaemonClientConfig["capabilities"];
   trace?: DaemonClientConfig["trace"];

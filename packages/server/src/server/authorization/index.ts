@@ -93,8 +93,15 @@ export function permissionsForLegacyHubScopes(
 }
 
 /**
- * How a session proved it may act as its principal. Only "password" shows the caller
- * knew the daemon password; "local" is the credential file any process of the daemon's
- * OS user can read, so it cannot tell the owner's app from an agent's shell.
+ * How a session proved it may act as its principal. "password" shows the caller knew the daemon
+ * password; "desktop" is a memory-only credential piped from Desktop main to the daemon it
+ * spawned (never written to disk or process.env); "local" is the credential file any process of
+ * the daemon's OS user can read, so it cannot tell the owner's app from an agent's shell.
  */
-export type SessionCredentialKind = "password" | "local" | "service" | "open" | "plugin";
+export type SessionCredentialKind =
+  | "password"
+  | "desktop"
+  | "local"
+  | "service"
+  | "open"
+  | "plugin";

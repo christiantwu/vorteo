@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 
 import {
   extractHttpBearerToken,
@@ -15,9 +16,12 @@ import {
 import { resolveSessionAdmission } from "./session-admission-auth.js";
 import {
   deleteLocalCredential,
+  generateDesktopCredential,
+  readDesktopCredentialFromStdin,
   readLocalCredentialForTarget,
   writeLocalCredential,
 } from "./local-credential.js";
+import { extractSocketRequestMetadata, isDirectLocalPeer } from "./websocket-server.js";
 
 const CORRECT_PASSWORD_HASH = "$2b$12$OLxyuuP9uLK30Uzc4wQX0O6liuU/Q1t5P2b0Ebf36mULvpVK3DRZW";
 
@@ -147,10 +151,18 @@ describe("agent MCP request authorizer", () => {
 });
 
 describe("hello admission", () => {
-  test("admits a stale local credential when no password is configured", async () => {
+  test("admits a stale local credential when no password is configured, classified as local", async () => {
     expect(
       await resolveSessionAdmission({
         credential: { kind: "localCredential", token: "stale" },
+        passwordHash: undefined,
+        localCredential: "current",
+      }),
+    ).toMatchObject({ admission: { principalId: "owner", credential: "local" } });
+    // An unauthenticated direct-local browser still classifies as "open".
+    expect(
+      await resolveSessionAdmission({
+        credential: undefined,
         passwordHash: undefined,
         localCredential: "current",
       }),
@@ -216,6 +228,225 @@ describe("hello admission", () => {
       expect(readLocalCredentialForTarget(home, "localhost:6767")).toBeNull();
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("admits desktopCredential only over direct local connections and validates even without a password", async () => {
+    const desktopToken = generateDesktopCredential();
+    const localToken = generateDesktopCredential();
+
+    // Direct local connection on passworded daemon -> admitted as "desktop".
+    expect(
+      await resolveSessionAdmission({
+        credential: { kind: "desktopCredential", token: desktopToken },
+        passwordHash: CORRECT_PASSWORD_HASH,
+        localCredential: localToken,
+        desktopCredential: desktopToken,
+        directLocal: true,
+      }),
+    ).toMatchObject({ admission: { principalId: "owner", credential: "desktop" } });
+
+    // Direct local connection on passwordless daemon -> still promoted to "desktop".
+    expect(
+      await resolveSessionAdmission({
+        credential: { kind: "desktopCredential", token: desktopToken },
+        passwordHash: undefined,
+        localCredential: localToken,
+        desktopCredential: desktopToken,
+        directLocal: true,
+      }),
+    ).toMatchObject({ admission: { principalId: "owner", credential: "desktop" } });
+
+    // Refused over non-local / proxied / relay connections even with the exact token.
+    expect(
+      await resolveSessionAdmission({
+        credential: { kind: "desktopCredential", token: desktopToken },
+        passwordHash: CORRECT_PASSWORD_HASH,
+        localCredential: localToken,
+        desktopCredential: desktopToken,
+        directLocal: false,
+      }),
+    ).toEqual({ rejection: "incorrect_password" });
+
+    // On-disk localCredential cannot impersonate desktopCredential.
+    expect(
+      await resolveSessionAdmission({
+        credential: { kind: "desktopCredential", token: localToken },
+        passwordHash: CORRECT_PASSWORD_HASH,
+        localCredential: localToken,
+        desktopCredential: desktopToken,
+        directLocal: true,
+      }),
+    ).toEqual({ rejection: "incorrect_password" });
+
+    // Refused when daemon has no desktopCredential configured.
+    expect(
+      await resolveSessionAdmission({
+        credential: { kind: "desktopCredential", token: desktopToken },
+        passwordHash: undefined,
+        localCredential: localToken,
+        desktopCredential: null,
+        directLocal: true,
+      }),
+    ).toEqual({ rejection: "incorrect_password" });
+  });
+
+  test("readDesktopCredentialFromStdin reads a single piped token only when desktopManaged", async () => {
+    const token = generateDesktopCredential();
+    const validStream = new PassThrough();
+    validStream.end(`${token}\nextra-ignored\n`);
+    expect(await readDesktopCredentialFromStdin({ desktopManaged: true, stdin: validStream })).toBe(
+      token,
+    );
+
+    const unmanaged = new PassThrough();
+    unmanaged.end(`${token}\n`);
+    expect(await readDesktopCredentialFromStdin({ desktopManaged: false, stdin: unmanaged })).toBe(
+      null,
+    );
+
+    const bad = new PassThrough();
+    bad.end("not-a-valid-token\n");
+    expect(await readDesktopCredentialFromStdin({ desktopManaged: true, stdin: bad })).toBeNull();
+
+    const empty = new PassThrough();
+    empty.end();
+    expect(await readDesktopCredentialFromStdin({ desktopManaged: true, stdin: empty })).toBeNull();
+  });
+
+  test("isDirectLocalPeer admits direct loopback and local IPC while rejecting proxies, LAN, and relay", () => {
+    const directLoopback = extractSocketRequestMetadata({
+      headers: { host: "localhost:6767" },
+      socket: { remoteAddress: "127.0.0.1" },
+    });
+    expect(isDirectLocalPeer(directLoopback, undefined)).toBe(true);
+
+    const directIpv6 = extractSocketRequestMetadata({
+      headers: { host: "[::1]:6767" },
+      socket: { remoteAddress: "::1" },
+    });
+    expect(isDirectLocalPeer(directIpv6, undefined)).toBe(true);
+
+    const directUnix = extractSocketRequestMetadata({
+      headers: { host: "localhost" },
+      socket: { server: { address: () => "/tmp/vorteo-daemon.sock" } },
+    });
+    expect(isDirectLocalPeer(directUnix, undefined)).toBe(true);
+
+    // Incomplete metadata without affirmative local IPC proof or remoteAddress -> refused.
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: { host: "localhost" },
+          socket: {},
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+    expect(isDirectLocalPeer(extractSocketRequestMetadata({ headers: {} }), undefined)).toBe(false);
+
+    // Loopback TCP missing a Host header -> refused (requires affirmative loopback Host).
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: {},
+          socket: { remoteAddress: "127.0.0.1" },
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+
+    // Local IPC with a non-loopback Host header -> refused.
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: { host: "myhost.ts.net" },
+          socket: { server: { address: () => "/tmp/vorteo-daemon.sock" } },
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+
+    // Relay / external metadata -> refused even with loopback request.
+    expect(isDirectLocalPeer(directLoopback, { transport: "relay" })).toBe(false);
+
+    // Missing HTTP request (plugin / host-link internal adapter) -> refused.
+    expect(isDirectLocalPeer(extractSocketRequestMetadata(undefined), undefined)).toBe(false);
+
+    // Non-loopback IP -> refused.
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: { host: "localhost:6767" },
+          socket: { remoteAddress: "100.64.0.12" },
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+
+    // Reverse proxy headers on loopback -> refused (Tailscale Serve / nginx / Cloudflare).
+    for (const header of [
+      "x-forwarded-for",
+      "X-Forwarded-Host",
+      "x-real-ip",
+      "forwarded",
+      "cf-connecting-ip",
+      "tailscale-user-login",
+    ]) {
+      expect(
+        isDirectLocalPeer(
+          extractSocketRequestMetadata({
+            headers: { host: "localhost:6767", [header]: "203.0.113.9" },
+            socket: { remoteAddress: "127.0.0.1" },
+          }),
+          undefined,
+        ),
+        header,
+      ).toBe(false);
+    }
+
+    // Non-loopback Host header on loopback TCP -> refused (reverse proxy without X-Forwarded-*),
+    // including domains/invalid addresses that merely start with "127.".
+    for (const badHost of [
+      "myhost.ts.net",
+      "127.evil.com",
+      "127.0.0.1.nip.io",
+      "127.0.0.256",
+      "[::ffff:127.evil.com]",
+      "[::ffff:127.0.0.256]",
+      ".localhost",
+      "foo..localhost",
+    ]) {
+      expect(
+        isDirectLocalPeer(
+          extractSocketRequestMetadata({
+            headers: { host: badHost },
+            socket: { remoteAddress: "127.0.0.1" },
+          }),
+          undefined,
+        ),
+        badHost,
+      ).toBe(false);
+    }
+
+    // Valid loopback IPv4 and IPv6-mapped IPv4 Host headers on loopback TCP -> allowed.
+    for (const goodHost of [
+      "127.0.0.1:6767",
+      "127.0.1.1:6767",
+      "[::1]:6767",
+      "[::ffff:127.0.0.1]:6767",
+      "sub.localhost:6767",
+    ]) {
+      expect(
+        isDirectLocalPeer(
+          extractSocketRequestMetadata({
+            headers: { host: goodHost },
+            socket: { remoteAddress: "127.0.0.1" },
+          }),
+          undefined,
+        ),
+        goodHost,
+      ).toBe(true);
     }
   });
 });

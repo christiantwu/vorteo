@@ -1330,7 +1330,7 @@ async function listWorktreeEntries(cwd: string): Promise<WorktreeEntry[]> {
     const head = lines.find((line) => line.startsWith("worktree "));
     if (!head) continue;
     entries.push({
-      path: head.slice("worktree ".length).trim(),
+      path: head.slice("worktree ".length).replace(/\r$/, ""),
       locked: lines.some((line) => line === "locked" || line.startsWith("locked ")),
     });
   }

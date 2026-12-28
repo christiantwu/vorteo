@@ -3,6 +3,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { resolveManagedInstallationClient } from "./execution-installation/managed-client.js";
 import { createPaseoDaemon, formatListenTarget, parseListenString } from "./bootstrap.js";
+import { readDesktopCredentialFromStdin } from "./local-credential.js";
 import { reclaimListenAddress, systemListenReclaimPorts } from "./listen-reclaim.js";
 import { initializeEnvironmentProxy } from "./network/index.js";
 import { loadConfig } from "./config.js";
@@ -440,12 +441,18 @@ async function main() {
   installSupervisorLivenessGuard();
 
   try {
+    const desktopCredential = await readDesktopCredentialFromStdin({
+      desktopManaged: config.desktopManaged === true,
+    });
     const createGovernedScheduleRuntime = await loadGovernedScheduleRuntimeFactory(
       process.env.PASEO_GOVERNED_RUNTIME_MODULE,
     );
     daemon = await createPaseoDaemon(
       {
         ...config,
+        ...(desktopCredential
+          ? { auth: { ...config.auth, desktopCredential: () => desktopCredential } }
+          : {}),
         onLifecycleIntent: handleLifecycleIntent,
         maintenanceRestart,
       },

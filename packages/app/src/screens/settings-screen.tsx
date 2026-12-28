@@ -22,6 +22,7 @@ import { useScrollOverflow } from "@/components/sidebar/list-reach";
 import { InstallationNameSection } from "@/screens/settings/general/installation-name-section";
 import { HelpSection } from "@/screens/settings/general/help-section";
 import { SystemPane } from "@/screens/settings/system/system-pane";
+import { StorageCleanupSection } from "@/screens/settings/system/storage-cleanup-section";
 import {
   InstallationLiveDevelopment,
   InstallationSystemAdvanced,
@@ -1458,6 +1459,7 @@ const PANE_RENDERERS: Record<string, (context: PaneContext) => ReactNode> = {
   // One status card: the Host, restarts, updates and, only when there are any, what needs the
   // owner. The health list keeps its own anchor inside the card, so its address still lands on it.
   "system.overview": (context) => <SystemOverviewPane context={context} />,
+  "system.storage": () => <StorageCleanupSection />,
 };
 
 // ---------------------------------------------------------------------------

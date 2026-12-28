@@ -259,7 +259,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDefinition[] = [
     id: "system",
     group: "System",
     label: "Host & Updates",
-    subtitle: "Health · Updates · Restarts · Host info",
+    subtitle: "Health · Updates · Restarts · Storage",
     keywords: [
       "system",
       "host",
@@ -270,6 +270,9 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDefinition[] = [
       "name",
       "time zone",
       "maintenance",
+      "storage",
+      "worktrees",
+      "cleanup",
       "advanced",
     ],
   },
@@ -552,6 +555,24 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     label: "Host & Updates",
     legacySlugs: ["system.overview", "maintenance.updates", "maintenance.upstream", "host-updates"],
     keywords: ["status", "health", "restart", "update", "daemon", "host", "dev", "upstream"],
+  },
+  {
+    // On-demand worktree storage report and owner-selected cleanup. Never automatic.
+    id: "system.storage",
+    section: "system",
+    label: "Storage",
+    legacySlugs: ["system.storage", "storage"],
+    requiresHost: true,
+    keywords: [
+      "storage",
+      "disk",
+      "worktrees",
+      "cleanup",
+      "prune",
+      "reclaim",
+      "conversations",
+      "space",
+    ],
   },
   {
     id: "general.installation",
@@ -1635,6 +1656,14 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
     keywords: ["upstream merge", "host merge task", "copy host prompt"],
     requiresInstallation: true,
     scope: installation,
+  },
+  {
+    id: "system.storage.cleanup",
+    pane: "system.storage",
+    label: "Worktree storage",
+    keywords: ["storage", "worktrees", "disk", "cleanup", "delete", "prune", "reclaim"],
+    requiresHost: true,
+    scope: environment,
   },
 ];
 
