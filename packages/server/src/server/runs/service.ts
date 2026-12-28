@@ -773,7 +773,7 @@ export function createRunService(options: RunServiceOptions): RunService {
       }
       const verdict = await locks.take(claim);
       if (verdict.kind === "taken") {
-        holding.add(claim.runId);
+        if (!closed) holding.add(claim.runId);
         return null;
       }
       if (verdict.kind === "refused") return verdict.reason;
@@ -992,15 +992,17 @@ export function createRunService(options: RunServiceOptions): RunService {
     const refusal = await takeClaim(claim, start.expectedFiles ?? []);
     if (refusal) return { kind: "refused", reason: refusal };
     if (closed) {
+      // Shutdown gives nothing back so a replacement service retrying this runKey retains the claim.
       holding.delete(runId);
-      await locks.release(claim).catch((problem: unknown) => {
-        if (!closed) onProblem({ kind: "claim-problem", runId, error: problem });
-      });
       return { kind: "refused", reason: SHUTTING_DOWN };
     }
     try {
       await runs.start(start);
     } catch (error) {
+      if (closed) {
+        holding.delete(runId);
+        return { kind: "refused", reason: SHUTTING_DOWN };
+      }
       // Only keep the claim if the existing live run actually owns this exact work item.
       const live =
         error instanceof RunAlreadyExistsError && (await isLiveWithClaim(runId, claim.item));
@@ -1011,7 +1013,6 @@ export function createRunService(options: RunServiceOptions): RunService {
         });
       }
       if (error instanceof RunAlreadyExistsError) return { kind: "already", runId };
-      if (closed) return { kind: "refused", reason: SHUTTING_DOWN };
       throw error;
     }
     return { kind: "started", runId, graphVersion: start.graph.version };

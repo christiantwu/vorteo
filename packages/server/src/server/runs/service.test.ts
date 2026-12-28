@@ -1219,45 +1219,51 @@ it("refuses delayed claimed startRun after close(), drains step-queue reads, and
     },
   };
 
-  // 1) Delayed claim acquisition resolving after close() refuses start and releases the claim.
+  // 1) Stale Service A whose claim take() resolves after bounded shutdown must refuse start
+  //    WITHOUT releasing the claim adopted by replacement Service B retrying the same runKey.
   const claimHome = await mkdtemp(path.join(os.tmpdir(), "paseo-claim-close-"));
-  const claimEntered = Promise.withResolvers<void>();
-  const claimGate = Promise.withResolvers<void>();
-  let released = 0;
-  const claimProblems: RunProblem[] = [];
-  const fakeClaims: WorkClaims = {
-    async take() {
-      claimEntered.resolve();
-      await claimGate.promise;
-      return {
-        kind: "taken",
-        claim: {
-          runId: "r",
-          item: { kind: "job", repository: "o/r", name: "j" },
-          generation: 1,
-          expiresAt: "2099-01-01T00:00:00.000Z",
-        } as never,
-      };
+  const claimAEntered = Promise.withResolvers<void>();
+  const claimAGate = Promise.withResolvers<void>();
+  let takeCalls = 0;
+  let heldGeneration: string | null = null;
+  let releasedCalls = 0;
+  const claimProblemsA: RunProblem[] = [];
+  const claimProblemsB: RunProblem[] = [];
+  const handoffClaims: WorkClaims = {
+    async take(_item, generation) {
+      takeCalls += 1;
+      const callNum = takeCalls;
+      heldGeneration = generation;
+      if (callNum === 1) {
+        claimAEntered.resolve();
+        await claimAGate.promise;
+      }
+      return { kind: "taken", expiresAtMs: Date.now() + 7_200_000, continueFrom: null };
     },
-    async renew() {
-      return { kind: "held", expiresAt: "2099-01-01T00:00:00.000Z" };
+    async renew(_item, generation) {
+      return heldGeneration === generation
+        ? { kind: "held", expiresAtMs: Date.now() + 7_200_000 }
+        : { kind: "lost" };
     },
-    async release() {
-      released += 1;
+    async release(_item, generation) {
+      releasedCalls += 1;
+      if (heldGeneration === generation) heldGeneration = null;
     },
-    async check() {
-      return { kind: "held", expiresAt: "2099-01-01T00:00:00.000Z" };
+    async check(_item, generation) {
+      return heldGeneration === generation
+        ? { kind: "held", expiresAtMs: Date.now() + 7_200_000 }
+        : { kind: "lost" };
     },
     async push() {
-      return { kind: "landed" };
+      return "landed";
     },
   };
-  const claimService = createRunService({
+  const serviceA = createRunService({
     home: claimHome,
     now: () => new Date("2026-12-28T16:00:00.000Z"),
     actions: new Set(),
-    claimsFor: () => fakeClaims,
-    onProblem: (p) => claimProblems.push(p),
+    claimsFor: () => handoffClaims,
+    onProblem: (p) => claimProblemsA.push(p),
     outside: () => ({
       doers: idleDoers,
       questions: { askYou: async () => {}, runEnded: async () => {} },
@@ -1266,9 +1272,9 @@ it("refuses delayed claimed startRun after close(), drains step-queue reads, and
       close: async () => {},
     }),
   });
-  const savedClaim = await claimService.saveGraph(DRAFT);
+  const savedClaim = await serviceA.saveGraph(DRAFT);
   if (savedClaim.kind !== "saved") throw new Error("expected saved");
-  const startPromise = claimService.startRun({
+  const startRequest = {
     graphId: savedClaim.graph.id,
     graphVersion: savedClaim.graph.version,
     request: "Claimed close race",
@@ -1278,15 +1284,54 @@ it("refuses delayed claimed startRun after close(), drains step-queue reads, and
     callerDirectory: claimHome,
     callerRunsCommandsFreely: true,
     callerMaySendMessages: true,
-    workItem: { kind: "job", repository: "o/r", name: "j" },
+    workItem: { kind: "job" as const, repository: "o/r", name: "j" },
+  };
+  const startA = serviceA.startRun(startRequest);
+  await claimAEntered.promise;
+  // Bounded close() completes even while A's claim take() is still in flight.
+  await serviceA.close();
+
+  // Replacement Service B retries the same runKey, adopts the deterministic claim, and starts its step.
+  const stepStartedB = Promise.withResolvers<void>();
+  const serviceB = createRunService({
+    home: claimHome,
+    now: () => new Date("2026-12-28T16:00:01.000Z"),
+    actions: new Set(),
+    claimsFor: () => handoffClaims,
+    onProblem: (p) => claimProblemsB.push(p),
+    outside: () => ({
+      doers: {
+        ...idleDoers,
+        agent: {
+          start: async () => {
+            stepStartedB.resolve();
+            return { kind: "thread", agentId: "t-b" };
+          },
+          stop: async () => {},
+          check: async () => {},
+        },
+      },
+      questions: { askYou: async () => {}, runEnded: async () => {} },
+      hasBegun: async () => false,
+      noticeBriefs: async () => {},
+      close: async () => {},
+    }),
   });
-  await claimEntered.promise;
-  await claimService.close();
-  claimGate.resolve();
-  const verdict = await startPromise;
-  expect(verdict.kind).toBe("refused");
-  expect(released).toBe(1);
-  expect(claimProblems).toEqual([]);
+  const verdictB = await serviceB.startRun(startRequest);
+  expect(verdictB.kind).toBe("started");
+  await stepStartedB.promise;
+  const activeGenB = heldGeneration;
+  expect(activeGenB).toBeTruthy();
+
+  // Now Service A's delayed take() resolves: A must refuse its start WITHOUT releasing B's live claim.
+  claimAGate.resolve();
+  const verdictA = await startA;
+  expect(verdictA.kind).toBe("refused");
+  expect(releasedCalls).toBe(0);
+  expect(heldGeneration).toBe(activeGenB);
+  expect(claimProblemsA).toEqual([]);
+  expect(claimProblemsB).toEqual([]);
+  await serviceB.close();
   await rm(claimHome, { recursive: true, force: true });
 
   // 2) Borrowed-thread step-queue lookup racing with close() and deleted storage emits zero run-failed.
