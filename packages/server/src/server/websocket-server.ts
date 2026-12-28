@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { SidebarStateStore, type SidebarStateChangedSnapshot } from "./sidebar-state/store.js";
 import {
   AgentArchivedError,
@@ -4679,7 +4680,11 @@ function isLoopbackHostHeader(host: string): boolean {
     return (rest === "" || /^:\d+$/.test(rest)) && isLoopbackAddress(inside);
   }
   const hostname = trimmed.replace(/:\d+$/, "");
-  return hostname === "localhost" || hostname.endsWith(".localhost") || isLoopbackAddress(hostname);
+  return (
+    hostname === "localhost" ||
+    /^[a-z0-9-]+(\.[a-z0-9-]+)*\.localhost$/.test(hostname) ||
+    isLoopbackIPv4(hostname)
+  );
 }
 
 /**
@@ -4778,11 +4783,17 @@ function resolveConnectionPeer(
   return isLoopbackAddress(requestMetadata.remoteAddress) ? "loopback" : "external";
 }
 
+function isLoopbackIPv4(address: string): boolean {
+  return isIPv4(address) && address.startsWith("127.");
+}
+
 function isLoopbackAddress(address: string): boolean {
   const normalized = address.toLowerCase();
   if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") return true;
-  const ipv4 = normalized.startsWith("::ffff:") ? normalized.slice("::ffff:".length) : normalized;
-  return ipv4.startsWith("127.");
+  if (normalized.startsWith("::ffff:")) {
+    return isLoopbackIPv4(normalized.slice("::ffff:".length));
+  }
+  return isLoopbackIPv4(normalized);
 }
 
 function hasLocalIpcServerAddress(

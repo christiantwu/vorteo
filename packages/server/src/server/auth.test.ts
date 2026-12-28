@@ -405,15 +405,48 @@ describe("hello admission", () => {
       ).toBe(false);
     }
 
-    // Non-loopback Host header on loopback TCP -> refused (reverse proxy without X-Forwarded-*).
-    expect(
-      isDirectLocalPeer(
-        extractSocketRequestMetadata({
-          headers: { host: "myhost.ts.net" },
-          socket: { remoteAddress: "127.0.0.1" },
-        }),
-        undefined,
-      ),
-    ).toBe(false);
+    // Non-loopback Host header on loopback TCP -> refused (reverse proxy without X-Forwarded-*),
+    // including domains/invalid addresses that merely start with "127.".
+    for (const badHost of [
+      "myhost.ts.net",
+      "127.evil.com",
+      "127.0.0.1.nip.io",
+      "127.0.0.256",
+      "[::ffff:127.evil.com]",
+      "[::ffff:127.0.0.256]",
+      ".localhost",
+      "foo..localhost",
+    ]) {
+      expect(
+        isDirectLocalPeer(
+          extractSocketRequestMetadata({
+            headers: { host: badHost },
+            socket: { remoteAddress: "127.0.0.1" },
+          }),
+          undefined,
+        ),
+        badHost,
+      ).toBe(false);
+    }
+
+    // Valid loopback IPv4 and IPv6-mapped IPv4 Host headers on loopback TCP -> allowed.
+    for (const goodHost of [
+      "127.0.0.1:6767",
+      "127.0.1.1:6767",
+      "[::1]:6767",
+      "[::ffff:127.0.0.1]:6767",
+      "sub.localhost:6767",
+    ]) {
+      expect(
+        isDirectLocalPeer(
+          extractSocketRequestMetadata({
+            headers: { host: goodHost },
+            socket: { remoteAddress: "127.0.0.1" },
+          }),
+          undefined,
+        ),
+        goodHost,
+      ).toBe(true);
+    }
   });
 });
