@@ -215,10 +215,10 @@ const styles = StyleSheet.create((theme) => ({
     paddingLeft: theme.spacing[2],
     paddingRight: theme.spacing[2],
   },
-  // Matches the visual breathing room between the collapse-sidebar toolbar button and Dashboard.
+  // Matches the visual breathing room above Threads while keeping the first row close beneath Active / All.
   headingSpaced: {
     marginTop: theme.docked ? 0 : theme.spacing[2],
-    marginBottom: theme.docked ? 0 : theme.spacing[1.5],
+    marginBottom: 0,
   },
   headingDesktop: { height: 36 },
   headingTouch: { height: 44 },

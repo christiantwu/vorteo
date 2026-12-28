@@ -874,7 +874,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
         hideCount={!docked}
         actions={headerActions}
         onRowPress={openModal}
-        modalOnly={!docked && (touch || isCompact)}
+        modalOnly={!docked}
         gridStackable
         gridState={gridState}
         testID="global-open-questions-card"

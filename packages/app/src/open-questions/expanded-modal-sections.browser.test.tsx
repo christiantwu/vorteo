@@ -180,12 +180,10 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      // Left rail hides Postponed while closed (avoiding duplicate accordions) and keeps Answered.
+      // Left rail stays hidden while Postponed and Answered are folded and <=1 waiting question exists.
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
       expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
-      const railAnsweredToggle = container.querySelector(
-        '[data-testid="questions-answered-rail-toggle"]',
-      ) as HTMLElement | null;
-      expect(railAnsweredToggle).not.toBeNull();
+      expect(container.querySelector('[data-testid="questions-answered-rail-toggle"]')).toBeNull();
 
       // Primary split region places Postponed (1) above Answered (1).
       const mainPostponedToggle = container.querySelector(
@@ -229,18 +227,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
       ).toBeNull();
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
 
-      // Unfold Answered in the rail and click its item -> unfolds main Answered accordion with original option previews.
+      // Opening Answered in the main pane reveals it in the left rail and shows original option previews.
       act(() => {
-        railAnsweredToggle!.click();
+        mainAnsweredToggle!.click();
       });
       const railAnsweredItem = container.querySelector(
         '[data-testid="open-questions-modal-rail-answered-q-answered-1"]',
       ) as HTMLElement | null;
       expect(railAnsweredItem).not.toBeNull();
-      act(() => {
-        railAnsweredItem!.click();
-      });
       expect(
         container.querySelector('[data-testid="answered-question-q-answered-1"]'),
       ).not.toBeNull();
@@ -256,6 +252,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       );
       expect(firstTile?.textContent).toContain("R6-V3 Soft Frost");
       expect(secondTile?.textContent).toContain("R6-V4 Gold Logo");
+
+      const railAnsweredToggle = container.querySelector(
+        '[data-testid="questions-answered-rail-toggle"]',
+      ) as HTMLElement | null;
+      expect(railAnsweredToggle).not.toBeNull();
+      act(() => {
+        railAnsweredToggle!.click();
+      });
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+      expect(container.querySelector('[data-testid="answered-question-q-answered-1"]')).toBeNull();
     } finally {
       act(() => root.unmount());
     }

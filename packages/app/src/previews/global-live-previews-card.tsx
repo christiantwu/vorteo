@@ -11,7 +11,7 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { useIsDockedChrome } from "@/appearance/shape";
-import { GlobalCard, useIsGlobalSectionExpanded } from "@/components/sidebar/global-card-shell";
+import { GlobalCard } from "@/components/sidebar/global-card-shell";
 import {
   sidebarTrailingActionStyles,
   useSidebarRowActionFill,
@@ -870,7 +870,6 @@ export function GlobalLivePreviewsCard({ onBeforeNavigate }: { onBeforeNavigate?
   );
 
   const docked = useIsDockedChrome();
-  const questionsExpanded = useIsGlobalSectionExpanded("globalQuestions");
 
   if (items.length === 0) return null;
 
@@ -887,7 +886,7 @@ export function GlobalLivePreviewsCard({ onBeforeNavigate }: { onBeforeNavigate?
       countLabel={`${visibleItems.length} shown, ${runningCount} running across all threads`}
       actions={headerActions}
       actionsOnlyWhenExpanded
-      gridStackable={!questionsExpanded}
+      gridStackable
       gridState={runningCount > 0 ? "success" : null}
       testID="global-live-previews-card"
     >

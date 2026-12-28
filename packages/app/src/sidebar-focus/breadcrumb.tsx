@@ -8,8 +8,9 @@ import { useSidebarRowDensity } from "@/components/sidebar/use-sidebar-row-densi
 import { isNative, isWeb } from "@/constants/platform";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useIsDockedChrome } from "@/appearance/shape";
-import { SIDEBAR_ROW_INSET } from "@/components/sidebar/indent";
+import { SIDEBAR_ROW_INSET, sidebarIndentStyle } from "@/components/sidebar/indent";
 import { SidebarRowFullHeightActions } from "@/components/sidebar/trailing-actions";
+import { useWorkspaceRowDepthLimit } from "@/components/sidebar/workspace-row-budget";
 import type { Theme } from "@/styles/theme";
 import { groupHoverStyle, hoverGroup, hoverStyle, revealOnGroupHover } from "@/styles/hover";
 import { LIST_ROW_TOUCH_ACTION_SIZE } from "@/styles/list-row-metrics";
@@ -93,6 +94,7 @@ export function SidebarFocusBreadcrumb({
   const compact = useIsCompactFormFactor();
   const last = trail[trail.length - 1];
   const density = useSidebarRowDensity();
+  const headerLevel = Math.min(1, useWorkspaceRowDepthLimit());
 
   if (!controller || !last) return null;
   const ancestors = trail.slice(0, -1);
@@ -104,7 +106,12 @@ export function SidebarFocusBreadcrumb({
     <View
       role="navigation"
       accessibilityLabel={t("sidebar.focus.breadcrumb")}
-      style={[styles.container, density, fillActions && styles.containerFlushRight]}
+      style={[
+        styles.container,
+        density,
+        !docked && sidebarIndentStyle(headerLevel),
+        fillActions && styles.containerFlushRight,
+      ]}
       testID="sidebar-focus-breadcrumb"
     >
       <View style={styles.trail}>

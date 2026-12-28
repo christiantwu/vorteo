@@ -376,7 +376,9 @@ test("renders Pinned as a collapsible top section matching History, Schedules, a
   await expect.element(page.getByTestId("sidebar-schedules")).toBeVisible();
   await expect.element(page.getByTestId("global-pinned-card")).toBeVisible();
   await expect.element(page.getByTestId("global-pinned-folder-folder-1")).toBeVisible();
-  await expect.element(page.getByTestId("global-open-questions-card")).toBeVisible();
+  const questionsGridRow = page.getByTestId("global-open-questions-card-grid-row");
+  await expect.element(questionsGridRow).toBeVisible();
+  expect(page.getByTestId("global-open-questions-card-toggle").query()).toBeNull();
 
   const historyText = page.getByTestId("sidebar-sessions").element().querySelector("[dir='auto']");
   const schedulesText = page
@@ -384,52 +386,33 @@ test("renders Pinned as a collapsible top section matching History, Schedules, a
     .element()
     .querySelector("[dir='auto']");
   const pinnedTitle = page.getByTestId("global-pinned-card-toggle-title").element();
-  const questionsTitle = page.getByTestId("global-open-questions-card-toggle-title").element();
+  const questionsTitle = questionsGridRow.element().querySelector("[dir='auto']");
 
   expect(historyText).not.toBeNull();
   expect(schedulesText).not.toBeNull();
+  expect(questionsTitle).not.toBeNull();
   const historyFontSize = getComputedStyle(historyText!).fontSize;
   expect(getComputedStyle(schedulesText!).fontSize).toBe(historyFontSize);
   expect(getComputedStyle(pinnedTitle).fontSize).toBe(historyFontSize);
-  expect(getComputedStyle(questionsTitle).fontSize).toBe(historyFontSize);
+  expect(getComputedStyle(questionsTitle!).fontSize).toBe(historyFontSize);
   expect(
     Math.abs(pinnedTitle.getBoundingClientRect().left - historyText!.getBoundingClientRect().left),
   ).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(
-      questionsTitle.getBoundingClientRect().left - historyText!.getBoundingClientRect().left,
-    ),
-  ).toBeLessThanOrEqual(1);
 
-  // Questions sits above Pinned in the sidebar. While Questions is expanded, collapsing Pinned
-  // keeps it in place below Questions instead of jumping above it into the top grid.
-  const questionsCard = page.getByTestId("global-open-questions-card").element();
+  // Modal-only Questions stays in the top page grid before accordion sections (Previews, Pinned).
   const pinnedCard = page.getByTestId("global-pinned-card").element();
   expect(
-    Boolean(questionsCard.compareDocumentPosition(pinnedCard) & Node.DOCUMENT_POSITION_FOLLOWING),
-  ).toBe(true);
-
-  const toggle = page.getByTestId("global-pinned-card-toggle");
-  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
-  await toggle.click();
-  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  expect(page.getByTestId("global-pinned-card-grid-row").query()).toBeNull();
-  expect(
     Boolean(
-      page
-        .getByTestId("global-open-questions-card")
-        .element()
-        .compareDocumentPosition(page.getByTestId("global-pinned-card").element()) &
+      questionsGridRow.element().compareDocumentPosition(pinnedCard) &
       Node.DOCUMENT_POSITION_FOLLOWING,
     ),
   ).toBe(true);
 
-  // When Questions is also collapsed, both stack into the top grid with Questions before Pinned
-  // so Pinned can nest beside Questions when the grid has room.
-  await page.getByTestId("global-open-questions-card-toggle").click();
-  const questionsGridRow = page.getByTestId("global-open-questions-card-grid-row");
+  // Collapsing Pinned stacks it into the grid right after Questions, and clicking re-expands it.
+  const toggle = page.getByTestId("global-pinned-card-toggle");
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  await toggle.click();
   const pinnedGridRow = page.getByTestId("global-pinned-card-grid-row");
-  await expect.element(questionsGridRow).toBeVisible();
   await expect.element(pinnedGridRow).toBeVisible();
   expect(
     Boolean(

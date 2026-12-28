@@ -502,12 +502,14 @@ function AnsweredRailList({
   answered,
   origins,
   open,
+  onToggle,
   activeQuestionId,
   onOpen,
 }: {
   answered: readonly AgentQuestion[];
   origins?: ReadonlyMap<string, string>;
   open: boolean;
+  onToggle?: () => void;
   activeQuestionId: string | null;
   onOpen: (questionId: string) => void;
 }) {
@@ -526,6 +528,7 @@ function AnsweredRailList({
         answered.length === 1 ? "question" : "questions"
       }`}
       open={open}
+      onToggle={onToggle}
       sectionTestID="questions-answered-rail-section"
       toggleTestID="questions-answered-rail-toggle"
     >
@@ -1221,13 +1224,17 @@ function showsChipsInList(
   return headerShowsFilters === undefined ? singleColumn || !hasFilterProp : !headerShowsFilters;
 }
 
-function showsRail(
-  singleColumn: boolean,
-  queued: number,
-  postponed: number,
-  answered: number,
-): boolean {
-  return !singleColumn && (queued > 1 || postponed > 0 || answered > 0);
+function showsRail(input: {
+  singleColumn: boolean;
+  queued: number;
+  postponed: number;
+  postponedVisible: boolean;
+  answered: number;
+  answeredVisible: boolean;
+}): boolean {
+  const shownPostponed = input.postponedVisible ? input.postponed : 0;
+  const shownAnswered = input.answeredVisible ? input.answered : 0;
+  return !input.singleColumn && (input.queued > 1 || shownPostponed > 0 || shownAnswered > 0);
 }
 
 function resolveEmptyLayout(input: {
@@ -1347,28 +1354,30 @@ function QuestionsRail({
   postponed,
   postponedVisible,
   answered,
+  answeredVisible,
   answeredOrigins,
-  needle,
   resolvedActiveKey,
   activeAnsweredId,
   onJump,
   onOpenPostponed,
   onTogglePostponed,
   onOpenAnswered,
+  onToggleAnswered,
 }: {
   testID: string;
   filtered: readonly ExpandedQuestionEntry[];
   postponed: readonly ExpandedQuestionEntry[];
   postponedVisible: boolean;
   answered: readonly AgentQuestion[];
+  answeredVisible: boolean;
   answeredOrigins?: ReadonlyMap<string, string>;
-  needle: string;
   resolvedActiveKey: string | null;
   activeAnsweredId: string | null;
   onJump: (key: string) => void;
   onOpenPostponed: (key: string) => void;
   onTogglePostponed: () => void;
   onOpenAnswered: (questionId: string) => void;
+  onToggleAnswered: () => void;
 }) {
   return (
     <View style={styles.rail}>
@@ -1395,13 +1404,16 @@ function QuestionsRail({
             onOpen={onOpenPostponed}
           />
         ) : null}
-        <AnsweredRailList
-          answered={answered}
-          origins={answeredOrigins}
-          open={needle !== ""}
-          activeQuestionId={activeAnsweredId}
-          onOpen={onOpenAnswered}
-        />
+        {answeredVisible ? (
+          <AnsweredRailList
+            answered={answered}
+            origins={answeredOrigins}
+            open
+            onToggle={onToggleAnswered}
+            activeQuestionId={activeAnsweredId}
+            onOpen={onOpenAnswered}
+          />
+        ) : null}
       </ScrollView>
     </View>
   );
@@ -1614,12 +1626,14 @@ export function ExpandedOpenQuestionsWorkspace({
       handleCardLayout(answeredJumpKey(questionId), y, height),
     [handleCardLayout],
   );
-  const showRail = showsRail(
+  const showRail = showsRail({
     singleColumn,
-    filtered.length,
-    postponedVisible ? postponed.length : 0,
-    filteredAnswered.length,
-  );
+    queued: filtered.length,
+    postponed: postponed.length,
+    postponedVisible,
+    answered: filteredAnswered.length,
+    answeredVisible,
+  });
   const activeRailKey = showRail ? resolvedActiveKey : null;
   const activeAnsweredId = parseAnsweredJumpKey(activeRailKey);
   const showPager = singleColumn && filtered.length > 1;
@@ -1649,14 +1663,15 @@ export function ExpandedOpenQuestionsWorkspace({
             postponed={postponed}
             postponedVisible={postponedVisible}
             answered={filteredAnswered}
+            answeredVisible={answeredVisible}
             answeredOrigins={answeredOrigins}
-            needle={needle}
             resolvedActiveKey={resolvedActiveKey}
             activeAnsweredId={activeAnsweredId}
             onJump={jumpToEntry}
             onOpenPostponed={openPostponed}
             onTogglePostponed={togglePostponed}
             onOpenAnswered={openAnswered}
+            onToggleAnswered={toggleAnswered}
           />
         ) : null}
 

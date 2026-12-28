@@ -53,12 +53,11 @@ export function sidebarPageCountsFit({ width, inset, fontSize, titles }: PageLin
 }
 
 /**
- * Chrome for a collapsed Questions tile: left inset + icon + tight gap (28px at `inset: 2`) plus
- * the single inline chevron on desktop (32px). On touch, collapsed Questions is modal-only and has
- * no inline button; the zoom full-screen button is omitted on standard themes.
+ * Chrome for a collapsed Questions tile: left inset + icon + tight gap (28px at `inset: 2`).
+ * On standard themes, sidebar Questions is modal-only everywhere (no inline chevron or zoom button).
  */
 const QUESTIONS_CELL_CHROME = 28;
-const QUESTIONS_ACTIONS_DESKTOP = 32;
+const QUESTIONS_ACTIONS_DESKTOP = 0;
 const QUESTIONS_ACTIONS_TOUCH = 0;
 
 /**

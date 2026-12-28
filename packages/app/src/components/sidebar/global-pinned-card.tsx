@@ -117,7 +117,6 @@ const PinnedCard = memo(function PinnedCard({
 }: PinnedCardProps) {
   const { t } = useTranslation();
   const sidebarInset = useContext(SidebarInsetContext);
-  const questionsExpanded = useIsGlobalSectionExpanded("globalQuestions");
   const previewsExpanded = useIsGlobalSectionExpanded("globalPreviews");
   const listStyle = useMemo(
     () => [styles.list, inlineUnistylesStyle({ paddingHorizontal: sidebarInset })],
@@ -138,7 +137,7 @@ const PinnedCard = memo(function PinnedCard({
         count={count}
         countLabel={`${count} pinned ${count === 1 ? "item" : "items"}`}
         hideCount
-        gridStackable={!aboveList && !questionsExpanded && !previewsExpanded}
+        gridStackable={!aboveList && !previewsExpanded}
         testID="global-pinned-card"
       >
         <View style={listStyle} testID="global-pinned-list">
