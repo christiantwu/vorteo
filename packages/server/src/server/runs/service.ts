@@ -667,6 +667,7 @@ export function createRunService(options: RunServiceOptions): RunService {
     isLeanOn: options.isLeanOn ?? (() => false),
     now,
     recordedIssueItems,
+    isClosing: () => closed,
   });
   const locks = createRunLocks({
     claimsFor: hostClaims.claimsFor,

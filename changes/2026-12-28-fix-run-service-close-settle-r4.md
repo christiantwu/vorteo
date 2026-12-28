@@ -8,4 +8,4 @@
 
 - Scope: Round-4 fix in `packages/server/src/server/runs/locks/run-locks.ts`, `packages/server/src/server/runs/{service.ts,service.test.ts}`, and this fragment. Protected files remain completely untouched.
 - Compatibility & rollback: zero protocol, wire, or schema changes.
-- Evidence: two-service replacement regression in `service.test.ts` proving replacement Service B retains its active claim and starts its step while stale Service A refuses its delayed start with zero `claims.release` calls and bounded shutdown, plus `run-locks.test.ts`, `driver.test.ts`, `delivery.test.ts`, `open.test.ts`, `oxfmt`, `oxlint`, full workspace `typecheck`, and Gitleaks.
+- Evidence: two-service replacement regression in `service.test.ts` proving replacement Service B retains its active claim and starts its step while stale Service A refuses its delayed start with zero `claims.release` calls and bounded shutdown, plus `driver.test.ts`, `delivery.test.ts`, `open.test.ts`, `oxfmt`, `oxlint`, full workspace `typecheck`, and Gitleaks.

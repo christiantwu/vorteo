@@ -1334,6 +1334,125 @@ it("refuses delayed claimed startRun after close(), drains step-queue reads, and
   await serviceB.close();
   await rm(claimHome, { recursive: true, force: true });
 
+  // 1b) Two-service issue-claim handoff when stale Service A's post-close isLeanOn() throws:
+  //     host-claims lateRefusal cleanup must NOT call base.release() and invalidate Service B's claim.
+  const issueHome = await mkdtemp(path.join(os.tmpdir(), "paseo-issue-claim-close-"));
+  const issueAEntered = Promise.withResolvers<void>();
+  const issueAGate = Promise.withResolvers<void>();
+  let issueTakeCalls = 0;
+  let issueHeldGen: string | null = null;
+  let issueReleasedCalls = 0;
+  let failLeanCheckA = false;
+  const issueProblemsA: RunProblem[] = [];
+  const issueProblemsB: RunProblem[] = [];
+  const issueHandoffClaims: WorkClaims = {
+    async take(_item, generation) {
+      issueTakeCalls += 1;
+      const callNum = issueTakeCalls;
+      issueHeldGen = generation;
+      if (callNum === 1) {
+        issueAEntered.resolve();
+        await issueAGate.promise;
+      }
+      return { kind: "taken", expiresAtMs: Date.now() + 7_200_000, continueFrom: null };
+    },
+    async renew(_item, generation) {
+      return issueHeldGen === generation
+        ? { kind: "held", expiresAtMs: Date.now() + 7_200_000 }
+        : { kind: "lost" };
+    },
+    async release(_item, generation) {
+      issueReleasedCalls += 1;
+      if (issueHeldGen === generation) issueHeldGen = null;
+    },
+    async check(_item, generation) {
+      return issueHeldGen === generation
+        ? { kind: "held", expiresAtMs: Date.now() + 7_200_000 }
+        : { kind: "lost" };
+    },
+    async push() {
+      return "landed";
+    },
+  };
+  const issueServiceA = createRunService({
+    home: issueHome,
+    now: () => new Date("2026-12-28T16:00:00.000Z"),
+    actions: new Set(),
+    claimsFor: () => issueHandoffClaims,
+    isLeanOn: () => {
+      if (failLeanCheckA) throw new Error("Lean check failed after shutdown");
+      return false;
+    },
+    onProblem: (p) => issueProblemsA.push(p),
+    outside: () => ({
+      doers: idleDoers,
+      questions: { askYou: async () => {}, runEnded: async () => {} },
+      hasBegun: async () => false,
+      noticeBriefs: async () => {},
+      close: async () => {},
+    }),
+  });
+  const savedIssue = await issueServiceA.saveGraph(DRAFT);
+  if (savedIssue.kind !== "saved") throw new Error("expected saved");
+  const issueStartReq = {
+    graphId: savedIssue.graph.id,
+    graphVersion: savedIssue.graph.version,
+    request: "Issue claim close race",
+    runKey: "issue-claim-close-1",
+    callerAgentId: "coord-1",
+    directory: issueHome,
+    callerDirectory: issueHome,
+    callerRunsCommandsFreely: true,
+    callerMaySendMessages: true,
+    workItem: { kind: "issue" as const, repository: "o/r", number: 77 },
+  };
+  const issueStartA = issueServiceA.startRun(issueStartReq);
+  await issueAEntered.promise;
+  await issueServiceA.close();
+  failLeanCheckA = true;
+
+  const issueStepStartedB = Promise.withResolvers<void>();
+  const issueServiceB = createRunService({
+    home: issueHome,
+    now: () => new Date("2026-12-28T16:00:01.000Z"),
+    actions: new Set(),
+    claimsFor: () => issueHandoffClaims,
+    isLeanOn: () => false,
+    onProblem: (p) => issueProblemsB.push(p),
+    outside: () => ({
+      doers: {
+        ...idleDoers,
+        agent: {
+          start: async () => {
+            issueStepStartedB.resolve();
+            return { kind: "thread", agentId: "t-issue-b" };
+          },
+          stop: async () => {},
+          check: async () => {},
+        },
+      },
+      questions: { askYou: async () => {}, runEnded: async () => {} },
+      hasBegun: async () => false,
+      noticeBriefs: async () => {},
+      close: async () => {},
+    }),
+  });
+  const issueVerdictB = await issueServiceB.startRun(issueStartReq);
+  expect(issueVerdictB.kind).toBe("started");
+  await issueStepStartedB.promise;
+  const activeIssueGenB = issueHeldGen;
+  expect(activeIssueGenB).toBeTruthy();
+
+  issueAGate.resolve();
+  const issueVerdictA = await issueStartA;
+  expect(issueVerdictA.kind).toBe("refused");
+  expect(issueReleasedCalls).toBe(0);
+  expect(issueHeldGen).toBe(activeIssueGenB);
+  expect(issueProblemsA).toEqual([]);
+  expect(issueProblemsB).toEqual([]);
+  await issueServiceB.close();
+  await rm(issueHome, { recursive: true, force: true });
+
   // 2) Borrowed-thread step-queue lookup racing with close() and deleted storage emits zero run-failed.
   const queueHome = await mkdtemp(path.join(os.tmpdir(), "paseo-queue-close-"));
   const queueProblems: RunProblem[] = [];
