@@ -823,11 +823,21 @@ export function createInstallationUpgradeAdapter(
     if (!aligned.ok) return { kind: "failed", reason: aligned.reason };
     let servedInterface = aligned.servedInterface;
     if (options.verifyServedInterface) {
-      const verified = await options.verifyServedInterface({
-        commit: effectiveCommit,
-        requestId,
-        signal: inspectSignal,
-      });
+      let verified: string | null = null;
+      let verifyFailure: string | null = null;
+      try {
+        verified = await options.verifyServedInterface({
+          commit: effectiveCommit,
+          requestId,
+          signal: inspectSignal,
+        });
+      } catch (error) {
+        const raw = error instanceof Error ? error.message : String(error);
+        verifyFailure = sanitizeCredentialText(raw, token);
+      }
+      if (verifyFailure !== null) {
+        return { kind: "failed", reason: verifyFailure };
+      }
       if (!verified || !verified.trim()) {
         return {
           kind: "failed",

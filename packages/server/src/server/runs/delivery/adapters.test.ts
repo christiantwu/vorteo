@@ -770,6 +770,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     async function runInstallActionCase(
       caseName: string,
       fetchImpl: typeof fetch,
+      verifyServedInterface?: () => Promise<string | null>,
     ): Promise<{ kind: "finish" | "trouble"; serialized: string }> {
       const caseReceipts = join(dir, `case-${caseName}`, "receipts");
       const installAdapter = createInstallationUpgradeAdapter({
@@ -780,6 +781,7 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
         },
         receiptDir: caseReceipts,
         trustedRoot: dir,
+        verifyServedInterface,
         fetchImpl,
       });
       let settled: { kind: "finish" | "trouble"; serialized: string } | null = null;
@@ -928,6 +930,31 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
     });
     expect(streamErrGet.kind).toBe("trouble");
     expect(streamErrGet.serialized).not.toContain(syntheticToken);
+
+    // 3b) Custom verifyServedInterface throwing a bearer-bearing transport error is caught and sanitized.
+    const verifierErr = await runInstallActionCase(
+      "verifier-throw",
+      async (input, init) => {
+        const url = requestUrl(input);
+        if (init?.method === "POST") {
+          return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+            status: 200,
+          });
+        }
+        if (url.includes("/update-status")) {
+          return new Response(JSON.stringify(makeUpdateStatusPayload()), { status: 200 });
+        }
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "succeeded" })), {
+          status: 200,
+        });
+      },
+      async () => {
+        throw new Error(`custom verifier failed with Authorization: Bearer ${syntheticToken}`);
+      },
+    );
+    expect(verifierErr.kind).toBe("trouble");
+    expect(verifierErr.serialized).not.toContain(syntheticToken);
+    expect(verifierErr.serialized).toContain("[redacted]");
 
     // 4) POST transport exception drops credential-bearing cause and sanitizes message.
     const controller = new AbortController();
