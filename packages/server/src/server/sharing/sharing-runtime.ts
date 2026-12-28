@@ -22,8 +22,10 @@ import type { SharingConfig } from "./sharing-config.js";
  *
  * None of this exists unless the owner wrote a valid sharing configuration with
  * `enabled` true. Without one the daemon's start reads no configuration,
- * `createSharingRuntime` returns null, and the daemon constructs nothing, listens on
- * nothing and advertises nothing.
+ * `createSharingRuntime` returns null, and the daemon listens on nothing and advertises
+ * nothing. The socket server still builds its `SharingState` and an empty budget table.
+ * That state holds the store object, which only records paths: it reads no file and
+ * creates nothing on disk until a guest session or a management request asks.
  */
 
 interface RuntimeLogger {

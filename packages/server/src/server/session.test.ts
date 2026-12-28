@@ -597,8 +597,18 @@ test("sharing management answers the full owner and nobody else", async () => {
   );
   const ask = async (options: SessionForTestOptions) => {
     const messages: SessionOutboundMessage[] = [];
-    const session = createSessionForTest({ messages, sharingManagement: management, ...options });
-    await session.handleMessage({ type: "sharing.get_overview.request", requestId: "r1" });
+    const { credential = "password", ...rest } = options as SessionForTestOptions & {
+      credential?: "password" | "local" | "open";
+    };
+    const session = createSessionForTest({
+      messages,
+      sharingManagement: management,
+      clientType: "browser",
+      ...rest,
+    });
+    const source = {};
+    session.setSourceCredential(source, credential);
+    await session.handleMessage({ type: "sharing.get_overview.request", requestId: "r1" }, source);
     return messages;
   };
   const overviewOf = (messages: SessionOutboundMessage[]) =>
@@ -621,6 +631,12 @@ test("sharing management answers the full owner and nobody else", async () => {
       expect(overviewOf(messages)).toEqual([]);
       expect(messages.map((message) => message.type)).toEqual(["rpc_error"]);
     }
+    // A local process admitted as the owner through the credential file is not the owner's app.
+    const local = await ask({ principalId: "owner", credential: "local" } as SessionForTestOptions);
+    expect(local).toMatchObject([{ type: "rpc_error", payload: { code: "access_denied" } }]);
+    // Nor is anything on a daemon with no password, where a client names its own type.
+    const open = await ask({ principalId: "owner", credential: "open" } as SessionForTestOptions);
+    expect(open).toMatchObject([{ type: "rpc_error", payload: { code: "access_denied" } }]);
     // A plugin session has no principal. It gets the one refusal and no data.
     expect(overviewOf(await ask({ principalId: null }))).toEqual([
       {

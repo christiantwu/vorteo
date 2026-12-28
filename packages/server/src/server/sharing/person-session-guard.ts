@@ -667,7 +667,8 @@ function personTask(task: TimelineTask): TimelineTask {
  * A tool call's detail as a reader sees it, rebuilt from named fields per variant. What
  * the agent did is the shared content: commands, paths, queries, file text and output.
  * These do not leave: a sub-agent's provider session ID, the raw input and output of a
- * tool with no mapping (unshaped provider values, MCP tools included), and a worktree
+ * tool with no mapping (unshaped provider values, MCP tools included), the text of a
+ * plain text detail, which providers use for the same unmapped tools, and a worktree
  * setup's path, commands and logs, which are the owner's install scripts talking.
  */
 function personToolDetail(detail: ToolDetail): ToolDetail {
@@ -724,10 +725,10 @@ function personToolDetail(detail: ToolDetail): ToolDetail {
       }));
       return { type, subAgentType, description, log, actions };
     }
-    case "plain_text": {
-      const { type, label, text, icon } = detail;
-      return { type, label, text, icon };
-    }
+    case "plain_text":
+      // Providers file any tool they have no mapping for here, and a terminal's typed
+      // input, so the text is as unshaped as an unknown tool's output. The label stays.
+      return { type: detail.type, label: detail.label, icon: detail.icon };
     case "plan":
       return { type: detail.type, text: detail.text };
     default:
