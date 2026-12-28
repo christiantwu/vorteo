@@ -9458,6 +9458,36 @@ test("only the owner's own app may name a folder from outside Vorteo, bring it i
   cli.setSourceCredential(localCli, "open");
   cli.setSourceDirectLocal(localCli, true);
   expect(cli.canUseGraphRuns(localCli)).toBe(false);
+
+  // End-to-end admission -> session check: on a passwordless daemon, a client presenting an
+  // on-disk localCredential classifies as "local" and is refused graph runs even on direct local,
+  // whereas an unauthenticated browser classifies as "open" and is admitted on direct local.
+  const { resolveSessionAdmission } = await import("./session-admission-auth.js");
+  const diskAdmitted = await resolveSessionAdmission({
+    credential: { kind: "localCredential", token: "disk-token" },
+    passwordHash: undefined,
+    localCredential: "disk-token",
+    directLocal: true,
+  });
+  expect(diskAdmitted.admission?.credential).toBe("local");
+  const diskSource = {};
+  session.updateClientCapabilities(null, diskSource);
+  session.setSourceCredential(diskSource, diskAdmitted.admission?.credential);
+  session.setSourceDirectLocal(diskSource, true);
+  expect(session.canUseGraphRuns(diskSource)).toBe(false);
+
+  const openAdmitted = await resolveSessionAdmission({
+    credential: undefined,
+    passwordHash: undefined,
+    localCredential: "disk-token",
+    directLocal: true,
+  });
+  expect(openAdmitted.admission?.credential).toBe("open");
+  const openSource = {};
+  session.updateClientCapabilities(null, openSource);
+  session.setSourceCredential(openSource, openAdmitted.admission?.credential);
+  session.setSourceDirectLocal(openSource, true);
+  expect(session.canUseGraphRuns(openSource)).toBe(true);
 });
 
 test("only the owner's own app may use saved graphs and practice mode, or hear of a change", async () => {

@@ -332,6 +332,11 @@ async function startDaemon(): Promise<DesktopDaemonStatus> {
       onAcquired: (instance) => {
         ownedLaunch = { home, instance, desktopOwnerCredential };
       },
+      onExit: () => {
+        if (ownedLaunch?.desktopOwnerCredential === desktopOwnerCredential) {
+          ownedLaunch = null;
+        }
+      },
     });
   } catch (error) {
     if (!(error instanceof DaemonInstanceError && error.code === "DAEMON_NOT_READY")) throw error;

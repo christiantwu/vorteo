@@ -51,8 +51,14 @@ export async function resolveSessionAdmission(input: {
     return { rejection: "incorrect_password" };
   }
   if (!passwordHash) {
+    // Even on a passwordless daemon, a client presenting an on-disk local credential stays
+    // classified as "local" rather than "open" so disk credentials never gain owner-app graph access.
     return {
-      admission: { principalId: "owner", permissions: OWNER_PERMISSIONS, credential: "open" },
+      admission: {
+        principalId: "owner",
+        permissions: OWNER_PERMISSIONS,
+        credential: credential?.kind === "localCredential" ? "local" : "open",
+      },
     };
   }
   if (!credential) {

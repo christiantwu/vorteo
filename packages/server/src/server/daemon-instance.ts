@@ -285,6 +285,7 @@ export async function startDaemonInstance(input: {
   signal?: AbortSignal;
   onAcquired?: (instance: PidLockInfo) => void;
   onReady?: (instance: PidLockInfo & { listen: string }) => void;
+  onExit?: () => void;
 }): Promise<{ instance: PidLockInfo; spawned: boolean; exitCode?: number }> {
   input.signal?.throwIfAborted();
   const existing = await readDaemonInstance(input.home);
@@ -295,16 +296,25 @@ export async function startDaemonInstance(input: {
     signal,
     onAcquired = () => {},
     onReady = () => {},
+    onExit = () => {},
   } = input;
   const child = spawnDaemonProcess({ ...input, foreground });
   let exit: { code: number; error?: Error } | undefined;
+  let exitNotified = false;
+  const notifyExit = () => {
+    if (exitNotified) return;
+    exitNotified = true;
+    onExit();
+  };
   const exited = new Promise<number>((resolve) => {
     child.once("error", (error) => {
       exit = { code: 1, error };
+      notifyExit();
       resolve(1);
     });
     child.once("exit", (code) => {
       exit = { code: code ?? 1 };
+      notifyExit();
       resolve(code ?? 1);
     });
   });

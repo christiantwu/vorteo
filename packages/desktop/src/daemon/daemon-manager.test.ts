@@ -206,12 +206,15 @@ describe("daemon-manager commands", () => {
     // Starting the managed daemon pipes a fresh memory-only token and binds ownedLaunch.
     rmSync(lockPath);
     let pipedToken: string | undefined;
+    let triggerExit: (() => void) | undefined;
     mocks.startDaemonInstance.mockImplementationOnce(
       async (input: {
         desktopOwnerCredential?: string;
         onAcquired?: (instance: typeof lock) => void;
+        onExit?: () => void;
       }) => {
         pipedToken = input.desktopOwnerCredential;
+        triggerExit = input.onExit;
         writeFileSync(lockPath, JSON.stringify(lock));
         input.onAcquired?.(lock);
         return { instance: lock, spawned: true };
@@ -231,6 +234,27 @@ describe("daemon-manager commands", () => {
     expect(pipedToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(await handlers.desktop_owner_credential({ listen: "localhost:6801" })).toBe(pipedToken);
     expect(await handlers.desktop_owner_credential({ listen: "remote:6801" })).toBeNull();
+
+    // Unexpected supervisor exit clears ownedLaunch and revokes desktop_owner_credential even if
+    // a stale lock file briefly remains on disk.
+    triggerExit?.();
+    expect(await handlers.desktop_owner_credential({ listen: "localhost:6801" })).toBeNull();
+
+    // A second launch re-binds, and a replaced daemon lock invalidates it too.
+    rmSync(lockPath);
+    mocks.startDaemonInstance.mockImplementationOnce(
+      async (input: {
+        desktopOwnerCredential?: string;
+        onAcquired?: (instance: typeof lock) => void;
+      }) => {
+        pipedToken = input.desktopOwnerCredential;
+        writeFileSync(lockPath, JSON.stringify(lock));
+        input.onAcquired?.(lock);
+        return { instance: lock, spawned: true };
+      },
+    );
+    await handlers.start_desktop_daemon();
+    expect(await handlers.desktop_owner_credential({ listen: "localhost:6801" })).toBe(pipedToken);
 
     // A replaced daemon or unmanaged lock invalidates the owned credential.
     writeFileSync(

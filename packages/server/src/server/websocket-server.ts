@@ -4654,6 +4654,7 @@ export interface SocketRequestMetadata {
   origin?: string;
   userAgent?: string;
   remoteAddress?: string;
+  isLocalIpc?: boolean;
   hasRequest?: boolean;
   hasProxyHeaders?: boolean;
 }
@@ -4693,10 +4694,13 @@ export function isDirectLocalPeer(
   if (metadata !== undefined || !requestMetadata.hasRequest || requestMetadata.hasProxyHeaders) {
     return false;
   }
-  if (!requestMetadata.remoteAddress) return true;
-  if (!isLoopbackAddress(requestMetadata.remoteAddress)) return false;
-  if (requestMetadata.host && !isLoopbackHostHeader(requestMetadata.host)) return false;
-  return true;
+  if (requestMetadata.isLocalIpc === true && !requestMetadata.remoteAddress) {
+    return !requestMetadata.host || isLoopbackHostHeader(requestMetadata.host);
+  }
+  if (!requestMetadata.remoteAddress || !isLoopbackAddress(requestMetadata.remoteAddress)) {
+    return false;
+  }
+  return Boolean(requestMetadata.host) && isLoopbackHostHeader(requestMetadata.host!);
 }
 
 function createWebSocketConnectionIdentity(
@@ -4781,6 +4785,18 @@ function isLoopbackAddress(address: string): boolean {
   return ipv4.startsWith("127.");
 }
 
+function hasLocalIpcServerAddress(
+  socket: { server?: { address?: () => unknown } } | undefined,
+): boolean {
+  if (typeof socket?.server?.address !== "function") return false;
+  try {
+    const address = socket.server.address();
+    return typeof address === "string" && address.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export function extractSocketRequestMetadata(request: unknown): SocketRequestMetadata {
   if (!request || typeof request !== "object") {
     return {};
@@ -4791,6 +4807,9 @@ export function extractSocketRequestMetadata(request: unknown): SocketRequestMet
     url?: unknown;
     socket?: {
       remoteAddress?: unknown;
+      server?: {
+        address?: () => unknown;
+      };
     };
   };
 
@@ -4806,10 +4825,12 @@ export function extractSocketRequestMetadata(request: unknown): SocketRequestMet
     );
   const remoteAddress =
     typeof record.socket?.remoteAddress === "string" ? record.socket.remoteAddress : undefined;
+  const isLocalIpc = hasLocalIpcServerAddress(record.socket);
 
   return {
     hasRequest: true,
     ...(hasProxyHeaders ? { hasProxyHeaders: true } : {}),
+    ...(isLocalIpc ? { isLocalIpc: true } : {}),
     ...(host ? { host } : {}),
     ...(origin ? { origin } : {}),
     ...(userAgent ? { userAgent } : {}),

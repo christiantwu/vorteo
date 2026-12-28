@@ -151,10 +151,18 @@ describe("agent MCP request authorizer", () => {
 });
 
 describe("hello admission", () => {
-  test("admits a stale local credential when no password is configured", async () => {
+  test("admits a stale local credential when no password is configured, classified as local", async () => {
     expect(
       await resolveSessionAdmission({
         credential: { kind: "localCredential", token: "stale" },
+        passwordHash: undefined,
+        localCredential: "current",
+      }),
+    ).toMatchObject({ admission: { principalId: "owner", credential: "local" } });
+    // An unauthenticated direct-local browser still classifies as "open".
+    expect(
+      await resolveSessionAdmission({
+        credential: undefined,
         passwordHash: undefined,
         localCredential: "current",
       }),
@@ -321,9 +329,43 @@ describe("hello admission", () => {
 
     const directUnix = extractSocketRequestMetadata({
       headers: { host: "localhost" },
-      socket: {},
+      socket: { server: { address: () => "/tmp/vorteo-daemon.sock" } },
     });
     expect(isDirectLocalPeer(directUnix, undefined)).toBe(true);
+
+    // Incomplete metadata without affirmative local IPC proof or remoteAddress -> refused.
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: { host: "localhost" },
+          socket: {},
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+    expect(isDirectLocalPeer(extractSocketRequestMetadata({ headers: {} }), undefined)).toBe(false);
+
+    // Loopback TCP missing a Host header -> refused (requires affirmative loopback Host).
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: {},
+          socket: { remoteAddress: "127.0.0.1" },
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+
+    // Local IPC with a non-loopback Host header -> refused.
+    expect(
+      isDirectLocalPeer(
+        extractSocketRequestMetadata({
+          headers: { host: "myhost.ts.net" },
+          socket: { server: { address: () => "/tmp/vorteo-daemon.sock" } },
+        }),
+        undefined,
+      ),
+    ).toBe(false);
 
     // Relay / external metadata -> refused even with loopback request.
     expect(isDirectLocalPeer(directLoopback, { transport: "relay" })).toBe(false);
