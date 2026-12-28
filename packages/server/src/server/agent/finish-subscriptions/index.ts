@@ -67,6 +67,8 @@ interface Dependencies extends FinishObservation {
   waitForRestartHoldRelease?(signal: AbortSignal): Promise<void>;
   /** A watch on this child started, ended or captured its outcome (#659 approval routing). */
   onWatchesChanged?(childAgentId: string): void;
+  /** Captures a per-turn stop-notice token at dispatch time before start acknowledgment settles. */
+  captureStopNoticeToken?(starterAgentId: string): unknown;
   /** Captures the starter's stop-notice epoch at dispatch time before start acknowledgment resolves. */
   captureStopNoticeEpoch?(starterAgentId: string): number;
   /**
@@ -80,7 +82,7 @@ interface Dependencies extends FinishObservation {
     childAgentId: string,
     starterAgentId: string,
     observedAt: string,
-    capturedEpoch?: number,
+    capturedToken?: unknown,
   ): void;
 }
 export interface FinishRegistration {
@@ -329,28 +331,30 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     result: FinishObservationResult,
     forPermission: boolean,
   ): {
-    dispatched(disposition: PromptDispatchDisposition): void;
+    dispatched(disposition: PromptDispatchDisposition, acceptanceToken?: unknown): void;
     acknowledged(): void;
     taken(): void;
   } {
     const observedAt = result.final?.updatedAt;
     let startedTurn = false;
     let acknowledged = false;
-    let capturedEpoch: number | undefined;
+    let capturedToken: unknown;
     const taken = () => {
       if (forPermission || !observedAt || !stoppedChildOfCaller(record, result)) return;
       deps.onStopNoticeTaken?.(
         record.childAgentId,
         record.callerAgentId,
         observedAt,
-        capturedEpoch,
+        capturedToken,
       );
     };
     return {
-      dispatched(disposition) {
+      dispatched(disposition, acceptanceToken) {
         startedTurn = disposition === "turn_started";
-        capturedEpoch = startedTurn
-          ? deps.captureStopNoticeEpoch?.(record.callerAgentId)
+        capturedToken = startedTurn
+          ? (acceptanceToken ??
+            deps.captureStopNoticeToken?.(record.callerAgentId) ??
+            deps.captureStopNoticeEpoch?.(record.callerAgentId))
           : undefined;
         if (startedTurn && acknowledged) taken();
       },

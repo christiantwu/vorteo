@@ -73,6 +73,8 @@ export interface QueueDeliveryPort {
   turnRunning?(agentId: string): boolean;
   /** A restart ended the switch this thread had asked for; it stays on its account. */
   switchDropped?(agentId: string): void;
+  /** Captures an opaque per-turn token synchronously at `turn_started` before settlement writes. */
+  captureAcceptanceToken?(agentId: string): unknown;
   /** A delivery stream finished for `messageId`; `requeued` is true when returned on quota limit. */
   onAttemptEnded?(agentId: string, messageId: string, requeued: boolean): void;
   changed(snapshot: QueueSnapshot): void;
@@ -146,10 +148,19 @@ export class QueueDeliveryWorker {
   private readonly stopVersions = new Map<string, number>();
   private readonly holdWakes = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly delivering = new Map<string, number>();
+  private readonly pendingAcceptanceTokens = new Map<string, unknown>();
 
   /** True while a delivery stream is actively consuming events for `(agentId, messageId)`. */
   isDelivering(agentId: string, messageId: string): boolean {
     return (this.delivering.get(`${agentId}:${messageId}`) ?? 0) > 0;
+  }
+
+  /** Consumes the acceptance token captured at `turn_started` for `(agentId, messageId)`. */
+  takeAcceptanceToken(agentId: string, messageId: string): unknown {
+    const key = `${agentId}:${messageId}`;
+    const token = this.pendingAcceptanceTokens.get(key);
+    this.pendingAcceptanceTokens.delete(key);
+    return token;
   }
 
   private unavailable(agentId: string): boolean {
@@ -711,6 +722,10 @@ export class QueueDeliveryWorker {
             };
           }
           if (event.type !== "turn_started" || accepted) continue;
+          const acceptanceToken = this.port.captureAcceptanceToken?.(agentId);
+          if (acceptanceToken !== undefined) {
+            this.pendingAcceptanceTokens.set(key, acceptanceToken);
+          }
           const snapshot = await this.store.settle({
             agentId,
             messageId: item.id,
@@ -761,6 +776,7 @@ export class QueueDeliveryWorker {
       }
       return accepted;
     } finally {
+      this.pendingAcceptanceTokens.delete(key);
       const remaining = (this.delivering.get(key) ?? 1) - 1;
       if (remaining > 0) this.delivering.set(key, remaining);
       else this.delivering.delete(key);

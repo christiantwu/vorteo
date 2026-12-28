@@ -1211,6 +1211,146 @@ it("does not fire onRetryAccepted when a requeued followed notice is edited to u
   }
 });
 
+it("binds queued acceptance tokens before settlement across immediate rejection and immediate completion", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-token-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  interface Token {
+    outcome: "open" | "completed" | "canceled";
+  }
+  let activeToken: Token | null = null;
+  let releaseSettle!: () => void;
+  let settleEntered!: () => void;
+  let delayNextSettle = false;
+  const originalSettle = store.settle.bind(store);
+  vi.spyOn(store, "settle").mockImplementation(async (input) => {
+    if (delayNextSettle && input.outcome.status === "accepted") {
+      delayNextSettle = false;
+      settleEntered();
+      await new Promise<void>((resolve) => {
+        releaseSettle = resolve;
+      });
+    }
+    return originalSettle(input);
+  });
+  let mode: "reject-full" | "complete" = "reject-full";
+  const observedTokens: Token[] = [];
+  try {
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => true,
+          captureStopNoticeToken: () => {
+            activeToken = { outcome: "open" };
+            return activeToken;
+          },
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              yield { type: "turn_started", provider: "codex", turnId: `${prompt}-turn` };
+              if (mode === "reject-full") {
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: `${prompt}-turn` };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    // 1) Delayed settlement with immediate unproductive rejection while requeue is refused:
+    // the token captured at turn_started transitions to "canceled" before settlement finishes.
+    delayNextSettle = true;
+    const entered1 = new Promise<void>((resolve) => {
+      settleEntered = resolve;
+    });
+    const rejected = await service.queueFollowedMessage("agent", "late-reject", "notice 1", {
+      onAccepted: (token) => {
+        if (token) observedTokens.push(token as Token);
+      },
+    });
+    await entered1;
+    expect(activeToken).toEqual({ outcome: "open" });
+    // Simulate unproductive quota rejection occurring before store.settle commits.
+    activeToken!.outcome = "canceled";
+    // Refused requeue (e.g. queue full) leaves no second clearing callback; token still carries "canceled".
+    vi.spyOn(store, "requeueQuotaRejected").mockResolvedValueOnce(null);
+    releaseSettle();
+    expect(await rejected.savedInQueue).toBe(true);
+    expect(observedTokens[0]).toEqual({ outcome: "canceled" });
+
+    // 2) Delayed settlement with immediate normal turn completion before settlement commits:
+    // the token captured at turn_started carries "completed" when acceptance fires.
+    mode = "complete";
+    delayNextSettle = true;
+    const entered2 = new Promise<void>((resolve) => {
+      settleEntered = resolve;
+    });
+    const completed = await service.queueFollowedMessage("agent", "late-complete", "notice 2", {
+      onAccepted: (token) => {
+        if (token) observedTokens.push(token as Token);
+      },
+    });
+    await entered2;
+    activeToken!.outcome = "completed";
+    releaseSettle();
+    expect(await completed.savedInQueue).toBe(true);
+    expect(observedTokens[1]).toEqual({ outcome: "completed" });
+  } finally {
+    vi.restoreAllMocks();
+    service.close();
+    await service.read("agent").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("persists followed messages after close without registering leaked listeners", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-closed-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  const subscribeSpy = vi.spyOn(service, "subscribe");
+  const acceptedSpy = vi.spyOn(service, "onMessageAccepted");
+  const attemptSpy = vi.spyOn(service, "onAttemptEnded");
+  try {
+    service.close();
+    await service.queueFollowedMessage("agent", "after-close", "late notice", {
+      onRetryAccepted: () => {},
+    });
+    // Durable shutdown delivery semantics preserved: item is persisted on disk.
+    const snapshot = await service.read("agent");
+    expect(snapshot.items.map((item) => ({ id: item.id, text: item.text }))).toEqual([
+      { id: "after-close", text: "late notice" },
+    ]);
+    // Zero listeners registered after close().
+    expect(subscribeSpy).not.toHaveBeenCalled();
+    expect(acceptedSpy).not.toHaveBeenCalled();
+    expect(attemptSpy).not.toHaveBeenCalled();
+  } finally {
+    vi.restoreAllMocks();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 it.each(["switch first", "floor first"])(
   "a message held by a waiting switch and a floor goes out once, in order, after both (%s)",
   async (order) => {

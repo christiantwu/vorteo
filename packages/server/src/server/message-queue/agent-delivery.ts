@@ -212,6 +212,7 @@ export function createAgentQueueDelivery(
     },
     canJoin: (agentId) => agentManager.canJoinQueuedAnswer(agentId),
     turnRunning: (agentId) => agentManager.hasInFlightRun(agentId),
+    captureAcceptanceToken: (agentId) => agentManager.captureStopNoticeToken?.(agentId),
     async join(agentId, item, prompt, clientMessageId, canStart) {
       const joined = await agentManager.joinQueuedAnswer(
         agentId,

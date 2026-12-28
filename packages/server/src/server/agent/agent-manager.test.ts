@@ -1225,6 +1225,7 @@ test("a starter's seen and handled times follow its turns and clear when the sub
           code?: string;
           usageLimit?: { unproductive?: boolean };
           toolCall?: boolean;
+          toolCallTurnId?: string;
         },
     reply?: string,
   ) => {
@@ -1239,11 +1240,11 @@ test("a starter's seen and handled times follow its turns and clear when the sub
         item: { type: "assistant_message", text: reply },
       });
     }
-    if (typeof end === "object" && end.toolCall) {
+    if (typeof end === "object" && (end.toolCall || end.toolCallTurnId)) {
       session.pushEvent({
         type: "timeline",
         provider: "codex",
-        turnId,
+        turnId: end.toolCallTurnId ?? turnId,
         item: {
           type: "tool_call",
           callId: `tc-${session.startCount}`,
@@ -1254,7 +1255,7 @@ test("a starter's seen and handled times follow its turns and clear when the sub
       });
     }
     if (typeof end === "object") {
-      const { toolCall: _toolCall, ...failure } = end;
+      const { toolCall: _toolCall, toolCallTurnId: _toolCallTurnId, ...failure } = end;
       session.pushEvent({ provider: "codex", turnId, ...failure });
     } else if (end === "turn_completed") {
       session.pushEvent({ type: "turn_completed", provider: "codex", turnId });
@@ -1415,6 +1416,18 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop, preFailureEpoch);
     expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
 
+    // Finding 3: a stale live tool_call tagged with an earlier turnId does not suppress clearing
+    // when the current turn fails unproductively at quota.
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached before work",
+      usageLimit: { unproductive: true },
+      toolCallTurnId: "stale-previous-turn",
+    });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
     // Productive quota failure (tool_call already ran even if provider reports unproductive: true)
     // keeps stopSeenByParentAt aligned with QueueDeliveryWorker.
     await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
@@ -1426,6 +1439,15 @@ test("a starter's seen and handled times follow its turns and clear when the sub
       toolCall: true,
     });
     expect((await stored(child.id)).seen).toEqual(expect.any(String));
+
+    // A subsequent unproductive turn after a productive turn does not inherit the prior toolCall flag.
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached before work",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
 
     // A queued message requeued at a usage limit also clears stopSeenByParentAt even if the
     // notice landed before requeue; once retried and completed normally it counts as handled.
@@ -1473,14 +1495,17 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     });
     for (const listener of requeuedListeners) listener(starter.id, { id: "auto-1" });
     await siblingSweepEntered;
-    // Retry arrives before the delayed sweep finishes; no flush in between.
-    const retryNote = manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    // Finding 2 (extended): while the earlier sibling sweep is still delayed, the retry is
+    // accepted, its turn completes normally, AND a subsequent turn is canceled before the
+    // sweep finishes. Both seen and handled must survive in order.
+    const retryToken = manager.captureStopNoticeToken(starter.id);
+    const retryNote = manager.noteStopNoticeTaken(child.id, starter.id, thirdStop, retryToken);
+    await turn(starter.id, starterSession, "turn_completed");
+    await turn(starter.id, starterSession, "turn_canceled");
     releaseSiblingSweep();
     await retryNote;
     vi.restoreAllMocks();
     expect(await stored(sibling.id)).toMatchObject({ seen: undefined, handled: undefined });
-    expect(await stored(child.id)).toMatchObject({ seen: expect.any(String), handled: undefined });
-    await turn(starter.id, starterSession, "turn_completed");
     expect(await stored(child.id)).toMatchObject({
       seen: expect.any(String),
       handled: expect.any(String),
@@ -1493,6 +1518,18 @@ test("a starter's seen and handled times follow its turns and clear when the sub
       usageLimit: { unproductive: true },
     });
     expect(await stored(child.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+
+    // Finding 1b: if a turn completes normally before queued settlement delivers its token,
+    // noteStopNoticeTaken records both seen and handled atomically.
+    const lateCompleteToken = manager.captureStopNoticeToken(starter.id);
+    await turn(starter.id, starterSession, "turn_completed");
+    // Even if a subsequent turn is canceled before settlement resolves, the completed token stands.
+    await turn(starter.id, starterSession, "turn_canceled");
+    await manager.noteStopNoticeTaken(sibling.id, starter.id, siblingStop, lateCompleteToken);
+    expect(await stored(sibling.id)).toMatchObject({
       seen: expect.any(String),
       handled: expect.any(String),
     });

@@ -308,7 +308,10 @@ export class MessageQueueService {
     agentId: string,
     messageId: string,
     text: string,
-    options?: { onRetryAccepted?: () => void },
+    options?: {
+      onAccepted?: (acceptanceToken?: unknown) => void;
+      onRetryAccepted?: (acceptanceToken?: unknown) => void;
+    },
   ): Promise<{ savedInQueue: Promise<boolean> }> {
     const operation = {
       kind: "enqueue",
@@ -317,6 +320,12 @@ export class MessageQueueService {
       attachments: [],
       text,
     } satisfies QueueOperation;
+    // After close() the delivery worker cannot run; persist durably for restart without registering
+    // listeners that would never be cleaned up.
+    if (this.closed) {
+      await this.mutate(agentId, operation);
+      return { savedInQueue: new Promise<boolean>(() => {}) };
+    }
     // Listening starts before the save, because an idle thread may take the message at once.
     let savedRevision = Infinity;
     let settled = false;
@@ -344,12 +353,14 @@ export class MessageQueueService {
         finish(false);
         return;
       }
+      const acceptanceToken = this.delivery?.takeAcceptanceToken(agentId, messageId);
       const delivering = this.delivery?.isDelivering(agentId, messageId) === true;
       if (!settled) {
         settled = true;
+        options?.onAccepted?.(acceptanceToken);
         settle(true);
       } else {
-        options?.onRetryAccepted?.();
+        options?.onRetryAccepted?.(acceptanceToken);
       }
       if (!delivering) {
         cleanup();
@@ -375,6 +386,7 @@ export class MessageQueueService {
       finish(false);
       throw error;
     }
+    if (this.closed) cleanup();
     return { savedInQueue };
   }
 

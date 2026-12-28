@@ -18,7 +18,7 @@ interface Message {
   activeTurnBehavior?: "steer" | "interrupt";
   beforeDispatch?: () => void;
   /** A turn took the message. One saved in the recipient's queue reports this when it goes out. */
-  onDispatch?: (disposition: PromptDispatchDisposition) => void;
+  onDispatch?: (disposition: PromptDispatchDisposition, acceptanceToken?: unknown) => void;
   /** See `StartAgentRunOptions.onSteerTaken`. */
   onSteerTaken?: () => void;
   /** The message was saved in the recipient's queue and removed there before it was sent. */
@@ -73,7 +73,7 @@ export type AgentMessageDispatchResult =
   | PromptDispatchDisposition
   | "deferred"
   | "yield_to_owner"
-  | { savedInQueue: Promise<boolean> };
+  | { savedInQueue: Promise<boolean>; takeAcceptanceToken?: () => unknown };
 interface DispatchRequest {
   recipientId: string;
   messageIds: readonly string[];
@@ -100,7 +100,7 @@ interface DispatchRequest {
    * comes back as still waiting is refused to its sender.
    */
   lastAttempt: boolean;
-  onDispatch(disposition: PromptDispatchDisposition): void;
+  onDispatch(disposition: PromptDispatchDisposition, acceptanceToken?: unknown): void;
   /** Absent when no message of the batch asks for it. */
   onSteerTaken?: () => void;
   onOwnerCommandSettled(id: string, outcome: OwnerCommandDeliveryOutcome): void;
@@ -151,10 +151,11 @@ function followSavedBatch(
   request: Pick<DispatchRequest, "onDispatch">,
   messages: readonly Admitted[],
   savedInQueue: Promise<boolean>,
+  takeAcceptanceToken?: () => unknown,
 ): "delivered" {
   const turn = savedInQueue.then((started) => {
     if (started) {
-      request.onDispatch("turn_started");
+      request.onDispatch("turn_started", takeAcceptanceToken?.());
       return;
     }
     for (const message of messages) message.onRemovedUnsent?.();
@@ -401,11 +402,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         );
         message?.onOwnerCommandSettled?.(outcome);
       },
-      onDispatch: (disposition) => {
+      onDispatch: (disposition, acceptanceToken) => {
         handedOff = true;
         for (const message of messages) {
           try {
-            message.onDispatch?.(disposition);
+            message.onDispatch?.(disposition, acceptanceToken);
           } catch (error) {
             dependencies.onError(error, request);
           }
@@ -427,7 +428,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return disposition;
       }
       if (typeof disposition === "object")
-        return followSavedBatch(request, messages, disposition.savedInQueue);
+        return followSavedBatch(
+          request,
+          messages,
+          disposition.savedInQueue,
+          disposition.takeAcceptanceToken,
+        );
       for (const message of messages) message.resolve(disposition);
       return "delivered";
     } catch (error) {

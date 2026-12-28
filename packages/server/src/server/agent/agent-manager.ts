@@ -2083,6 +2083,12 @@ interface ManualStop {
   finished: boolean;
 }
 
+export interface StopNoticeToken {
+  readonly starterAgentId: string;
+  outcome: "open" | "completed" | "canceled";
+  completedAt: string | null;
+}
+
 export class AgentManager {
   private creatorWatchProbe?: (creatorAgentId: string, childAgentId: string) => boolean;
   private parentWatches?: ParentWatches;
@@ -3730,6 +3736,7 @@ export class AgentManager {
   private readonly manualStopListeners = new Set<(agentId: string) => void>();
   /** Per-starter serialization lane for stop-fact writes and clearing sweeps. */
   private readonly stopFactLanes = new Map<string, Promise<void>>();
+  private readonly openStopNoticeTokens = new Map<string, Set<StopNoticeToken>>();
   /**
    * The Previews gallery service. It lives here only so agent tools and client sessions,
    * which already hold the manager, reach it without another constructor parameter.
@@ -13399,6 +13406,40 @@ export class AgentManager {
     return this.agents.get(starterAgentId)?.turnsCanceled ?? 0;
   }
 
+  /**
+   * Binds a stop-notice delivery to the starter's current/starting turn.
+   * Only that turn's completion or cancellation settles the token; later turns cannot alter it.
+   */
+  captureStopNoticeToken(starterAgentId: string): StopNoticeToken {
+    const token: StopNoticeToken = {
+      starterAgentId,
+      outcome: "open",
+      completedAt: null,
+    };
+    let set = this.openStopNoticeTokens.get(starterAgentId);
+    if (!set) {
+      set = new Set();
+      this.openStopNoticeTokens.set(starterAgentId, set);
+    }
+    set.add(token);
+    return token;
+  }
+
+  private settleOpenStopNoticeTokens(
+    starterAgentId: string,
+    outcome: "completed" | "canceled",
+    completedAt: string | null = null,
+  ): void {
+    const tokens = this.openStopNoticeTokens.get(starterAgentId);
+    if (!tokens) return;
+    this.openStopNoticeTokens.delete(starterAgentId);
+    for (const token of tokens) {
+      if (token.outcome !== "open") continue;
+      token.outcome = outcome;
+      token.completedAt = completedAt;
+    }
+  }
+
   private serializeStopFactsForStarter<T>(
     starterAgentId: string,
     action: () => Promise<T>,
@@ -13423,28 +13464,49 @@ export class AgentManager {
     childAgentId: string,
     starterAgentId: string,
     observedAt: string,
-    capturedEpoch?: number,
+    captured?: number | StopNoticeToken,
   ): Promise<void> {
     const registry = this.registry;
     if (!registry) return;
-    const canceled = capturedEpoch ?? this.stopNoticeEpoch(starterAgentId);
+    let token: StopNoticeToken | null = null;
+    let canceledEpoch: number | null = null;
+    if (typeof captured === "object" && captured !== null) {
+      token = captured;
+    } else if (typeof captured === "number") {
+      canceledEpoch = captured;
+    } else {
+      token = this.captureStopNoticeToken(starterAgentId);
+    }
+    const isRejected = (): boolean =>
+      token ? token.outcome === "canceled" : this.stopNoticeEpoch(starterAgentId) !== canceledEpoch;
+
     await this.serializeStopFactsForStarter(starterAgentId, async () => {
-      if (this.stopNoticeEpoch(starterAgentId) !== canceled) return;
+      if (isRejected()) return;
       const child = this.agents.get(childAgentId);
       if (child && (child.activeTurnId || child.lifecycle === "running")) return;
       const at = this.nextStopFactTime(starterAgentId);
-      const saved = await registry.updateStopFacts(childAgentId, (record) =>
-        getParentAgentIdFromLabels(record.labels) !== starterAgentId ||
-        (record.stopSeenByParentAt && record.stopSeenByParentId === starterAgentId) ||
-        describesEarlierStop(record.stopFactsResetAt, observedAt) ||
-        this.stopNoticeEpoch(starterAgentId) !== canceled
-          ? null
-          : {
-              stopSeenByParentId: starterAgentId,
-              stopSeenByParentAt: at,
-              stopHandledByParentAt: null,
-            },
-      );
+      const saved = await registry.updateStopFacts(childAgentId, (record) => {
+        if (
+          getParentAgentIdFromLabels(record.labels) !== starterAgentId ||
+          (record.stopSeenByParentAt && record.stopSeenByParentId === starterAgentId) ||
+          describesEarlierStop(record.stopFactsResetAt, observedAt) ||
+          isRejected()
+        ) {
+          return null;
+        }
+        let handledAt: string | null = null;
+        if (token?.outcome === "completed") {
+          handledAt =
+            token.completedAt && token.completedAt >= at
+              ? token.completedAt
+              : this.nextStopFactTime(starterAgentId);
+        }
+        return {
+          stopSeenByParentId: starterAgentId,
+          stopSeenByParentAt: at,
+          stopHandledByParentAt: handledAt,
+        };
+      });
       if (saved) this.publishStopFacts(saved);
     });
   }
@@ -13456,8 +13518,13 @@ export class AgentManager {
    * asked to stop counts as stopped too, since not told is the safer mistake.
    */
   private settleStopsToldTo(starter: ManagedAgent): void {
-    if (starter.turnAskedToStop === (starter.stopsLeft ?? 0)) this.noteTurnCanceled(starter);
-    else this.trackStopFactsWrite(starter.id, this.markStopsHandledBy(starter.id));
+    if (starter.turnAskedToStop === (starter.stopsLeft ?? 0)) {
+      this.noteTurnCanceled(starter);
+      return;
+    }
+    const completedAt = this.nextStopFactTime(starter.id);
+    this.settleOpenStopNoticeTokens(starter.id, "completed", completedAt);
+    this.trackStopFactsWrite(starter.id, this.markStopsHandledBy(starter.id, completedAt));
   }
 
   /**
@@ -13474,6 +13541,7 @@ export class AgentManager {
 
   private noteTurnCanceled(starter: ManagedAgent): void {
     starter.turnsCanceled = (starter.turnsCanceled ?? 0) + 1;
+    this.settleOpenStopNoticeTokens(starter.id, "canceled");
     // A message the model had not taken goes with the turn. If one was already on its way to the
     // model, not told is the safer mistake.
     delete starter.steersNotTaken;
@@ -13491,6 +13559,7 @@ export class AgentManager {
       this.noteTurnCanceled(starter);
       return;
     }
+    this.settleOpenStopNoticeTokens(starterAgentId, "canceled");
     this.trackStopFactsWrite(starterAgentId, this.forgetUnhandledStopNotices(starterAgentId));
   }
 
@@ -13498,8 +13567,10 @@ export class AgentManager {
    * A thread finished a turn normally: every stop it had been told of counts as handled. This
    * says the starter got through a turn after being told, not that it read or acted on the result.
    */
-  private async markStopsHandledBy(starterAgentId: string): Promise<void> {
-    await this.changeStopsToldTo(starterAgentId, (endedAt) => ({ stopHandledByParentAt: endedAt }));
+  private async markStopsHandledBy(starterAgentId: string, completedAt?: string): Promise<void> {
+    await this.changeStopsToldTo(starterAgentId, (endedAt) => ({
+      stopHandledByParentAt: completedAt && completedAt >= endedAt ? completedAt : endedAt,
+    }));
   }
 
   /**
@@ -16173,6 +16244,7 @@ export class AgentManager {
     if (turnId && agent.activeTurnId !== turnId) return "stale";
     agent.activeTurnId = null;
     agent.activeTurnStartedAt = null;
+    agent.activeTurnHadToolCall = false;
     agent.quietSince = undefined;
     this.quietTurns.close(agent.id);
     return "closed_current";
@@ -19106,6 +19178,21 @@ export class AgentManager {
     );
   }
 
+  private noteActiveTurnToolCall(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+    eventTurnId: string | undefined,
+  ): void {
+    if (
+      event.type === "timeline" &&
+      event.item.type === "tool_call" &&
+      agent.activeTurnId &&
+      (!eventTurnId || eventTurnId === agent.activeTurnId)
+    ) {
+      agent.activeTurnHadToolCall = true;
+    }
+  }
+
   private async handleStreamEvent(
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
@@ -19124,9 +19211,7 @@ export class AgentManager {
     if (!fromHistory) {
       this.touchUpdatedAt(agent);
       this.noteProviderEvent(agent, event);
-      if (event.type === "timeline" && event.item.type === "tool_call") {
-        agent.activeTurnHadToolCall = true;
-      }
+      this.noteActiveTurnToolCall(agent, event, eventTurnId);
       if (this.agentStreamCoalescer.handle(agent.id, event)) {
         this.traceCoalescerBuffered(agent, event, eventTurnId);
         return false;
@@ -19136,6 +19221,7 @@ export class AgentManager {
 
     let terminalDisposition: ActiveTurnTerminalDisposition = "untracked";
     const turnStartedAt = agent.activeTurnStartedAt;
+    const hadToolCallBeforeTerminal = agent.activeTurnHadToolCall === true;
     if (isTurnTerminalEvent(event)) {
       terminalDisposition = this.applyActiveTurnTerminal(agent, eventTurnId, fromHistory === true);
     }
@@ -19151,6 +19237,7 @@ export class AgentManager {
       eventTurnId,
       terminalDisposition,
       turnStartedAt,
+      turnHadToolCall: terminalDisposition === "closed_current" ? hadToolCallBeforeTerminal : false,
       flags,
     });
     if (dispatchPromise) {
@@ -19262,6 +19349,7 @@ export class AgentManager {
     eventTurnId: string | undefined;
     terminalDisposition: ActiveTurnTerminalDisposition;
     turnStartedAt: Date | null;
+    turnHadToolCall: boolean;
     flags: StreamEventFlags;
   }): Promise<void> | undefined {
     const { agent, event, options, isForegroundEvent, eventTurnId, terminalDisposition, flags } =
@@ -19330,6 +19418,7 @@ export class AgentManager {
           isForegroundEvent,
           terminalDisposition,
           turnStartedAt: params.turnStartedAt,
+          turnHadToolCall: params.turnHadToolCall,
           options,
         });
       case "turn_canceled":
@@ -19513,9 +19602,18 @@ export class AgentManager {
     isForegroundEvent: boolean;
     terminalDisposition: ActiveTurnTerminalDisposition;
     turnStartedAt: Date | null;
+    turnHadToolCall: boolean;
     options: HandleStreamEventOptions | undefined;
   }): Promise<void> {
-    const { agent, event, eventTurnId, isForegroundEvent, terminalDisposition, options } = params;
+    const {
+      agent,
+      event,
+      eventTurnId,
+      isForegroundEvent,
+      terminalDisposition,
+      turnHadToolCall,
+      options,
+    } = params;
     this.logger.warn(
       {
         agentId: agent.id,
@@ -19540,7 +19638,7 @@ export class AgentManager {
     // Awaited only for a usage limit: a wait on every failure lets a caller waiting for the turn
     // to start see it running before this failure has been recorded.
     if (event.code === "quota_exhausted" && !fromHistory) {
-      if (event.usageLimit?.unproductive === true && !agent.activeTurnHadToolCall) {
+      if (event.usageLimit?.unproductive === true && !turnHadToolCall) {
         this.noteTurnCanceled(agent);
       }
       await this.holdForLiveUsageLimit(agent, event);
