@@ -181,6 +181,18 @@ function hostCurrentReleaseLink(config: InstallationConfig): string | undefined 
   return config.sourceUpdates?.currentReleaseLink ?? config.deployment?.hostReleaseLink;
 }
 
+/** Whether a coordinator on `platform` can manage the session host launchd job. */
+export function sessionHostExecutorEnabled(
+  config: InstallationConfig,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return (
+    platform === "darwin" &&
+    Boolean(hostCurrentReleaseLink(config)) &&
+    Boolean(config.host.startupValidation)
+  );
+}
+
 /**
  * Computes the exact plan for an operation from the coordinator's own configuration. Approval
  * binds its hash, and dispatch computes it again and refuses any difference.

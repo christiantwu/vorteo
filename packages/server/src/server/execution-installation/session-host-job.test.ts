@@ -29,6 +29,7 @@ import {
   removeSessionHost,
   renderPlannedPlist,
   restartSessionHost,
+  sessionHostExecutorEnabled,
   sessionHostLabel,
   type SessionHostPorts,
 } from "./session-host-job.js";
@@ -974,4 +975,15 @@ test("derives and inspects session host plans on installer-layout Hosts via depl
     detail: false,
   });
   expect(status.supported).toBe(true);
+  expect(sessionHostExecutorEnabled(installerConfig, "darwin")).toBe(true);
+  expect(sessionHostExecutorEnabled(installerConfig, "linux")).toBe(false);
+  expect(sessionHostExecutorEnabled(testConfig({ sourceUpdates: undefined }), "darwin")).toBe(
+    false,
+  );
+  expect(
+    sessionHostExecutorEnabled(
+      { ...installerConfig, host: { ...installerConfig.host, startupValidation: undefined } },
+      "darwin",
+    ),
+  ).toBe(false);
 });
