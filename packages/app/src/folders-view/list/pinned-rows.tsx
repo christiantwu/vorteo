@@ -137,6 +137,7 @@ function threadRowOf(tree: Tree, pin: PinnedSidebarThread): Row {
 interface PinnedFolderLineProps {
   row: DrawnFolderRow;
   selected: boolean;
+  holdOpensMenu: boolean;
   onPress: () => void;
   newButton: ReactNode;
   renderMenu?: (state: FolderMenuState) => ReactNode;
@@ -144,7 +145,7 @@ interface PinnedFolderLineProps {
 }
 
 /** The list's own folder row, standing alone. */
-function PinnedFolderLine({ row, onPress, ...line }: PinnedFolderLineProps) {
+function PinnedFolderLine({ row, holdOpensMenu, onPress, ...line }: PinnedFolderLineProps) {
   const menu = useContextMenu();
   const openMenu = useCallback(() => menu.setOpen(true), [menu]);
   return (
@@ -161,7 +162,7 @@ function PinnedFolderLine({ row, onPress, ...line }: PinnedFolderLineProps) {
       placeKey={row.placeKey}
       placeName={row.placeName}
       foldsOut={false}
-      holdOpensMenu
+      holdOpensMenu={holdOpensMenu}
       onToggle={onPress}
       // Native has no right click. On the web a long press handler would keep a held finger's right
       // click from the row, which opens its menu for it.
@@ -216,12 +217,14 @@ type FolderControls = Pick<FolderRowControls, "renderFolderMenu" | "renderNewBut
 const PinnedFolder = memo(function PinnedFolder({
   row,
   onBeforeNavigate,
+  holdOpensMenu,
   disableHoverPreview,
   renderFolderMenu,
   renderNewButton,
 }: FolderControls & {
   row: DrawnFolderRow;
   onBeforeNavigate?: () => void;
+  holdOpensMenu: boolean;
   disableHoverPreview?: boolean;
 }) {
   const { id } = row.folder;
@@ -247,6 +250,7 @@ const PinnedFolder = memo(function PinnedFolder({
     <PinnedFolderFrame
       row={row}
       selected={selected}
+      holdOpensMenu={holdOpensMenu}
       onPress={show}
       onUnpin={unpin}
       disableHoverPreview={disableHoverPreview}
@@ -263,6 +267,7 @@ const PinnedSpace = memo(function PinnedSpace({
   entry,
   hasFolder,
   onBeforeNavigate,
+  holdOpensMenu,
   disableHoverPreview,
   renderFolderMenu,
   renderNewButton,
@@ -272,6 +277,7 @@ const PinnedSpace = memo(function PinnedSpace({
   /** False before the Space has a folder: its menu and New button would act on nothing. */
   hasFolder: boolean;
   onBeforeNavigate?: () => void;
+  holdOpensMenu: boolean;
   disableHoverPreview?: boolean;
 }) {
   const { serverId, workspaceId, workspaceKey } = entry;
@@ -295,6 +301,7 @@ const PinnedSpace = memo(function PinnedSpace({
     <PinnedFolderFrame
       row={row}
       selected={false}
+      holdOpensMenu={holdOpensMenu}
       onPress={open}
       onUnpin={unpin}
       disableHoverPreview={disableHoverPreview}
@@ -308,11 +315,13 @@ const PinnedSpace = memo(function PinnedSpace({
 
 const PinnedThread = memo(function PinnedThread({
   row,
+  isDragging,
   onBeforeNavigate,
   renderThreadMenu,
   renderThreadContextMenu,
 }: Pick<FolderRowControls, "renderThreadMenu" | "renderThreadContextMenu"> & {
   row: DrawnThreadRow;
+  isDragging?: boolean;
   onBeforeNavigate?: () => void;
 }) {
   const { thread, state, fold, key, count, needYou, working } = row;
@@ -350,6 +359,7 @@ const PinnedThread = memo(function PinnedThread({
       open={row.open}
       row={line}
       pinned
+      isDragging={isDragging}
       indentLevel={0}
       nested={false}
       placeKey={null}
@@ -505,6 +515,7 @@ export function PinnedRows({
       ? applyStoredOrdering({ items, storedOrder: [...savedOrder], getKey: pinnedItemKey })
       : items;
   }, [folderRows, savedOrder, spaceRows, threadRows, tree.folders, workspaces]);
+  const draggable = !isNative && orderedItems.length > 1;
   const { renderFolderMenu, renderNewButton, renderThreadMenu, renderThreadContextMenu } = controls;
   const renderPinnedItem = useCallback(
     ({
@@ -517,6 +528,7 @@ export function PinnedRows({
             key={item.key}
             row={item.row}
             onBeforeNavigate={onBeforeNavigate}
+            holdOpensMenu={!draggable}
             disableHoverPreview={isActive}
             renderFolderMenu={renderFolderMenu}
             renderNewButton={renderNewButton}
@@ -531,6 +543,7 @@ export function PinnedRows({
             entry={item.entry}
             hasFolder={item.hasFolder}
             onBeforeNavigate={onBeforeNavigate}
+            holdOpensMenu={!draggable}
             disableHoverPreview={isActive}
             renderFolderMenu={renderFolderMenu}
             renderNewButton={renderNewButton}
@@ -541,6 +554,7 @@ export function PinnedRows({
         <PinnedThread
           key={item.key}
           row={item.row}
+          isDragging={isActive}
           onBeforeNavigate={onBeforeNavigate}
           renderThreadMenu={renderThreadMenu}
           renderThreadContextMenu={renderThreadContextMenu}
@@ -548,6 +562,7 @@ export function PinnedRows({
       );
     },
     [
+      draggable,
       onBeforeNavigate,
       renderFolderMenu,
       renderNewButton,
@@ -563,7 +578,7 @@ export function PinnedRows({
       workspaceEntries={workspaceEntriesByKey}
       placeNames={projectNames}
     >
-      {!isNative && orderedItems.length > 1 ? (
+      {draggable ? (
         <SidebarDraggableList
           testID="global-pinned-draggable-list"
           data={orderedItems}
