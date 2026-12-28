@@ -13471,8 +13471,27 @@ export class AgentManager {
     byTurn.set(turnId, token);
     if (byTurn.size > MAX_TRACKED_STOP_TURNS) {
       const oldest = byTurn.keys().next().value;
-      if (oldest !== undefined) byTurn.delete(oldest);
+      if (oldest !== undefined) {
+        const evicted = byTurn.get(oldest);
+        byTurn.delete(oldest);
+        if (evicted) this.openStopNoticeTokens.get(starterAgentId)?.delete(evicted);
+      }
     }
+  }
+
+  /**
+   * Retires active tracking for tokens of a turn that failed productively or with an ordinary
+   * error, leaving their `outcome: "open"` intact for any in-flight acknowledgment while keeping
+   * `openStopNoticeTokens` bounded.
+   */
+  private retireOpenStopNoticeTokens(starterAgentId: string, turnId?: string): void {
+    const tokens = this.openStopNoticeTokens.get(starterAgentId);
+    if (!tokens) return;
+    for (const token of tokens) {
+      if (turnId && token.turnId && token.turnId !== turnId) continue;
+      tokens.delete(token);
+    }
+    if (tokens.size === 0) this.openStopNoticeTokens.delete(starterAgentId);
   }
 
   private recordCanceledStopTurn(starterAgentId: string, turnId: string): boolean {
@@ -13627,7 +13646,9 @@ export class AgentManager {
     // A message the model had not taken goes with the turn. If one was already on its way to the
     // model, not told is the safer mistake.
     delete starter.steersNotTaken;
-    this.trackStopFactsWrite(starter.id, this.forgetUnhandledStopNotices(starter.id, turnId));
+    // A current terminal cancellation clears all eligible unhandled seen notices (including one
+    // left over from an earlier productive failure), unlike a delayed historical requeue.
+    this.trackStopFactsWrite(starter.id, this.forgetUnhandledStopNotices(starter.id));
   }
 
   /**
@@ -19696,6 +19717,23 @@ export class AgentManager {
       });
   }
 
+  private settleFailedTurnStopNotices(
+    agent: ActiveManagedAgent,
+    event: Extract<AgentStreamEvent, { type: "turn_failed" }>,
+    eventTurnId: string | undefined,
+    turnHadToolCall: boolean,
+  ): void {
+    if (
+      event.code === "quota_exhausted" &&
+      event.usageLimit?.unproductive === true &&
+      !turnHadToolCall
+    ) {
+      this.noteTurnCanceled(agent, eventTurnId);
+      return;
+    }
+    this.retireOpenStopNoticeTokens(agent.id, eventTurnId);
+  }
+
   private async onStreamTurnFailed(params: {
     agent: ActiveManagedAgent;
     event: Extract<AgentStreamEvent, { type: "turn_failed" }>;
@@ -19738,11 +19776,11 @@ export class AgentManager {
     }
     // Awaited only for a usage limit: a wait on every failure lets a caller waiting for the turn
     // to start see it running before this failure has been recorded.
-    if (event.code === "quota_exhausted" && !fromHistory) {
-      if (event.usageLimit?.unproductive === true && !turnHadToolCall) {
-        this.noteTurnCanceled(agent, eventTurnId);
+    if (!fromHistory) {
+      this.settleFailedTurnStopNotices(agent, event, eventTurnId, turnHadToolCall);
+      if (event.code === "quota_exhausted") {
+        await this.holdForLiveUsageLimit(agent, event);
       }
-      await this.holdForLiveUsageLimit(agent, event);
     }
     // A capacity refusal ends this turn, but the session can accept its next prompt.
     // Leave it eligible for ordinary idle-thread review on the next eligible tick.

@@ -1652,6 +1652,72 @@ test("a starter's seen and handled times follow its turns and clear when the sub
       handled: expect.any(String),
     });
 
+    // Round 5 Finding 1: a bound-token notice from Turn A that survived a productive quota failure
+    // is still cleared when subsequent Turn B fails unproductively at quota, so unrelated Turn C
+    // cannot later mark the original stop handled.
+    const taggedChild = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+      labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+    });
+    const taggedStop = observedNow(taggedChild.id);
+    const prodRun = drain(starter.id);
+    await manager.waitForAgentRunStart(starter.id);
+    const prodTurnId = `active-turn-${starterSession.startCount}`;
+    const prodToken = manager.captureStopNoticeToken(starter.id, prodTurnId);
+    await manager.noteStopNoticeTaken(taggedChild.id, starter.id, taggedStop, prodToken);
+    starterSession.pushEvent({
+      type: "timeline",
+      provider: "codex",
+      turnId: prodTurnId,
+      item: {
+        type: "tool_call",
+        callId: "tc-prod-tagged",
+        name: "Bash",
+        status: "completed",
+        error: null,
+      },
+    });
+    starterSession.pushEvent({
+      type: "turn_failed",
+      provider: "codex",
+      turnId: prodTurnId,
+      code: "quota_exhausted",
+      error: "Productive quota limit",
+      usageLimit: { unproductive: true },
+    });
+    await prodRun;
+    expect(await stored(taggedChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: undefined,
+    });
+    // Subsequent unproductive Turn B clears Turn A's tagged unhandled seen mark.
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Unproductive Turn B limit",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(taggedChild.id)).toMatchObject({ seen: undefined, handled: undefined });
+    // Unrelated Turn C completing does not mark the cleared stop handled.
+    await turn(starter.id, starterSession, "turn_completed");
+    expect(await stored(taggedChild.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // Round 5 Finding 2: repeated ordinary failed turns retire their open stop-notice tokens so
+    // tracking collections stay strictly bounded.
+    for (let i = 0; i < 80; i += 1) {
+      await turn(starter.id, starterSession, {
+        type: "turn_failed",
+        error: `Ordinary failure ${i}`,
+      });
+    }
+    const openMap = (manager as unknown as { openStopNoticeTokens: Map<string, Set<unknown>> })
+      .openStopNoticeTokens;
+    const turnMap = (
+      manager as unknown as { turnStopNoticeTokens: Map<string, Map<string, unknown>> }
+    ).turnStopNoticeTokens;
+    expect(openMap.get(starter.id)?.size ?? 0).toBe(0);
+    expect(turnMap.get(starter.id)?.size ?? 0).toBeLessThanOrEqual(64);
+
     // A turn that fails to start is a new stop nobody has been told of.
     childSession.refuseNextStart = true;
     await expect(drain(child.id)).rejects.toThrow();
