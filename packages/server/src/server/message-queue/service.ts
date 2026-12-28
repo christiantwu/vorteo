@@ -83,7 +83,9 @@ export class MessageQueueService {
   private deliveryPort: Omit<QueueDeliveryPort, "changed"> | null = null;
   private readonly stopGenerations = new Map<string, number>();
   private readonly acceptedListeners = new Set<(agentId: string, item: QueueItem) => void>();
-  private readonly quotaRequeuedListeners = new Set<(agentId: string, item: QueueItem) => void>();
+  private readonly quotaRequeuedListeners = new Set<
+    (agentId: string, item: QueueItem, turnId?: string | null) => void
+  >();
   private readonly attemptEndedListeners = new Set<
     (agentId: string, messageId: string, requeued: boolean) => void
   >();
@@ -98,8 +100,8 @@ export class MessageQueueService {
     store.onAccepted = (agentId, item) => {
       for (const listener of this.acceptedListeners) listener(agentId, item);
     };
-    store.onQuotaRequeued = (agentId, item) => {
-      for (const listener of this.quotaRequeuedListeners) listener(agentId, item);
+    store.onQuotaRequeued = (agentId, item, turnId) => {
+      for (const listener of this.quotaRequeuedListeners) listener(agentId, item, turnId);
     };
     store.onSwitchDropped = (agentId) => this.droppedSwitches.push(agentId);
   }
@@ -128,7 +130,9 @@ export class MessageQueueService {
   }
 
   /** Observe accepted items returned to the queue after an unproductive usage-limit rejection. */
-  onMessageQuotaRequeued(listener: (agentId: string, item: QueueItem) => void): () => void {
+  onMessageQuotaRequeued(
+    listener: (agentId: string, item: QueueItem, turnId?: string | null) => void,
+  ): () => void {
     this.quotaRequeuedListeners.add(listener);
     return () => this.quotaRequeuedListeners.delete(listener);
   }

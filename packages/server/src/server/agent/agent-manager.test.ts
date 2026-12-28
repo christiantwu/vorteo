@@ -1185,6 +1185,16 @@ test("a starter's seen and handled times follow its turns and clear when the sub
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-stop-facts-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
   const starterSession = new (class extends ReportingSteerSession {
+    stagedOnStart: ((turnId: string) => AgentStreamEvent[]) | null = null;
+    override async startTurn(prompt: AgentPromptInput): Promise<{ turnId: string }> {
+      const result = await super.startTurn(prompt);
+      if (this.stagedOnStart) {
+        const events = this.stagedOnStart(result.turnId);
+        this.stagedOnStart = null;
+        for (const event of events) this.pushEvent(event);
+      }
+      return result;
+    }
     // Claude ends a turn it opened itself this way when it is stopped.
     override async interrupt(): Promise<void> {
       this.pushEvent({
@@ -1451,7 +1461,9 @@ test("a starter's seen and handled times follow its turns and clear when the sub
 
     // A queued message requeued at a usage limit also clears stopSeenByParentAt even if the
     // notice landed before requeue; once retried and completed normally it counts as handled.
-    const requeuedListeners = new Set<(agentId: string, item: { id: string }) => void>();
+    const requeuedListeners = new Set<
+      (agentId: string, item: { id: string }, turnId?: string | null) => void
+    >();
     manager.setMessageQueueControl({
       read: async () => ({ agentId: starter.id, revision: 0, paused: false, items: [] }),
       pause: async () => {},
@@ -1530,6 +1542,112 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     await turn(starter.id, starterSession, "turn_canceled");
     await manager.noteStopNoticeTaken(sibling.id, starter.id, siblingStop, lateCompleteToken);
     expect(await stored(sibling.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+
+    // Round 4 Finding 1: terminal events emitted BEFORE startTurn() resolves are staged by
+    // AgentManager; bindTurnStopNoticeToken binds the turn's token before staged events release,
+    // so QueueDeliveryWorker capturing the token on turn_started inherits the exact outcome.
+    const stagedCases: Array<{
+      name: string;
+      event: (turnId: string) => AgentStreamEvent;
+      expectedOutcome: "canceled" | "completed";
+      expectSeen: boolean;
+      expectHandled: boolean;
+    }> = [
+      {
+        name: "staged-quota",
+        event: (turnId) => ({
+          type: "turn_failed",
+          provider: "codex",
+          turnId,
+          code: "quota_exhausted",
+          error: "Staged quota limit",
+          usageLimit: { unproductive: true },
+        }),
+        expectedOutcome: "canceled",
+        expectSeen: false,
+        expectHandled: false,
+      },
+      {
+        name: "staged-complete",
+        event: (turnId) => ({
+          type: "turn_completed",
+          provider: "codex",
+          turnId,
+        }),
+        expectedOutcome: "completed",
+        expectSeen: true,
+        expectHandled: true,
+      },
+      {
+        name: "staged-cancel",
+        event: (turnId) => ({
+          type: "turn_canceled",
+          provider: "codex",
+          turnId,
+          reason: "Staged cancel",
+        }),
+        expectedOutcome: "canceled",
+        expectSeen: false,
+        expectHandled: false,
+      },
+    ];
+    for (const stagedCase of stagedCases) {
+      const target = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+        labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+      });
+      const targetStop = observedNow(target.id);
+      starterSession.stagedOnStart = (turnId) => [stagedCase.event(turnId)];
+      let capturedFromWorker: ReturnType<typeof manager.captureStopNoticeToken> | undefined;
+      for await (const ev of manager.streamAgent(starter.id, stagedCase.name)) {
+        if (ev.type === "turn_started") {
+          capturedFromWorker = manager.captureStopNoticeToken(starter.id, ev.turnId);
+        }
+      }
+      expect(capturedFromWorker?.outcome, stagedCase.name).toBe(stagedCase.expectedOutcome);
+      await manager.noteStopNoticeTaken(target.id, starter.id, targetStop, capturedFromWorker);
+      expect(await stored(target.id), stagedCase.name).toMatchObject({
+        seen: stagedCase.expectSeen ? expect.any(String) : undefined,
+        handled: stagedCase.expectHandled ? expect.any(String) : undefined,
+      });
+    }
+
+    // Round 4 Finding 2: a delayed quota requeue from Turn A committing after Turn B has started
+    // and received a finish notice must NOT cancel Turn B's token or erase Turn B's seen mark.
+    const turnBChild = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+      labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+    });
+    const turnBStop = observedNow(turnBChild.id);
+    const turnAId = `active-turn-${starterSession.startCount + 1}`;
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Turn A limit",
+      usageLimit: { unproductive: true },
+    });
+    // Start Turn B and keep it open while it receives a notice and Turn A's delayed requeue lands.
+    const turnBRun = drain(starter.id);
+    await manager.waitForAgentRunStart(starter.id);
+    const turnBId = `active-turn-${starterSession.startCount}`;
+    const tokenB = manager.captureStopNoticeToken(starter.id, turnBId);
+    await manager.noteStopNoticeTaken(turnBChild.id, starter.id, turnBStop, tokenB);
+    expect(await stored(turnBChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: undefined,
+    });
+    for (const listener of requeuedListeners) listener(starter.id, { id: "auto-a" }, turnAId);
+    expect(tokenB.outcome).toBe("open");
+    expect(await stored(turnBChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: undefined,
+    });
+    starterSession.pushEvent({ type: "turn_completed", provider: "codex", turnId: turnBId });
+    await turnBRun;
+    expect(await stored(turnBChild.id)).toMatchObject({
       seen: expect.any(String),
       handled: expect.any(String),
     });

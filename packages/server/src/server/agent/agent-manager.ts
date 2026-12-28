@@ -2085,9 +2085,12 @@ interface ManualStop {
 
 export interface StopNoticeToken {
   readonly starterAgentId: string;
+  turnId?: string;
   outcome: "open" | "completed" | "canceled";
   completedAt: string | null;
 }
+
+const MAX_TRACKED_STOP_TURNS = 64;
 
 export class AgentManager {
   private creatorWatchProbe?: (creatorAgentId: string, childAgentId: string) => boolean;
@@ -3737,6 +3740,9 @@ export class AgentManager {
   /** Per-starter serialization lane for stop-fact writes and clearing sweeps. */
   private readonly stopFactLanes = new Map<string, Promise<void>>();
   private readonly openStopNoticeTokens = new Map<string, Set<StopNoticeToken>>();
+  private readonly turnStopNoticeTokens = new Map<string, Map<string, StopNoticeToken>>();
+  private readonly canceledStopNoticeTurns = new Map<string, Set<string>>();
+  private readonly childSeenTurnIds = new Map<string, string>();
   /**
    * The Previews gallery service. It lives here only so agent tools and client sessions,
    * which already hold the manager, reach it without another constructor parameter.
@@ -4229,8 +4235,8 @@ export class AgentManager {
         });
       }) ?? null;
     this.messageQueueQuotaRequeuedSubscription =
-      control.onMessageQuotaRequeued?.((agentId) => {
-        this.noteQuotaRequeuedTurn(agentId);
+      control.onMessageQuotaRequeued?.((agentId, _item, turnId) => {
+        this.noteQuotaRequeuedTurn(agentId, turnId ?? undefined);
       }) ?? null;
   }
 
@@ -13408,35 +13414,105 @@ export class AgentManager {
 
   /**
    * Binds a stop-notice delivery to the starter's current/starting turn.
-   * Only that turn's completion or cancellation settles the token; later turns cannot alter it.
+   * When `turnId` was already bound at the accepted-turn boundary (before staged provider events
+   * ran), returns that exact token so early terminal events are never missed.
    */
-  captureStopNoticeToken(starterAgentId: string): StopNoticeToken {
+  captureStopNoticeToken(starterAgentId: string, turnId?: string): StopNoticeToken {
+    if (turnId) {
+      const existing = this.turnStopNoticeTokens.get(starterAgentId)?.get(turnId);
+      if (existing) return existing;
+    }
     const token: StopNoticeToken = {
       starterAgentId,
+      ...(turnId ? { turnId } : {}),
       outcome: "open",
       completedAt: null,
     };
+    this.trackOpenStopNoticeToken(starterAgentId, token);
+    if (turnId) this.rememberTurnStopNoticeToken(starterAgentId, turnId, token);
+    return token;
+  }
+
+  /**
+   * Binds `turnId` at the accepted-turn boundary before staged provider events release, attaching
+   * `turnId` to any open untagged direct-dispatch tokens and pre-creating the turn's token.
+   */
+  private bindTurnStopNoticeToken(starterAgentId: string, turnId: string): StopNoticeToken {
+    const open = this.openStopNoticeTokens.get(starterAgentId);
+    if (open) {
+      for (const candidate of open) {
+        if (candidate.outcome === "open" && !candidate.turnId) {
+          candidate.turnId = turnId;
+        }
+      }
+    }
+    return this.captureStopNoticeToken(starterAgentId, turnId);
+  }
+
+  private trackOpenStopNoticeToken(starterAgentId: string, token: StopNoticeToken): void {
     let set = this.openStopNoticeTokens.get(starterAgentId);
     if (!set) {
       set = new Set();
       this.openStopNoticeTokens.set(starterAgentId, set);
     }
     set.add(token);
-    return token;
+  }
+
+  private rememberTurnStopNoticeToken(
+    starterAgentId: string,
+    turnId: string,
+    token: StopNoticeToken,
+  ): void {
+    let byTurn = this.turnStopNoticeTokens.get(starterAgentId);
+    if (!byTurn) {
+      byTurn = new Map();
+      this.turnStopNoticeTokens.set(starterAgentId, byTurn);
+    }
+    byTurn.set(turnId, token);
+    if (byTurn.size > MAX_TRACKED_STOP_TURNS) {
+      const oldest = byTurn.keys().next().value;
+      if (oldest !== undefined) byTurn.delete(oldest);
+    }
+  }
+
+  private recordCanceledStopTurn(starterAgentId: string, turnId: string): boolean {
+    let set = this.canceledStopNoticeTurns.get(starterAgentId);
+    if (!set) {
+      set = new Set();
+      this.canceledStopNoticeTurns.set(starterAgentId, set);
+    }
+    if (set.has(turnId)) return false;
+    set.add(turnId);
+    if (set.size > MAX_TRACKED_STOP_TURNS) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    return true;
   }
 
   private settleOpenStopNoticeTokens(
     starterAgentId: string,
     outcome: "completed" | "canceled",
     completedAt: string | null = null,
+    turnId?: string,
   ): void {
     const tokens = this.openStopNoticeTokens.get(starterAgentId);
-    if (!tokens) return;
-    this.openStopNoticeTokens.delete(starterAgentId);
-    for (const token of tokens) {
-      if (token.outcome !== "open") continue;
-      token.outcome = outcome;
-      token.completedAt = completedAt;
+    if (tokens) {
+      for (const token of tokens) {
+        if (turnId && token.turnId && token.turnId !== turnId) continue;
+        tokens.delete(token);
+        if (token.outcome !== "open") continue;
+        token.outcome = outcome;
+        token.completedAt = completedAt;
+      }
+      if (tokens.size === 0) this.openStopNoticeTokens.delete(starterAgentId);
+    }
+    if (turnId) {
+      const bound = this.turnStopNoticeTokens.get(starterAgentId)?.get(turnId);
+      if (bound && bound.outcome === "open") {
+        bound.outcome = outcome;
+        bound.completedAt = completedAt;
+      }
     }
   }
 
@@ -13507,7 +13583,12 @@ export class AgentManager {
           stopHandledByParentAt: handledAt,
         };
       });
-      if (saved) this.publishStopFacts(saved);
+      if (saved) {
+        const seenKey = `${starterAgentId}:${childAgentId}`;
+        if (token?.turnId) this.childSeenTurnIds.set(seenKey, token.turnId);
+        else this.childSeenTurnIds.delete(seenKey);
+        this.publishStopFacts(saved);
+      }
     });
   }
 
@@ -13517,13 +13598,13 @@ export class AgentManager {
    * then withdraws the messages it had not started. A turn that finishes by itself just as it is
    * asked to stop counts as stopped too, since not told is the safer mistake.
    */
-  private settleStopsToldTo(starter: ManagedAgent): void {
+  private settleStopsToldTo(starter: ManagedAgent, turnId?: string): void {
     if (starter.turnAskedToStop === (starter.stopsLeft ?? 0)) {
-      this.noteTurnCanceled(starter);
+      this.noteTurnCanceled(starter, turnId);
       return;
     }
     const completedAt = this.nextStopFactTime(starter.id);
-    this.settleOpenStopNoticeTokens(starter.id, "completed", completedAt);
+    this.settleOpenStopNoticeTokens(starter.id, "completed", completedAt, turnId);
     this.trackStopFactsWrite(starter.id, this.markStopsHandledBy(starter.id, completedAt));
   }
 
@@ -13539,28 +13620,36 @@ export class AgentManager {
     return new Date(at).toISOString();
   }
 
-  private noteTurnCanceled(starter: ManagedAgent): void {
+  private noteTurnCanceled(starter: ManagedAgent, turnId?: string): void {
+    if (turnId) this.recordCanceledStopTurn(starter.id, turnId);
     starter.turnsCanceled = (starter.turnsCanceled ?? 0) + 1;
-    this.settleOpenStopNoticeTokens(starter.id, "canceled");
+    this.settleOpenStopNoticeTokens(starter.id, "canceled", null, turnId);
     // A message the model had not taken goes with the turn. If one was already on its way to the
     // model, not told is the safer mistake.
     delete starter.steersNotTaken;
-    this.trackStopFactsWrite(starter.id, this.forgetUnhandledStopNotices(starter.id));
+    this.trackStopFactsWrite(starter.id, this.forgetUnhandledStopNotices(starter.id, turnId));
   }
 
   /**
    * An unproductive account-limit rejection returned a queued turn to the queue before model work
    * ran. Forget any unhandled stop notices attributed to that rejected attempt so a later unrelated
-   * turn cannot mark them handled.
+   * turn cannot mark them handled. Scoped to `turnId` and idempotent with terminal cancellation so
+   * a delayed requeue can never cancel a newer turn's notice.
    */
-  private noteQuotaRequeuedTurn(starterAgentId: string): void {
-    const starter = this.agents.get(starterAgentId);
-    if (starter) {
-      this.noteTurnCanceled(starter);
+  private noteQuotaRequeuedTurn(starterAgentId: string, turnId?: string): void {
+    if (turnId && !this.recordCanceledStopTurn(starterAgentId, turnId)) {
       return;
     }
-    this.settleOpenStopNoticeTokens(starterAgentId, "canceled");
-    this.trackStopFactsWrite(starterAgentId, this.forgetUnhandledStopNotices(starterAgentId));
+    const starter = this.agents.get(starterAgentId);
+    if (starter && (!turnId || !starter.activeTurnId || starter.activeTurnId === turnId)) {
+      starter.turnsCanceled = (starter.turnsCanceled ?? 0) + 1;
+      delete starter.steersNotTaken;
+    }
+    this.settleOpenStopNoticeTokens(starterAgentId, "canceled", null, turnId);
+    this.trackStopFactsWrite(
+      starterAgentId,
+      this.forgetUnhandledStopNotices(starterAgentId, turnId),
+    );
   }
 
   /**
@@ -13579,11 +13668,20 @@ export class AgentManager {
    * handled since count as not told. One it had in fact read stays unmarked: nothing tells it
    * again.
    */
-  private async forgetUnhandledStopNotices(starterAgentId: string): Promise<void> {
-    await this.changeStopsToldTo(starterAgentId, () => ({
-      stopSeenByParentId: null,
-      stopSeenByParentAt: null,
-    }));
+  private async forgetUnhandledStopNotices(starterAgentId: string, turnId?: string): Promise<void> {
+    await this.changeStopsToldTo(
+      starterAgentId,
+      () => ({
+        stopSeenByParentId: null,
+        stopSeenByParentAt: null,
+      }),
+      turnId
+        ? (record) => {
+            const seenTurn = this.childSeenTurnIds.get(`${starterAgentId}:${record.id}`);
+            return !seenTurn || seenTurn === turnId;
+          }
+        : undefined,
+    );
   }
 
   /**
@@ -13594,6 +13692,7 @@ export class AgentManager {
   private async changeStopsToldTo(
     starterAgentId: string,
     change: (endedAt: string) => StopFactsPatch,
+    matches?: (record: StoredAgentRecord) => boolean,
   ): Promise<void> {
     const registry = this.registry;
     if (!registry) return;
@@ -13607,7 +13706,8 @@ export class AgentManager {
         record.stopSeenByParentId === starterAgentId &&
         record.stopSeenByParentAt !== undefined &&
         record.stopSeenByParentAt <= endedAt &&
-        !record.stopHandledByParentAt;
+        !record.stopHandledByParentAt &&
+        (matches ? matches(record) : true);
       for (const record of await registry.list()) {
         // The list does not show a told mark that is still being written. The change itself waits
         // for that write, so only there can the mark be judged.
@@ -16100,6 +16200,7 @@ export class AgentManager {
               : undefined,
         });
       }
+      this.bindTurnStopNoticeToken(agent.id, turnId);
       for (const stagedEvent of pendingRun.stagedEvents.splice(0)) {
         const isAcceptedTurnStart =
           stagedEvent.type === "turn_started" && getAgentStreamEventTurnId(stagedEvent) === turnId;
@@ -19552,7 +19653,7 @@ export class AgentManager {
       if (!agent.internal) {
         this.trackStopFactsWrite(agent.id, this.recordResultSummary(agent.id));
       }
-      this.settleStopsToldTo(agent);
+      this.settleStopsToldTo(agent, eventTurnId);
     }
     void this.refreshRuntimeInfo(agent);
   }
@@ -19639,7 +19740,7 @@ export class AgentManager {
     // to start see it running before this failure has been recorded.
     if (event.code === "quota_exhausted" && !fromHistory) {
       if (event.usageLimit?.unproductive === true && !turnHadToolCall) {
-        this.noteTurnCanceled(agent);
+        this.noteTurnCanceled(agent, eventTurnId);
       }
       await this.holdForLiveUsageLimit(agent, event);
     }
@@ -19744,7 +19845,7 @@ export class AgentManager {
     if (!options?.fromHistory) {
       this.manualQuotaOverrideAgents.delete(agent.id);
       this.carriedTurnOutput.delete(agent.id);
-      this.noteTurnCanceled(agent);
+      this.noteTurnCanceled(agent, eventTurnId);
     }
     agent.lastError = undefined;
     this.resolvePendingPermissionsForAgent(agent, event.provider, options, "Interrupted");

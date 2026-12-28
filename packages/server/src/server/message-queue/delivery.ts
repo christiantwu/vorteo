@@ -74,7 +74,7 @@ export interface QueueDeliveryPort {
   /** A restart ended the switch this thread had asked for; it stays on its account. */
   switchDropped?(agentId: string): void;
   /** Captures an opaque per-turn token synchronously at `turn_started` before settlement writes. */
-  captureAcceptanceToken?(agentId: string): unknown;
+  captureAcceptanceToken?(agentId: string, turnId?: string): unknown;
   /** A delivery stream finished for `messageId`; `requeued` is true when returned on quota limit. */
   onAttemptEnded?(agentId: string, messageId: string, requeued: boolean): void;
   changed(snapshot: QueueSnapshot): void;
@@ -722,7 +722,7 @@ export class QueueDeliveryWorker {
             };
           }
           if (event.type !== "turn_started" || accepted) continue;
-          const acceptanceToken = this.port.captureAcceptanceToken?.(agentId);
+          const acceptanceToken = this.port.captureAcceptanceToken?.(agentId, event.turnId);
           if (acceptanceToken !== undefined) {
             this.pendingAcceptanceTokens.set(key, acceptanceToken);
           }

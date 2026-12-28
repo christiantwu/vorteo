@@ -307,7 +307,7 @@ export class MessageQueueStore {
   /** Called after an acceptance commits, whether by delivery, steering or history repair. */
   onAccepted?: (agentId: string, item: QueueItem) => void;
   /** Called after an unproductive quota rejection returns an accepted item to the queue. */
-  onQuotaRequeued?: (agentId: string, item: QueueItem) => void;
+  onQuotaRequeued?: (agentId: string, item: QueueItem, turnId?: string | null) => void;
   /** Called after recovery commits without the switch an agent had asked to wait for its turn. */
   onSwitchDropped?: (agentId: string) => void;
   constructor(
@@ -1022,7 +1022,7 @@ export class MessageQueueStore {
       record.snapshot.items = [restored, ...restItems];
       record.snapshot.revision += 1;
       await this.commit(record);
-      this.onQuotaRequeued?.(input.agentId, restored);
+      this.onQuotaRequeued?.(input.agentId, restored, submission.turnId);
       return record.snapshot;
     });
   }
