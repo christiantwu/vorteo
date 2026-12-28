@@ -557,6 +557,16 @@ No Host supplies claims today, so none of this can go wrong yet. Each must be se
 - **Stages 1 and 2 need no built-in actions.** Stage 1 delegates preparation, validation, merge, and install to the borrowed Builds thread; Stage 2 moves required-check waits (`@{head}`) and pull-request merge waits (`#{pr}`) onto the engine's dynamic signal waits with a Repeat loop for repair.
 - **Each stage qualifies on five consecutive distinct matches.** `evaluateDeliveryStageQualification` counts consecutive distinct matched deliveries on the exact `(graphId, graphVersion, stage)`, resets the streak on any mismatch, and fails closed on damaged JSONL lines or symlinked ledger paths.
 
+## Release graphs (Milestone 8)
+
+**Status: Slice 8A built and tested in isolation; disconnected from `openGraphRuns` and `bootstrap.ts`, and `factory/lean/delivery/executor.ts` remains untouched.** `packages/server/src/server/runs/releases/` models Beta, Promote, and Roll back releases on the graph engine:
+
+| Part            | File                             | What it does                                                                                                                                                                                                                                                                                                             |
+| --------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Release graphs  | `runs/releases/graphs.ts`        | Save-checked `release-beta`, `release-promote`, and `release-rollback` graph builders with preparation steps, owner approval gates on Promote and Roll back, read-only `release-check-main-unmoved` guard, and zero-retry side-effect actions (`release-deploy-verify`, `release-publish-tag`, `release-write-records`). |
+| Receipt fence   | `runs/releases/receipt-fence.ts` | Atomic per-ticket receipt file (`release-receipt.json`) written before any side effect starts; refuses symlinks, corrupt JSON, and mismatched identities fail-closed.                                                                                                                                                    |
+| Release actions | `runs/releases/actions.ts`       | Disconnected action doer that replays completed/failed receipts idempotently and converts any unfinished `started` receipt after a crash into outcome `unknown`, routing to the owner's explicit resolution step instead of retrying a side effect automatically.                                                        |
+
 ## Differences from the Threads and Graphs specification
 
 The specification this work started from is a reference, not a contract. These are the places the engine departs from it on purpose:
