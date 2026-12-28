@@ -107,6 +107,10 @@ const sessionMock = vi.hoisted(() => {
     setSourceCredential = (source: object, credential: string | null) => {
       this.sourceCredentials.set(source, credential);
     };
+    readonly sourceDirectLocal = new Map<object, boolean>();
+    setSourceDirectLocal = (source: object, directLocal: boolean) => {
+      this.sourceDirectLocal.set(source, directLocal);
+    };
     credentialFor = (source: object | undefined) =>
       (source ? this.sourceCredentials.get(source) : null) ?? null;
     readonly sourceHostLinks = new Map<object, { producerServerId: string | null } | null>();

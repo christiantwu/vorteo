@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Text, View } from "react-native";
-import { StyleSheet } from "react-native-unistyles";
 import { resolveProviderType } from "@getpaseo/protocol/provider-preferences";
 import type { AgentModelDefinition, ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
 import type { ProviderCliUpdate } from "@getpaseo/protocol/messages";
@@ -9,9 +7,9 @@ import { useDaemonConfig } from "@/hooks/use-daemon-config";
 import { useProvidersSnapshot } from "@/hooks/use-providers-snapshot";
 import { useMaintenanceTask } from "@/execution-installation/use-maintenance-task";
 import { buildCliUpgradePrompt } from "@/provider-selection/cli-upgrade-prompt";
+import { i18n } from "@/i18n/i18next";
+import { usePublishPromptRow, type PromptRow } from "@/open-questions/prompt-rows";
 import storage from "@/storage/app-storage";
-import { settingsStyles } from "@/styles/settings";
-import { Button } from "@/components/ui/button";
 import {
   acknowledgedReleaseModelIds,
   formatReleaseNoticeTitle,
@@ -29,13 +27,27 @@ export function ModelReleaseNotices() {
   return (
     <>
       {hosts.map((host) => (
-        <HostCatalog key={host.serverId} serverId={host.serverId} label={host.label} />
+        <HostCatalog
+          key={host.serverId}
+          serverId={host.serverId}
+          label={host.label}
+          several={hosts.length > 1}
+        />
       ))}
     </>
   );
 }
 
-function HostCatalog({ serverId, label }: { serverId: string; label: string }) {
+function HostCatalog({
+  serverId,
+  label,
+  several,
+}: {
+  serverId: string;
+  label: string;
+  /** More than one computer is listed, so each notice's line names its own. */
+  several: boolean;
+}) {
   const connected = useHostRuntimeIsConnected(serverId);
   const { config } = useDaemonConfig(serverId);
   const { entries, refresh, supportsSnapshot } = useProvidersSnapshot(serverId, { cwd: null });
@@ -91,6 +103,7 @@ function HostCatalog({ serverId, label }: { serverId: string; label: string }) {
             key={provider}
             serverId={serverId}
             label={label}
+            several={several}
             provider={provider}
             models={models}
             harnessUpdate={harnessUpdate}
@@ -107,6 +120,7 @@ function HostCatalog({ serverId, label }: { serverId: string; label: string }) {
 function ProviderNotices({
   serverId,
   label,
+  several,
   provider,
   models,
   harnessUpdate,
@@ -114,6 +128,7 @@ function ProviderNotices({
 }: {
   serverId: string;
   label: string;
+  several: boolean;
   provider: string;
   models: AgentModelDefinition[];
   harnessUpdate?: ProviderCliUpdate;
@@ -125,6 +140,7 @@ function ProviderNotices({
         <HarnessUpdateNotice
           serverId={serverId}
           label={label}
+          several={several}
           provider={provider}
           update={harnessUpdate}
         />
@@ -133,6 +149,7 @@ function ProviderNotices({
         <ReleaseNotice
           serverId={serverId}
           label={label}
+          several={several}
           provider={provider}
           models={models}
           configured={configured}
@@ -145,11 +162,13 @@ function ProviderNotices({
 function HarnessUpdateNotice({
   serverId,
   label,
+  several,
   provider,
   update,
 }: {
   serverId: string;
   label: string;
+  several: boolean;
   provider: string;
   update: ProviderCliUpdate;
 }) {
@@ -187,46 +206,46 @@ function HarnessUpdateNotice({
     void storage.setItem(key, targetVersion).catch(() => setDismissedVersion(dismissedVersion));
   }, [dismissedVersion, key, targetVersion]);
 
-  if (!loaded || dismissedVersion === targetVersion) return null;
-
-  const title = update.latestVersion
-    ? `${update.cli} ${update.latestVersion}`
-    : `Update ${update.cli}`;
-  const hint = update.latestVersion
-    ? `${update.installedVersion} → ${update.latestVersion} on ${label}`
-    : `Update available on ${label}`;
-
-  return (
-    <View style={styles.notice} testID={`harness-update-notice-${provider}`}>
-      <View>
-        <Text style={settingsStyles.rowTitle} numberOfLines={2}>
-          {title}
-        </Text>
-        <Text style={settingsStyles.rowHint} numberOfLines={1}>
-          {hint}
-        </Text>
-      </View>
-      <View style={styles.actions}>
-        <Button size="sm" variant="outline" onPress={upgrade}>
-          Upgrade
-        </Button>
-        <Button size="sm" variant="ghost" onPress={dismiss}>
-          Dismiss
-        </Button>
-      </View>
-    </View>
+  const shown = loaded && dismissedVersion !== targetVersion;
+  const latest = update.latestVersion;
+  const row = useMemo<PromptRow | null>(
+    () =>
+      shown
+        ? {
+            key: "prompt:agent-tool/" + serverId + "/" + provider,
+            stamp: targetVersion,
+            tag: i18n.t("sidebar.questions.prompts.agentToolTag"),
+            line: i18n.t(
+              `sidebar.questions.prompts.${latest ? "agentToolVersion" : "agentTool"}${several ? "On" : ""}`,
+              { tool: update.cli, to: latest, computer: label },
+            ),
+            detail: i18n.t("sidebar.questions.prompts.agentToolDetail", {
+              from: update.installedVersion,
+              computer: label,
+            }),
+            openLabel: i18n.t("sidebar.questions.prompts.upgrade"),
+            onOpen: upgrade,
+            dismissLabel: i18n.t("sidebar.questions.prompts.dismiss"),
+            onDismiss: dismiss,
+          }
+        : null,
+    [dismiss, label, latest, provider, serverId, several, shown, targetVersion, update, upgrade],
   );
+  usePublishPromptRow(row);
+  return null;
 }
 
 function ReleaseNotice({
   serverId,
   label,
+  several,
   provider,
   models,
   configured,
 }: {
   serverId: string;
   label: string;
+  several: boolean;
   provider: string;
   models: AgentModelDefinition[];
   configured: (string | undefined)[];
@@ -261,7 +280,10 @@ function ReleaseNotice({
       active = false;
     };
   }, [key, catalog, saved]);
-  const additions = models.filter((model) => known && !known.includes(model.id));
+  const additions = useMemo(
+    () => models.filter((model) => known && !known.includes(model.id)),
+    [known, models],
+  );
   const openReview = useCallback(() => setReview(true), []);
   const closeReview = useCallback(() => setReview(false), []);
   const dismiss = useCallback(() => {
@@ -280,50 +302,49 @@ function ReleaseNotice({
   );
   const additionIds = useMemo(() => additions.map((model) => model.id), [additions]);
   const noticeTitle = useMemo(() => formatReleaseNoticeTitle(additions), [additions]);
-  if (!additions.length && !review) return null;
+  const hasAdditions = additions.length > 0;
+  const row = useMemo<PromptRow | null>(
+    () =>
+      hasAdditions
+        ? {
+            key: "prompt:new-models/" + serverId + "/" + provider,
+            stamp: [...additionIds].sort().join("|"),
+            tag: i18n.t("sidebar.questions.prompts.modelsTag"),
+            line: i18n.t(`sidebar.questions.prompts.${several ? "modelsOn" : "models"}`, {
+              models: noticeTitle,
+              computer: label,
+            }),
+            detail: i18n.t("sidebar.questions.prompts.modelsDetail", { computer: label }),
+            openLabel: i18n.t("sidebar.questions.prompts.review"),
+            onOpen: openReview,
+            dismissLabel: i18n.t("sidebar.questions.prompts.dismiss"),
+            onDismiss: dismiss,
+          }
+        : null,
+    [
+      additionIds,
+      dismiss,
+      hasAdditions,
+      label,
+      noticeTitle,
+      openReview,
+      provider,
+      serverId,
+      several,
+    ],
+  );
+  usePublishPromptRow(row);
+  if (!review) return null;
   return (
-    <View style={styles.notice}>
-      {additions.length ? (
-        <>
-          <View>
-            <Text style={settingsStyles.rowTitle} numberOfLines={2}>
-              {noticeTitle}
-            </Text>
-            <Text style={settingsStyles.rowHint} numberOfLines={1}>
-              Available on {label}
-            </Text>
-          </View>
-          <View style={styles.actions}>
-            <Button size="sm" variant="outline" onPress={openReview}>
-              Review
-            </Button>
-            <Button size="sm" variant="ghost" onPress={dismiss}>
-              Dismiss
-            </Button>
-          </View>
-        </>
-      ) : null}
-      {review ? (
-        <ModelUpgradeReview
-          serverId={serverId}
-          provider={provider}
-          initialModel={additions[0]?.id}
-          newModelIds={additionIds}
-          onApplied={acknowledgeModel}
-          onDismissModel={acknowledgeModel}
-          remainingNoticeCount={additions.length}
-          onClose={closeReview}
-        />
-      ) : null}
-    </View>
+    <ModelUpgradeReview
+      serverId={serverId}
+      provider={provider}
+      initialModel={additions[0]?.id}
+      newModelIds={additionIds}
+      onApplied={acknowledgeModel}
+      onDismissModel={acknowledgeModel}
+      remainingNoticeCount={additions.length}
+      onClose={closeReview}
+    />
   );
 }
-
-const styles = StyleSheet.create((theme) => ({
-  notice: {
-    gap: theme.spacing[1],
-    paddingHorizontal: theme.spacing[3],
-    paddingVertical: theme.spacing[2],
-  },
-  actions: { flexDirection: "row", alignItems: "center", gap: theme.spacing[2] },
-}));

@@ -14,6 +14,7 @@ const picker = vi.hoisted(() => ({
   setProfile: (_id: string) => {},
   lastUsedProfile: undefined as string | undefined,
   libraryLoading: false,
+  readyAccounts: undefined as readonly string[] | undefined,
   library: undefined as
     | {
         defaultProfileId: string;
@@ -39,6 +40,7 @@ vi.mock("@/agent-profiles", async (importOriginal) => {
         id: profile.id,
         name: profile.name,
         provider: profile.provider,
+        readyAccounts: picker.readyAccounts,
         modelId: "fable-5.2",
         icon: "",
         color: "",
@@ -136,13 +138,26 @@ vi.mock("expo-router", () => {
 
 import { DraftAgentControls } from "./index";
 
-function Draft() {
+function Draft({
+  settingsChanged = false,
+  accounts = ["claude-home"],
+  readyProviders,
+  loadingProviders,
+}: {
+  settingsChanged?: boolean;
+  accounts?: string[];
+  readyProviders?: string[];
+  loadingProviders?: string[];
+}) {
   const [provider, setProvider] = useState<string | null>(null);
   const [profileId, setProfileId] = useState<string | undefined>();
   picker.setProvider = setProvider;
   picker.setProfile = setProfileId;
   const props = {
     selectedProfileId: profileId,
+    settingsChanged,
+    readyProviders,
+    loadingProviders,
     providerDefinitions: [],
     selectedProvider: provider,
     modeOptions: [],
@@ -152,7 +167,7 @@ function Draft() {
     selectedModel: "",
     onSelectModel: () => {},
     isModelLoading: false,
-    modelSelectorProviders: [{ id: "claude-home", label: "Home" }],
+    modelSelectorProviders: accounts.map((id) => ({ id, label: id })),
     isAllModelsLoading: false,
     onSelectProviderAndModel: () => {},
     thinkingOptions: [],
@@ -185,6 +200,7 @@ beforeEach(() => {
   picker.lastUsedProfile = undefined;
   picker.library = undefined;
   picker.libraryLoading = false;
+  picker.readyAccounts = undefined;
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -225,4 +241,66 @@ it("starts on a remembered profile whose earlier ID is only in the shared librar
 
   expect(picker.applyProfile).toHaveBeenCalledWith(plannerId, {});
   expect(picker.applyAccountDefaults).not.toHaveBeenCalled();
+});
+
+it("starts on the remembered profile once its account is ready", async () => {
+  picker.lastUsedProfile = "shared-profile/claude/planner";
+  picker.readyAccounts = [];
+  await act(async () => root.render(<Draft />));
+  expect(picker.applyProfile).not.toHaveBeenCalled();
+
+  picker.readyAccounts = ["claude-home"];
+  await act(async () => root.render(<Draft />));
+
+  expect(picker.applyProfile).toHaveBeenCalledWith("shared-profile/claude/planner", {});
+});
+
+it("keeps settings changed elsewhere while the remembered profile waited", async () => {
+  picker.lastUsedProfile = "shared-profile/claude/planner";
+  picker.readyAccounts = [];
+  await act(async () => root.render(<Draft />));
+
+  // The command center can set the draft's model without going through this menu.
+  await act(async () => picker.setProvider("claude-home"));
+  await act(async () => root.render(<Draft settingsChanged />));
+  picker.readyAccounts = ["claude-home"];
+  await act(async () => root.render(<Draft settingsChanged />));
+
+  expect(picker.applyProfile).not.toHaveBeenCalled();
+});
+
+it("starts the first thread on the first account that is ready", async () => {
+  const accounts = ["muse", "claude-home", "codex"];
+  // The first account failed its check, and the next one is still being checked.
+  await act(async () =>
+    root.render(
+      <Draft accounts={accounts} readyProviders={["codex"]} loadingProviders={["claude-home"]} />,
+    ),
+  );
+  expect(picker.applyAccountDefaults).not.toHaveBeenCalled();
+
+  await act(async () =>
+    root.render(
+      <Draft accounts={accounts} readyProviders={["claude-home", "codex"]} loadingProviders={[]} />,
+    ),
+  );
+  expect(picker.applyAccountDefaults.mock.calls).toEqual([["claude-home", undefined]]);
+});
+
+it("keeps a model chosen elsewhere while the first account was still being checked", async () => {
+  const accounts = ["codex", "claude-home"];
+  const draft = (settingsChanged: boolean) => (
+    <Draft
+      accounts={accounts}
+      readyProviders={["claude-home"]}
+      loadingProviders={["codex"]}
+      settingsChanged={settingsChanged}
+    />
+  );
+  await act(async () => root.render(draft(false)));
+  await act(async () => {
+    picker.setProvider("claude-home");
+    root.render(draft(true));
+  });
+  expect(picker.applyProfile).not.toHaveBeenCalled();
 });

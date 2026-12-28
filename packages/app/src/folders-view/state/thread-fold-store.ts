@@ -11,10 +11,13 @@ interface FolderThreadFoldState {
   opened: Readonly<Record<string, true>>;
   /** Starters whose finished threads are shown. Kept for this run of the app only. */
   finishedShown: Readonly<Record<string, true>>;
+  /** Groups under a starter shown in full, by the line that stood for the rest. This run only. */
+  groupsShown: Readonly<Record<string, true>>;
   setFolded: (threadKey: string, folded: boolean) => void;
   unfold: (threadKeys: readonly string[]) => void;
   foldAll: () => void;
   setFinishedShown: (threadKey: string, shown: boolean) => void;
+  setGroupShown: (lineKey: string, shown: boolean) => void;
 }
 
 function withKey(
@@ -40,6 +43,7 @@ export const useFolderThreadFoldStore = create<FolderThreadFoldState>()(
     (set) => ({
       opened: {},
       finishedShown: {},
+      groupsShown: {},
       setFolded: (threadKey, folded) =>
         set((state) => {
           const opened = withKey(state.opened, threadKey, !folded);
@@ -58,6 +62,11 @@ export const useFolderThreadFoldStore = create<FolderThreadFoldState>()(
         set((state) => {
           const finishedShown = withKey(state.finishedShown, threadKey, shown);
           return finishedShown === state.finishedShown ? state : { finishedShown };
+        }),
+      setGroupShown: (lineKey, shown) =>
+        set((state) => {
+          const groupsShown = withKey(state.groupsShown, lineKey, shown);
+          return groupsShown === state.groupsShown ? state : { groupsShown };
         }),
     }),
     {

@@ -63,7 +63,19 @@ export function ProviderReconnectControl({
   open: openProp,
   onOpenChange,
   renderTrigger,
+  withdrawn,
+  offered,
 }: {
+  /**
+   * Set by a caller that shows only a needed Connect or Reconnect: whether it sees a need. The
+   * button then never becomes "Connection" or "Add account".
+   */
+  offered?: boolean;
+  /**
+   * The account is switched off, perhaps from another window while the dialog is open. The Host is
+   * still there, so the dialog must not report a lost connection.
+   */
+  withdrawn?: boolean;
   /**
    * Draws the caller's own control in place of the button, such as a row menu holding the
    * action. Receives null when there is no connection dialog to offer.
@@ -165,6 +177,7 @@ export function ProviderReconnectControl({
         renderTrigger(trigger)
       ) : (
         <ConnectionButton
+          offered={offered}
           claude={claude}
           serverId={serverId}
           action={action}
@@ -178,6 +191,7 @@ export function ProviderReconnectControl({
       )}
       {opened !== null && (!controlled || openProp) ? (
         <AdaptiveModalSheet
+          compactFullScreen
           visible
           header={header}
           onClose={close}
@@ -189,6 +203,7 @@ export function ProviderReconnectControl({
         >
           <View style={styles.body}>
             <ReconnectDialogBody
+              withdrawn={withdrawn}
               accountKind={accountKind}
               opened={opened}
               claude={claude}
@@ -212,9 +227,15 @@ export function ProviderReconnectControl({
   );
 }
 
+const ACCOUNT_WITHDRAWN: ConnectionStatus = {
+  tone: "error",
+  text: "This account was switched off. Switch it on to sign in.",
+};
+
 type SnapshotEntry = NonNullable<ReturnType<typeof useProvidersSnapshot>["entries"]>[number];
 
 function ReconnectDialogBody({
+  withdrawn,
   accountKind,
   opened,
   claude,
@@ -231,6 +252,7 @@ function ReconnectDialogBody({
   outcome,
   statusId,
 }: {
+  withdrawn: boolean | undefined;
   accountKind: "codex" | "claude" | null;
   opened: {
     recovery: NonNullable<ProviderUsage["authRecovery"]>;
@@ -251,6 +273,7 @@ function ReconnectDialogBody({
   outcome: { current: Exclude<ConnectionOutcome, "cancelled"> | null };
   statusId: string;
 }) {
+  if (withdrawn) return <StatusLine status={ACCOUNT_WITHDRAWN} nativeID={statusId} />;
   if (accountKind !== null && (opened.recovery.method === "device_code" || claude || shared)) {
     return (
       <ProviderLoginPanel
@@ -583,6 +606,7 @@ function useConnectionAction(
 }
 
 function ConnectionButton({
+  offered,
   claude,
   serverId,
   action,
@@ -593,6 +617,7 @@ function ConnectionButton({
   keep,
   onPress,
 }: {
+  offered: boolean | undefined;
   keep: boolean;
   claude: boolean;
   serverId: string | null;
@@ -603,8 +628,13 @@ function ConnectionButton({
   providerId: string;
   onPress(event: GestureResponderEvent): void;
 }) {
-  if (claude && shared && serverId && !claudeProviderConnectsToInstallation(providerId))
+  if (offered !== undefined) {
+    // Only what the usage asks for and the Host confirms. A used button stays, so signing in from
+    // an open dialog does not remove it.
+    if (!keep && (!offered || !action)) return null;
+  } else if (claude && shared && serverId && !claudeProviderConnectsToInstallation(providerId)) {
     return <AddClaudeAccountButton serverId={serverId} label="Add account" />;
+  }
   if (!action && !shared && !keep && !genericAccount) return null;
   const label = action ?? "Connection";
   return (

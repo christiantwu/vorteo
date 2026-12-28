@@ -39,7 +39,7 @@ Consumers: `composer/agent-controls/mode-control.tsx`,
 `components/combined-model-selector.tsx`, `components/hosts/host-picker.tsx`
 (including `components/hosts/host-filter.tsx`), `components/branch-switcher.tsx`,
 `components/left-sidebar.tsx`, `components/ui/select-field.tsx` (schedule form),
-`screens/new-workspace-screen.tsx` plus `screens/new-workspace/project-picker.ts`,
+`screens/new-workspace-screen.tsx` plus `screens/new-workspace/folder-choice.ts`,
 `components/import-session-sheet.tsx`, `screens/workspace/workspace-screen.tsx`,
 `screens/settings-screen.tsx`, and `screens/project-settings-screen.tsx`.
 
@@ -398,9 +398,22 @@ sheet rests above the bottom edge, with a gap under its buttons. Do not work aro
 screen with a delay or `preventScroll`: the container covers every sheet and every focus call,
 `autoFocus` included.
 
+A sheet can lose its owner between being mounted and starting to open, for example when choosing a
+tab replaces the header that owns the tab sheet. The library skipped its cleanup in that moment, so
+the sheet opened with nothing left to close it. The same patch removes it. A screen does not need
+to close its sheet before it unmounts.
+
 Below its tallest height a sheet holds its list: a finger drags the sheet, not the list. When the
 finger lifts, Gorhom's web scroll handler used to send the held list to its top, so a tap landed on
 another row. The patch keeps the list where the touch found it, as Gorhom does on native.
+
+`fullScreen` on `IsolatedBottomSheetModal` covers the whole phone screen: one height, no handle, no
+drag. Pass it `useFullScreenSheet()`, never a literal `true`: it is false on the Strata themes and
+in a narrow window whose own buttons sit in a top corner. `AdaptiveModalSheet` does all of this from
+`compactFullScreen`. A sheet built straight on `IsolatedBottomSheetModal` also shows its own Close
+button, keeps its content clear of the notch with `SheetVisibleFrame` or `useFullScreenSheetFrame`,
+and closes on Escape with `useFullScreenSheetEscape`. The backdrop is still mounted behind it but
+cannot be tapped.
 
 A sheet whose owner may veto the close (unsaved work) passes `enableDismissOnClose={false}`. Every
 close path then parks the sheet at index -1 with its content mounted; the owner hears

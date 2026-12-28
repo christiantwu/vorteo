@@ -15,7 +15,15 @@ import {
   PanelRightClose,
   PanelRightOpen,
 } from "lucide-react-native";
-import { useCallback, useMemo, useReducer, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type ComponentRef,
+} from "react";
 import { Image, Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { ClipPlayer } from "@/components/clip-player";
@@ -24,6 +32,7 @@ import { AdaptiveModalSheet, FULL_SHEET_SNAP_POINTS } from "@/components/adaptiv
 import type { ContextBridge } from "@/components/ui/isolated-bottom-sheet-modal";
 import { ArtifactLinkContext, useArtifactLinkOpener } from "@/previews/artifact-link-context";
 import { Button } from "@/components/ui/button";
+import { FormTextInput } from "@/components/ui/form-field";
 import { LinkedText } from "@/components/ui/linked-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
@@ -53,10 +62,20 @@ const ThemedPanelRightOpen = withUnistyles(PanelRightOpen);
 const ThemedPanelBottomClose = withUnistyles(PanelBottomClose);
 const ThemedPanelBottomOpen = withUnistyles(PanelBottomOpen);
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const extraMutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
 const fgIcon = (theme: Theme) => ({ color: theme.colors.foreground });
 const GALLERY_SIDE_PANEL_WIDTH = 316;
-const GALLERY_BOTTOM_DOCK_HEIGHT_WITH_STRIP = 132;
-const GALLERY_BOTTOM_DOCK_HEIGHT_SINGLE = 84;
+const GALLERY_BOTTOM_DOCK_HEIGHT_WITH_STRIP = 148;
+const GALLERY_BOTTOM_DOCK_HEIGHT_SINGLE = 96;
+/** Matches the protocol's `AnswerAgentQuestionParamsSchema.note` 2,000-character limit. */
+const GALLERY_NOTE_MAX_LENGTH = 2000;
+
+function galleryNoteOverLimitText(note: string | undefined): string | null {
+  const overBy = Math.max(0, (note ?? "").trim().length - GALLERY_NOTE_MAX_LENGTH);
+  if (overBy === 0) return null;
+  const unit = overBy === 1 ? "character" : "characters";
+  return `Note is ${overBy.toLocaleString()} ${unit} over the ${GALLERY_NOTE_MAX_LENGTH.toLocaleString()}-character limit.`;
+}
 
 export interface QuestionGallerySlide {
   key: string;
@@ -65,6 +84,7 @@ export interface QuestionGallerySlide {
   optionId: string;
   optionLabel: string;
   optionDescription?: string;
+  optionNeedsNote?: boolean;
   caption?: string;
   indexInOption: number;
   optionTotal: number;
@@ -101,6 +121,7 @@ export function collectQuestionGallerySlides(question: AgentQuestion): QuestionG
         optionId: option.id,
         optionLabel: optionButtonLabel(option),
         optionDescription: option.description,
+        optionNeedsNote: option.needsNote === true,
         caption: item.caption,
         indexInOption: index,
         optionTotal: items.length,
@@ -451,10 +472,95 @@ interface GalleryChromeProps {
   isMulti: boolean;
   isCurrentSelected: boolean;
   canAnswer: boolean;
-  pending: boolean;
   hasAction: boolean;
+  note?: string;
+  noteResetKey?: string;
+  onChangeNote?: (text: string) => void;
+  noteInputRef?: React.RefObject<ComponentRef<typeof FormTextInput> | null>;
+  onNoteFocusChange?: (focused: boolean) => void;
   onPrimaryAction: () => void;
   onChooseSlide: (idx: number) => void;
+}
+
+function GalleryNoteInput({
+  note,
+  noteResetKey,
+  needsNote,
+  canAnswer,
+  onChangeNote,
+  onSubmit,
+  onFocusChange,
+  inputRef,
+  compact,
+}: {
+  note: string;
+  noteResetKey?: string;
+  needsNote: boolean;
+  canAnswer: boolean;
+  onChangeNote: (text: string) => void;
+  onSubmit?: () => void;
+  onFocusChange?: (focused: boolean) => void;
+  inputRef?: React.RefObject<ComponentRef<typeof FormTextInput> | null>;
+  compact?: boolean;
+}) {
+  const handleFocus = useCallback(() => onFocusChange?.(true), [onFocusChange]);
+  const handleBlur = useCallback(() => onFocusChange?.(false), [onFocusChange]);
+  // Reset focus tracking if a layout switch (side <-> bottom) unmounts the input while focused.
+  useEffect(
+    () => () => {
+      onFocusChange?.(false);
+    },
+    [onFocusChange],
+  );
+  return (
+    <FormTextInput
+      ref={inputRef}
+      size="md"
+      initialValue={note}
+      resetKey={noteResetKey}
+      onChangeText={onChangeNote}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+      editable={canAnswer}
+      placeholder={needsNote ? "Add a note (required)…" : "Add a note (optional)…"}
+      returnKeyType={onSubmit ? "send" : "done"}
+      onSubmitEditing={onSubmit}
+      style={compact ? styles.noteInputCompact : styles.noteInput}
+      accessibilityLabel={needsNote ? "Required note for answer" : "Optional note for answer"}
+      testID="question-gallery-note-input"
+    />
+  );
+}
+
+function GalleryActionButton({
+  isMulti,
+  isCurrentSelected,
+  disabled,
+  optionLabel,
+  onPress,
+  side,
+}: {
+  isMulti: boolean;
+  isCurrentSelected: boolean;
+  disabled: boolean;
+  optionLabel: string;
+  onPress: () => void;
+  side?: boolean;
+}) {
+  const checked = isMulti && isCurrentSelected;
+  return (
+    <Button
+      variant={checked ? "secondary" : "default"}
+      size="md"
+      leftIcon={checked ? Check : undefined}
+      disabled={disabled}
+      onPress={onPress}
+      style={side ? styles.sideSelectButton : styles.selectButton}
+      testID="question-gallery-select-option"
+    >
+      {selectActionLabel(isMulti, isCurrentSelected, optionLabel)}
+    </Button>
+  );
 }
 
 function GallerySideInspector({
@@ -467,12 +573,19 @@ function GallerySideInspector({
   isMulti,
   isCurrentSelected,
   canAnswer,
-  pending,
   hasAction,
+  note,
+  noteResetKey,
+  onChangeNote,
+  noteInputRef,
+  onNoteFocusChange,
   onPrimaryAction,
   onChooseSlide,
 }: GalleryChromeProps) {
   const detail = current.caption ?? current.optionDescription;
+  const showActions = isOpen && hasAction;
+  const overLimitText = showActions ? galleryNoteOverLimitText(note) : null;
+  const actionDisabled = !canAnswer || (!isMulti && overLimitText !== null);
   return (
     <View style={styles.sideInspector} testID="question-gallery-chrome-side">
       <View style={styles.sideMetaSection}>
@@ -489,19 +602,36 @@ function GallerySideInspector({
             <LinkedText style={styles.footerOptionDesc}>{detail}</LinkedText>
           </ScrollView>
         ) : null}
-        {isOpen && hasAction ? (
-          <Button
-            variant={isMulti && isCurrentSelected ? "secondary" : "default"}
-            size="md"
-            leftIcon={isMulti && isCurrentSelected ? Check : undefined}
-            disabled={!canAnswer || pending}
-            loading={pending}
-            onPress={onPrimaryAction}
-            style={styles.sideSelectButton}
-            testID="question-gallery-select-option"
+        {showActions && onChangeNote ? (
+          <GalleryNoteInput
+            note={note ?? ""}
+            noteResetKey={noteResetKey}
+            needsNote={!isMulti && Boolean(current.optionNeedsNote)}
+            canAnswer={canAnswer}
+            onChangeNote={onChangeNote}
+            onSubmit={isMulti ? undefined : onPrimaryAction}
+            onFocusChange={onNoteFocusChange}
+            inputRef={noteInputRef}
+          />
+        ) : null}
+        {overLimitText ? (
+          <Text
+            style={styles.noteLimitError}
+            aria-live="polite"
+            testID="question-gallery-note-limit-error"
           >
-            {selectActionLabel(isMulti, isCurrentSelected, current.optionLabel)}
-          </Button>
+            {overLimitText}
+          </Text>
+        ) : null}
+        {showActions ? (
+          <GalleryActionButton
+            isMulti={isMulti}
+            isCurrentSelected={isCurrentSelected}
+            disabled={actionDisabled}
+            optionLabel={current.optionLabel}
+            onPress={onPrimaryAction}
+            side
+          />
         ) : null}
       </View>
 
@@ -542,40 +672,71 @@ function GalleryBottomDock({
   isMulti,
   isCurrentSelected,
   canAnswer,
-  pending,
   hasAction,
+  note,
+  noteResetKey,
+  onChangeNote,
+  noteInputRef,
+  onNoteFocusChange,
   onPrimaryAction,
   onChooseSlide,
 }: GalleryChromeProps & { isCompact: boolean }) {
   const detail = current.caption ?? current.optionDescription;
+  const showActions = isOpen && hasAction;
+  const overLimitText = showActions ? galleryNoteOverLimitText(note) : null;
+  const actionDisabled = !canAnswer || (!isMulti && overLimitText !== null);
   return (
     <View style={styles.footer} testID="question-gallery-chrome-bottom">
       <View style={styles.footerRow}>
         <View style={styles.footerInfo}>
-          <Text style={styles.footerOptionTitle} numberOfLines={1}>
-            {current.optionLabel}
-          </Text>
+          <View style={styles.sideTitleRow}>
+            <Text style={styles.footerOptionTitle} numberOfLines={1}>
+              {current.optionLabel}
+            </Text>
+            {slides.length > 1 ? (
+              <Text style={styles.sideSlideCount}>{`${safeIndex + 1} / ${slides.length}`}</Text>
+            ) : null}
+          </View>
           {detail ? (
             <LinkedText style={styles.footerOptionDesc} numberOfLines={isCompact ? 3 : 1}>
               {detail}
             </LinkedText>
           ) : null}
         </View>
-        {isOpen && hasAction ? (
-          <Button
-            variant={isMulti && isCurrentSelected ? "secondary" : "default"}
-            size="md"
-            leftIcon={isMulti && isCurrentSelected ? Check : undefined}
-            disabled={!canAnswer || pending}
-            loading={pending}
-            onPress={onPrimaryAction}
-            style={styles.selectButton}
-            testID="question-gallery-select-option"
-          >
-            {selectActionLabel(isMulti, isCurrentSelected, current.optionLabel)}
-          </Button>
+        {showActions ? (
+          <View style={isCompact ? styles.footerActionsCompact : styles.footerActions}>
+            {onChangeNote ? (
+              <GalleryNoteInput
+                note={note ?? ""}
+                noteResetKey={noteResetKey}
+                needsNote={!isMulti && Boolean(current.optionNeedsNote)}
+                canAnswer={canAnswer}
+                onChangeNote={onChangeNote}
+                onSubmit={isMulti ? undefined : onPrimaryAction}
+                onFocusChange={onNoteFocusChange}
+                inputRef={noteInputRef}
+                compact
+              />
+            ) : null}
+            <GalleryActionButton
+              isMulti={isMulti}
+              isCurrentSelected={isCurrentSelected}
+              disabled={actionDisabled}
+              optionLabel={current.optionLabel}
+              onPress={onPrimaryAction}
+            />
+          </View>
         ) : null}
       </View>
+      {overLimitText ? (
+        <Text
+          style={styles.noteLimitError}
+          aria-live="polite"
+          testID="question-gallery-note-limit-error"
+        >
+          {overLimitText}
+        </Text>
+      ) : null}
 
       {slides.length > 1 ? (
         <ScrollView
@@ -632,14 +793,103 @@ function GalleryHeaderActions({
   );
 }
 
-function formatGalleryHeaderSubtitle(
-  current: QuestionGallerySlide | undefined,
-  safeIndex: number,
-  total: number,
-): string {
-  if (!current) return "";
-  const captionPart = current.caption ? ` · ${current.caption}` : "";
-  return `${current.optionLabel}${captionPart} (${safeIndex + 1} / ${total})`;
+function GalleryHeaderBreadcrumbs({
+  questionTitle,
+  previewTitle,
+  isCompact,
+  showAllGrid,
+  onClose,
+  onPressPreview,
+}: {
+  questionTitle: string;
+  previewTitle: string;
+  isCompact: boolean;
+  showAllGrid: boolean;
+  onClose: () => void;
+  onPressPreview: () => void;
+}) {
+  const isTouch = useVortonTouch();
+  const rootButtonStyle = useMemo(
+    () => [
+      styles.breadcrumbButton,
+      isCompact && styles.breadcrumbButtonCompact,
+      isTouch ? styles.breadcrumbButtonTouch : styles.breadcrumbButtonDesktop,
+      styles.breadcrumbButtonHover,
+    ],
+    [isCompact, isTouch],
+  );
+  const questionButtonStyle = useMemo(
+    () => [
+      styles.breadcrumbButton,
+      isCompact && styles.breadcrumbButtonCompact,
+      isTouch ? styles.breadcrumbButtonTouch : styles.breadcrumbButtonDesktop,
+      styles.breadcrumbButtonHover,
+      isCompact ? styles.breadcrumbQuestionButtonCompact : styles.breadcrumbQuestionButton,
+    ],
+    [isCompact, isTouch],
+  );
+  const previewButtonStyle = useMemo(
+    () => [
+      styles.breadcrumbButton,
+      isCompact && styles.breadcrumbButtonCompact,
+      isTouch ? styles.breadcrumbButtonTouch : styles.breadcrumbButtonDesktop,
+      styles.breadcrumbButtonHover,
+      isCompact ? styles.breadcrumbPreviewButtonCompact : styles.breadcrumbPreviewButton,
+    ],
+    [isCompact, isTouch],
+  );
+  const chevronSize = isCompact ? 12 : 14;
+  return (
+    <View style={styles.breadcrumbTrail} testID="question-gallery-breadcrumbs">
+      <PressHighlight
+        onPress={onClose}
+        style={rootButtonStyle}
+        accessibilityRole="button"
+        accessibilityLabel="Back to Questions"
+        testID="question-gallery-breadcrumb-questions"
+      >
+        {MODAL_ICON}
+        {isCompact ? null : (
+          <Text style={styles.breadcrumbRootText} numberOfLines={1}>
+            Questions
+          </Text>
+        )}
+      </PressHighlight>
+      <View style={styles.breadcrumbSep} pointerEvents="none">
+        <ThemedChevronRight size={chevronSize} uniProps={extraMutedIcon} />
+      </View>
+      <PressHighlight
+        onPress={onClose}
+        style={questionButtonStyle}
+        accessibilityRole="button"
+        accessibilityLabel={`Back to question: ${questionTitle}`}
+        testID="question-gallery-breadcrumb-question"
+      >
+        <Text style={styles.breadcrumbQuestionText} numberOfLines={1} ellipsizeMode="tail">
+          {questionTitle}
+        </Text>
+      </PressHighlight>
+      {previewTitle ? (
+        <>
+          <View style={styles.breadcrumbSep} pointerEvents="none">
+            <ThemedChevronRight size={chevronSize} uniProps={extraMutedIcon} />
+          </View>
+          <PressHighlight
+            onPress={onPressPreview}
+            style={previewButtonStyle}
+            accessibilityRole="button"
+            accessibilityLabel={`Current preview: ${previewTitle}`}
+            aria-current={showAllGrid ? undefined : "page"}
+            testID="question-gallery-breadcrumb-preview"
+          >
+            <Text style={styles.breadcrumbPreviewText} numberOfLines={1} ellipsizeMode="tail">
+              {previewTitle}
+            </Text>
+          </PressHighlight>
+        </>
+      ) : null}
+    </View>
+  );
 }
 
 function GalleryBody({
@@ -652,12 +902,17 @@ function GalleryBody({
   chromePlacement,
   httpBase,
   canNavigate,
+  noteFocused,
   isOpen,
   isMulti,
   isCurrentSelected,
   canAnswer,
-  pending,
   hasAction,
+  note,
+  noteResetKey,
+  onChangeNote,
+  noteInputRef,
+  onNoteFocusChange,
   onBodyLayout,
   onPrev,
   onNext,
@@ -669,13 +924,14 @@ function GalleryBody({
   chromePlacement: AdaptiveMediaChromePlacement;
   showDetails: boolean;
   canNavigate: boolean;
+  noteFocused: boolean;
   onBodyLayout: (event: LayoutChangeEvent) => void;
   onPrev: () => void;
   onNext: () => void;
   onImageDimensions: (mediaId: string, dims: MediaDimensions) => void;
 }) {
   const setArrowScope = useGalleryArrowNav({
-    canNavigate,
+    canNavigate: canNavigate && !noteFocused,
     onPrev,
     onNext,
   });
@@ -727,8 +983,12 @@ function GalleryBody({
           isMulti={isMulti}
           isCurrentSelected={isCurrentSelected}
           canAnswer={canAnswer}
-          pending={pending}
           hasAction={hasAction}
+          note={note}
+          noteResetKey={noteResetKey}
+          onChangeNote={onChangeNote}
+          noteInputRef={noteInputRef}
+          onNoteFocusChange={onNoteFocusChange}
           onPrimaryAction={onPrimaryAction}
           onChooseSlide={onChooseSlide}
         />
@@ -746,8 +1006,12 @@ function GalleryBody({
           isMulti={isMulti}
           isCurrentSelected={isCurrentSelected}
           canAnswer={canAnswer}
-          pending={pending}
           hasAction={hasAction}
+          note={note}
+          noteResetKey={noteResetKey}
+          onChangeNote={onChangeNote}
+          noteInputRef={noteInputRef}
+          onNoteFocusChange={onNoteFocusChange}
           onPrimaryAction={onPrimaryAction}
           onChooseSlide={onChooseSlide}
         />
@@ -865,8 +1129,10 @@ export function QuestionMediaGalleryModal({
   initialIndex,
   httpBase,
   canAnswer,
-  pending,
   selectedOptionIds,
+  note,
+  noteResetKey,
+  onChangeNote,
   onSelectOption,
   onToggleMultiOption,
   onClose,
@@ -876,9 +1142,11 @@ export function QuestionMediaGalleryModal({
   initialIndex: number;
   httpBase: string | null;
   canAnswer: boolean;
-  pending: boolean;
   selectedOptionIds?: readonly string[];
-  onSelectOption?: (optionId: string) => void;
+  note?: string;
+  noteResetKey?: string;
+  onChangeNote?: (optionId: string, text: string) => void;
+  onSelectOption?: (optionId: string) => boolean | void;
   onToggleMultiOption?: (optionId: string) => void;
   onClose: () => void;
 }) {
@@ -888,6 +1156,8 @@ export function QuestionMediaGalleryModal({
   );
   const [showAllGrid, setShowAllGrid] = useState(false);
   const [showDetails, setShowDetails] = useState(true);
+  const [noteFocused, setNoteFocused] = useState(false);
+  const noteInputRef = useRef<ComponentRef<typeof FormTextInput> | null>(null);
   const [layoutState, dispatchLayout] = useReducer(
     galleryLayoutReducer,
     INITIAL_GALLERY_LAYOUT_STATE,
@@ -997,36 +1267,62 @@ export function QuestionMediaGalleryModal({
     ],
   );
 
+  const exitGrid = useCallback(() => {
+    if (!showAllGrid) return;
+    setShowAllGrid(false);
+    dispatchLayout({ type: "resolve", context: layoutContextForSlide(current, false) });
+  }, [current, layoutContextForSlide, showAllGrid]);
+
+  const handleNoteChange = useCallback(
+    (nextText: string) => {
+      if (!currentOptionId) return;
+      onChangeNote?.(currentOptionId, nextText);
+    },
+    [currentOptionId, onChangeNote],
+  );
+
   const handlePrimaryAction = useCallback(() => {
-    if (!isOpen || !canAnswer || pending || !currentOptionId) return;
+    if (!isOpen || !canAnswer || !currentOptionId) return;
     if (isMulti) {
       onToggleMultiOption?.(currentOptionId);
-    } else {
-      onSelectOption?.(currentOptionId);
-      onClose();
+      return;
     }
-  }, [
-    canAnswer,
-    currentOptionId,
-    isMulti,
-    isOpen,
-    onClose,
-    onSelectOption,
-    onToggleMultiOption,
-    pending,
-  ]);
+    const accepted = onSelectOption?.(currentOptionId);
+    if (accepted === false) {
+      noteInputRef.current?.focus();
+      return;
+    }
+    onClose();
+  }, [canAnswer, currentOptionId, isMulti, isOpen, onClose, onSelectOption, onToggleMultiOption]);
 
-  const headerSubtitle = formatGalleryHeaderSubtitle(current, safeIndex, slides.length);
+  const hiddenDetailsSummary =
+    !showDetails && !showAllGrid && current && slides.length > 1
+      ? `${safeIndex + 1} / ${slides.length}`
+      : null;
 
   const header = useMemo(
     () => ({
-      leading: MODAL_ICON,
+      layout: "compact" as const,
       title: question.question,
-      subtitle: (
-        <Text style={styles.headerMeta} numberOfLines={1}>
-          {headerSubtitle}
-        </Text>
+      titleContent: (
+        <GalleryHeaderBreadcrumbs
+          questionTitle={question.question}
+          previewTitle={current?.optionLabel ?? ""}
+          isCompact={isCompact}
+          showAllGrid={showAllGrid}
+          onClose={onClose}
+          onPressPreview={exitGrid}
+        />
       ),
+      ...(hiddenDetailsSummary
+        ? {
+            inline: (
+              <Text style={styles.hiddenDetailsSummary} numberOfLines={1}>
+                {hiddenDetailsSummary}
+              </Text>
+            ),
+          }
+        : {}),
       actions: (
         <GalleryHeaderActions
           slideCount={slides.length}
@@ -1040,7 +1336,11 @@ export function QuestionMediaGalleryModal({
     }),
     [
       chromePlacement,
-      headerSubtitle,
+      current?.optionLabel,
+      exitGrid,
+      hiddenDetailsSummary,
+      isCompact,
+      onClose,
       question.question,
       showAllGrid,
       showDetails,
@@ -1067,12 +1367,13 @@ export function QuestionMediaGalleryModal({
 
   return (
     <AdaptiveModalSheet
+      compactFullScreen
       visible
       onClose={onClose}
       header={header}
       snapPoints={FULL_SHEET_SNAP_POINTS}
-      desktopMaxWidth={100_000}
-      desktopHeight="96%"
+      desktopMaxWidth={1680}
+      desktopHeight="100%"
       desktopEdgePadding="compact"
       scrollable={false}
       enableContentPanningGesture={showAllGrid}
@@ -1090,12 +1391,17 @@ export function QuestionMediaGalleryModal({
         chromePlacement={chromePlacement}
         httpBase={httpBase}
         canNavigate={canNavigate}
+        noteFocused={noteFocused}
         isOpen={isOpen}
         isMulti={isMulti}
         isCurrentSelected={isCurrentSelected}
         canAnswer={canAnswer}
-        pending={pending}
         hasAction={Boolean(onSelectOption || onToggleMultiOption)}
+        note={note}
+        noteResetKey={noteResetKey}
+        onChangeNote={onChangeNote ? handleNoteChange : undefined}
+        noteInputRef={noteInputRef}
+        onNoteFocusChange={setNoteFocused}
         onBodyLayout={handleBodyLayout}
         onPrev={goPrev}
         onNext={goNext}
@@ -1130,6 +1436,95 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
   },
   headerMeta: { color: theme.colors.foregroundMuted, fontSize: theme.fontSize.sm },
+  hiddenDetailsSummary: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    marginLeft: theme.spacing[2],
+    flexShrink: 1,
+  },
+  breadcrumbTrail: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[0.5],
+    minWidth: 0,
+    flexShrink: 1,
+    marginLeft: -theme.spacing[2],
+  },
+  breadcrumbSep: {
+    flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  breadcrumbButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    paddingHorizontal: theme.spacing[2],
+    borderRadius: theme.shape.controlRadius,
+    backgroundColor: "transparent",
+    flexShrink: 0,
+    overflow: "hidden",
+  },
+  breadcrumbButtonCompact: {
+    gap: theme.spacing[1],
+    paddingHorizontal: theme.spacing[1.5],
+  },
+  breadcrumbButtonDesktop: {
+    height: 32,
+  },
+  breadcrumbButtonTouch: {
+    height: 40,
+  },
+  breadcrumbButtonHover: hoverStyle({
+    backgroundColor: theme.colors.interactionHighlight,
+  }),
+  breadcrumbRootText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+  },
+  breadcrumbQuestionButton: {
+    flexShrink: 3,
+    minWidth: 72,
+  },
+  breadcrumbQuestionButtonCompact: {
+    flexShrink: 3,
+    minWidth: 44,
+  },
+  breadcrumbQuestionText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  breadcrumbPreviewButton: {
+    flexShrink: 1,
+    minWidth: 96,
+  },
+  breadcrumbPreviewButtonCompact: {
+    flexShrink: 1,
+    minWidth: 68,
+  },
+  breadcrumbPreviewText: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.semibold,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  noteInput: {
+    width: "100%",
+  },
+  noteInputCompact: {
+    flex: 1,
+    minWidth: 180,
+    maxWidth: 340,
+  },
+  noteLimitError: {
+    color: theme.colors.statusDanger,
+    fontSize: theme.fontSize.sm,
+  },
   iconButton: {
     borderRadius: theme.borderRadius.md,
     alignItems: "center",
@@ -1306,6 +1701,20 @@ const styles = StyleSheet.create((theme) => ({
     gap: theme.spacing[3],
   },
   footerInfo: { flex: 1, minWidth: 180, gap: 2 },
+  footerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    flexShrink: 1,
+    flexGrow: 0,
+  },
+  footerActionsCompact: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    width: "100%",
+  },
   footerOptionTitle: {
     color: theme.colors.foreground,
     fontSize: theme.fontSize.base,

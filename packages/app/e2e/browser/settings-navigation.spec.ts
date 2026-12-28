@@ -3,6 +3,7 @@ import {
   settingsEnvironmentDetails,
   revealSettingsLocation,
 } from "../support/helpers/settings";
+import type { Page } from "@playwright/test";
 import { test, expect } from "../support/fixtures";
 import {
   buildHostWorkspaceRoute,
@@ -18,6 +19,7 @@ import {
   revealSettingsSidebarSection,
   expectSettingsSidebarScrollSettled,
   scrollSettingsSidebarUp,
+  expectSettingsSidebarStillScrolled,
   changeSettingsInterfaceFontSize,
   selectSettingsHostSectionsRapidly,
   expectSettingsSidebarScrollOffset,
@@ -89,7 +91,20 @@ async function openWorkspace(
 
 // Short enough that the sidebar's eleven sections overflow by more than 60px. A click scrolls a hidden
 // section into view, so these tests open sections that show at the current end of the list.
-const SHORT_SETTINGS_VIEWPORT = { width: 1000, height: 500 };
+// Wide enough that Profiles, where Settings opens, keeps the section list beside it.
+const SHORT_SETTINGS_VIEWPORT = { width: 1200, height: 500 };
+
+/** Opens Settings from the sidebar's menu while a sheet still covers it. */
+async function dispatchSidebarSettings(page: Page): Promise<void> {
+  const menu = page.getByTestId("sidebar-footer-overflow").filter({ visible: true }).first();
+  const settings = page.getByTestId("sidebar-settings").first();
+  // The sidebar is still sliding in, and a menu opened from a moving button closes again.
+  await expect(async () => {
+    if ((await settings.count()) === 0) await menu.dispatchEvent("click");
+    await expect(settings).toBeVisible({ timeout: 2_000 });
+  }).toPass();
+  await settings.dispatchEvent("click");
+}
 
 test.describe("Settings sidebar scroll position", () => {
   test.use({ viewport: SHORT_SETTINGS_VIEWPORT });
@@ -98,7 +113,7 @@ test.describe("Settings sidebar scroll position", () => {
     await gotoAppShell(page);
     await openSettings(page);
     await scrollSettingsSidebarToEnd(page);
-    await page.setViewportSize({ width: 1000, height: 1100 });
+    await page.setViewportSize({ width: 1200, height: 1100 });
     await expectSettingsSidebarScrollOffset(page, 0);
     await page.setViewportSize(SHORT_SETTINGS_VIEWPORT);
     await openSettingsHostSection(page, getServerId(), "providers");
@@ -117,8 +132,10 @@ test.describe("Settings sidebar scroll position", () => {
     await changeSettingsInterfaceFontSize(page, 20);
     // The rows take their new height first; a click in that instant scrolls to the old position.
     await expectSettingsSidebarScrollSettled(page, offset);
+    // Larger rows can leave the section partly hidden, and a click then reveals it. The list
+    // must not jump back to the top.
     await openSettingsHostSection(page, getServerId(), "connections");
-    await expectSettingsSidebarScrollOffset(page, offset);
+    await expectSettingsSidebarStillScrolled(page);
   });
 
   test("scrolls the sidebar and detail pane independently", async ({ page }) => {
@@ -272,8 +289,8 @@ test.describe("Settings sidebar navigation", () => {
       "settings-section-appearance",
       "settings-section-chat",
       "settings-section-connection",
-      "settings-section-system",
       "settings-section-about",
+      "settings-section-system",
     ]);
     await expect(sidebar.getByTestId("settings-section-pair-device")).toHaveCount(0);
     // Sections of one group sit close together.
@@ -289,6 +306,7 @@ test.describe("Settings sidebar navigation", () => {
 
     await openSettingsSection(page, "diagnostics");
     await expectDiagnosticsContent(page);
+    await openSettingsSection(page, "system");
     await expect(page.getByTestId("settings-pane-system.health")).toHaveCount(1);
 
     // General is gone; its old address opens Profiles.
@@ -408,7 +426,7 @@ test.describe("Settings — compact master-detail", () => {
         agentId: workspace.agentId,
       });
 
-      const switcher = page.getByTestId("workspace-tab-switcher-trigger").filter({ visible: true });
+      const switcher = page.getByTestId("workspace-header-menu-trigger").filter({ visible: true });
       const newAgent = page.getByTestId("workspace-tab-switcher-new-agent");
       await switcher.click();
       await expect(newAgent).toBeInViewport();
@@ -419,7 +437,7 @@ test.describe("Settings — compact master-detail", () => {
         .filter({ visible: true })
         .first()
         .dispatchEvent("click");
-      await page.getByTestId("sidebar-settings").first().dispatchEvent("click");
+      await dispatchSidebarSettings(page);
       await expectAppRoute(page, buildSettingsRoute());
       await expect(newAgent).toHaveCount(0);
 
@@ -443,9 +461,9 @@ test.describe("Settings — compact master-detail", () => {
     await expectCompactSettingsList(page);
 
     await test.step("open app details and return to the list", async () => {
-      // Diagnostics lives in Host & Updates.
+      // Diagnostics lives in About & Help since d5c427131.
       await openSettingsSection(page, "diagnostics");
-      await expectAppRoute(page, buildSettingsSectionRoute("system"));
+      await expectAppRoute(page, buildSettingsSectionRoute("about"));
       await expectDiagnosticsContent(page);
       await expectSettingsSidebarHidden(page);
       await expectSettingsBackButton(page);
@@ -567,7 +585,7 @@ async function measureSettingsSplit(page: import("@playwright/test").Page, width
 
 async function expectConsistentDockedNavigation(page: import("@playwright/test").Page) {
   const wide = await measureDockedNavigation(page, 951);
-  for (const width of [600, 669, 719, 720]) {
+  for (const width of [640, 669, 719, 720]) {
     const narrow = await measureDockedNavigation(page, width);
     expect
       .soft(narrow.history, `History keeps its wide-layout density at ${width}`)
@@ -580,7 +598,7 @@ async function expectConsistentDockedNavigation(page: import("@playwright/test")
 
 async function expectSettingsDetailKeepsReadingWidth(page: import("@playwright/test").Page) {
   const reference = await measureSettingsSplit(page, 720);
-  for (const width of [600, 669, 719]) {
+  for (const width of [640, 669, 719]) {
     const narrow = await measureSettingsSplit(page, width);
     expect
       .soft(narrow.detail, `Settings preserves its detail budget at ${width}`)
@@ -605,7 +623,7 @@ test("docked navigation keeps its density and Settings preserves reading width",
   await openSettingsSection(page, "appearance");
   await expectAppearanceContent(page);
   await expectSettingsDetailKeepsReadingWidth(page);
-  await page.setViewportSize({ width: 599, height: 951 });
+  await page.setViewportSize({ width: 639, height: 951 });
   await expectSettingsSidebarHidden(page);
   await expectAppearanceContent(page);
 });
@@ -627,7 +645,7 @@ for (const width of [1280, 390]) {
         .filter({ visible: true })
         .first()
         .dispatchEvent("click");
-    await page.getByTestId("sidebar-settings").first().dispatchEvent("click");
+    await dispatchSidebarSettings(page);
     await expect(page.getByTestId("command-center-panel")).not.toBeVisible();
     const input = page.getByTestId("settings-search-input").filter({ visible: true });
     await expect(input).toHaveCount(1);

@@ -4,6 +4,8 @@
     <meta charset="utf-8" />
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="robots" content="noindex,nofollow" />
+    <meta name="theme-color" content="#222222" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#222222" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#222222" />
     <!-- Optional font faces must not block the diagnostic bootstrap or entry execution. -->
     <link
@@ -93,7 +95,61 @@
     <!-- Browsers fetch a manifest without cookies unless told otherwise. A Lab's live interface
          serves this file only to the signed-in owner, so without use-credentials the browser
          receives the app page instead and reports that the app cannot be installed. -->
-    <link rel="manifest" href="/manifest-vorteo-a2d5836d6b64.json" crossorigin="use-credentials" />
+    <link rel="manifest" href="/manifest-vorteo-815c90d1cfc4.json" crossorigin="use-credentials" />
+    <script>
+      // Pinned PWAs open standalone so Android keeps the themed top system status/title bar while
+      // the viewport fix in vorton-web.web.ts prevents any bottom gap. Each built-in theme has its
+      // own manifest pair keyed by canvas colour: [standalone, fullscreen]. Written by
+      // scripts/generate-install-manifests.mjs.
+      // install-manifests:start
+      var INSTALL_MANIFESTS = {
+        default: ["815c90d1cfc4", "c4ba6e46acda"],
+        "#f0f0f2": ["d74e92e42ed7", "cdad7213c502"],
+        "#222222": ["385b3b3beca3", "a761a56d3858"],
+        "#180f0d": ["ac40cf3f9e02", "925f337a2320"],
+        "#1c1f1e": ["2b3050a4838d", "e755b62f19d4"],
+        "#f6f6f7": ["64cf82470f34", "13426360d5f0"],
+      };
+      // install-manifests:end
+      var installCanvas = "default";
+      // An earlier version stored a choice here; installed PWAs now always open standalone.
+      try {
+        localStorage.removeItem("vorteo-full-screen-install-v1");
+      } catch (_) {
+        /* Storage may be unavailable; nothing reads the old choice. */
+      }
+      // Detects Android browsers (including Chrome on large Android screens asking for the desktop
+      // site, which reports Linux with multi-touch + coarse pointer). Used by vorton-web.web.ts to
+      // anchor the standalone viewport edge-to-edge without a bottom gap.
+      window.__vorteoCanInstallFullScreen = function () {
+        try {
+          var agent = navigator.userAgent || "";
+          if (/Android/i.test(agent)) return true;
+          if (navigator.userAgentData && navigator.userAgentData.platform === "Android")
+            return true;
+          return (
+            /Linux/i.test(agent) &&
+            !/CrOS/i.test(agent) &&
+            navigator.maxTouchPoints > 1 &&
+            window.matchMedia("(any-pointer: coarse)").matches
+          );
+        } catch (_) {
+          return false;
+        }
+      };
+      // Points the one manifest link at the theme's standalone file; any other colour keeps the
+      // default. The app calls this again when the theme changes; see src/appearance/install-manifest.ts.
+      window.__vorteoLinkInstallManifest = function (canvas) {
+        if (canvas) installCanvas = String(canvas).toLowerCase();
+        var hashes = INSTALL_MANIFESTS[installCanvas] || INSTALL_MANIFESTS.default;
+        var href = "/manifest-vorteo-" + hashes[0] + ".json";
+        var link = document.querySelector('link[rel="manifest"]');
+        if (!link) return;
+        // Any write makes the browser fetch the manifest again.
+        if (link.getAttribute("href") !== href) link.setAttribute("href", href);
+      };
+      window.__vorteoLinkInstallManifest();
+    </script>
     <link
       rel="apple-touch-icon"
       sizes="1024x1024"
@@ -149,7 +205,10 @@
           document.documentElement.style.setProperty("--boot-ring-color", brand.foreground);
           document.documentElement.style.colorScheme =
             brand.colorScheme === "light" ? "light" : "dark";
-          document.querySelector('meta[name="theme-color"]').content = brand.background;
+          document.querySelectorAll('meta[name="theme-color"]').forEach(function (meta) {
+            meta.content = brand.background;
+          });
+          window.__vorteoLinkInstallManifest(brand.background);
         }
       } catch (_) {
         /* Keep the existing dark fallback when storage is unavailable. */

@@ -10,8 +10,10 @@ import {
   type LastWorkspaceSelectionStorage,
 } from "@/stores/last-workspace-selection";
 import {
+  findWorkspaceTabHome as findWorkspaceTabHomePure,
   navigateToLastWorkspace as navigateToLastWorkspacePure,
   navigateToWorkspace as navigateToWorkspacePure,
+  openWorkspaceTabWithoutNavigating as openWorkspaceTabWithoutNavigatingPure,
   parseActiveWorkspaceSelection,
   type NavigateToWorkspaceDeps,
   type NavigateToWorkspaceInput,
@@ -70,6 +72,16 @@ export function getIsLastWorkspaceSelectionHydrated(): boolean {
 
 export function navigateToWorkspace(input: NavigateToWorkspaceInput): string {
   return navigateToWorkspacePure(input, navigateDeps());
+}
+
+export function openWorkspaceTabWithoutNavigating(
+  input: Parameters<typeof openWorkspaceTabWithoutNavigatingPure>[0],
+): void {
+  openWorkspaceTabWithoutNavigatingPure(input, navigateDeps());
+}
+
+export function findWorkspaceTabHome(input: Parameters<typeof findWorkspaceTabHomePure>[0]) {
+  return findWorkspaceTabHomePure(input, navigateDeps());
 }
 
 export function navigateToLastWorkspace(): boolean {

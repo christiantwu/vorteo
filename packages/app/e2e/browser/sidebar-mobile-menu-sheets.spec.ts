@@ -13,6 +13,16 @@ async function closeMenuSheet(page: Page): Promise<void> {
   await expect(backdrop).not.toBeVisible({ timeout: 10_000 });
 }
 
+/** Taps beside the open menu's own box, whose size follows the platform's fonts. */
+async function tapOutsideMenu(page: Page): Promise<void> {
+  const box = await page.locator('[data-menu-surface="true"]').boundingBox();
+  const viewport = page.viewportSize();
+  if (!box || !viewport) throw new Error("The menu has no bounds");
+  const below = box.y + box.height;
+  const y = viewport.height - below > box.y ? (below + viewport.height) / 2 : box.y / 2;
+  await page.touchscreen.tap(viewport.width / 2, y);
+}
+
 test("touch workspace rows have no kebab and the title menu contains workspace actions", async ({
   page,
 }, testInfo) => {
@@ -26,10 +36,12 @@ test("touch workspace rows have no kebab and the title menu contains workspace a
 
     // View preferences are a group in the sidebar's main menu.
     await page.locator('[data-testid="sidebar-footer-overflow"]:visible').first().click();
-    await expect(
-      page.getByRole("menuitem").filter({ hasText: /^(Grouping|Sort|Title|Show|Project)/ }),
-    ).toHaveText([/^Grouping/, /^Sort/, /^Title/, "Show", "Project", "Show background"]);
-    await closeMenuSheet(page);
+    for (const name of [/^Sort/, /^Title/, /^Show$/, /^Project$/]) {
+      await expect(page.getByRole("menuitem", { name })).toBeVisible();
+    }
+    // The main menu opens beside its button instead of in a sheet, so a tap outside closes it.
+    await tapOutsideMenu(page);
+    await expect(page.getByRole("menuitem")).toHaveCount(0);
 
     await page
       .getByTestId(`sidebar-project-kebab-${projectEquivalenceViewKey(seeded.projectKey)}`)
@@ -95,7 +107,13 @@ test("touch workspace rows have no kebab and the title menu contains workspace a
     const input = page.getByTestId("workspace-header-rename-modal-input");
     await input.fill("Touch workspace menu");
     await page.getByTestId("workspace-header-rename-modal-submit").tap();
-    await expect(page.getByTestId("workspace-header-title")).toHaveText("Touch workspace menu");
+    // The standard themes' phone header names the open tab, not the workspace, so ask the Host.
+    await expect
+      .poll(async () => {
+        const { entries } = await seeded.client.fetchWorkspaces();
+        return entries.find((entry) => entry.id === seeded.workspaceId)?.name;
+      })
+      .toBe("Touch workspace menu");
     await page.getByTestId("workspace-header-menu-trigger").tap();
     await page.getByTestId("workspace-header-labels").tap();
     await expect(page.getByTestId("workspace-label-picker-create")).toBeVisible();

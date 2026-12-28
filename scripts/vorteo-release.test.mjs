@@ -38,6 +38,7 @@ import {
   parseInstalled,
   parseRemoteTags,
   prepareTag,
+  publishedTag,
   prepareVersion,
   releaseNotes,
   tagName,
@@ -313,6 +314,12 @@ test("a tag another installation pushed first stands: same commit succeeds, anot
   const same = prepareTag({ cwd: clone, channel: "beta", commit: "HEAD" });
   rivalTags(same.name, first);
   assert.equal(createTag(same, env, { date }).commit, first);
+  // A page interrupted after the tag can still follow it, and never stands in for a tag.
+  assert.equal(publishedTag({ cwd: clone, channel: "beta", commit: first }).name, same.name);
+  assert.throws(
+    () => publishedTag({ cwd: clone, channel: "stable", commit: first }),
+    /needs its tag first/,
+  );
 
   versionCommit(clone, "26.10.3001");
   const other = prepareTag({ cwd: clone, channel: "beta", commit: "HEAD" });

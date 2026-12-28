@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rm, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { writeJsonFileAtomic } from "../../atomic-file.js";
 import {
@@ -40,15 +40,25 @@ export interface RunRecordStore {
    */
   append(runId: string, body: MoveBody): Promise<Move>;
   read(runId: string): Promise<RunRecord>;
+  /** Only what the run was started with, which can be read while its moves are damaged. */
+  readStart(runId: string): Promise<RunStart>;
   /** Looks at `run.json` only. A run listed here can still have damaged moves. */
   list(): Promise<RunList>;
+  /** As `list`, with what each run was started with. */
+  listStarts(): Promise<RunStartList>;
   stepDirectory(runId: string, ticket: Ticket): string;
+  /** Deletes the directory of the run and nothing outside it. A run that is not there is fine. */
+  remove(runId: string): Promise<void>;
 }
 
 export interface RunList {
   runs: string[];
   /** Runs that cannot be opened. They are named so that somebody is told, not passed over. */
   damaged: { runId: string; problem: RunRecordProblem }[];
+}
+
+export interface RunStartList extends Pick<RunList, "damaged"> {
+  starts: RunStart[];
 }
 
 export interface RunRecordStoreOptions {
@@ -225,7 +235,7 @@ function parseMoves(runId: string, bytes: Buffer): ParsedMoves {
  * One path segment per place. Two places never share a segment, even where the file system
  * ignores case, and no segment is "." or "..".
  */
-function encodePlace(place: string): string {
+export function encodePlace(place: string): string {
   return place.replace(/^\.|\.$|[^a-z0-9._-]/gu, (character) =>
     Array.from(Buffer.from(character), (byte) => `%${byte.toString(16).padStart(2, "0")}`).join(""),
   );
@@ -244,7 +254,7 @@ async function withFile<T>(
   }
 }
 
-async function syncDirectory(directory: string): Promise<void> {
+export async function syncDirectory(directory: string): Promise<void> {
   // Windows does not support opening directories for fsync.
   if (process.platform === "win32") return;
   await withFile(directory, "r", (handle) => handle.sync());
@@ -410,12 +420,25 @@ export function createRunRecordStore({ home, now }: RunRecordStoreOptions): RunR
     return { start, moves, tornTail };
   }
 
-  /** Null for a run that opens, and for a directory that holds nothing of a run. */
-  async function problemOf(name: string): Promise<RunRecordProblem | "not-a-run" | null> {
+  async function removeRun(runId: string): Promise<void> {
+    const directory = runDirectory(runId);
+    try {
+      if ((await lstat(root)).isSymbolicLink()) throw linked(runId, "the directory of all runs");
+      if ((await lstat(directory)).isSymbolicLink())
+        throw linked(runId, "the directory of the run");
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) return;
+      throw error;
+    }
+    tails.delete(runId);
+    await rm(directory, { recursive: true, force: true });
+  }
+
+  /** What a run was started with, or why it cannot be opened. */
+  async function openStart(name: string): Promise<RunStart | RunRecordProblem | "not-a-run"> {
     if (!runStartSchema.shape.runId.safeParse(name).success) return "not-a-run";
     try {
-      await readStart(name);
-      return null;
+      return await readStart(name);
     } catch (error) {
       if (error instanceof RunRecordDamagedError) return error.problem;
       if (!(error instanceof RunNotFoundError)) throw error;
@@ -434,6 +457,16 @@ export function createRunRecordStore({ home, now }: RunRecordStoreOptions): RunR
     }
   }
 
+  async function listStarts(): Promise<RunStartList> {
+    const list: RunStartList = { starts: [], damaged: [] };
+    for (const name of (await runDirectoryNames()).toSorted()) {
+      const opened = await openStart(name);
+      if (typeof opened !== "string") list.starts.push(opened);
+      else if (opened !== "not-a-run") list.damaged.push({ runId: name, problem: opened });
+    }
+    return list;
+  }
+
   return {
     async create(start) {
       const parsed = runStartSchema.parse(start);
@@ -442,18 +475,16 @@ export function createRunRecordStore({ home, now }: RunRecordStoreOptions): RunR
     append: (runId, body) => serialized(runId, () => writeMove(runId, body)),
     // In turn with the appends, so a line still being written is never taken for a torn one.
     read: (runId) => serialized(runId, () => readRecord(runId)),
+    readStart: (runId) => serialized(runId, () => readStart(runId)),
     async list() {
-      const list: RunList = { runs: [], damaged: [] };
-      for (const name of (await runDirectoryNames()).toSorted()) {
-        const problem = await problemOf(name);
-        if (problem === null) list.runs.push(name);
-        else if (problem !== "not-a-run") list.damaged.push({ runId: name, problem });
-      }
-      return list;
+      const { starts, damaged } = await listStarts();
+      return { runs: starts.map((start) => start.runId), damaged };
     },
+    listStarts,
     stepDirectory(runId, ticket) {
       const { place, attempt } = ticketSchema.parse(ticket);
       return path.join(runDirectory(runId), "steps", encodePlace(place), String(attempt));
     },
+    remove: (runId) => serialized(runId, () => removeRun(runId)),
   };
 }

@@ -47,6 +47,7 @@ afterEach(() => {
 
 const OFFSET = 12;
 const PILL_POSITION = { position: "absolute", top: 700, left: 40 } as const;
+const RIGHT_EDGE_POSITION = { position: "absolute", top: 40, right: 20 } as const;
 const SHORT: Size = { width: 200, height: 40 };
 const TALL: Size = { width: 200, height: 240 };
 const WIDE: Size = { width: 480, height: 40 };
@@ -143,6 +144,24 @@ describe("anchored menu surface on web", () => {
     expect(panel.getBoundingClientRect().left).toBeGreaterThanOrEqual(0);
   });
 
+  // Menus scrolled only where a caller asked for it, so most ran off a phone's screen.
+  it("reaches the last row of a menu with more rows than the window has room for", async () => {
+    const chosen = vi.fn();
+    const rows = Array.from({ length: 60 }, (_, index) => `row-${index}`);
+    mountMenuAbovePill(
+      rows.map((row) => (
+        <MenuItem key={row} testID={row} onSelect={row === "row-59" ? chosen : undefined}>
+          {row}
+        </MenuItem>
+      )),
+    );
+
+    // The browser clicks only what it can scroll into the window.
+    await page.getByTestId("row-59").click();
+
+    expect(chosen).toHaveBeenCalledOnce();
+  });
+
   it("widens when its content widens after the entering animation", async () => {
     mountMenuAbovePill(<GrowsAfterOpen afterMs={GROWS_BEFORE_CLEANUP_MS} from={SHORT} to={WIDE} />);
 
@@ -187,6 +206,23 @@ function tap(target: HTMLElement): void {
   });
 }
 
+/** The mouse leaving one element for another, as the browser reports it. */
+function moveMouse(from: HTMLElement, to: HTMLElement): void {
+  const move = (type: string, target: HTMLElement, relatedTarget: HTMLElement) =>
+    target.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        pointerType: "mouse",
+        isPrimary: true,
+        relatedTarget,
+      }),
+    );
+  act(() => {
+    move("pointerout", from, to);
+    move("pointerover", to, from);
+  });
+}
+
 describe("submenu flyout on a touch screen", () => {
   beforeEach(async () => {
     await page.viewport(1280, 900);
@@ -212,6 +248,44 @@ describe("submenu flyout on a touch screen", () => {
     tap(element("show-option"));
     await wait(HOVER_CLOSE_SETTLED_MS);
 
+    expect(document.querySelector('[data-testid="show-option"]')).not.toBeNull();
+  });
+});
+
+describe("submenu flyout under a mouse", () => {
+  beforeEach(async () => {
+    await page.viewport(1280, 900);
+  });
+
+  // The flyout covered its own row at the window's edge, and its border counted as outside it, so
+  // a pointer resting there closed and reopened it without end.
+  it("leaves its row uncovered at the window's edge and stays open on its border", async () => {
+    mount(
+      <View style={RIGHT_EDGE_POSITION}>
+        <MenuRoot>
+          <MenuTrigger testID="pill" accessibilityLabel="Open menu">
+            <Text>Open menu</Text>
+          </MenuTrigger>
+          <MenuSurface pages={SUB_PAGES} align="end" testID="panel">
+            <MenuSubTrigger id="show" testID="show-row">
+              Show
+            </MenuSubTrigger>
+          </MenuSurface>
+        </MenuRoot>
+      </View>,
+    );
+    act(() => element("pill").click());
+    await wait(SETTLE_MS);
+
+    const row = element("show-row");
+    moveMouse(document.body, row);
+    await wait(HOVER_CLOSE_SETTLED_MS);
+    const box = row.getBoundingClientRect();
+    const middle = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    expect(row.contains(middle)).toBe(true);
+
+    moveMouse(row, element("panel-show"));
+    await wait(HOVER_CLOSE_SETTLED_MS);
     expect(document.querySelector('[data-testid="show-option"]')).not.toBeNull();
   });
 });

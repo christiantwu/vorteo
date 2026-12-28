@@ -46,13 +46,31 @@ Each idea says why it waits and what should bring it back.
 26. **Pause a run that cannot reach its owner.** When the starting thread is archived, the run keeps the open question in its record, says why it waits, and asks again when the thread is restored. _Why later:_ run rows move questions off the starting thread, which removes the cause. _Revisit when:_ run rows slip.
 27. **A spawner that cannot lose a process.** A daemon crash between starting a check and writing down its process id leaves a process nothing can name. A child that waits for an acknowledgement before it begins would close that. _Why later:_ the window is a few milliseconds and a check changes nothing outside the worktree. _Revisit when:_ commands that change things outside the worktree are built.
 
+## From building more kinds of steps
+
+38. **One look at GitHub for many waits.** Each wait asks GitHub by itself once a minute. The checklist's monitor already shares its looks and slows down near GitHub's limit, but it cannot tell a pass from a failure. _Why later:_ a few waits cost little of the limit. _Revisit when:_ dozens of runs wait at once.
+
+39. **Ask before giving up on a borrowed thread.** When its time runs out, you could choose "Wait longer" or "Release anyway". _Why later:_ the step ends as "timed out", nothing is interrupted, and the next brief still waits for the present turn to end. _Revisit when:_ a borrowed thread is timed out while it was doing the right thing.
+40. **Name a borrowed thread by its role.** A graph names a thread by its id, so it must be saved again when that thread is replaced. _Why later:_ titles are not unique and anybody can change them. _Revisit when:_ a thread that graphs name, such as the one that installs, is replaced.
+
 ## From building the locks
 
 28. **Keep a claim that ran out when nobody took it.** After a long sleep, a Host renews its own expired claim if it is unchanged. The swap still picks one winner, so no two holders could both have it. _Why later:_ Lean's claim is stricter, and the shared lock was not to change its behavior. _Revisit when:_ runs end because the Host slept for more than two hours.
 29. **Remember how long a claim has been unchanged across a restart.** The two-hour wait before a takeover is kept in memory, so a restart starts it again. _Why later:_ it only makes a takeover slower, never unsafe. _Revisit when:_ a Host that restarts often is the one meant to take over.
 30. **A merge through GitHub that a lost claim stops.** GitHub's merge call cannot check a claim ref. A merge made as a Git push, together with the merge claim, could. _Why later:_ Lean's merge gate merges through GitHub, and the Home Host is alone. _Revisit when:_ two Hosts may merge to one repository.
 31. **Remove the refs of finished job claims.** A released job claim stays as one small ref per name. _Why later:_ there are only a few names, and each is reused. _Revisit when:_ names are made from data, such as one per pull request.
-32. **Measure a claim's unchanged time with a clock that cannot jump.** A Host whose wall clock leaps forward can meet both takeover conditions against a live holder. _Why later:_ Lean has always had this, and the shared lock was not to change its behavior. _Revisit when:_ a second Host may take over claims.
-33. **Tie a stop to one turn, not to the thread.** A stop today reaches whatever the step's thread is doing. _Why later:_ a step's thread is made for the step and does nothing else. _Revisit when:_ steps are done by existing threads.
+32. **Give Lean's issue claims the elapsed-time rule.** Job claims are taken over after they were seen unchanged for as long as they last, by a clock nobody can set. Issue claims still go by their date and the time of day. So one dated years ahead blocks its issue until it is released or deleted, and a Host whose clock jumps forward can take a live one early. _Why later:_ it changes how live Factory claims behave, and Hosts of different versions would follow different rules for a while. _Revisit when:_ a second Host may take over issues, or an issue is found blocked this way.
+33. **Tie a stop to one turn, not to the thread.** A stop today reaches whatever the step's thread is doing. _Why later:_ a step's thread is made for the step and does nothing else, and a borrowed thread is never stopped. _Revisit when:_ people give other work to the threads of a run.
 34. **Judge command authority by the running session.** The check reads the account's settings as they are now. A session started under narrower settings keeps them. _Why later:_ it can only be wrong toward allowing a thread whose settings the owner has since widened. _Revisit when:_ runs are started by threads the owner did not just create.
 35. **Look at a run's directory again before each step.** The run keeps the path the disk gave at the start. A part of that path replaced later is not noticed. _Why later:_ only the daemon's own user can replace it. _Revisit when:_ runs work in directories other users can write.
+
+## From building Pause and Resume
+
+Added 2026-12-24.
+
+36. **Enforce a run's spending limit.** At the limit a run pauses itself and asks you to raise the limit or stop. Pause and Resume are ready for it. The count is not, and three pieces are missing:
+    - **Claude's running total.** The Claude adapter reads only the context window size from `modelUsage`, the running total the SDK recommends for accounting. It covers helpers inside the thread. It starts again from zero when a session is cleared. After a resume it may do either: the SDK's notes say it starts fresh, and the program the SDK ships saves the total with the session and can restore it. Counting every resume as a new start could count the same tokens twice, so compare each reading with the one before.
+    - **One saved total per thread.** The daemon keeps only the last reading. The total must go on counting when a session is resumed, cleared or replaced, and be saved at the end of each turn.
+    - **An open choice: does re-read cached input count?** It can be most of a long thread's tokens. Codex includes it in its input count and Claude reports it apart, so without one rule the same limit means different things on each.
+
+    _Why later:_ the work is in the agent manager and the Claude adapter, and the dashboard would use it too, so it gets its own task. _Revisit when:_ that total exists, or a run spends more than its owner expected.

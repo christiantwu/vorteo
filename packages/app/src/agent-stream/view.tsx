@@ -5,6 +5,7 @@ import { PortalHost } from "@gorhom/portal";
 import { StreamColumns, useStreamColumns } from "./columns/layout";
 import { useStreamColumnWidthStyle } from "./columns/column-width";
 import {
+  useJoinsWorkspaceCards,
   useWorkspaceCardHost,
   useInlineCardsHost,
   WorkspaceCardsPortal,
@@ -106,6 +107,7 @@ import {
   useExpandedToolCallGroups,
 } from "@/tool-calls/expansion-context";
 import { ToolCallSheetProvider } from "@/components/tool-call-sheet";
+import { launchesHelper } from "@/subagents/select";
 import { useToolCallHelper } from "@/subagents/tool-call-helper";
 import { createStreamPresentation } from "./presentation";
 import { OverviewToolCallGroupView } from "@/tool-calls/detail-level/overview/view";
@@ -244,6 +246,7 @@ function StreamJumpButton({
 interface WorkspaceStreamColumnsInput {
   agentId: string;
   showTaskCards?: boolean;
+  joinsWorkspaceCards?: boolean;
   trailingCards?: ReactNode;
   contentMaxWidth: number;
 }
@@ -261,15 +264,17 @@ function selectThreadCardsHost(
 function useWorkspaceStreamColumns({
   agentId,
   showTaskCards,
+  joinsWorkspaceCards,
   trailingCards,
   contentMaxWidth,
 }: WorkspaceStreamColumnsInput) {
   const workspaceCardHost = useWorkspaceCardHost(agentId);
+  const joinsCards = useJoinsWorkspaceCards(joinsWorkspaceCards);
   const columns = useStreamColumns(
     {
       showTaskCards: !workspaceCardHost && showTaskCards,
       trailingCards: workspaceCardHost ? null : trailingCards,
-      externalCards: !!workspaceCardHost,
+      externalCards: !!workspaceCardHost || joinsCards,
     },
     contentMaxWidth,
   );
@@ -485,6 +490,8 @@ export interface AgentStreamViewHandle {
 
 export interface AgentStreamViewProps {
   showTaskCards?: boolean;
+  /** The first message of a draft whose thread will take over the workspace's cards. */
+  joinsWorkspaceCards?: boolean;
   trailingCards?: ReactNode;
   composer?: ReactNode;
   agentId: string;
@@ -546,6 +553,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
   function AgentStreamView(
     {
       showTaskCards,
+      joinsWorkspaceCards,
       trailingCards,
       composer,
       agentId,
@@ -575,6 +583,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     const { workspaceCardHost, columns, splitColumns } = useWorkspaceStreamColumns({
       agentId,
       showTaskCards,
+      joinsWorkspaceCards,
       trailingCards,
       contentMaxWidth,
     });
@@ -1289,7 +1298,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
             data.name,
             data.detail.type === "unknown" ? data.detail.input : null,
           );
-          const Slot = data.detail.type === "sub_agent" ? HelperToolCallSlot : ToolCallSlot;
+          const Slot = launchesHelper(data.name, data.detail) ? HelperToolCallSlot : ToolCallSlot;
           const slot = (
             <Slot
               agentId={agentId}
@@ -2026,6 +2035,7 @@ function agentStreamViewPropsEqual(
   if (left.composer !== right.composer) reasons.push("composer");
   if (left.trailingCards !== right.trailingCards) reasons.push("trailingCards");
   if (left.showTaskCards !== right.showTaskCards) reasons.push("showTaskCards");
+  if (left.joinsWorkspaceCards !== right.joinsWorkspaceCards) reasons.push("joinsWorkspaceCards");
   if (left.serverId !== right.serverId) reasons.push("serverId");
   reasons.push(...collectAgentScreenAgentDiffs(left.context, right.context));
   if (left.streamItems !== right.streamItems) reasons.push("streamItems");
@@ -2115,6 +2125,7 @@ function HelperToolCallSlot(props: ToolCallSlotProps) {
     serverId: props.serverId,
     agentId: props.agentId ?? "",
     callId: props.callId ?? "",
+    toolName: props.toolName,
     detail: props.detail,
   });
   return <ToolCallSlot {...props} helper={helper} />;
@@ -2523,6 +2534,11 @@ const stylesheet = StyleSheet.create((theme) => ({
   },
   bottomCardStack: {
     gap: CARD_GAP,
+    // Keep inline thread cards, Queue, and approval cards anchored right above the composer
+    // when the loaded transcript is shorter than the viewport height (native FlatList is inverted).
+    _web: {
+      marginTop: "auto",
+    },
   },
   syncingIndicator: {
     flexDirection: "row",

@@ -1,5 +1,12 @@
 import { questionOptions, type AgentQuestion } from "@getpaseo/protocol/agent-questions";
-import { ChevronDown, ChevronUp, Clock, Image as ImageIcon, ListTodo } from "lucide-react-native";
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Clock,
+  Image as ImageIcon,
+  ListTodo,
+} from "lucide-react-native";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Text,
@@ -12,25 +19,40 @@ import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { AdaptiveModalSheet, FULL_SHEET_SNAP_POINTS } from "@/components/adaptive-modal-sheet";
 import type { ContextBridge } from "@/components/ui/isolated-bottom-sheet-modal";
+import { useIsInsideFullScreenSheet } from "@/components/ui/bottom-sheet-scope";
 import { Button } from "@/components/ui/button";
 import { FadeText } from "@/components/ui/fade-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
+import { SearchField } from "@/components/ui/search-field";
+import { useIsWindowNarrowerThan, useWindowDimensions } from "@/appearance/interface-geometry";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
+import { i18n } from "@/i18n/i18next";
 import { ArtifactLinkContext, useArtifactLinkOpener } from "@/previews/artifact-link-context";
 import { ArtifactLinkProvider } from "@/previews/inline-artifact";
 import { hoverStyle } from "@/styles/hover";
 import { SidebarSurfaceContext } from "@/styles/surface-backdrop";
 import type { Theme } from "@/styles/theme";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { formatTimeAgo } from "@/utils/time";
 import { VORTON_INLINE_PILL } from "@/vorton-touch";
 import type { TodoEntry } from "@/types/stream";
+import { AllCaughtUpIllustration, FilterEmptyIllustration } from "./all-caught-up-art";
 import { AnswersOnTheirWay, type AnswerScope } from "./answer-status";
 import { AnsweredQuestions, OpenQuestion, useQuestionAnswer, useQuestionDismiss } from "./card";
 import type { AnswerInput } from "./held-answers";
 import { QuestionForgeSummaryBadge } from "./forge-links";
 import { extractQuestionForgeLinks, type QuestionForgeContext } from "./forge-references";
+import { openOwnerWaitSince } from "./long-wait";
+import { isPostponed } from "./model";
+import {
+  PostponeButton,
+  PostponedSection,
+  postponedCountLabel,
+  QuestionsRailSection,
+} from "./postponed-ui";
 import {
   QuestionAskedTime,
   questionInputKind,
@@ -38,7 +60,17 @@ import {
   questionMediaCount,
 } from "./question-meta";
 
-const MODAL_ICON = <TaskCardIcon kind="question" />;
+/**
+ * Width of the desktop outline rail, plus the minimum window width (laptop-class >= 1080, keeping
+ * phones, tablets, and the unfolded Galaxy Fold single-column) and minimum workspace container
+ * width (>= 800 beside a sidebar) before showing the left rail.
+ */
+const RAIL_WIDTH = 300;
+export const QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH = 1080;
+export const QUESTIONS_RAIL_MIN_WIDTH = 800;
+
+const MODAL_ICON_DOCKED = <TaskCardIcon kind="question" />;
+const MODAL_ICON_STANDARD = <TaskCardIcon kind="question" size={20} />;
 const ThemedImageIcon = withUnistyles(ImageIcon);
 const ThemedClockIcon = withUnistyles(Clock);
 const ThemedTodoIcon = withUnistyles(ListTodo);
@@ -76,13 +108,73 @@ export interface ExpandedQuestionEntry {
   onShowTasks?: () => void;
   /** Rendered above the question body inside the decision card (e.g. thread origin + Open). */
   context?: ReactNode;
+  /** True when `context` already renders the Postpone button alongside Open. */
+  contextIncludesPostpone?: boolean;
   /** Extra text matched by the header search filter (e.g. thread title / project label). */
   searchContext?: string;
   /** Secondary line shown under the question title in the desktop outline rail. */
   railSubtitle?: string;
+  /**
+   * A member no thread asked, such as the installation's update or a System item. It keeps its
+   * place in the outline, the pager and the search like any question, with `question` standing in
+   * for its title; `body` is its card and `tag` what its thumbnail says instead of an answer kind.
+   * `counts` is false while it waits for nothing, such as an install in progress.
+   */
+  standalone?: {
+    body: ReactNode;
+    tag: string;
+    /** The mark its own row carries, so a fault looks like one in the outline too. */
+    icon?: ReactNode;
+    counts: boolean;
+    /** The owner put it off. A thread's question says so itself. */
+    postponed?: boolean;
+    /** Puts it off, or brings it back; absent for something that waits for nothing. */
+    onTogglePostponed?: () => void;
+  };
+}
+
+function isPostponedEntry(entry: ExpandedQuestionEntry): boolean {
+  return entry.standalone ? entry.standalone.postponed === true : isPostponed(entry.question);
+}
+
+/** How many entries wait for the owner. */
+function waitingCount(entries: readonly ExpandedQuestionEntry[]): number {
+  return entries.filter((entry) => entry.standalone?.counts !== false && !isPostponedEntry(entry))
+    .length;
 }
 
 type FilterBucket = "all" | "media" | "choice" | "multi" | "confirm" | "text" | "timed";
+
+const ANSWERED_KEY_PREFIX = "answered:";
+
+function answeredJumpKey(questionId: string): string {
+  return `${ANSWERED_KEY_PREFIX}${questionId}`;
+}
+
+function parseAnsweredJumpKey(key: string | null): string | null {
+  return key?.startsWith(ANSWERED_KEY_PREFIX) ? key.slice(ANSWERED_KEY_PREFIX.length) : null;
+}
+
+function matchesAnsweredSearch(question: AgentQuestion, needle: string, origin?: string): boolean {
+  if (!needle) return true;
+  if (
+    question.question.toLowerCase().includes(needle) ||
+    question.why.toLowerCase().includes(needle) ||
+    (question.answer && question.answer.toLowerCase().includes(needle)) ||
+    (origin && origin.toLowerCase().includes(needle))
+  ) {
+    return true;
+  }
+  for (const option of questionOptions(question.input)) {
+    if (
+      option.label.toLowerCase().includes(needle) ||
+      (option.description && option.description.toLowerCase().includes(needle))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function matchesSearch(entry: ExpandedQuestionEntry, needle: string): boolean {
   if (!needle) return true;
@@ -108,8 +200,11 @@ function matchesSearch(entry: ExpandedQuestionEntry, needle: string): boolean {
   return false;
 }
 
-function matchesBucket(question: AgentQuestion, bucket: FilterBucket): boolean {
+function matchesBucket(entry: ExpandedQuestionEntry, bucket: FilterBucket): boolean {
   if (bucket === "all") return true;
+  // The other filters sort by how a question is answered, which a standalone member is not.
+  if (entry.standalone) return false;
+  const { question } = entry;
   if (bucket === "media") return questionMediaCount(question) > 0;
   if (bucket === "timed") return Boolean(question.defaultAppliesAfter);
   return questionInputKind(question.input) === bucket;
@@ -117,7 +212,7 @@ function matchesBucket(question: AgentQuestion, bucket: FilterBucket): boolean {
 
 function computeBucketCounts(entries: readonly ExpandedQuestionEntry[]) {
   const counts: Record<FilterBucket, number> = {
-    all: entries.length,
+    all: 0,
     media: 0,
     choice: 0,
     multi: 0,
@@ -126,6 +221,9 @@ function computeBucketCounts(entries: readonly ExpandedQuestionEntry[]) {
     timed: 0,
   };
   for (const entry of entries) {
+    if (isPostponedEntry(entry)) continue;
+    counts.all += 1;
+    if (entry.standalone) continue;
     const q = entry.question;
     counts[questionInputKind(q.input)] += 1;
     if (questionMediaCount(q) > 0) counts.media += 1;
@@ -261,7 +359,8 @@ function RailItem({
   onJump,
 }: {
   entry: ExpandedQuestionEntry;
-  index: number;
+  /** Null for a postponed one, which has no place in the queue. */
+  index: number | null;
   active: boolean;
   onJump: (key: string) => void;
 }) {
@@ -281,22 +380,35 @@ function RailItem({
       style={[styles.railItem, active && styles.railItemActive]}
       accessibilityRole="button"
       accessibilityState={accessibilityState}
-      accessibilityLabel={`Jump to question ${index + 1}: ${entry.question.question}`}
+      accessibilityLabel={
+        index === null
+          ? entry.question.question
+          : `Jump to question ${index + 1}: ${entry.question.question}`
+      }
       testID={`open-questions-modal-rail-${entry.question.id}`}
     >
       <View style={styles.railItemTop}>
-        <View style={[styles.indexBadge, active && styles.indexBadgeActive]}>
-          <Text style={[styles.indexBadgeText, active && styles.indexBadgeTextActive]}>
-            {String(index + 1)}
-          </Text>
-        </View>
+        {index === null ? null : (
+          <View style={[styles.indexBadge, active && styles.indexBadgeActive]}>
+            <Text style={[styles.indexBadgeText, active && styles.indexBadgeTextActive]}>
+              {String(index + 1)}
+            </Text>
+          </View>
+        )}
         <Text style={[styles.railTitle, active && styles.railTitleActive]} numberOfLines={2}>
           {entry.question.question}
         </Text>
       </View>
-      <View style={styles.railMeta}>
+      <View style={[styles.railMeta, index === null && styles.railFlush]}>
+        {entry.standalone?.icon ? (
+          <View aria-hidden importantForAccessibility="no-hide-descendants">
+            {entry.standalone.icon}
+          </View>
+        ) : null}
         <View style={styles.kindTag}>
-          <Text style={styles.kindTagText}>{questionKindLabel(kind)}</Text>
+          <Text style={styles.kindTagText}>
+            {entry.standalone ? entry.standalone.tag : questionKindLabel(kind)}
+          </Text>
         </View>
         <QuestionForgeSummaryBadge links={forgeLinks} compact />
         {mediaCount > 0 ? (
@@ -316,16 +428,108 @@ function RailItem({
             <Text style={styles.metaChipText}>{String(blockCount)}</Text>
           </View>
         ) : null}
-        <QuestionAskedTime
-          askedAt={entry.question.askedAt}
-          compact
-          testID={`open-questions-modal-rail-asked-${entry.question.id}`}
-        />
+        {entry.standalone ? null : (
+          <QuestionAskedTime
+            askedAt={entry.question.askedAt}
+            waitingSince={openOwnerWaitSince(entry.question)}
+            compact
+            testID={`open-questions-modal-rail-asked-${entry.question.id}`}
+          />
+        )}
       </View>
       {entry.railSubtitle ? (
-        <FadeText style={styles.railSubtitle}>{entry.railSubtitle}</FadeText>
+        <FadeText style={[styles.railSubtitle, index === null && styles.railFlush]}>
+          {entry.railSubtitle}
+        </FadeText>
       ) : null}
     </PressHighlight>
+  );
+}
+
+/** Compact answered item in the desktop outline rail; pressing opens and jumps to its row. */
+function AnsweredRailItem({
+  question,
+  origin,
+  active,
+  onOpen,
+}: {
+  question: AgentQuestion;
+  origin?: string;
+  active: boolean;
+  onOpen: (questionId: string) => void;
+}) {
+  const mediaCount = useMemo(() => questionMediaCount(question), [question]);
+  const press = useCallback(() => onOpen(question.id), [onOpen, question.id]);
+  const accessibilityState = useMemo(() => ({ selected: active }), [active]);
+  const answeredAgo = question.answeredAt ? formatTimeAgo(new Date(question.answeredAt)) : null;
+  return (
+    <PressHighlight
+      onPress={press}
+      style={[styles.railItem, active && styles.railItemActive]}
+      accessibilityRole="button"
+      accessibilityState={accessibilityState}
+      accessibilityLabel={`Jump to answered question: ${question.question}`}
+      testID={`open-questions-modal-rail-answered-${question.id}`}
+    >
+      <View style={styles.railItemTop}>
+        <Text style={[styles.railTitle, active && styles.railTitleActive]} numberOfLines={2}>
+          {question.question}
+        </Text>
+      </View>
+      <View style={[styles.railMeta, styles.railFlush]}>
+        <View style={styles.kindTag}>
+          <Text style={styles.kindTagText}>Answered</Text>
+        </View>
+        {mediaCount > 0 ? (
+          <View style={styles.metaChip}>
+            <ThemedImageIcon size={12} uniProps={accentIcon} />
+            <Text style={styles.metaChipText}>{String(mediaCount)}</Text>
+          </View>
+        ) : null}
+        {answeredAgo ? <Text style={styles.metaChipText}>{answeredAgo}</Text> : null}
+      </View>
+      {origin ? (
+        <FadeText style={[styles.railSubtitle, styles.railFlush]}>{origin}</FadeText>
+      ) : null}
+    </PressHighlight>
+  );
+}
+
+/** The Answered accordion at the foot of the desktop outline rail, matching Postponed above it. */
+function AnsweredRailList({
+  answered,
+  origins,
+  open,
+  activeQuestionId,
+  onOpen,
+}: {
+  answered: readonly AgentQuestion[];
+  origins?: ReadonlyMap<string, string>;
+  open: boolean;
+  activeQuestionId: string | null;
+  onOpen: (questionId: string) => void;
+}) {
+  return (
+    <QuestionsRailSection
+      title="Answered"
+      count={answered.length}
+      accessibilityLabel={`${answered.length} answered ${
+        answered.length === 1 ? "question" : "questions"
+      }`}
+      open={open}
+      sectionTestID="questions-answered-rail-section"
+      toggleTestID="questions-answered-rail-toggle"
+    >
+      {answered.map((question) => (
+        <AnsweredRailItem
+          key={question.id}
+          question={question}
+          origin={origins?.get(question.id)}
+          active={question.id === activeQuestionId}
+          onOpen={onOpen}
+        />
+      ))}
+    </QuestionsRailSection>
   );
 }
 
@@ -338,7 +542,8 @@ function ModalQuestionCard({
   onCardNode,
 }: {
   entry: ExpandedQuestionEntry;
-  index: number;
+  /** Its place in the queue; null for a postponed one. */
+  index: number | null;
   total: number;
   active: boolean;
   onLayoutCard: (key: string, y: number, height: number) => void;
@@ -353,7 +558,10 @@ function ModalQuestionCard({
     : localDismiss.supported;
   const canDismiss = entry.dismissState ? entry.dismissState.canDismiss : localDismiss.canDismiss;
   const onDismiss = entry.dismissState ? entry.dismissState.onDismiss : localDismiss.dismiss;
-  const position = useMemo(() => ({ index, total, active }), [active, index, total]);
+  const position = useMemo(
+    () => (index === null ? undefined : { index, total, active }),
+    [active, index, total],
+  );
   const handleLayout = useCallback(
     (event: LayoutChangeEvent) => {
       const { y, height } = event.nativeEvent.layout;
@@ -372,26 +580,43 @@ function ModalQuestionCard({
       style={[styles.decisionCard, active && styles.decisionCardActive]}
       testID={`open-questions-modal-item-${entry.question.id}`}
     >
-      <SidebarSurfaceContext.Provider value={false}>
-        <ArtifactLinkProvider serverId={entry.serverId} agentId={entry.agentId} lazy>
-          <OpenQuestion
-            serverId={entry.serverId}
-            question={entry.question}
-            tasks={entry.tasks}
-            first
-            canAnswer={canAnswer}
-            onAnswer={onAnswer}
-            canDismiss={canDismiss}
-            onDismiss={dismissSupported && !entry.readOnly ? onDismiss : undefined}
-            onShowTasks={entry.onShowTasks}
-            context={entry.context}
-            forgeContext={entry.forgeContext}
-            position={position}
-            highlighted={false}
-            testIDPrefix="modal-open-question"
-          />
-        </ArtifactLinkProvider>
-      </SidebarSurfaceContext.Provider>
+      {entry.standalone ? (
+        <SidebarSurfaceContext.Provider value={false}>
+          {entry.standalone.onTogglePostponed ? (
+            <View style={styles.standaloneActions}>
+              <PostponeButton
+                postponed={entry.standalone.postponed === true}
+                onPress={entry.standalone.onTogglePostponed}
+                size="md"
+              />
+            </View>
+          ) : null}
+          {entry.standalone.body}
+        </SidebarSurfaceContext.Provider>
+      ) : (
+        <SidebarSurfaceContext.Provider value={false}>
+          <ArtifactLinkProvider serverId={entry.serverId} agentId={entry.agentId} lazy>
+            <OpenQuestion
+              serverId={entry.serverId}
+              agentId={entry.readOnly ? undefined : entry.agentId}
+              question={entry.question}
+              tasks={entry.tasks}
+              first
+              canAnswer={canAnswer}
+              onAnswer={onAnswer}
+              canDismiss={canDismiss}
+              onDismiss={dismissSupported && !entry.readOnly ? onDismiss : undefined}
+              onShowTasks={entry.onShowTasks}
+              context={entry.context}
+              hidePostpone={entry.contextIncludesPostpone}
+              forgeContext={entry.forgeContext}
+              position={position}
+              highlighted={false}
+              testIDPrefix="modal-open-question"
+            />
+          </ArtifactLinkProvider>
+        </SidebarSurfaceContext.Provider>
+      )}
     </View>
   );
 }
@@ -499,81 +724,228 @@ function measureCardTop(
  * The card column fills the view. Cards span it so choices and their pictures get the room;
  * each card caps its own prose to a readable line (see `OpenQuestion`).
  */
-function MainColumn({ children }: { children: ReactNode }) {
-  return <View style={styles.mainInner}>{children}</View>;
+function MainColumn({ children, grow = false }: { children: ReactNode; grow?: boolean }) {
+  return <View style={[styles.mainInner, grow && styles.mainInnerGrow]}>{children}</View>;
 }
 
 export function computeExpandedQuestionsSubtitle({
   entries,
   leadingCount = 0,
   answeredCount = 0,
+  compact = false,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   leadingCount?: number;
   answeredCount?: number;
+  compact?: boolean;
 }): string {
+  const base = computeCompactSubtitle(entries, leadingCount);
+  if (compact) return base;
   const bucketCounts = computeBucketCounts(entries);
-  const parts: string[] = [];
-  const totalWaiting = entries.length + leadingCount;
-  parts.push(`${totalWaiting} waiting`);
+  const parts = [base];
   if (bucketCounts.media > 0) parts.push(`${bucketCounts.media} with previews`);
   if (bucketCounts.timed > 0) parts.push(`${bucketCounts.timed} timed`);
   if (answeredCount > 0) parts.push(`${answeredCount} answered`);
   return parts.join(" · ");
 }
 
+/** The phone's one line: what waits, and beside it what was put off. */
+function computeCompactSubtitle(
+  entries: readonly ExpandedQuestionEntry[],
+  leadingCount: number,
+): string {
+  const waiting = waitingCount(entries) + leadingCount;
+  const postponed = entries.filter(isPostponedEntry).length;
+  if (postponed === 0) return `${waiting} waiting`;
+  const label = postponedCountLabel(postponed);
+  return waiting > 0 ? `${waiting} waiting · ${label}` : label;
+}
+
 function EmptyQuestionsState({
   hasEntries,
+  hasSearchFilter,
   answersLead,
   answeredCount,
+  postponedCount,
+  balancedPadding = false,
+  sendingScope,
   onResetFilters,
   emptyAction,
 }: {
   hasEntries: boolean;
+  /** True when the owner entered search text or a filter chip. */
+  hasSearchFilter: boolean;
   /** Opened to read answers with nothing waiting: the answers lead, without the notice. */
   answersLead: boolean;
   answeredCount: number;
+  postponedCount: number;
+  /** Use symmetric vertical padding when an outer container centers the illustration vertically. */
+  balancedPadding?: boolean;
+  sendingScope?: AnswerScope;
   onResetFilters: () => void;
   emptyAction?: ReactNode;
 }) {
-  if (answersLead && answeredCount > 0 && !hasEntries) return null;
-  return (
-    <View style={styles.emptyBox}>
-      <Text style={styles.emptyTitle}>
-        {hasEntries
-          ? "No open questions match your current filter."
-          : "All caught up — no open questions waiting."}
-      </Text>
-      {hasEntries ? (
+  if (answersLead && answeredCount > 0 && !hasEntries && !hasSearchFilter) return null;
+  if (hasEntries || hasSearchFilter) {
+    return (
+      <View style={styles.filterEmptyBox} testID="open-questions-empty">
+        <FilterEmptyIllustration />
+        <View style={styles.emptyCopy}>
+          <Text style={styles.emptyTitle}>No matching questions</Text>
+          <Text style={styles.emptySubtitle}>No questions match your current filter.</Text>
+        </View>
         <Button variant="outline" size="md" onPress={onResetFilters}>
           Reset filters
         </Button>
-      ) : (
-        emptyAction
-      )}
+      </View>
+    );
+  }
+  const subtitle =
+    postponedCount > 0
+      ? `No open questions waiting · ${postponedCountLabel(postponedCount)}.`
+      : "No open questions waiting.";
+  return (
+    <View
+      style={[styles.emptyBox, balancedPadding && styles.emptyBoxBalanced]}
+      testID="open-questions-empty"
+    >
+      <AllCaughtUpIllustration />
+      <View style={styles.emptyCopy}>
+        <Text style={styles.emptyTitle}>All caught up</Text>
+        <Text style={styles.emptySubtitle}>{subtitle}</Text>
+      </View>
+      <AnswersOnTheirWay scope={sendingScope} centered />
+      {emptyAction}
     </View>
   );
 }
 
-/** The answered questions under the waiting ones, folded unless the view was opened to read them. */
+function EmptyWorkspaceSlot({
+  showEmpty,
+  centerEmpty,
+  viewportHeight = 0,
+  hasEntries,
+  hasSearchFilter,
+  answersLead,
+  answeredCount,
+  postponedCount,
+  sendingScope,
+  onResetFilters,
+  emptyAction,
+}: {
+  showEmpty: boolean;
+  centerEmpty: boolean;
+  /** Measured scroll viewport height; reserves >=50% so secondary sections start halfway down. */
+  viewportHeight?: number;
+  hasEntries: boolean;
+  hasSearchFilter: boolean;
+  answersLead: boolean;
+  answeredCount: number;
+  postponedCount: number;
+  sendingScope?: AnswerScope;
+  onResetFilters: () => void;
+  emptyAction?: ReactNode;
+}) {
+  const docked = useIsDockedChrome();
+  const splitHalfHeight =
+    !docked && !centerEmpty && viewportHeight > 0 ? Math.round(viewportHeight * 0.5) : 0;
+  const splitHalfStyle = useMemo(
+    () =>
+      splitHalfHeight > 0
+        ? [styles.emptyHalfWrap, inlineUnistylesStyle({ minHeight: splitHalfHeight })]
+        : undefined,
+    [splitHalfHeight],
+  );
+  if (!showEmpty) return null;
+  const wrapStyle = centerEmpty ? styles.emptyCenterWrap : splitHalfStyle;
+  return (
+    <View style={wrapStyle}>
+      <EmptyQuestionsState
+        hasEntries={hasEntries}
+        hasSearchFilter={hasSearchFilter}
+        answersLead={answersLead}
+        answeredCount={answeredCount}
+        postponedCount={postponedCount}
+        balancedPadding={!docked && (centerEmpty || splitHalfHeight > 0)}
+        sendingScope={sendingScope}
+        onResetFilters={onResetFilters}
+        emptyAction={emptyAction}
+      />
+    </View>
+  );
+}
+
+/** The postponed questions accordion above Answered in the main pane. */
+function PostponedMainSection({
+  entries,
+  visible,
+  onToggle,
+  activeKey,
+  onLayoutCard,
+  onCardNode,
+}: {
+  entries: readonly ExpandedQuestionEntry[];
+  visible: boolean;
+  onToggle: () => void;
+  activeKey: string | null;
+  onLayoutCard: (key: string, y: number, height: number) => void;
+  onCardNode: (key: string, node: View | null) => void;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <View style={styles.answeredSection} testID="open-questions-postponed-section">
+      <View style={styles.collapsibleHeader}>
+        <Button
+          variant="ghost"
+          size="md"
+          leftIcon={visible ? ChevronDown : ChevronRight}
+          onPress={onToggle}
+          style={styles.collapsibleToggle}
+          aria-expanded={visible}
+          testID="open-questions-postponed-main-toggle"
+        >
+          {`${i18n.t("sidebar.questions.postponed")} (${entries.length})`}
+        </Button>
+      </View>
+      {visible ? (
+        <View style={styles.postponedCards}>
+          {entries.map((entry) => (
+            <ModalQuestionCard
+              key={entry.key}
+              entry={entry}
+              index={null}
+              total={entries.length}
+              active={entry.key === activeKey}
+              onLayoutCard={onLayoutCard}
+              onCardNode={onCardNode}
+            />
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** The answered questions under the waiting and postponed ones in the main pane. */
 function AnsweredSection({
   serverId,
   answered,
   origins,
-  open,
-  active,
+  visible,
+  onToggle,
+  activeQuestionId,
+  onRegisterRow,
+  onLayoutRow,
 }: {
   serverId?: string;
   answered: readonly AgentQuestion[];
   origins?: ReadonlyMap<string, string>;
-  open?: boolean;
-  active: boolean;
+  visible: boolean;
+  onToggle: () => void;
+  activeQuestionId: string | null;
+  onRegisterRow: (questionId: string, node: View | null) => void;
+  onLayoutRow: (questionId: string, y: number, height: number) => void;
 }) {
-  const [visible, setVisible] = useState(open === true);
-  useEffect(() => {
-    if (active && open) setVisible(true);
-  }, [active, open]);
-  const toggle = useCallback(() => setVisible((v) => !v), []);
   if (answered.length === 0) return null;
   return (
     <View style={styles.answeredSection}>
@@ -582,26 +954,33 @@ function AnsweredSection({
         answered={answered}
         origins={origins}
         visible={visible}
-        onToggle={toggle}
+        onToggle={onToggle}
+        activeQuestionId={activeQuestionId}
+        onRegisterRow={onRegisterRow}
+        onLayoutRow={onLayoutRow}
       />
     </View>
   );
 }
 
 /**
- * Jumping between the question cards of one list: scrolls to a card by measuring it, keeps the
- * active question in step with scrolling, and steps to the previous or next one.
+ * Jumping between the question cards and rows of one list: scrolls to a card by measuring it,
+ * keeps the active question in step with scrolling, and steps to the previous or next waiting one.
  */
 function useQuestionJumps({
   active,
   initialFocusedKey,
   entries,
   filtered,
+  jumpableKeys,
+  allowEndSpace,
 }: {
   active: boolean;
   initialFocusedKey?: string | null;
   entries: readonly ExpandedQuestionEntry[];
   filtered: readonly ExpandedQuestionEntry[];
+  jumpableKeys: readonly string[];
+  allowEndSpace: boolean;
 }) {
   const [activeKey, setActiveKey] = useState<string | null>(initialFocusedKey ?? null);
   const mainScrollRef = useRef<ScrollView>(null);
@@ -665,7 +1044,7 @@ function useQuestionJumps({
     setLastCardHeight(lastKey ? (cardHeightsRef.current.get(lastKey) ?? 0) : 0);
   }, [lastKey]);
   const endSpace =
-    filtered.length > 1 && lastCardHeight > 0
+    allowEndSpace && filtered.length > 1 && lastCardHeight > 0
       ? Math.max(0, viewportHeight - lastCardHeight - JUMP_MARGIN)
       : 0;
 
@@ -684,17 +1063,21 @@ function useQuestionJumps({
   const jumpToEntry = useCallback(
     (key: string) => {
       setActiveKey(key);
-      scrollToCard(key, true);
+      // A folded postponed card or answered row mounts after unfolding; its first layout finishes the jump.
+      pendingScrollKeyRef.current = scrollToCard(key, true) ? null : key;
     },
     [scrollToCard],
   );
 
   // The highlighted link follows the card on the list's top line as the owner scrolls.
+  // On native, `onLayout` offsets for section children are relative to their section wrapper rather
+  // than the scroll root, so scroll tracking follows waiting cards only there.
   const filteredKeys = useMemo(() => filtered.map((entry) => entry.key), [filtered]);
+  const scrollKeys = isWeb ? jumpableKeys : filteredKeys;
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       if (Date.now() < jumpSettlingUntilRef.current) return;
-      const keys = filteredKeys;
+      const keys = scrollKeys;
       if (keys.length === 0) return;
       const offset = event.nativeEvent.contentOffset.y;
       const scroller = mainScrollRef.current as unknown as ScrollerHandle | null;
@@ -720,25 +1103,25 @@ function useQuestionJumps({
       }
       setActiveKey((previous) => (previous === current ? previous : current));
     },
-    [filteredKeys],
+    [scrollKeys],
   );
 
   const resolvedActiveKey =
-    activeKey && filtered.some((item) => item.key === activeKey)
-      ? activeKey
-      : (filtered[0]?.key ?? null);
-  const activeIndex = Math.max(
-    0,
-    filtered.findIndex((item) => item.key === resolvedActiveKey),
-  );
+    activeKey && jumpableKeys.includes(activeKey) ? activeKey : (filtered[0]?.key ?? null);
+  const waitingIndex = filtered.findIndex((item) => item.key === resolvedActiveKey);
+  const activeIsInSection =
+    resolvedActiveKey !== null && waitingIndex === -1 && jumpableKeys.includes(resolvedActiveKey);
+  const activeIndex = activeIsInSection ? filtered.length : Math.max(0, waitingIndex);
   const stepQuestion = useCallback(
     (delta: number) => {
       const keys = filteredKeys;
-      const from = Math.max(0, keys.indexOf(resolvedActiveKey ?? ""));
+      const from = activeIsInSection
+        ? keys.length
+        : Math.max(0, keys.indexOf(resolvedActiveKey ?? ""));
       const target = keys[Math.min(keys.length - 1, Math.max(0, from + delta))];
       if (target) jumpToEntry(target);
     },
-    [filteredKeys, jumpToEntry, resolvedActiveKey],
+    [activeIsInSection, filteredKeys, jumpToEntry, resolvedActiveKey],
   );
 
   return {
@@ -746,6 +1129,7 @@ function useQuestionJumps({
     registerCardNode,
     handleCardLayout,
     handleListLayout,
+    viewportHeight,
     endSpace,
     jumpToEntry,
     handleScroll,
@@ -753,6 +1137,324 @@ function useQuestionJumps({
     activeIndex,
     stepQuestion,
   };
+}
+
+/** The Postponed accordion in the outline rail; pressing one unfolds Postponed and jumps to it. */
+function PostponedList({
+  entries,
+  open,
+  onToggle,
+  activeKey,
+  onOpen,
+}: {
+  entries: readonly ExpandedQuestionEntry[];
+  open: boolean;
+  onToggle?: () => void;
+  activeKey: string | null;
+  onOpen: (key: string) => void;
+}) {
+  return (
+    <PostponedSection count={entries.length} open={open} onToggle={onToggle}>
+      {entries.map((entry) => (
+        <RailItem
+          key={entry.key}
+          entry={entry}
+          index={null}
+          active={entry.key === activeKey}
+          onJump={onOpen}
+        />
+      ))}
+    </PostponedSection>
+  );
+}
+
+export function useWorkspaceSingleColumn(): {
+  width: number;
+  singleColumn: boolean;
+  handleRootLayout: (event: LayoutChangeEvent) => void;
+} {
+  const compact = useIsCompactFormFactor();
+  const { width: windowWidth } = useWindowDimensions();
+  const [workspaceWidth, setWorkspaceWidth] = useState<number | null>(null);
+  const handleRootLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next > 0) setWorkspaceWidth((current) => (current === next ? current : next));
+  }, []);
+  const width = workspaceWidth ?? windowWidth;
+  return {
+    width,
+    singleColumn:
+      compact ||
+      windowWidth < QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH ||
+      width < QUESTIONS_RAIL_MIN_WIDTH,
+    handleRootLayout,
+  };
+}
+
+function showsChipsInList(
+  headerShowsFilters: boolean | undefined,
+  singleColumn: boolean,
+  hasFilterProp: boolean,
+): boolean {
+  return headerShowsFilters === undefined ? singleColumn || !hasFilterProp : !headerShowsFilters;
+}
+
+function showsRail(
+  singleColumn: boolean,
+  queued: number,
+  postponed: number,
+  answered: number,
+): boolean {
+  return !singleColumn && (queued > 1 || postponed > 0 || answered > 0);
+}
+
+function resolveEmptyLayout(input: {
+  entries: readonly ExpandedQuestionEntry[];
+  filteredCount: number;
+  leadingCount: number;
+  answeredCount: number;
+  answeredOpen: boolean;
+  postponedCount: number;
+  needle: string;
+}) {
+  const hasWaitingEntries = input.entries.some((entry) => !isPostponedEntry(entry));
+  const searchMatchedSecondary =
+    input.needle !== "" && (input.postponedCount > 0 || input.answeredCount > 0);
+  const rawShowEmpty =
+    input.filteredCount === 0 && input.leadingCount === 0 && !searchMatchedSecondary;
+  const answersTakeLead = input.answeredOpen && input.answeredCount > 0 && !hasWaitingEntries;
+  const centerEmpty =
+    rawShowEmpty && !answersTakeLead && input.postponedCount === 0 && input.answeredCount === 0;
+  const sendingInEmpty = rawShowEmpty && !hasWaitingEntries && !answersTakeLead;
+  return {
+    hasWaitingEntries,
+    showEmpty: rawShowEmpty && !answersTakeLead,
+    centerEmpty,
+    sendingInEmpty,
+  };
+}
+
+/**
+ * Tracks open/closed state for the Postponed and Answered main-pane accordions.
+ * Evaluates `initialFocusedKey` once per opening against the unsearched entries so postponing an
+ * open question later never unfolds Postponed behind the owner's back.
+ */
+function useSectionAccordions({
+  active,
+  initialFocusedKey,
+  entries,
+  postponedCount,
+  filteredAnsweredCount,
+  postponedOpen,
+  answeredOpen,
+  needle,
+}: {
+  active: boolean;
+  initialFocusedKey?: string | null;
+  entries: readonly ExpandedQuestionEntry[];
+  postponedCount: number;
+  filteredAnsweredCount: number;
+  postponedOpen: boolean;
+  answeredOpen: boolean;
+  needle: string;
+}) {
+  const initialTargetEntry = initialFocusedKey
+    ? entries.find((entry) => entry.key === initialFocusedKey)
+    : undefined;
+  const [postponedVisible, setPostponedVisible] = useState(
+    postponedOpen || Boolean(initialTargetEntry && isPostponedEntry(initialTargetEntry)),
+  );
+  const [answeredVisible, setAnsweredVisible] = useState(answeredOpen);
+  const wasActiveRef = useRef(active);
+  const hadEntriesRef = useRef(entries.length > 0);
+  const handledTargetKeyRef = useRef<string | null>(
+    active && initialTargetEntry ? initialTargetEntry.key : null,
+  );
+  useEffect(() => {
+    if (!active) {
+      wasActiveRef.current = false;
+      handledTargetKeyRef.current = null;
+      return;
+    }
+    const justOpened = !wasActiveRef.current;
+    wasActiveRef.current = true;
+    const coldLoaded = !hadEntriesRef.current && entries.length > 0;
+    if (entries.length > 0) hadEntriesRef.current = true;
+    const target = initialFocusedKey
+      ? entries.find((entry) => entry.key === initialFocusedKey)
+      : undefined;
+    const targetPostponed = Boolean(target && isPostponedEntry(target));
+    if (justOpened) {
+      handledTargetKeyRef.current = target ? target.key : null;
+      setPostponedVisible(postponedOpen || targetPostponed);
+      setAnsweredVisible(answeredOpen);
+      return;
+    }
+    if (coldLoaded && postponedOpen) {
+      setPostponedVisible(true);
+    }
+    if (target && handledTargetKeyRef.current !== target.key) {
+      handledTargetKeyRef.current = target.key;
+      if (targetPostponed) setPostponedVisible(true);
+    }
+  }, [active, answeredOpen, entries, initialFocusedKey, postponedOpen]);
+  const prevNeedleRef = useRef(needle);
+  useEffect(() => {
+    const prev = prevNeedleRef.current;
+    prevNeedleRef.current = needle;
+    if (needle !== "" && needle !== prev) {
+      if (postponedCount > 0) setPostponedVisible(true);
+      if (filteredAnsweredCount > 0) setAnsweredVisible(true);
+    }
+  }, [filteredAnsweredCount, needle, postponedCount]);
+  const togglePostponed = useCallback(() => setPostponedVisible((v) => !v), []);
+  const toggleAnswered = useCallback(() => setAnsweredVisible((v) => !v), []);
+  return {
+    postponedVisible,
+    setPostponedVisible,
+    togglePostponed,
+    answeredVisible,
+    setAnsweredVisible,
+    toggleAnswered,
+  };
+}
+
+function QuestionsRail({
+  testID,
+  filtered,
+  postponed,
+  postponedVisible,
+  answered,
+  answeredOrigins,
+  needle,
+  resolvedActiveKey,
+  activeAnsweredId,
+  onJump,
+  onOpenPostponed,
+  onTogglePostponed,
+  onOpenAnswered,
+}: {
+  testID: string;
+  filtered: readonly ExpandedQuestionEntry[];
+  postponed: readonly ExpandedQuestionEntry[];
+  postponedVisible: boolean;
+  answered: readonly AgentQuestion[];
+  answeredOrigins?: ReadonlyMap<string, string>;
+  needle: string;
+  resolvedActiveKey: string | null;
+  activeAnsweredId: string | null;
+  onJump: (key: string) => void;
+  onOpenPostponed: (key: string) => void;
+  onTogglePostponed: () => void;
+  onOpenAnswered: (questionId: string) => void;
+}) {
+  return (
+    <View style={styles.rail}>
+      <ScrollView
+        style={styles.paneScroll}
+        contentContainerStyle={styles.railContent}
+        testID={`${testID}-rail`}
+      >
+        {filtered.map((entry, idx) => (
+          <RailItem
+            key={entry.key}
+            entry={entry}
+            index={idx}
+            active={entry.key === resolvedActiveKey}
+            onJump={onJump}
+          />
+        ))}
+        {postponedVisible ? (
+          <PostponedList
+            entries={postponed}
+            open
+            onToggle={onTogglePostponed}
+            activeKey={resolvedActiveKey}
+            onOpen={onOpenPostponed}
+          />
+        ) : null}
+        <AnsweredRailList
+          answered={answered}
+          origins={answeredOrigins}
+          open={needle !== ""}
+          activeQuestionId={activeAnsweredId}
+          onOpen={onOpenAnswered}
+        />
+      </ScrollView>
+    </View>
+  );
+}
+
+function useWorkspaceLists({
+  entries,
+  answered,
+  answeredOrigins,
+  bucket,
+  needle,
+  active,
+  initialFocusedKey,
+  postponedOpen,
+  answeredOpen,
+}: {
+  entries: readonly ExpandedQuestionEntry[];
+  answered: readonly AgentQuestion[];
+  answeredOrigins?: ReadonlyMap<string, string>;
+  bucket: FilterBucket;
+  needle: string;
+  active: boolean;
+  initialFocusedKey?: string | null;
+  postponedOpen?: boolean;
+  answeredOpen: boolean;
+}) {
+  const filtered = useMemo(
+    () =>
+      entries.filter(
+        (entry) =>
+          !isPostponedEntry(entry) && matchesBucket(entry, bucket) && matchesSearch(entry, needle),
+      ),
+    [bucket, entries, needle],
+  );
+  const postponed = useMemo(
+    () => entries.filter((entry) => isPostponedEntry(entry) && matchesSearch(entry, needle)),
+    [entries, needle],
+  );
+  const filteredAnswered = useMemo(
+    () =>
+      answered.filter((question) =>
+        matchesAnsweredSearch(question, needle, answeredOrigins?.get(question.id)),
+      ),
+    [answered, answeredOrigins, needle],
+  );
+  // Keep postponed questions collapsed by default even when zero waiting questions remain;
+  // explicit clicks, search matches, and postponed deep links still unfold them.
+  const defaultPostponedOpen = postponedOpen ?? false;
+  const accordions = useSectionAccordions({
+    active,
+    initialFocusedKey,
+    entries,
+    postponedCount: postponed.length,
+    filteredAnsweredCount: filteredAnswered.length,
+    postponedOpen: defaultPostponedOpen,
+    answeredOpen,
+    needle,
+  });
+  const jumpableKeys = useMemo(
+    () => [
+      ...filtered.map((entry) => entry.key),
+      ...(accordions.postponedVisible ? postponed.map((entry) => entry.key) : []),
+      ...(accordions.answeredVisible
+        ? filteredAnswered.map((question) => answeredJumpKey(question.id))
+        : []),
+    ],
+    [
+      accordions.answeredVisible,
+      accordions.postponedVisible,
+      filtered,
+      filteredAnswered,
+      postponed,
+    ],
+  );
+  return { filtered, postponed, filteredAnswered, jumpableKeys, ...accordions };
 }
 
 /**
@@ -764,6 +1466,7 @@ export function ExpandedOpenQuestionsWorkspace({
   serverId,
   entries,
   answered = EMPTY_ANSWERED,
+  postponedOpen,
   answeredOpen,
   answeredOrigins,
   sendingScope,
@@ -775,11 +1478,14 @@ export function ExpandedOpenQuestionsWorkspace({
   onResetFilterText,
   emptyAction,
   filter: filterProp,
+  headerShowsFilters,
   testID = "open-questions-modal",
 }: {
   serverId?: string;
   entries: readonly ExpandedQuestionEntry[];
   answered?: readonly AgentQuestion[];
+  /** Opens with the postponed accordion unfolded, e.g. from a Postponed (N) doorway. */
+  postponedOpen?: boolean;
   /** Opens with the answered list unfolded, for a view opened to read answers. */
   answeredOpen?: boolean;
   /** The asking thread's title by question id, for answers that came from another thread. */
@@ -798,24 +1504,41 @@ export function ExpandedOpenQuestionsWorkspace({
    * workspace owns the filter and draws the chips at the top of its list.
    */
   filter?: QuestionFilter;
+  /** Explicit override from a modal header so filter chips are neither duplicated nor dropped. */
+  headerShowsFilters?: boolean;
   testID?: string;
 }) {
   const answeredServerId = serverId ?? entries[0]?.serverId;
-  const compact = useIsCompactFormFactor();
+  const { singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
+  const fullScreenSheet = useIsInsideFullScreenSheet();
   const ownFilter = useQuestionFilter(entries);
   const filter = filterProp ?? ownFilter;
-  const { bucket } = filter;
   // Wide layouts with a header put the chips there; otherwise they lead the list and scroll
   // away with it, so they never hold a fixed band above the first question.
-  const chipsInList = compact || !filterProp;
+  const chipsInList = showsChipsInList(headerShowsFilters, singleColumn, Boolean(filterProp));
   const needle = filterText.trim().toLowerCase();
-  const filtered = useMemo(
-    () =>
-      entries.filter(
-        (entry) => matchesBucket(entry.question, bucket) && matchesSearch(entry, needle),
-      ),
-    [bucket, entries, needle],
-  );
+  const {
+    filtered,
+    postponed,
+    filteredAnswered,
+    jumpableKeys,
+    postponedVisible,
+    setPostponedVisible,
+    togglePostponed,
+    answeredVisible,
+    setAnsweredVisible,
+    toggleAnswered,
+  } = useWorkspaceLists({
+    entries,
+    answered,
+    answeredOrigins,
+    bucket: filter.bucket,
+    needle,
+    active,
+    initialFocusedKey,
+    postponedOpen,
+    answeredOpen: answeredOpen === true,
+  });
 
   const resetBucket = filter.reset;
   const resetFilters = useCallback(() => {
@@ -828,49 +1551,102 @@ export function ExpandedOpenQuestionsWorkspace({
     registerCardNode,
     handleCardLayout,
     handleListLayout,
+    viewportHeight,
     endSpace,
     jumpToEntry,
     handleScroll,
     resolvedActiveKey,
     activeIndex,
     stepQuestion,
-  } = useQuestionJumps({ active, initialFocusedKey, entries, filtered });
-  const showRail = !compact && filtered.length > 1;
-  const showPager = compact && filtered.length > 1;
+  } = useQuestionJumps({
+    active,
+    initialFocusedKey,
+    entries,
+    filtered,
+    jumpableKeys,
+    allowEndSpace: !postponedVisible && !answeredVisible,
+  });
+  const openPostponed = useCallback(
+    (key: string) => {
+      setPostponedVisible(true);
+      jumpToEntry(key);
+    },
+    [jumpToEntry, setPostponedVisible],
+  );
+  const openAnswered = useCallback(
+    (questionId: string) => {
+      setAnsweredVisible(true);
+      jumpToEntry(answeredJumpKey(questionId));
+    },
+    [jumpToEntry, setAnsweredVisible],
+  );
+  const registerAnsweredNode = useCallback(
+    (questionId: string, node: View | null) => registerCardNode(answeredJumpKey(questionId), node),
+    [registerCardNode],
+  );
+  const handleAnsweredLayout = useCallback(
+    (questionId: string, y: number, height: number) =>
+      handleCardLayout(answeredJumpKey(questionId), y, height),
+    [handleCardLayout],
+  );
+  const showRail = showsRail(
+    singleColumn,
+    filtered.length,
+    postponedVisible ? postponed.length : 0,
+    filteredAnswered.length,
+  );
+  const activeRailKey = showRail ? resolvedActiveKey : null;
+  const activeAnsweredId = parseAnsweredJumpKey(activeRailKey);
+  const showPager = singleColumn && filtered.length > 1;
+  const { hasWaitingEntries, showEmpty, centerEmpty, sendingInEmpty } = resolveEmptyLayout({
+    entries,
+    filteredCount: filtered.length,
+    leadingCount,
+    answeredCount: filteredAnswered.length,
+    answeredOpen: answeredOpen === true,
+    postponedCount: postponed.length,
+    needle,
+  });
+  const listContentStyle = useMemo(
+    () => [
+      showPager ? styles.mainContentWithPager : styles.mainContent,
+      centerEmpty && styles.mainContentCentered,
+    ],
+    [centerEmpty, showPager],
+  );
   return (
-    <View style={styles.root}>
+    <View style={styles.root} onLayout={handleRootLayout}>
       <View style={styles.workspace}>
         {showRail ? (
-          <View style={styles.rail}>
-            <ScrollView
-              style={styles.paneScroll}
-              contentContainerStyle={styles.railContent}
-              testID={`${testID}-rail`}
-            >
-              {filtered.map((entry, idx) => (
-                <RailItem
-                  key={entry.key}
-                  entry={entry}
-                  index={idx}
-                  active={entry.key === resolvedActiveKey}
-                  onJump={jumpToEntry}
-                />
-              ))}
-            </ScrollView>
-          </View>
+          <QuestionsRail
+            testID={testID}
+            filtered={filtered}
+            postponed={postponed}
+            postponedVisible={postponedVisible}
+            answered={filteredAnswered}
+            answeredOrigins={answeredOrigins}
+            needle={needle}
+            resolvedActiveKey={resolvedActiveKey}
+            activeAnsweredId={activeAnsweredId}
+            onJump={jumpToEntry}
+            onOpenPostponed={openPostponed}
+            onTogglePostponed={togglePostponed}
+            onOpenAnswered={openAnswered}
+          />
         ) : null}
 
         <ScrollView
           ref={mainScrollRef}
           style={styles.paneScroll}
-          contentContainerStyle={showPager ? styles.mainContentWithPager : styles.mainContent}
+          contentContainerStyle={listContentStyle}
           keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets={fullScreenSheet}
           onLayout={handleListLayout}
           onScroll={handleScroll}
           scrollEventThrottle={64}
           testID={`${testID}-list`}
         >
-          <MainColumn>
+          <MainColumn grow={centerEmpty}>
             {chipsInList ? filter.strip(true) : null}
             {leadingContent}
 
@@ -880,36 +1656,52 @@ export function ExpandedOpenQuestionsWorkspace({
                 entry={entry}
                 index={idx}
                 total={filtered.length}
-                active={entry.key === resolvedActiveKey && showRail}
+                active={entry.key === activeRailKey}
                 onLayoutCard={handleCardLayout}
                 onCardNode={registerCardNode}
               />
             ))}
 
-            {filtered.length === 0 && leadingCount === 0 ? (
-              <EmptyQuestionsState
-                hasEntries={entries.length > 0}
-                answersLead={answeredOpen === true}
-                answeredCount={answered.length}
-                onResetFilters={resetFilters}
-                emptyAction={emptyAction}
-              />
-            ) : null}
+            <EmptyWorkspaceSlot
+              showEmpty={showEmpty}
+              centerEmpty={centerEmpty}
+              viewportHeight={viewportHeight}
+              hasEntries={hasWaitingEntries}
+              hasSearchFilter={needle !== "" || filter.bucket !== "all"}
+              answersLead={answeredOpen === true}
+              answeredCount={filteredAnswered.length}
+              postponedCount={postponed.length}
+              sendingScope={sendingInEmpty ? sendingScope : undefined}
+              onResetFilters={resetFilters}
+              emptyAction={emptyAction}
+            />
 
-            <AnswersOnTheirWay scope={sendingScope} />
+            <PostponedMainSection
+              entries={postponed}
+              visible={postponedVisible}
+              onToggle={togglePostponed}
+              activeKey={activeRailKey}
+              onLayoutCard={handleCardLayout}
+              onCardNode={registerCardNode}
+            />
+
+            {sendingInEmpty ? null : <AnswersOnTheirWay scope={sendingScope} />}
             <AnsweredSection
               serverId={answeredServerId}
-              answered={answered}
+              answered={filteredAnswered}
               origins={answeredOrigins}
-              open={answeredOpen}
-              active={active}
+              visible={answeredVisible}
+              onToggle={toggleAnswered}
+              activeQuestionId={activeAnsweredId}
+              onRegisterRow={registerAnsweredNode}
+              onLayoutRow={handleAnsweredLayout}
             />
             {endSpace > 0 ? <View style={inlineUnistylesStyle({ height: endSpace })} /> : null}
           </MainColumn>
         </ScrollView>
         {showPager ? (
           <QuestionPager
-            index={activeIndex}
+            index={Math.min(activeIndex, filtered.length - 1)}
             total={filtered.length}
             onStep={stepQuestion}
             testID={`${testID}-pager`}
@@ -920,18 +1712,52 @@ export function ExpandedOpenQuestionsWorkspace({
   );
 }
 
+/** Compact rounded filter pill placed on the right side of the modal header beside the close X. */
+function ModalFilterField({
+  value,
+  onChangeText,
+  testID,
+}: {
+  value: string;
+  onChangeText: (text: string) => void;
+  testID: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const expanded = focused || value !== "";
+  const fieldStyle = useMemo(
+    () => [styles.modalFilterField, expanded && styles.modalFilterFieldActive],
+    [expanded],
+  );
+  return (
+    <SearchField
+      value={value}
+      onChangeText={onChangeText}
+      onFocusChange={setFocused}
+      placeholder="Filters"
+      accessibilityLabel="Filter questions"
+      clearAccessibilityLabel="Clear filter"
+      style={fieldStyle}
+      testID={testID}
+      clearTestID={`${testID}-clear`}
+    />
+  );
+}
+
 /**
  * Large floating focus modal for working through many or complex Open Questions without
- * sidebar crowding. Pairs a header search bar and capability filter pills with a desktop
+ * sidebar crowding. Pairs a compact header filter field and capability filter pills with a desktop
  * jump-index rail and spacious decision cards.
  */
 export function ExpandedOpenQuestionsModal({
   visible,
   onClose,
   title = "Questions",
+  compactTitle,
+  threadTitle,
   serverId,
   entries,
   answered = EMPTY_ANSWERED,
+  postponedOpen,
   answeredOpen,
   answeredOrigins,
   sendingScope,
@@ -944,11 +1770,16 @@ export function ExpandedOpenQuestionsModal({
   visible: boolean;
   onClose: () => void;
   title?: string;
+  /** Short title used on narrow/compact modal headers instead of `title`. */
+  compactTitle?: string;
+  /** Thread title when opened for a single thread, distinguishing it from global All questions. */
+  threadTitle?: string;
   /** Extra header buttons, such as opening the full-page view. */
   headerActions?: ReactNode;
   serverId?: string;
   entries: readonly ExpandedQuestionEntry[];
   answered?: readonly AgentQuestion[];
+  postponedOpen?: boolean;
   answeredOpen?: boolean;
   answeredOrigins?: ReadonlyMap<string, string>;
   /** The threads whose unconfirmed answers this view mentions; every thread when absent. */
@@ -962,12 +1793,25 @@ export function ExpandedOpenQuestionsModal({
   const [filterText, setFilterText] = useState("");
   const [filterResetKey, setFilterResetKey] = useState(0);
   const compact = useIsCompactFormFactor();
+  const narrow = useIsWindowNarrowerThan(QUESTIONS_RAIL_MIN_WIDTH);
+  const compactHeader = compact || narrow;
   const filter = useQuestionFilter(entries);
 
   const resetFilterText = useCallback(() => {
     setFilterText("");
     setFilterResetKey((n) => n + 1);
   }, []);
+
+  useEffect(() => {
+    if (!visible) resetFilterText();
+  }, [resetFilterText, visible]);
+
+  const handleModalEscape = useCallback(() => {
+    if (filterText === "") return false;
+    setFilterText("");
+    setFilterResetKey((n) => n + 1);
+    return true;
+  }, [filterText]);
 
   const subtitleText = useMemo(
     () =>
@@ -979,20 +1823,87 @@ export function ExpandedOpenQuestionsModal({
     [answered.length, entries, leadingCount],
   );
 
-  // One row: the counts sit beside the title, the chips fill the middle on a wide window, and
-  // search is an icon until it is wanted. With one question there is nothing to search or filter.
-  const searchable = entries.length > 1;
-  const inlineChips = !compact && filter.hasFilters ? filter.strip() : null;
+  // One row: the title and counts sit on the left, filter chips fill the middle on wide windows,
+  // and a compact rounded Filters field sits on the right beside the close X.
+  const searchable = entries.length + answered.length > 1 || filterText !== "";
+  const compactSubtitle = computeCompactSubtitle(entries, leadingCount);
+  const inlineChips = !compactHeader && filter.hasFilters ? filter.strip() : null;
+  const docked = useIsDockedChrome();
+  const resolvedSubtitle = compactHeader ? compactSubtitle : subtitleText;
+  const resolvedTitle = compactHeader ? (compactTitle ?? title) : title;
+  const hasInlineChips = Boolean(inlineChips);
+  const modalTitleContent = useMemo(() => {
+    if (threadTitle) {
+      return (
+        <View
+          style={[
+            styles.modalThreadTitleStack,
+            hasInlineChips && styles.modalThreadTitleStackWithChips,
+          ]}
+        >
+          <View style={styles.modalThreadTitleRow}>
+            <Text style={styles.modalHeaderTitle} numberOfLines={1}>
+              {title}
+            </Text>
+            {resolvedSubtitle ? (
+              <Text style={styles.modalHeaderSubtitle} numberOfLines={1}>
+                {resolvedSubtitle}
+              </Text>
+            ) : null}
+          </View>
+          <Text
+            style={styles.modalHeaderThreadName}
+            numberOfLines={1}
+            testID={`${testID}-thread-title`}
+          >
+            {threadTitle}
+          </Text>
+        </View>
+      );
+    }
+    if (!compactHeader) return undefined;
+    // Keep the compact global title ("All questions") intact and let only the count shrink.
+    return (
+      <View style={styles.modalThreadTitleRow}>
+        <Text style={styles.modalHeaderTitle} numberOfLines={1}>
+          {resolvedTitle}
+        </Text>
+        {resolvedSubtitle ? (
+          <Text style={styles.modalHeaderSubtitle} numberOfLines={1}>
+            {resolvedSubtitle}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }, [compactHeader, hasInlineChips, resolvedSubtitle, resolvedTitle, testID, threadTitle, title]);
+  const resolvedHeaderActions = useMemo(() => {
+    const showInlineFilter = !docked && searchable;
+    if (!showInlineFilter && !headerActions) return undefined;
+    return (
+      <>
+        {showInlineFilter ? (
+          <ModalFilterField
+            value={filterText}
+            onChangeText={setFilterText}
+            testID={`${testID}-search`}
+          />
+        ) : null}
+        {headerActions}
+      </>
+    );
+  }, [docked, filterText, headerActions, searchable, testID]);
   const header = useMemo(
     () => ({
       layout: "compact" as const,
-      leading: MODAL_ICON,
-      // A phone's row has room for the name and one count; the cards carry the rest.
-      title: compact ? "Questions" : title,
-      subtitle: compact ? `${entries.length + leadingCount} waiting` : subtitleText,
+      leading: docked ? MODAL_ICON_DOCKED : MODAL_ICON_STANDARD,
+      // Thread modals show the thread name under Questions; global modals keep "All questions"
+      // on narrow headers so thread-specific and global views are always distinct.
+      title: threadTitle ? `${title} · ${threadTitle}` : resolvedTitle,
+      ...(modalTitleContent ? { titleContent: modalTitleContent } : { subtitle: resolvedSubtitle }),
       ...(inlineChips ? { inline: inlineChips } : {}),
-      ...(headerActions ? { actions: headerActions } : {}),
-      ...(searchable
+      ...(resolvedHeaderActions ? { actions: resolvedHeaderActions } : {}),
+      // Strata (docked) keeps its original toggleable header search.
+      ...(docked && searchable
         ? {
             search: {
               placeholder: "Filter questions",
@@ -1004,15 +1915,16 @@ export function ExpandedOpenQuestionsModal({
         : {}),
     }),
     [
-      compact,
-      entries.length,
+      docked,
       filterResetKey,
-      headerActions,
       inlineChips,
-      leadingCount,
+      modalTitleContent,
+      resolvedHeaderActions,
+      resolvedSubtitle,
+      resolvedTitle,
       searchable,
-      subtitleText,
       testID,
+      threadTitle,
       title,
     ],
   );
@@ -1034,7 +1946,9 @@ export function ExpandedOpenQuestionsModal({
     <AdaptiveModalSheet
       visible={visible}
       onClose={onClose}
+      onEscape={docked ? undefined : handleModalEscape}
       header={header}
+      compactFullScreen
       snapPoints={FULL_SHEET_SNAP_POINTS}
       desktopMaxWidth={1680}
       desktopHeight="100%"
@@ -1048,6 +1962,7 @@ export function ExpandedOpenQuestionsModal({
         serverId={serverId}
         entries={entries}
         answered={answered}
+        postponedOpen={postponedOpen}
         answeredOpen={answeredOpen}
         answeredOrigins={answeredOrigins}
         sendingScope={sendingScope}
@@ -1058,6 +1973,7 @@ export function ExpandedOpenQuestionsModal({
         filterText={filterText}
         onResetFilterText={resetFilterText}
         filter={filter}
+        headerShowsFilters={Boolean(inlineChips)}
         testID={testID}
       />
     </AdaptiveModalSheet>
@@ -1072,6 +1988,55 @@ const styles = StyleSheet.create((theme) => ({
     gap: 0,
     flex: 1,
     minHeight: 0,
+  },
+  modalThreadTitleStack: {
+    flexShrink: 1,
+    minWidth: 0,
+    justifyContent: "center",
+  },
+  // Cap the title column when inline filter chips share the row so long thread names never hide them.
+  modalThreadTitleStackWithChips: {
+    maxWidth: 360,
+  },
+  modalThreadTitleRow: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: theme.spacing[2],
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  modalHeaderTitle: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+    flexShrink: 0,
+  },
+  modalHeaderSubtitle: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+    flexShrink: 1,
+  },
+  modalHeaderThreadName: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+    marginTop: 1,
+  },
+  modalFilterField: {
+    ...(isWeb ? {} : { flex: 0 }),
+    flexGrow: 0,
+    flexBasis: "auto",
+    flexShrink: 1,
+    width: { xs: 112, md: 180 },
+    minWidth: 96,
+    paddingVertical: theme.spacing[1],
+    paddingHorizontal: theme.spacing[3],
+    gap: theme.spacing[1.5],
+    borderRadius: theme.borderRadius.full,
+    backgroundColor: theme.colors.surface2,
+  },
+  // Give phone typing room when focused or non-empty while keeping the desktop width steady.
+  modalFilterFieldActive: {
+    width: { xs: 156, md: 180 },
   },
   root: {
     flex: 1,
@@ -1124,9 +2089,9 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
   },
   rail: {
-    width: 300,
+    width: RAIL_WIDTH,
     flexShrink: 0,
-    borderRightWidth: 1,
+    borderRightWidth: theme.docked ? 1 : 0,
     borderRightColor: theme.colors.divider,
     backgroundColor: theme.colors.surface0,
     minHeight: 0,
@@ -1178,6 +2143,12 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundExtraMuted,
     fontSize: theme.fontSize.sm,
   },
+  railFlush: { paddingLeft: 0 },
+  standaloneActions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    paddingHorizontal: theme.spacing[2],
+  },
   indexBadge: {
     minWidth: 22,
     height: 22,
@@ -1221,12 +2192,24 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.medium,
   },
   // Phones give the question the screen: a narrow gutter, and the first card starts at the top.
+  // On wide standard themes, match the left rail's spacing[3] top inset so both columns align.
   mainContent: {
     padding: { xs: theme.spacing[2], md: theme.spacing[4] },
+    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.docked ? theme.spacing[4] : theme.spacing[3],
+    },
     paddingBottom: theme.spacing[8],
+  },
+  mainContentCentered: {
+    flexGrow: 1,
   },
   mainContentWithPager: {
     padding: { xs: theme.spacing[2], md: theme.spacing[4] },
+    paddingTop: {
+      xs: theme.spacing[2],
+      md: theme.docked ? theme.spacing[4] : theme.spacing[3],
+    },
     // Clears the floating pager, so the last card's buttons are never under it.
     paddingBottom: theme.spacing[16],
   },
@@ -1264,6 +2247,18 @@ const styles = StyleSheet.create((theme) => ({
     width: "100%",
     gap: { xs: theme.spacing[2], md: theme.spacing[4] },
   },
+  mainInnerGrow: {
+    flexGrow: 1,
+  },
+  emptyCenterWrap: {
+    flexGrow: 1,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  emptyHalfWrap: {
+    justifyContent: "center",
+    alignItems: "center",
+  },
   decisionCard: {
     borderRadius: theme.borderRadius.lg,
     borderWidth: 1,
@@ -1276,20 +2271,58 @@ const styles = StyleSheet.create((theme) => ({
   decisionCardActive: {
     borderColor: theme.appearance ? "transparent" : theme.colors.accent,
   },
-  emptyBox: {
+  filterEmptyBox: {
+    width: "100%",
+    maxWidth: 460,
+    alignSelf: "center",
     paddingVertical: theme.spacing[8],
     paddingHorizontal: theme.spacing[4],
     alignItems: "center",
-    gap: theme.spacing[3],
+    gap: theme.spacing[4],
+  },
+  emptyBox: {
+    width: "100%",
+    maxWidth: 520,
+    alignSelf: "center",
+    paddingTop: { xs: theme.spacing[12], md: theme.spacing[24] },
+    paddingBottom: { xs: theme.spacing[12], md: theme.spacing[20] },
+    paddingHorizontal: theme.spacing[4],
+    alignItems: "center",
+    gap: theme.spacing[6],
+  },
+  emptyBoxBalanced: {
+    paddingTop: { xs: theme.spacing[12], md: theme.spacing[20] },
+    paddingBottom: { xs: theme.spacing[12], md: theme.spacing[20] },
+  },
+  emptyCopy: {
+    alignItems: "center",
+    gap: theme.spacing[2],
   },
   emptyTitle: {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize.lg,
+    fontWeight: theme.fontWeight.semibold,
+    textAlign: "center",
+  },
+  emptySubtitle: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.base,
     textAlign: "center",
   },
   answeredSection: {
-    borderTopWidth: 1,
+    borderTopWidth: theme.docked ? 1 : 0,
     borderTopColor: theme.colors.divider,
     paddingTop: theme.spacing[2],
+  },
+  collapsibleHeader: {
+    paddingTop: theme.spacing[1],
+    alignItems: "flex-start",
+  },
+  collapsibleToggle: {
+    marginLeft: theme.spacing[1],
+  },
+  postponedCards: {
+    paddingTop: theme.spacing[2],
+    gap: { xs: theme.spacing[2], md: theme.spacing[4] },
   },
 }));

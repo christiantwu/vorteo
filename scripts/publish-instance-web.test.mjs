@@ -225,6 +225,16 @@ function linkedManifest(html) {
   return link[1];
 }
 
+/** Every manifest the page can switch its link to, from the table in index.html. */
+function switchableManifests(html) {
+  const table = /\/\/ install-manifests:start\n([\s\S]*?)\/\/ install-manifests:end/.exec(html);
+  assert.ok(table, "index.html must list the install manifests");
+  const manifests = runInNewContext(`${table[1]}; INSTALL_MANIFESTS`);
+  return Object.values(manifests)
+    .flat()
+    .map((hash) => `manifest-vorteo-${hash}.json`);
+}
+
 async function publicManifests() {
   const names = await fs.readdir(publicDir);
   return names.filter((name) => name.startsWith("manifest-vorteo-") && name.endsWith(".json"));
@@ -243,6 +253,16 @@ test("the web manifest link preserves the PWA overlay and resolves its icons", a
   for (const { src } of manifest.icons) {
     assert.match(src, /^\/vorteo-icon-(192|512)-[0-9a-f]{12}\.png$/);
     assert.ok((await fs.stat(path.join(publicDir, src))).isFile(), src);
+  }
+  // A theme or full-screen copy that differed in anything else would install a second app.
+  const varies = new Set(["theme_color", "background_color", "display"]);
+  const identity = (value) =>
+    Object.fromEntries(Object.entries(value).filter(([key]) => !varies.has(key)));
+  const switchable = switchableManifests(html);
+  assert.ok(switchable.includes(name), "the default link must be one of the listed manifests");
+  for (const other of switchable) {
+    const copy = JSON.parse(await fs.readFile(path.join(publicDir, other), "utf8"));
+    assert.deepEqual(identity(copy), identity(manifest), other);
   }
 });
 
@@ -290,7 +310,9 @@ for (const [label, fixtureBytes, sha256] of [
       linkedManifest(await fs.readFile(path.join(f.destination, "index.html"), "utf8")),
       name,
     );
-    assert.deepEqual(await fs.readFile(path.join(f.destination, name)), files[name]);
+    for (const listed of [name, ...switchableManifests(html)]) {
+      assert.deepEqual(await fs.readFile(path.join(f.destination, listed)), files[listed], listed);
+    }
     assert.equal(await fs.readFile(retiredPath, "utf8"), fixtureBytes);
   });
 }
@@ -1004,6 +1026,12 @@ test("prepared primary builds bind the checkout, dependencies and committed snap
   await fs.writeFile(path.join(root, "packages/client/src/index.ts"), "changed\n");
   await assert.rejects(claimed.verify(), /drifted/);
   await fs.writeFile(path.join(root, "packages/client/src/index.ts"), "export {};\n");
+  // A build script committed after the outputs were recorded makes them stale.
+  const manifest = path.join(root, "packages/client/package.json");
+  await fs.writeFile(manifest, JSON.stringify({ name: "client", scripts: { build: "new" } }));
+  git(root, ["commit", "-qam", "new build script"]);
+  await assert.rejects(claimPreparedWebBuild(options), /evidence required/);
+  git(root, ["reset", "-q", "--hard", sourceCommit]);
   await fs.writeFile(path.join(root, "node_modules/.package-lock.json"), '{"changed":true}');
   await assert.rejects(claimed.verify(), /dependencies changed/);
   await claimed.release();

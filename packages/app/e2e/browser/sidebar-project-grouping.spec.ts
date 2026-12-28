@@ -5,16 +5,12 @@ import {
   beginWorkspaceFromProject,
   createWorkspaceWithoutAgent,
   expectProjectContainsWorkspaces,
-  expectProjectSettingsName,
   expectProjectWorkspaceCountForHost,
   expectSeparateProjects,
-  openGroupedProjectSettings,
   openGroupedProjectWorkspace,
   expectWorkspaceHost,
-  openProjectsForSettingsHost,
   openProjectDirectory,
   openProjectDirectoryWithHosts,
-  renameProject,
   selectWorkspaceHost,
 } from "../support/helpers/project-grouping";
 import {
@@ -47,6 +43,7 @@ interface ProjectDirectoryScenario {
 }
 
 interface CreatedProject {
+  directoryName: string;
   projectId: string;
   serverId: string;
   workspaceId: string;
@@ -54,7 +51,7 @@ interface CreatedProject {
 }
 
 interface GroupedProjectScenario extends ProjectDirectoryScenario {
-  workspaces: CreatedProject[];
+  workspaces: [CreatedProject, CreatedProject];
 }
 
 async function createProject(
@@ -77,6 +74,7 @@ async function createProject(
     await client.renameProject(created.workspace.projectId, input.projectName);
   }
   return {
+    directoryName: path.basename(input.projectPath),
     projectId: created.workspace.projectId,
     serverId: input.serverId,
     workspaceId: created.workspace.id,
@@ -408,35 +406,13 @@ test.describe("Sidebar project grouping", () => {
     ]);
   });
 
-  // Product regression, reported to Builds on 2026-10-25: since the single settings page
-  // (537b619e2) Projects lists only the installation's first host, so a second host's project
-  // settings are unreachable. Remove the fixme once other hosts' projects are listed and labelled.
-  test.fixme("renames only the selected host's grouped project", async ({
-    page,
-    crossHostProject,
-  }) => {
-    await openScenario(page, crossHostProject);
-    await openGroupedProjectSettings(page, {
-      serverId: getServerId(),
-      projectName: GROUPED_PROJECT_NAME,
-    });
-    await renameProject(page, "Primary-only project name");
-    await expectProjectSettingsName(page, "Primary-only project name");
-    const secondaryHost = crossHostProject.hosts[0];
-    if (!secondaryHost) throw new Error("Expected a secondary host");
-    await openProjectsForSettingsHost(page, {
-      serverId: secondaryHost.serverId,
-      projectName: GROUPED_PROJECT_NAME,
-    });
-    await expectProjectSettingsName(page, GROUPED_PROJECT_NAME);
-  });
-
   test("creates a workspace on the selected host from a grouped project", async ({
     page,
     crossHostProject,
   }) => {
     await openScenario(page, crossHostProject);
-    await beginWorkspaceFromProject(page, GROUPED_PROJECT_NAME);
+    const [primary] = crossHostProject.workspaces;
+    await beginWorkspaceFromProject(page, GROUPED_PROJECT_NAME, primary.directoryName);
     await selectWorkspaceHost(page, SECONDARY_HOST_LABEL);
     await createWorkspaceWithoutAgent(page);
     await expectProjectWorkspaceCountForHost(page, {
@@ -450,8 +426,9 @@ test.describe("Sidebar project grouping", () => {
     crossHostProject,
   }) => {
     await openScenario(page, crossHostProject);
+    const [primary, secondary] = crossHostProject.workspaces;
     await openGroupedProjectWorkspace(page, GROUPED_PROJECT_NAME, "Secondary workspace");
-    await beginWorkspaceFromProject(page, GROUPED_PROJECT_NAME);
+    await beginWorkspaceFromProject(page, GROUPED_PROJECT_NAME, secondary.directoryName);
     await expectWorkspaceHost(page, SECONDARY_HOST_LABEL);
     await createWorkspaceWithoutAgent(page);
     await expectProjectWorkspaceCountForHost(page, {
@@ -461,7 +438,7 @@ test.describe("Sidebar project grouping", () => {
     });
 
     await openGroupedProjectWorkspace(page, GROUPED_PROJECT_NAME, "Primary workspace");
-    await beginWorkspaceFromProject(page, GROUPED_PROJECT_NAME);
+    await beginWorkspaceFromProject(page, GROUPED_PROJECT_NAME, primary.directoryName);
     await expectWorkspaceHost(page, PRIMARY_HOST_LABEL);
     await createWorkspaceWithoutAgent(page);
     await expectProjectWorkspaceCountForHost(page, {

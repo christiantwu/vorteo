@@ -31,6 +31,7 @@ import { MaintenanceDashboard } from "./maintenance-dashboard";
 import { RecoveryBookmark } from "./recovery-bookmark";
 import { MaintenanceProvisioning } from "./maintenance-provisioning";
 import { ClaimedRepairProvisioning } from "./claimed-repair-provisioning";
+import { useCoordinatorDecisions } from "./use-coordinator-decisions";
 import { SettingsExpansion } from "@/components/settings/settings-expansion";
 import { SettingsInfoTip, SettingsRow } from "@/components/settings";
 import { NestedSettingsRows } from "@/components/settings/row-density";
@@ -116,10 +117,7 @@ import { confirmDialog } from "@/utils/confirm-dialog";
 import { JoinedField } from "@/components/settings/joined-field";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { CountBadge } from "@/components/ui/count-badge";
 import { Alert } from "@/components/ui/alert";
-import { SidebarSectionButton } from "@/agent-stream/card-disclosure";
-import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { useTranslation } from "react-i18next";
 
 import { getHostRuntimeStore, useHostRegistryLoaded } from "@/runtime/host-runtime";
@@ -150,6 +148,7 @@ import { SourceUpgradesCard } from "./source-upgrades-card";
 import { CoordinatorSettingsCard } from "./coordinator-settings-card";
 import {
   InstallationPanelModel,
+  restartOwnerDetail,
   restartRequestSummary,
   restartForceDeadline,
   restartBlockingReason,
@@ -505,13 +504,13 @@ function CoordinatorMaintenanceReviews() {
   const recovery = getPreclaimRecoveryPanel();
   const claimedRecovery = getClaimedRecoveryPanel();
   return (
-    <>
+    <View {...healthCardAnchorProps("host", "coordinator")}>
       <MaintenanceProvisioning />
       <ClaimedRepairProvisioning />
       {claimedRecovery ? <ClaimedRecoveryReview model={claimedRecovery} /> : null}
       {recovery ? <PreclaimRecoveryReview model={recovery} /> : null}
       {bootstrap ? <BootstrapReview model={bootstrap} /> : null}
-    </>
+    </View>
   );
 }
 
@@ -988,6 +987,7 @@ function WaitingItems({
           key={job.id}
           label={restartTargetLabel(job)}
           job={job}
+          detail={restartOwnerDetail(job)}
           status={restartStatus(job).label}
         />
       ))}
@@ -1456,10 +1456,12 @@ const DECIDED_STATUS: Record<string, string> = {
 function DecidedLine({
   label,
   job,
+  detail = job.detail,
   status,
 }: {
   label: string;
   job: { id: string; status: string; detail?: string };
+  detail?: string;
   /** Overrides the plain status word, such as a restart's own status label. */
   status?: string;
 }) {
@@ -1469,7 +1471,7 @@ function DecidedLine({
       <Text style={settingsStyles.rowTitle}>
         {`${label}: ${status ?? DECIDED_STATUS[job.status] ?? job.status}`}
       </Text>
-      {finished && job.detail ? <Text style={styles.text}>{job.detail}</Text> : null}
+      {finished && detail ? <Text style={styles.text}>{detail}</Text> : null}
     </View>
   );
 }
@@ -1749,7 +1751,7 @@ export function DaemonAutomationControl({
           Your earlier Host-only permission still applies. System services need their own.
         </Text>
       ) : null}
-      <CardStatus message={error ?? state.notice} error={Boolean(error)} />
+      <CardStatus message={error ?? state.notice} error={Boolean(error) || state.noticeFailed} />
       <View style={settingsStyles.rowBorder}>
         <RequestReadiness status={state.maintenanceStatus} />
       </View>
@@ -1884,6 +1886,7 @@ export function RestartRequest({
 }) {
   const status = restartBadge(job, historical, dismissed);
   const summary = restartRepairGuidance(job) ?? restartRequestSummary(job);
+  const detail = restartOwnerDetail(job);
   const source = Boolean(job.update || job.sourceBatch);
   useEffect(() => {
     if (!linked || !isWeb) return;
@@ -1912,15 +1915,66 @@ export function RestartRequest({
             ? " The approved update is being built and installed."
             : null}
         </Text>
-        {job.detail && job.detail !== summary ? (
+        {detail && detail !== summary ? (
           <Text selectable style={job.status === "failed" ? styles.error : styles.text}>
-            {job.detail}
+            {detail}
           </Text>
         ) : null}
         <RestartDismiss job={job} model={model} busy={busy} dismissible={dismissible} />
         <RestartDetails job={job} />
         {showActions ? (
           <RestartActions job={job} model={model} busy={busy} historical={historical} />
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+/**
+ * A restart request still recorded for a retired container. The app no longer restarts that
+ * container, so the owner can only clear the request, never approve it.
+ */
+export function RetiredContainerRequest({
+  job,
+  model,
+  busy,
+}: {
+  job: RestartJob;
+  model: InstallationPanelModel;
+  busy: boolean;
+}) {
+  const cancellable =
+    job.status === "pending" || (job.status === "approved" && Boolean(job.whenIdle));
+  // "Approval needed" would ask for the one thing this card cannot do.
+  const status =
+    job.status === "pending"
+      ? { label: "Left over", variant: "warning" as const }
+      : restartStatus(job);
+  const cancel = useCallback(() => {
+    void model.decide(job, job.status === "pending" ? "reject" : "cancel");
+  }, [job, model]);
+  return (
+    <View style={settingsStyles.rowBorder} testID={`retired-container-request-${job.id}`}>
+      <View style={styles.cardBody}>
+        <View style={styles.requestHeader}>
+          <Text style={settingsStyles.rowTitle}>{restartTargetLabel(job)}</Text>
+          <StatusBadge {...status} />
+        </View>
+        <Text style={styles.text}>
+          {`This app no longer restarts the container, so the request can't be approved here. ${job.reason}`}
+        </Text>
+        <RestartDismiss
+          job={job}
+          model={model}
+          busy={busy}
+          dismissible={job.status === "failed" && Boolean(model.getState().healthDismissals)}
+        />
+        {cancellable ? (
+          <ActionFooter style={styles.actions}>
+            <Button variant="outline" disabled={busy} onPress={cancel}>
+              Cancel request
+            </Button>
+          </ActionFooter>
         ) : null}
       </View>
     </View>
@@ -3496,13 +3550,6 @@ export function useRestartsAwaitingApproval(): number {
   return state.unlocked ? state.pendingJobs.length : (state.restartSummary?.requested ?? 0);
 }
 
-/** The warning icon of the "System needs attention" sidebar button. */
-const SYSTEM_ATTENTION_ICON = <TaskCardIcon kind="systemAttention" size={14} />;
-const ThemedCircleDot = withUnistyles(CircleDot, (theme) => ({
-  color: theme.colors.foregroundMuted,
-}));
-const CALM_SYSTEM_ICON = <ThemedCircleDot size={14} testID="system-attention-calm-icon" />;
-
 export function InstallationRestartBanner({
   placement = "sidebar",
   onBeforeNavigate,
@@ -3511,53 +3558,10 @@ export function InstallationRestartBanner({
   onBeforeNavigate?: () => void;
 }) {
   const model = useInstallationSystemModel();
-  // The wide sidebar shows a button that opens the System health list; the collapsed rail
-  // shows only its icon. The floating placement renders nothing.
-  if (!model || placement === "floating") return null;
-  return placement === "rail" ? (
-    <SystemAttentionNoticeBody model={model} onBeforeNavigate={onBeforeNavigate} />
-  ) : (
-    <SystemAttentionButton model={model} onBeforeNavigate={onBeforeNavigate} />
-  );
-}
-
-/**
- * The System button in the wide sidebar: one button, with its count, to System health. "System"
- * with a calm mark while only decisions wait; "System needs attention" with the warning icon when
- * something is a fault.
- */
-function SystemAttentionButton({
-  model,
-  onBeforeNavigate,
-}: {
-  model: InstallationPanelModel;
-  onBeforeNavigate?: () => void;
-}) {
-  const open = useOpenSystemHealth(onBeforeNavigate);
-  const { count, fault, title, label } = useSystemAttention(model);
-  const badge = useMemo(
-    () => (
-      <CountBadge
-        count={count}
-        label={String(count)}
-        accessibilityLabel={label}
-        testID="installation-restart-banner-count"
-      />
-    ),
-    [count, label],
-  );
-  if (!count) return null;
-  return (
-    <SidebarSectionButton
-      icon={fault ? SYSTEM_ATTENTION_ICON : CALM_SYSTEM_ICON}
-      title={title}
-      count={badge}
-      accessibilityLabel={label}
-      accessibilityHint="Opens the System health list"
-      onPress={open}
-      testID="installation-restart-banner"
-    />
-  );
+  // The collapsed rail shows the System icon. The wide sidebar lists every System item as a row
+  // of its Questions list instead, and the floating placement renders nothing.
+  if (!model || placement !== "rail") return null;
+  return <SystemAttentionNoticeBody model={model} onBeforeNavigate={onBeforeNavigate} />;
 }
 
 /**
@@ -3571,9 +3575,15 @@ export function useSystemAttention(model: InstallationPanelModel | null) {
   const client = useInstallationOwnerClient();
   const upgrades = useInstallationUpgradeStatus(client);
   const extras = useHealthExtrasCount();
-  const items = systemHealthItems(state, upgradesStillOpen(upgrades.data), upgrades.data);
+  const coordinator = useCoordinatorDecisions();
+  const items = [
+    ...coordinator,
+    ...systemHealthItems(state, upgradesStillOpen(upgrades.data), upgrades.data),
+  ];
   const { count, fault, title, label } = systemAttentionSummary(items, extras);
-  return { items, count, fault, title, label, locked: !state?.unlocked };
+  // Access unlocks before the first refresh fills the lists; until then a missing item says nothing.
+  const loaded = Boolean(state?.unlocked && state.lastUpdatedAt);
+  return { items, count, fault, title, label, locked: !state?.unlocked, loaded };
 }
 
 /** Opens the System health list: an open settings page jumps there, else it is navigated to. */

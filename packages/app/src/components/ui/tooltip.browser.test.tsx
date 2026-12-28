@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { Pressable, Text, View } from "react-native";
@@ -21,6 +21,22 @@ function Harness({ open }: { open?: boolean }) {
         <Pressable testID="tooltip-trigger" style={triggerStyle}>
           <Text>Details</Text>
         </Pressable>
+      </TooltipTrigger>
+      <TooltipContent>
+        <TooltipText label="Details" description="Conversation information" />
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** Pressing swaps the icon under the mouse, as Toggle replace does in Find. */
+function IconSwapHarness() {
+  const [on, setOn] = useState(false);
+  const toggle = useCallback(() => setOn((value) => !value), []);
+  return (
+    <Tooltip delayDuration={50}>
+      <TooltipTrigger testID="tooltip-trigger" style={triggerStyle} onPress={toggle}>
+        <View key={String(on)} style={iconBoxStyle} testID={on ? "icon-on" : "icon-off"} />
       </TooltipTrigger>
       <TooltipContent>
         <TooltipText label="Details" description="Conversation information" />
@@ -74,17 +90,40 @@ describe("Tooltip portal cleanup", () => {
     await expectRemoved();
   });
 
-  it("stays open when an unrelated region scrolls and closes when its own page scrolls", async () => {
+  it("stays open while scrolling leaves its trigger in place and closes once it moves", async () => {
     const elsewhere = document.createElement("div");
     document.body.append(elsewhere);
+    container.style.cssText = "position: relative; height: 400px; overflow: auto";
+    // A chat grows above the card at its end and follows, so the card keeps its place.
+    const chat = document.createElement("div");
+    chat.style.cssText = "height: 1200px";
+    container.append(chat);
+    const content = document.createElement("div");
+    content.style.cssText = "position: relative; height: 400px";
+    container.append(content);
+    root = createRoot(content);
     flushSync(() => root.render(<Harness />));
-    await userEvent.hover(document.querySelector('[data-testid="tooltip-trigger"]')!);
+    const trigger = document.querySelector('[data-testid="tooltip-trigger"]')!;
+    const scrolled = () =>
+      new Promise((resolve) => container.addEventListener("scroll", resolve, { once: true }));
+    container.scrollTop = container.scrollHeight;
+    await scrolled();
+    await userEvent.hover(trigger);
     await expectVisible();
     elsewhere.dispatchEvent(new Event("scroll"));
+    const top = trigger.getBoundingClientRect().top;
+    for (const height of [1300, 1400]) {
+      const delivered = scrolled();
+      chat.style.height = `${height}px`;
+      container.scrollTop = container.scrollHeight;
+      await delivered;
+    }
+    expect(trigger.getBoundingClientRect().top).toBe(top);
     await new Promise((resolve) => setTimeout(resolve, 100));
     await nextFrame();
     expect(document.querySelectorAll('[role="tooltip"]').length).toBe(1);
-    document.dispatchEvent(new Event("scroll"));
+    // Still under the pointer, so only the scroll can close it.
+    container.scrollTop -= 5;
     await expectRemoved();
   });
 
@@ -121,6 +160,40 @@ describe("Tooltip portal cleanup", () => {
     await expectRemoved();
     expect(document.activeElement).toBe(trigger);
   });
+
+  it("stays away after a click that swaps the icon until the mouse comes back", async () => {
+    flushSync(() => root.render(<IconSwapHarness />));
+    const trigger = document.querySelector('[data-testid="tooltip-trigger"]')!;
+    await userEvent.hover(trigger);
+    await expectVisible();
+    await userEvent.click(trigger);
+    await expect.poll(() => document.querySelector('[data-testid="icon-on"]')).not.toBeNull();
+    await expectRemoved();
+    // Well past the hover delay: the browser reports the mouse as entering the new icon.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(document.querySelectorAll('[role="tooltip"]').length).toBe(0);
+    await userEvent.unhover(trigger);
+    await userEvent.hover(trigger);
+    await expectVisible();
+  });
+
+  it("comes back after a press when the browser never reports the mouse as leaving", async () => {
+    flushSync(() => root.render(<IconSwapHarness />));
+    const trigger = document.querySelector('[data-testid="tooltip-trigger"]')!;
+    await userEvent.hover(trigger);
+    await expectVisible();
+    await userEvent.click(trigger);
+    await expectRemoved();
+    // As when the icon under the mouse is replaced just before the mouse moves away.
+    const lost = ["pointerout", "pointerleave", "mouseout", "mouseleave"];
+    const swallow = (event: Event) => event.stopImmediatePropagation();
+    for (const type of lost) window.addEventListener(type, swallow, true);
+    await userEvent.unhover(trigger);
+    for (const type of lost) window.removeEventListener(type, swallow, true);
+    await userEvent.hover(trigger);
+    await expectVisible();
+  });
+
   it("keeps a disabled button inert while its wrapper exposes hover and keyboard guidance", async () => {
     const press = vi.fn();
     const longPress = vi.fn();

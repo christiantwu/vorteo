@@ -16,7 +16,13 @@ import type {
   StepToStop,
 } from "../engine/driver.js";
 import { normalOutcomes } from "../graph/schema.js";
-import type { RunStart, StepLink, Ticket, TroubleAnswer } from "../record/moves.js";
+import {
+  questionAgentIdOf,
+  type RunStart,
+  type StepLink,
+  type Ticket,
+  type TroubleAnswer,
+} from "../record/moves.js";
 
 interface Target {
   run: RunStart;
@@ -84,6 +90,10 @@ function questionId(...parts: (string | number)[]) {
 
 function stepKey({ runId }: RunStart, ticket: Ticket) {
   return questionId(runId, "step", ticket.place, ticket.try, ticket.attempt);
+}
+
+function troubleKey({ runId }: RunStart, askedN: number) {
+  return questionId(runId, "trouble", askedN);
 }
 
 function troubleChoices({ options, paths }: QuestionToAsk) {
@@ -219,7 +229,8 @@ export function createOwnerQuestions({ host, loadGraph, report, onProblem }: Own
   /** False when the driver refused the answer, so the question is still owed one. */
   async function deliver(prompt: Prompt, selected: string, note: string): Promise<boolean> {
     if (selected === STOP.id) {
-      await report.stop(prompt.run.runId);
+      // Every question goes to the owner, so this is the owner's choice.
+      await report.stop(prompt.run.runId, { kind: "owner" });
       return true;
     }
     const choice = prompt.choices.find((item) => item.id === selected);
@@ -282,6 +293,11 @@ export function createOwnerQuestions({ host, loadGraph, report, onProblem }: Own
   async function showOrStop(prompt: Prompt, changedId?: string): Promise<Shown> {
     const { runId } = prompt.run;
     try {
+      if (questionAgentIdOf(prompt.run) === null) {
+        throw new OwnerUnreachableError(
+          "This service-owned run has no thread to ask its owner through.",
+        );
+      }
       return await show(prompt, changedId);
     } catch (error) {
       const unanswered: Shown = { questionId: prompt.key, answer: null };
@@ -306,7 +322,7 @@ export function createOwnerQuestions({ host, loadGraph, report, onProblem }: Own
 
   const unsubscribe = host.onChange(async (agentId, id) => {
     const prompt = watching.get(id);
-    if (!prompt || prompt.run.startedBy.agentId !== agentId) return;
+    if (!prompt || questionAgentIdOf(prompt.run) !== agentId) return;
     await inTurn(prompt.run, async () => {
       if (watching.get(id) === prompt) await follow(prompt, id);
     }).catch(() => {
@@ -326,7 +342,7 @@ export function createOwnerQuestions({ host, loadGraph, report, onProblem }: Own
       const question = `What should happen next in “${graph.name}”?`;
       await follow({
         run,
-        key: questionId(run.runId, "trouble", askedN),
+        key: troubleKey(run, askedN),
         question,
         why: summary ? `${why}\n\n${summary}` : why,
         choices: troubleChoices(input),
@@ -363,8 +379,14 @@ export function createOwnerQuestions({ host, loadGraph, report, onProblem }: Own
       for (const [answered, runId] of delivered) {
         if (runId === run.runId && (!key || answered === key)) delivered.delete(answered);
       }
-      await host.withdraw(run, key);
+      if (questionAgentIdOf(run) !== null) await host.withdraw(run, key);
     });
+  }
+
+  /** The page of the question that is open now, or null when it is not open. */
+  function openPage(key: string): string | null {
+    for (const [id, prompt] of watching) if (prompt.key === key) return id;
+    return null;
   }
 
   async function close() {
@@ -380,6 +402,8 @@ export function createOwnerQuestions({ host, loadGraph, report, onProblem }: Own
     check,
     askYou,
     close,
+    openStepQuestion: (run: RunStart, ticket: Ticket) => openPage(stepKey(run, ticket)),
+    openTroubleQuestion: (run: RunStart, askedN: number) => openPage(troubleKey(run, askedN)),
     stop: ({ run, ticket }: StepToStop) => withdraw(run, stepKey(run, ticket)),
     runEnded: (run: RunStart) => withdraw(run),
   };

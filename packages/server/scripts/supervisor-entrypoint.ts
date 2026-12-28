@@ -12,6 +12,7 @@ import {
 } from "../src/server/pid-lock.js";
 import { resolvePaseoHome } from "../src/server/paseo-home.js";
 import { daemonLogPath } from "../src/server/daemon-instance.js";
+import { readDesktopCredentialFromStdin } from "../src/server/local-credential.js";
 import { resolveManagedWorker } from "./managed-release.js";
 import { writePrivateFileAtomicSync } from "../src/server/private-files.js";
 import { PRIVATE_FILE_MODE } from "../src/server/private-files.js";
@@ -130,6 +131,9 @@ async function main(): Promise<void> {
   }
   const controllerLifetimeFd = parseControllerLifetimeFd(process.env.PASEO_CONTROLLER_LIFETIME_FD);
   const config = parseConfig(process.argv.slice(2));
+  const desktopOwnerCredential = await readDesktopCredentialFromStdin({
+    desktopManaged: process.env.PASEO_DESKTOP_MANAGED === "1",
+  });
   if (config.devMode && process.env.PASEO_MANAGED_RELEASE_LINK)
     throw new Error("Managed releases cannot use source dev mode");
   const workerEntry = config.devMode ? resolveDevWorkerEntry() : resolveWorkerEntry();
@@ -208,6 +212,7 @@ async function main(): Promise<void> {
   const supervisor = runSupervisor({
     cooperativeMailbox,
     controllerLifetimeFd,
+    desktopOwnerCredential,
     name: "DaemonRunner",
     startupMessage: "Starting daemon worker (IPC restart and crash restart enabled)",
     resolveWorkerEntry: () => (config.devMode ? workerEntry : resolveWorkerEntry()),

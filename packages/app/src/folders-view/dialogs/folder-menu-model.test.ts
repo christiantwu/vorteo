@@ -79,7 +79,7 @@ describe("folderMenuItems", () => {
       false,
       true,
       false,
-      ["new-folder", "focus", "rename", "move", "pin", "set-place", "space", "remove"],
+      ["new-folder", "focus", "rename", "move", "pin", "set-place", "own-actions", "remove"],
     ],
     [
       projectFolder,
@@ -87,7 +87,17 @@ describe("folderMenuItems", () => {
       false,
       true,
       true,
-      ["new-folder", "focus", "project-settings", "rename", "move", "pin", "set-place", "remove"],
+      [
+        "new-folder",
+        "focus",
+        "project-settings",
+        "rename",
+        "move",
+        "pin",
+        "set-place",
+        "own-actions",
+        "remove",
+      ],
     ],
     [
       goneSpaceFolder,
@@ -100,8 +110,8 @@ describe("folderMenuItems", () => {
   ])(
     "orders actions for %s when pinned=%s, hasPlace=%s, canFocus=%s and projectSettings=%s",
     (folderId, pinned, hasPlace, canFocus, projectSettings, expected) => {
-      const space = listedSpaces.has(folderId);
-      expect(folderMenuItems({ pinned, hasPlace, canFocus, space, projectSettings })).toEqual(
+      const ownActions = projectSettings || listedSpaces.has(folderId);
+      expect(folderMenuItems({ pinned, hasPlace, canFocus, ownActions, projectSettings })).toEqual(
         expected,
       );
     },
@@ -135,6 +145,37 @@ describe("folderMenuItems", () => {
         collapsed: false,
       }),
     ).toEqual(["new-folder", "focus", "rename", "move", "pin", "set-place", "remove"]);
+  });
+
+  it("places New thread and Focus at the top of touch menus when canNewThread is set", () => {
+    expect(
+      folderMenuItems({
+        pinned: false,
+        hasPlace: false,
+        canFocus: true,
+        canNewThread: true,
+        hasChildren: true,
+        collapsed: true,
+      }),
+    ).toEqual([
+      "new-thread",
+      "focus",
+      "new-folder",
+      "expand",
+      "rename",
+      "move",
+      "pin",
+      "set-place",
+      "remove",
+    ]);
+    expect(
+      folderMenuItems({
+        pinned: false,
+        hasPlace: false,
+        canFocus: false,
+        canNewThread: true,
+      }),
+    ).toEqual(["new-thread", "new-folder", "rename", "move", "pin", "set-place", "remove"]);
   });
 });
 

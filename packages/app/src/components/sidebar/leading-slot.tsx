@@ -9,9 +9,18 @@ import {
   LayoutDashboard,
   Pin,
 } from "lucide-react-native";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { CAN_HOVER, groupHoverStyle } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
 import { MarkHint, type MarkExplanation } from "@/components/ui/mark-hint";
+import {
+  SIDEBAR_UNIFIED_FOLDER_SIZE,
+  SIDEBAR_UNIFIED_ICON_SIZE,
+  SIDEBAR_UNIFIED_ICON_STROKE,
+  SIDEBAR_UNIFIED_LEADING_SLOT,
+  sidebarNavCalmIconProps,
+  sidebarNavSelectedIconProps,
+} from "./icon-metrics";
 
 export type SidebarDisclosure = "expand" | "collapse" | null;
 
@@ -23,8 +32,22 @@ const ThemedFolder = withUnistyles(Folder);
 const ThemedPin = withUnistyles(Pin);
 const ThemedFactory = withUnistyles(Factory);
 const ThemedLayoutDashboard = withUnistyles(LayoutDashboard);
-const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-const calmColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundExtraMuted });
+const mutedColorMapping = (theme: Theme) =>
+  theme.docked
+    ? { size: 14, color: theme.colors.foregroundMuted }
+    : {
+        size: SIDEBAR_UNIFIED_FOLDER_SIZE,
+        strokeWidth: SIDEBAR_UNIFIED_ICON_STROKE,
+        color: theme.colors.foregroundMuted,
+      };
+const calmColorMapping = (theme: Theme) =>
+  theme.docked
+    ? { size: 14, color: theme.colors.foregroundExtraMuted }
+    : {
+        size: SIDEBAR_UNIFIED_FOLDER_SIZE,
+        strokeWidth: SIDEBAR_UNIFIED_ICON_STROKE,
+        color: theme.colors.foregroundExtraMuted,
+      };
 
 /**
  * Hover group a container row joins (alongside its own) so its leading slot follows CSS hover.
@@ -78,10 +101,13 @@ export function SidebarLeadingSlot({
 }
 
 function SidebarDisclosureChevron({ chevron }: { chevron: "expand" | "collapse" }) {
+  const docked = useIsDockedChrome();
+  const size = docked ? 14 : SIDEBAR_UNIFIED_FOLDER_SIZE;
+  const strokeWidth = docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE;
   if (chevron === "collapse") {
-    return <ChevronDown size={14} color="#9ca3af" />;
+    return <ChevronDown size={size} strokeWidth={strokeWidth} color="#9ca3af" />;
   }
-  return <ChevronRight size={14} color="#9ca3af" />;
+  return <ChevronRight size={size} strokeWidth={strokeWidth} color="#9ca3af" />;
 }
 
 /**
@@ -93,14 +119,19 @@ export function SidebarFolderIcon({
   calm = false,
   cssHover = false,
 }: { calm?: boolean; cssHover?: boolean } = {}) {
+  const docked = useIsDockedChrome();
   if (cssHover && CAN_HOVER) {
     return (
       <View style={calm ? styles.calmGlyph : styles.mutedGlyph}>
-        <Folder size={14} color="currentColor" />
+        <Folder
+          size={docked ? 14 : SIDEBAR_UNIFIED_FOLDER_SIZE}
+          strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+          color="currentColor"
+        />
       </View>
     );
   }
-  return <ThemedFolder size={14} uniProps={calm ? calmColorMapping : mutedColorMapping} />;
+  return <ThemedFolder uniProps={calm ? calmColorMapping : mutedColorMapping} />;
 }
 
 /**
@@ -111,14 +142,19 @@ export function SidebarPinIcon({
   calm = false,
   cssHover = false,
 }: { calm?: boolean; cssHover?: boolean } = {}) {
+  const docked = useIsDockedChrome();
   if (cssHover && CAN_HOVER) {
     return (
       <View style={calm ? styles.calmGlyph : styles.mutedGlyph}>
-        <Pin size={14} color="currentColor" />
+        <Pin
+          size={docked ? 14 : SIDEBAR_UNIFIED_FOLDER_SIZE}
+          strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+          color="currentColor"
+        />
       </View>
     );
   }
-  return <ThemedPin size={14} uniProps={calm ? calmColorMapping : mutedColorMapping} />;
+  return <ThemedPin uniProps={calm ? calmColorMapping : mutedColorMapping} />;
 }
 
 /** The Factory sections' glyph, sized and colored like the folder glyph. */
@@ -126,34 +162,52 @@ export function SidebarFactoryIcon({
   calm = false,
   cssHover = false,
 }: { calm?: boolean; cssHover?: boolean } = {}) {
+  const docked = useIsDockedChrome();
   if (cssHover && CAN_HOVER) {
     return (
       <View style={calm ? styles.calmGlyph : styles.mutedGlyph}>
-        <Factory size={14} color="currentColor" />
+        <Factory
+          size={docked ? 14 : SIDEBAR_UNIFIED_FOLDER_SIZE}
+          strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+          color="currentColor"
+        />
       </View>
     );
   }
-  return <ThemedFactory size={14} uniProps={calm ? calmColorMapping : mutedColorMapping} />;
+  return <ThemedFactory uniProps={calm ? calmColorMapping : mutedColorMapping} />;
 }
 
-/** The Dashboard row's glyph, sized and colored like the folder glyph beside it. */
+/** The Dashboard row's glyph, matching the unified sidebar navigation icon scale on standard themes. */
 export function SidebarDashboardIcon({
   calm = false,
+  selected = false,
   cssHover = false,
-}: { calm?: boolean; cssHover?: boolean } = {}) {
+}: { calm?: boolean; selected?: boolean; cssHover?: boolean } = {}) {
+  const docked = useIsDockedChrome();
   if (cssHover && CAN_HOVER) {
+    let glyphStyle = styles.mutedGlyph;
+    if (selected) glyphStyle = styles.selectedGlyph;
+    else if (calm && docked) glyphStyle = styles.calmGlyph;
     return (
-      <View style={calm ? styles.calmGlyph : styles.mutedGlyph}>
-        <LayoutDashboard size={14} color="currentColor" />
+      <View style={glyphStyle}>
+        <LayoutDashboard
+          size={docked ? 14 : SIDEBAR_UNIFIED_ICON_SIZE}
+          strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
+          color="currentColor"
+        />
       </View>
     );
   }
-  return <ThemedLayoutDashboard size={14} uniProps={calm ? calmColorMapping : mutedColorMapping} />;
+  return (
+    <ThemedLayoutDashboard
+      uniProps={selected ? sidebarNavSelectedIconProps : sidebarNavCalmIconProps}
+    />
+  );
 }
 
 const styles = StyleSheet.create((theme) => ({
   slot: {
-    width: theme.iconSize.md,
+    width: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_LEADING_SLOT,
     height: LEADING_SLOT_HEIGHT,
     flexShrink: 0,
     alignItems: "center",
@@ -162,12 +216,22 @@ const styles = StyleSheet.create((theme) => ({
   iconAtRest: {
     alignItems: "center",
     justifyContent: "center",
-    ...groupHoverStyle(SIDEBAR_LEADING_HOVER_GROUP, { display: "none" }),
+    // Invisible, but still laid out: a turning mark set to `display: none` drops its animation
+    // from the compositor, and the browser then styles every moving mark on the page each frame.
+    ...groupHoverStyle(SIDEBAR_LEADING_HOVER_GROUP, { opacity: 0 }),
   },
   chevronOnHover: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: "center",
+    justifyContent: "center",
     display: "none",
     ...groupHoverStyle(SIDEBAR_LEADING_HOVER_GROUP, { display: "flex" }),
   },
+  selectedGlyph: { _web: { color: theme.colors.foreground } },
   mutedGlyph: { _web: { color: theme.colors.foregroundMuted } },
   // Calm stays calm on hover: brighter glyphs are kept for things to review.
   calmGlyph: { _web: { color: theme.colors.foregroundExtraMuted } },

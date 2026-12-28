@@ -9,8 +9,9 @@ import { prepareAgentMessage, type AgentPromptSource } from "./agent-messages/in
 import type { Logger } from "pino";
 import { randomUUID } from "node:crypto";
 import { isAccountOrderHoldError } from "./account-order/hold-error.js";
+import { automaticQueueItemId } from "../message-queue/automatic-items.js";
 
-import type { AgentPromptInput, AgentRunOptions } from "./agent-sdk-types.js";
+import type { AgentPromptInput, AgentRunOptions, AgentStreamEvent } from "./agent-sdk-types.js";
 import type { AgentManager, ManagedAgent } from "./agent-manager.js";
 import type { AgentStorage } from "./agent-storage.js";
 import { ensureAgentLoaded } from "./agent-loading.js";
@@ -30,7 +31,7 @@ export type AgentRunController = Pick<
   | "streamAgent"
 > & {
   reloadAgentSession(agentId: string): Promise<unknown>;
-  prepareAccountOrderTurn?(agentId: string): Promise<"ready" | "hold">;
+  prepareAccountOrderTurn?(agentId: string): Promise<"ready" | "hold" | "floor-wait">;
   queueOwnerMessage?(agentId: string, messageId: string, text: string): Promise<void>;
   appendDaemonJournal?(agentId: string, text: string): Promise<void>;
 };
@@ -38,6 +39,12 @@ export type AgentRunController = Pick<
 export interface StartAgentRunOptions {
   /** Called after selecting the run, before consuming its events. */
   onDispatch?: (disposition: PromptDispatchDisposition) => void;
+  /**
+   * The model took a prompt that joined a running turn: when its provider says so, or as soon as
+   * the provider accepts it if it cannot say. Not called for a prompt that starts a turn, one the
+   * provider gave back unread, or one still unread when a turn of the thread is canceled.
+   */
+  onSteerTaken?: () => void;
   replaceRunning?: boolean;
   /** Set only for an owner send that can follow the account order. */
   applyAccountOrder?: boolean;
@@ -50,6 +57,11 @@ export interface StartAgentRunOptions {
    * "deferred" instead of cancelling that turn. The caller owns redelivery.
    */
   deferWhenBusy?: boolean;
+  /**
+   * Settle only once the provider has taken the prompt, also when a stale session is reopened for
+   * it first. Everybody else is answered at once, and the start and its retry go on behind them.
+   */
+  waitForStart?: boolean;
 }
 
 export type PromptDispatchDisposition = "out_of_band" | "steered" | "turn_started";
@@ -69,6 +81,8 @@ async function accountOrderHolds(
   options: StartAgentRunOptions | undefined,
 ): Promise<boolean> {
   if (!options?.applyAccountOrder) return false;
+  // Only "hold" stops the owner's own message: at a connection's floor ("floor-wait") it goes
+  // out, because the floor keeps usage back from automatic work, not from the owner.
   return (await agentManager.prepareAccountOrderTurn?.(agentId)) === "hold";
 }
 
@@ -93,6 +107,15 @@ async function holdForAccountOrder(
   return { disposition: "queued" };
 }
 
+/** The replacing default keeps upstream's three-argument call. */
+function furtherSteerArguments({
+  deferWhenBusy,
+  onSteerTaken,
+}: StartAgentRunOptions): [fallback?: "replace" | "defer", onTaken?: () => void] {
+  if (onSteerTaken) return [deferWhenBusy ? "defer" : "replace", onSteerTaken];
+  return deferWhenBusy ? ["defer"] : [];
+}
+
 async function steerOrReplaceActiveRun(
   agentManager: AgentRunController,
   agentId: string,
@@ -113,10 +136,12 @@ async function steerOrReplaceActiveRun(
   const steerOptions = options.clearPendingPermissions
     ? { ...options.runOptions, clearPendingPermissions: true }
     : options.runOptions;
-  // The replacing default keeps upstream's three-argument call.
-  const result = options.deferWhenBusy
-    ? await agentManager.steerOrReplaceActiveTurn(agentId, prompt, steerOptions, "defer")
-    : await agentManager.steerOrReplaceActiveTurn(agentId, prompt, steerOptions);
+  const result = await agentManager.steerOrReplaceActiveTurn(
+    agentId,
+    prompt,
+    steerOptions,
+    ...furtherSteerArguments(options),
+  );
   if (result.status === "steered") {
     return { disposition: "steered" };
   }
@@ -180,6 +205,9 @@ export async function startAgentRun(
     options?.onDispatch?.("out_of_band");
     return { disposition: "out_of_band" };
   }
+  // The owner's own send: the reservation knows it by this mark, so no floor holds it.
+  if (options?.applyAccountOrder)
+    options = { ...options, runOptions: { ...options.runOptions, ownerTurn: true } };
   try {
     await agentManager.reloadStalePluginSession(agentId);
     return await startAgentRunInner(agentManager, agentId, prompt, logger, options);
@@ -230,8 +258,44 @@ async function startAgentRunInner(
     return await ownerSendHeld(error, agentManager, agentId, prompt, options);
   }
   options?.onDispatch?.("turn_started");
+  if (options?.waitForStart) {
+    await waitForFirstEvent(agentManager, agentId, started.iterator, logger, options);
+  }
   drainInBackground(agentManager, agentId, prompt, started, logger, options, snapshot);
   return { disposition: "turn_started" };
+}
+
+/**
+ * The first event comes once the provider has taken the prompt. A stale session fails here instead,
+ * so startAgentRun reopens it and starts again while its caller still waits.
+ */
+async function waitForFirstEvent(
+  agentManager: AgentRunController,
+  agentId: string,
+  iterator: AsyncGenerator<AgentStreamEvent>,
+  logger: Logger,
+  options: StartAgentRunOptions,
+): Promise<void> {
+  const first = iterator.next();
+  try {
+    await withStartTimeout(agentManager, agentId, options.runOptions?.startSignal, (until) =>
+      Promise.race([first, rejectOnAbort(until)]),
+    );
+  } catch (error) {
+    // Nobody waits any more, but a turn that still begins has to run to its end.
+    drainAgentRunIterator(iterator).catch((err: unknown) => {
+      logger.error({ err, agentId }, "Agent stream failed");
+    });
+    throw error;
+  }
+}
+
+function rejectOnAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
 }
 
 /** Drains a started turn in the background, reopening a stale session once. */
@@ -323,11 +387,10 @@ async function keepHeldTurn(
 ): Promise<void> {
   try {
     if (typeof prompt === "string" && agentManager.queueOwnerMessage) {
-      await agentManager.queueOwnerMessage(
-        agentId,
-        options?.runOptions?.clientMessageId ?? randomUUID(),
-        prompt,
-      );
+      // Only the owner's own words keep an id the queue reads as theirs.
+      const ownerId = options?.runOptions?.clientMessageId ?? randomUUID();
+      const id = options?.runOptions?.ownerTurn ? ownerId : automaticQueueItemId();
+      await agentManager.queueOwnerMessage(agentId, id, prompt);
       return;
     }
     logger.warn({ agentId }, "A held turn with images or attachments was not sent");
@@ -359,6 +422,7 @@ export async function unarchiveAgentState(
 
 export interface SendPromptToAgentParams {
   onDispatch?: StartAgentRunOptions["onDispatch"];
+  onSteerTaken?: StartAgentRunOptions["onSteerTaken"];
   agentManager: AgentManager;
   agentStorage: AgentStorage;
   agentId: string;
@@ -409,10 +473,11 @@ export interface StartCreatedAgentInitialPromptParams {
  */
 const AGENT_RUN_START_TIMEOUT_MS = 60_000;
 
-export async function waitForAgentRunStartWithTimeout(
-  agentManager: AgentManager,
+async function withStartTimeout(
+  agentManager: Pick<AgentManager, "getAgent">,
   agentId: string,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  wait: (until: AbortSignal) => Promise<unknown>,
 ): Promise<void> {
   const provider = agentManager.getAgent(agentId)?.provider ?? "provider";
   const startAbort = new AbortController();
@@ -427,12 +492,20 @@ export async function waitForAgentRunStartWithTimeout(
   );
 
   try {
-    await agentManager.waitForAgentRunStart(agentId, {
-      signal: signal ? AbortSignal.any([startAbort.signal, signal]) : startAbort.signal,
-    });
+    await wait(signal ? AbortSignal.any([startAbort.signal, signal]) : startAbort.signal);
   } finally {
     clearTimeout(startTimeout);
   }
+}
+
+export function waitForAgentRunStartWithTimeout(
+  agentManager: AgentManager,
+  agentId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return withStartTimeout(agentManager, agentId, signal, (until) =>
+    agentManager.waitForAgentRunStart(agentId, { signal: until }),
+  );
 }
 
 async function resolvePromptSource(
@@ -513,6 +586,7 @@ export async function sendPreparedPromptToAgent(
     replaceRunning: true,
     applyAccountOrder: params.applyAccountOrder,
     onDispatch: params.onDispatch,
+    onSteerTaken: params.onSteerTaken,
     activeTurnBehavior: params.activeTurnBehavior,
     clearPendingPermissions: params.clearPendingPermissions,
     deferWhenBusy: params.deferWhenBusy,
@@ -696,11 +770,12 @@ export function setupFinishNotification(params: SetupFinishNotificationParams): 
         });
         return;
       } catch (error) {
-        // The caller's account would bill: the notification waits in its queue instead.
+        // The caller's account would bill, or is at its owner's floor: the notification waits
+        // in its queue instead, as an item Vorteo wrote by itself.
         if (!isAccountOrderHoldError(error)) throw error;
       }
     }
-    await agentManager.queueOwnerMessage(callerAgentId, randomUUID(), prompt);
+    await agentManager.queueOwnerMessage(callerAgentId, automaticQueueItemId(), prompt);
   }
 
   function notifySafely(reason: FinishNotificationReason, options: NotifySafelyOptions = {}): void {
@@ -728,6 +803,8 @@ export function setupFinishNotification(params: SetupFinishNotificationParams): 
             notifiedPermissionRequestIds.delete(requestId);
           }
         }
+        // A re-send of the thread's facts is not a change of its lifecycle.
+        if (event.factsOnly) return;
         if (event.agent.lifecycle === "running") {
           if (event.agent.pendingPermissions.size === 0) {
             hasSeenRunning = true;

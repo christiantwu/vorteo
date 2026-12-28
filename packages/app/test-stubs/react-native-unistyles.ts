@@ -40,6 +40,8 @@ const testTheme = {
     // Stock badge colours: surface3 and border, as the real theme derives them.
     statusBadgeBackground: "#e4e4e7",
     statusBadgeBorder: "#e4e4e7",
+    // What the file editor reads for its cursor and selection.
+    terminal: { cursor: "#111111", selectionBackground: "rgba(0, 0, 0, 0.15)" },
     palette: {
       amber: { 500: "#f59e0b" },
       blue: { 300: "#93c5fd" },
@@ -139,7 +141,7 @@ function isStyleFactory<T>(styles: T | StyleFactory<T>): styles is StyleFactory<
 const BREAKPOINTS: [string, number][] = [
   ["xl", 1200],
   ["lg", 992],
-  ["md", 600],
+  ["md", 800],
   ["sm", 576],
   ["xs", 0],
 ];
@@ -208,5 +210,9 @@ export const useUnistyles = () => ({
 export const UnistylesRuntime = {
   getTheme: () => testTheme,
   setTheme: () => undefined,
+  // Read on the next render; nothing here re-renders by itself, unlike the real library.
+  updateTheme: (_name: string, update: (theme: typeof testTheme) => typeof testTheme) => {
+    Object.assign(testTheme, update(testTheme));
+  },
   themeName: "light",
 };

@@ -5,6 +5,7 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   type ReactElement,
   type ReactNode,
 } from "react";
@@ -33,7 +34,7 @@ import { currentPageId, isSubPageOpen } from "./menu-navigation";
 import { AnchoredSurface, MenuOverlay } from "./menu-overlay";
 import { isHoverPointer } from "./menu-pointer";
 import { getMenuSheetBottomPadding } from "./menu-sheet-layout";
-import type { Alignment, Placement } from "../anchor";
+import type { Alignment, Placement, Rect } from "../anchor";
 import type { KeyboardFocusScope } from "@/keyboard/actions";
 
 const ThemedChevronLeft = withUnistyles(ChevronLeft);
@@ -113,16 +114,18 @@ export interface MenuSurfaceProps {
   sheetTitle?: string;
   /** Controls on the right of the sheet's root title. */
   sheetTrailing?: ReactNode;
+  /** Opens the popover here instead of at the trigger, for a right click on the trigger's row. */
+  anchorRect?: Rect | null;
   side?: Placement;
   align?: Alignment;
   offset?: number;
   width?: number;
   minWidth?: number;
   maxWidth?: number;
+  /** A lower limit than the visible area, which always caps the menu; what is past it scrolls. */
   maxHeight?: number;
   fullWidth?: boolean;
   horizontalPadding?: number;
-  scrollable?: boolean;
   testID?: string;
   /** Limits ordinary app shortcuts to the time this menu owns keyboard focus. */
   keyboardFocusScope?: KeyboardFocusScope;
@@ -215,6 +218,7 @@ function useSubAnchors(): {
 function MenuPopoverSurface({
   children,
   pages = [],
+  anchorRect = null,
   side = "bottom",
   align = "start",
   offset = 4,
@@ -224,7 +228,6 @@ function MenuPopoverSurface({
   maxHeight,
   fullWidth = false,
   horizontalPadding = 16,
-  scrollable = false,
   testID,
   keyboardFocusScope,
 }: MenuSurfaceProps): ReactElement | null {
@@ -232,6 +235,13 @@ function MenuPopoverSurface({
   const { value: surfaceValue, getAnchor } = useSubAnchors();
 
   const handleClose = useCallback(() => menu.setOpen(false), [menu]);
+
+  // The side each open flyout took, by depth. A submenu of a submenu starts from its parent's
+  // side, so a chain that opened to the left keeps going left instead of covering the root menu.
+  const [flyoutSides, setFlyoutSides] = useState<readonly Placement[]>([]);
+  const handleFlyoutPlaced = useCallback((depth: number, taken: Placement) => {
+    setFlyoutSides((sides) => (sides[depth] === taken ? sides : [...sides.slice(0, depth), taken]));
+  }, []);
 
   // Every open page in the path gets its own flyout, so a submenu of a submenu simply stacks.
   const openPages = useMemo(
@@ -275,7 +285,7 @@ function MenuPopoverSurface({
           <AnchoredSurface
             open={menu.open}
             onClose={handleClose}
-            anchorRect={menu.anchorRect}
+            anchorRect={anchorRect ?? menu.anchorRect}
             anchorRef={menu.triggerRef}
             side={side}
             align={align}
@@ -286,7 +296,6 @@ function MenuPopoverSurface({
             maxHeight={maxHeight}
             fullWidth={fullWidth}
             horizontalPadding={horizontalPadding}
-            scrollable={scrollable}
             testID={testID}
             keyboardFocusScope={keyboardFocusScope}
           >
@@ -297,10 +306,11 @@ function MenuPopoverSurface({
               key={page.id}
               page={page}
               depth={depth}
+              side={flyoutSides[depth - 1] ?? "right"}
+              onPlaced={handleFlyoutPlaced}
               anchorRef={getAnchor(page.id)}
               minWidth={minWidth}
               maxHeight={maxHeight}
-              scrollable={scrollable}
               testID={testID ? `${testID}-${page.id}` : undefined}
             />
           ))}
@@ -318,18 +328,21 @@ function MenuPopoverSurface({
 function MenuFlyout({
   page,
   depth,
+  side,
+  onPlaced,
   anchorRef,
   minWidth,
   maxHeight,
-  scrollable,
   testID,
 }: {
   page: MenuPageDefinition;
   depth: number;
+  /** The side to try first; the flyout takes the other one when only that has room. */
+  side: Placement;
+  onPlaced: (depth: number, side: Placement) => void;
   anchorRef: React.RefObject<View | null> | null;
   minWidth?: number;
   maxHeight?: number;
-  scrollable?: boolean;
   testID?: string;
 }): ReactElement | null {
   const menu = useMenuContext("MenuFlyout");
@@ -348,6 +361,10 @@ function MenuFlyout({
     },
     [hoverClose, depth],
   );
+  const handlePlaced = useCallback(
+    (placement: Placement) => onPlaced(depth, placement),
+    [onPlaced, depth],
+  );
 
   if (!anchorRef) return null;
 
@@ -357,12 +374,13 @@ function MenuFlyout({
       onClose={handleClose}
       anchorRect={null}
       anchorRef={anchorRef}
-      side="right"
+      side={side}
       align="start"
       offset={-SUBMENU_OVERLAP}
+      keepAnchorClear
+      onPlaced={handlePlaced}
       minWidth={minWidth}
       maxHeight={maxHeight}
-      scrollable={scrollable}
       backdrop={false}
       onPointerEnter={handleHoverIn}
       onPointerLeave={handleHoverOut}

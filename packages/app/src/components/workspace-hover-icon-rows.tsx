@@ -1,7 +1,7 @@
 import type { WorkspaceQuotaHold } from "@getpaseo/protocol/usage-limit";
 import type { ReactNode } from "react";
 import { useShallow } from "zustand/shallow";
-import { STATUS_EXPLANATION } from "@/components/sidebar/explanations";
+import { startedThreadNote, STATUS_EXPLANATION } from "@/components/sidebar/explanations";
 import { StatusKey } from "@/components/sidebar/status-key";
 import { selectThreadChecklistProgress } from "@/folders-view/state/thread-checklist-progress";
 import { usePendingArchiveAgentIds } from "@/hooks/use-archive-agent";
@@ -12,9 +12,11 @@ import { Text, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import {
+  Bot,
   ChevronRight,
   CirclePause,
   Factory,
+  Gauge,
   Globe,
   LockKeyhole,
   MessageCircleQuestion,
@@ -28,10 +30,7 @@ import {
 } from "@/execution-installation/environment-icon";
 import { useHosts } from "@/runtime/host-runtime";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
-import {
-  MIN_FOLDABLE_THREADS,
-  useWorkspaceThreadCount,
-} from "@/components/sidebar/workspace-thread-rows";
+import { useFoldableThreadCount } from "@/components/sidebar/workspace-thread-rows";
 import { useAppSettings } from "@/hooks/use-settings";
 import {
   selectWorkspaceServiceSummary,
@@ -39,7 +38,14 @@ import {
 } from "@/components/sidebar/workspace-meta-row";
 import { StatusMark } from "@/components/status-mark";
 import { useWorkspaceQueueCount } from "@/message-queue/workspace-queue-count";
-import { useWorkspaceOpenQuestionCount } from "@/open-questions/workspace-count";
+import { useIsLongWait } from "@/open-questions/long-wait";
+import {
+  useWorkspaceOldestQuestion,
+  useWorkspaceOpenQuestionCount,
+} from "@/open-questions/workspace-count";
+import { REVIEW_WAIT_REASON } from "@/subagents/row-group";
+import { useWorkingSystemHelpers } from "@/subagents/system-helpers";
+import { useThreadDetails } from "@/subagents/thread-details";
 import { useWorkspaceSubagentCount } from "@/subagents/workspace-count";
 import {
   ChecklistProgressFlower,
@@ -49,7 +55,12 @@ import { reviewWaitSummary } from "@/task-checklist/review-wait";
 import { useWorkspaceStatusState } from "@/workspace-status/use-workspace-status-state";
 import { useWorkspaceChecklistProgress } from "@/task-checklist/workspace-progress";
 import { resolveWorkspaceScriptLink } from "@/utils/workspace-script-links";
-import { agentStateWord, type SidebarStatusKeyState } from "@/utils/sidebar-agent-state";
+import {
+  agentStateWord,
+  threadRowStateWord,
+  type SidebarStatusKeyState,
+} from "@/utils/sidebar-agent-state";
+import type { StarterNotice } from "@/utils/workspace-agent-activity";
 import {
   FACTORY_MANAGED_EXPLANATION,
   useFactoryMembership,
@@ -61,9 +72,11 @@ import {
 } from "@/workspace/lifecycle/system-membership";
 import type { Theme } from "@/styles/theme";
 
+const ThemedBot = withUnistyles(Bot);
 const ThemedCirclePause = withUnistyles(CirclePause);
 const ThemedChevronRight = withUnistyles(ChevronRight);
 const ThemedFactory = withUnistyles(Factory);
+const ThemedGauge = withUnistyles(Gauge);
 const ThemedGlobe = withUnistyles(Globe);
 const ThemedLock = withUnistyles(LockKeyhole);
 const ThemedQuestion = withUnistyles(MessageCircleQuestion);
@@ -80,10 +93,69 @@ export interface WorkspaceHoverThreadInfo {
   title: string;
   state: SidebarStatusKeyState;
   openQuestions: number;
+  questionsSince?: string | null;
   quotaResetsAt?: string | null;
   quotaProvider?: string | null;
   migratedFromDev?: boolean;
   isPinned?: boolean;
+  finishedForStarter?: boolean;
+  resultSummary?: string;
+  starterNotice?: StarterNotice;
+}
+
+/**
+ * Who runs a thread and what it has used. Read here and not on the row, so it follows the thread
+ * only while the card is open.
+ */
+function ThreadDetailRows({ serverId, agentId }: { serverId: string; agentId: string }) {
+  const { runsOn, usage } = useThreadDetails(serverId, agentId);
+  const [used, ...moreUsed] = usage;
+  return (
+    <>
+      {runsOn ? (
+        <IconLegendRow label={runsOn} testID="hover-card-thread-runs-on">
+          <ThemedBot size={12} uniProps={mutedColor} />
+        </IconLegendRow>
+      ) : null}
+      {used ? (
+        <IconLegendRow
+          label={used}
+          description={moreUsed.join(" · ") || undefined}
+          testID="hover-card-thread-usage"
+        >
+          <ThemedGauge size={12} uniProps={mutedColor} />
+        </IconLegendRow>
+      ) : null}
+    </>
+  );
+}
+
+/** Why a waiting thread waits, by its own record or the threads under it. */
+function ThreadWaitRow({
+  serverId,
+  agentId,
+  label,
+  reviewLabel,
+}: {
+  serverId: string;
+  agentId: string;
+  label: string;
+  /** The task in review, where there is one to name. */
+  reviewLabel: string | null;
+}) {
+  const { waitReason } = useThreadDetails(serverId, agentId);
+  const reason = waitReason ? `${label} · ${waitReason}` : label;
+  // A named review already says why, unless something else holds the thread first.
+  const besideReview = waitReason && waitReason !== REVIEW_WAIT_REASON ? reason : undefined;
+  return (
+    <IconLegendRow
+      label={reviewLabel ?? reason}
+      description={reviewLabel ? besideReview : STATUS_EXPLANATION.waiting}
+      testID="hover-card-icon-status-review"
+    >
+      <StatusMark state="waiting" surface="popover" />
+    </IconLegendRow>
+  );
 }
 
 function IconLegendRow({
@@ -114,12 +186,37 @@ function IconLegendRow({
   );
 }
 
+/** States that explain themselves with a sentence about the thread, when there is one. */
+function NotedStatusRow({
+  state,
+  thread,
+}: {
+  state: SidebarStatusKeyState;
+  thread?: WorkspaceHoverThreadInfo;
+}) {
+  const { t } = useTranslation();
+  const note = startedThreadNote(thread ?? { state });
+  // An idle thread with nothing to report keeps its card without a status line.
+  if (state === "done" && !note) return null;
+  return (
+    <IconLegendRow
+      label={threadRowStateWord({ state, finishedForStarter: thread?.finishedForStarter }, t)}
+      description={note}
+      testID={`hover-card-icon-status-${state}`}
+    >
+      <StatusMark state={state} surface="popover" />
+    </IconLegendRow>
+  );
+}
+
 function StatusIconRow({
   state,
   reviewTasks,
   serverId,
   quotaHold,
+  thread,
 }: {
+  thread?: WorkspaceHoverThreadInfo;
   state: SidebarStatusKeyState;
   reviewTasks: readonly TodoEntry[];
   serverId: string;
@@ -162,6 +259,16 @@ function StatusIconRow({
     const summary = reviewWaitSummary(reviewTasks);
     const firstTitle = summary.rows[0]?.title;
     const reviewLabel = firstTitle ? `${summary.heading}: ${firstTitle}` : summary.heading;
+    if (thread) {
+      return (
+        <ThreadWaitRow
+          serverId={serverId}
+          agentId={thread.agentId}
+          label={label}
+          reviewLabel={firstTitle ? reviewLabel : null}
+        />
+      );
+    }
     return (
       <IconLegendRow
         label={reviewLabel}
@@ -194,24 +301,21 @@ function StatusIconRow({
       </IconLegendRow>
     );
   }
-  if (state === "failed") {
-    return (
-      <IconLegendRow label={label} testID="hover-card-icon-status-failed">
-        <StatusMark state="failed" surface="popover" />
-      </IconLegendRow>
-    );
-  }
-  return null;
+  return <NotedStatusRow state={state} thread={thread} />;
 }
 
 /** Explains the row's thread count ("3 ⌄"), drawn as on the row: the count and a caret. */
 function ThreadFoldIconRow({ workspace }: { workspace: SidebarWorkspaceEntry }) {
   const { t } = useTranslation();
-  const count = useWorkspaceThreadCount(workspace.serverId, workspace.workspaceId);
-  if (count < MIN_FOLDABLE_THREADS) return null;
+  const count = useFoldableThreadCount(workspace.serverId, workspace.workspaceId);
+  if (count === 0) return null;
   return (
     <IconLegendRow
-      label={t("sidebar.threads.foldHint", { count })}
+      label={
+        count === 1
+          ? t("sidebar.threadFamily.showSystem")
+          : t("sidebar.threads.foldHint", { count })
+      }
       testID="hover-card-icon-threads"
     >
       <View style={styles.threadCount}>
@@ -276,8 +380,16 @@ function ActivityIconRows({
     workspace.workspaceId,
   );
   const openQuestions = thread ? thread.openQuestions : workspaceOpenQuestions;
+  const workspaceOldest = useWorkspaceOldestQuestion(workspace.serverId, workspace.workspaceId);
+  const longWait = useIsLongWait(thread ? thread.questionsSince : workspaceOldest);
   const queuedMessages = useWorkspaceQueueCount(workspace.serverId, workspace.workspaceId);
   const activeSubagents = useWorkspaceSubagentCount(workspace.serverId, workspace.workspaceId);
+  const workingSystemHelpers = useWorkingSystemHelpers(workspace.serverId, thread?.agentId ?? "");
+  // A thread's row counts the threads it started apart from what works inside it.
+  const working = thread ? workingSystemHelpers : activeSubagents;
+  const workingLabel = thread
+    ? t("subagents.providerWorking", { count: working })
+    : `${working} active ${working === 1 ? "subagent" : "subagents"}`;
   const workspaceChecklistProgress = useWorkspaceChecklistProgress(
     workspace.serverId,
     workspace.workspaceId,
@@ -297,6 +409,7 @@ function ActivityIconRows({
       {badgesVisible && openQuestions > 0 ? (
         <IconLegendRow
           label={`${openQuestions} open ${openQuestions === 1 ? "question" : "questions"}`}
+          description={longWait ? "Waiting for you for over 30 minutes." : undefined}
           testID="hover-card-icon-open-questions"
         >
           <ThemedQuestion size={12} uniProps={warningColor} />
@@ -312,13 +425,10 @@ function ActivityIconRows({
           </View>
         </IconLegendRow>
       ) : null}
-      {badgesVisible && activeSubagents > 0 ? (
-        <IconLegendRow
-          label={`${activeSubagents} active ${activeSubagents === 1 ? "subagent" : "subagents"}`}
-          testID="hover-card-icon-subagents"
-        >
+      {badgesVisible && working > 0 ? (
+        <IconLegendRow label={workingLabel} testID="hover-card-icon-subagents">
           <View style={styles.codeBadge}>
-            <Text style={styles.codeBadgeText}>A{activeSubagents}</Text>
+            <Text style={styles.codeBadgeText}>A{working}</Text>
           </View>
         </IconLegendRow>
       ) : null}
@@ -450,6 +560,7 @@ export function WorkspaceHoverIconRows({
         reviewTasks={reviewTasks}
         serverId={workspace.serverId}
         quotaHold={quotaHold}
+        thread={thread}
       />
       {thread?.migratedFromDev ? (
         <IconLegendRow
@@ -461,6 +572,7 @@ export function WorkspaceHoverIconRows({
           </View>
         </IconLegendRow>
       ) : null}
+      {thread ? <ThreadDetailRows serverId={workspace.serverId} agentId={thread.agentId} /> : null}
       {showThreadFold ? <ThreadFoldIconRow workspace={workspace} /> : null}
       {showPinMarker ? (
         <IconLegendRow label="Pinned" testID="hover-card-icon-pinned">

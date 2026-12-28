@@ -13,6 +13,11 @@ import { selectIsAgentListOpen, usePanelStore } from "@/stores/panel-store";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { getShortcutOs } from "@/utils/shortcut-platform";
 import { useHasWindowChromeObstruction, useOwnsWindowChromeCorner } from "@/utils/desktop-window";
+import { useIsDockedChrome } from "@/appearance/shape";
+import {
+  SIDEBAR_UNIFIED_TOGGLE_SIZE,
+  SIDEBAR_UNIFIED_TOGGLE_STROKE,
+} from "@/components/sidebar/icon-metrics";
 import {
   extraMutedIconColorMapping,
   iconButtonChromeGlyphSize,
@@ -90,21 +95,26 @@ function MobileMenuIcon({
   extraMuted: boolean;
   hasSafetyStop: boolean;
 }) {
-  const drawsMark = useLayoutSetting("homeLinks") === "icons";
+  const docked = useIsDockedChrome();
+  const homeLinks = useLayoutSetting("homeLinks");
+  // Standard themes always use the Vorteo mark in the mobile toolbar; Strata follows homeLinks.
+  const drawsMark = !docked || homeLinks === "icons";
   const color = extraMuted ? styles.mobileMenuLineExtraMuted : styles.mobileMenuLineMuted;
   const lineStyle = useMemo(() => [styles.mobileMenuLine, color], [color]);
   const shortLineStyle = useMemo(
     () => [styles.mobileMenuLine, styles.mobileMenuLineShort, color],
     [color],
   );
+  const markSize = docked ? 18 : 28;
+  let wrapperStyle = styles.mobileMenuIconWrapper;
+  if (drawsMark) {
+    wrapperStyle = docked ? styles.mobileMarkWrapper : styles.mobileMarkWrapperStandard;
+  }
   return (
-    <View
-      style={drawsMark ? styles.mobileMarkWrapper : styles.mobileMenuIconWrapper}
-      pointerEvents="none"
-    >
+    <View style={wrapperStyle} pointerEvents="none">
       {drawsMark ? (
         <ThemedVorteoMarkIcon
-          size={18}
+          size={markSize}
           uniProps={extraMuted ? extraMutedIconColorMapping : mutedIconColorMapping}
           testID="phone-home-vorteo-mark"
         />
@@ -115,13 +125,19 @@ function MobileMenuIcon({
           <View style={shortLineStyle} />
         </View>
       )}
-      {hasSafetyStop ? <View style={styles.safetyDot} testID="sidebar-menu-safety-dot" /> : null}
+      {hasSafetyStop ? (
+        <View
+          style={[styles.safetyDot, drawsMark && !docked && styles.safetyDotStandardMark]}
+          testID="sidebar-menu-safety-dot"
+        />
+      ) : null}
     </View>
   );
 }
 
 function SidebarMenuToggleButton({
   isMobile,
+  insideSidebar = false,
   extraMutedIdleIcon = false,
   resolvedStyle,
   tooltipSide = "right",
@@ -129,10 +145,12 @@ function SidebarMenuToggleButton({
   nativeID = "menu-button",
 }: Omit<SidebarMenuToggleProps, "style"> & {
   isMobile: boolean;
+  insideSidebar?: boolean;
   extraMutedIdleIcon?: boolean;
   resolvedStyle: StyleProp<ViewStyle>;
 }) {
   const { t } = useTranslation();
+  const docked = useIsDockedChrome();
   const isOpen = usePanelStore((state) => selectIsAgentListOpen(state, { isCompact: isMobile }));
   const hasSafetyStop = useHasPendingSafetyStop(isMobile && !isOpen);
   const { sidebarCompact } = useResponsiveSidebar();
@@ -150,19 +168,24 @@ function SidebarMenuToggleButton({
   let toggleLabel = sidebarCompact ? "Expand sidebar" : "Use compact sidebar";
   if (isMobile) toggleLabel = isOpen ? t("shell.menu.close") : t("shell.menu.open");
   const accessibilityState = useMemo(() => ({ expanded }), [expanded]);
+  const unifiedSidebarToggle = insideSidebar && !docked;
+  const toggleSize = unifiedSidebarToggle
+    ? SIDEBAR_UNIFIED_TOGGLE_SIZE
+    : iconButtonChromeGlyphSize("large");
+  const toggleStroke = unifiedSidebarToggle ? SIDEBAR_UNIFIED_TOGGLE_STROKE : 1.5;
 
   let icon = (
     <ThemedPanelLeft
-      size={iconButtonChromeGlyphSize("large")}
-      strokeWidth={1.5}
+      size={toggleSize}
+      strokeWidth={toggleStroke}
       uniProps={extraMutedIdleIcon ? extraMutedIconColorMapping : mutedIconColorMapping}
     />
   );
   if (isMobile) {
     icon = isOpen ? (
       <ThemedPanelLeftClose
-        size={iconButtonChromeGlyphSize("large")}
-        strokeWidth={1.5}
+        size={toggleSize}
+        strokeWidth={toggleStroke}
         uniProps={mutedIconColorMapping}
       />
     ) : (
@@ -206,7 +229,9 @@ export function SidebarMenuToggle({
 
   const isOpen = usePanelStore((state) => selectIsAgentListOpen(state, { isCompact: isMobile }));
   if (insideSidebar)
-    return <SidebarMenuToggleButton {...props} isMobile={isMobile} resolvedStyle={style} />;
+    return (
+      <SidebarMenuToggleButton {...props} insideSidebar isMobile={isMobile} resolvedStyle={style} />
+    );
   if (!isMobile && isOpen) return null;
   if (!isMobile && !ownsTopLeft && !belowTabs) {
     return null;
@@ -258,6 +283,14 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "center",
     alignItems: "center",
   },
+  // The Vorteo mark SVG spans ~60% of its viewBox, so 28px optically matches neighboring 20px icons.
+  mobileMarkWrapperStandard: {
+    position: "relative",
+    width: 28,
+    height: 28,
+    justifyContent: "center",
+    alignItems: "center",
+  },
   mobileMenuIcon: {
     width: MOBILE_MENU_LINE_WIDTH,
     height: 12,
@@ -274,6 +307,10 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.statusDotWarning,
     borderWidth: 1.5,
     borderColor: theme.colors.surface0,
+  },
+  safetyDotStandardMark: {
+    top: 0,
+    right: 0,
   },
   desktopMenuIconSpace: {
     width: theme.iconSize.md,

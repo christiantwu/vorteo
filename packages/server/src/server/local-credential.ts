@@ -8,6 +8,17 @@ import {
 } from "@getpaseo/protocol/daemon-endpoints";
 
 const FILE_NAME = "local-credential";
+const CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const MAX_STDIN_CREDENTIAL_BYTES = 128;
+const DEFAULT_STDIN_CREDENTIAL_TIMEOUT_MS = 500;
+
+export function generateDesktopCredential(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export function isValidLocalCredentialToken(token: string): boolean {
+  return CREDENTIAL_PATTERN.test(token);
+}
 
 export async function writeLocalCredential(home: string): Promise<string> {
   const token = randomBytes(32).toString("base64url");
@@ -33,10 +44,60 @@ export async function deleteLocalCredential(home: string): Promise<void> {
 export function readLocalCredential(home: string): string | null {
   try {
     const token = readFileSync(join(home, FILE_NAME), "utf8").trim();
-    return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+    return isValidLocalCredentialToken(token) ? token : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Reads a single-line memory-only credential piped over stdin by Desktop main (or the desktop
+ * supervisor) when starting a desktop-managed daemon. Returns null immediately if not desktop
+ * managed, if stdin is a TTY or empty, or if no valid token arrives within the short timeout.
+ */
+export async function readDesktopCredentialFromStdin(input?: {
+  desktopManaged?: boolean;
+  stdin?: NodeJS.ReadableStream & { isTTY?: boolean; readableEnded?: boolean };
+  timeoutMs?: number;
+}): Promise<string | null> {
+  if (!input?.desktopManaged) return null;
+  const stdin = input.stdin ?? process.stdin;
+  if (!stdin || stdin.isTTY || stdin.readableEnded) return null;
+  const timeoutMs = input.timeoutMs ?? DEFAULT_STDIN_CREDENTIAL_TIMEOUT_MS;
+  let resolve!: (value: string | null) => void;
+  const promise = new Promise<string | null>((done) => {
+    resolve = done;
+  });
+  let buffer = "";
+  let settled = false;
+  const finish = (raw: string | null) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    stdin.off("data", onData);
+    stdin.off("end", onEnd);
+    stdin.off("close", onEnd);
+    stdin.off("error", onError);
+    stdin.pause();
+    const firstLine = raw?.split(/\r?\n/, 1)[0]?.trim() ?? "";
+    resolve(isValidLocalCredentialToken(firstLine) ? firstLine : null);
+  };
+  const onData = (chunk: Buffer | string) => {
+    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (buffer.includes("\n") || buffer.length >= MAX_STDIN_CREDENTIAL_BYTES) {
+      finish(buffer);
+    }
+  };
+  const onEnd = () => finish(buffer);
+  const onError = () => finish(null);
+  const timer = setTimeout(() => finish(null), timeoutMs);
+  timer.unref?.();
+  stdin.on("data", onData);
+  stdin.on("end", onEnd);
+  stdin.on("close", onEnd);
+  stdin.on("error", onError);
+  stdin.resume();
+  return promise;
 }
 
 export function matchesLocalCredential(expected: string, candidate: string): boolean {
@@ -65,15 +126,19 @@ function normalizeTarget(target: string): string | null {
   }
 }
 
+export function matchesListenTarget(listen: string, target: string): boolean {
+  const selected = normalizeTarget(target);
+  const listening = normalizeTarget(listen);
+  return Boolean(selected && listening && selected === listening);
+}
+
 export function readLocalCredentialForTarget(home: string, target: string): string | null {
   try {
     const lock = JSON.parse(readFileSync(join(home, "paseo.pid"), "utf8")) as {
       listen?: unknown;
     };
     if (typeof lock.listen !== "string") return null;
-    const selected = normalizeTarget(target);
-    const listening = normalizeTarget(lock.listen);
-    if (!selected || !listening || selected !== listening) return null;
+    if (!matchesListenTarget(lock.listen, target)) return null;
     return readLocalCredential(home);
   } catch {
     return null;

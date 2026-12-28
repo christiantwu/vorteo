@@ -11,7 +11,26 @@ import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-
 import { openMobileAgentSidebar } from "../support/helpers/sidebar";
 import { installProviderUsageFixture } from "../support/helpers/provider-usage";
 
-test.use({ e2eInjectPaseoTools: true });
+// Questions also lists an offer to update an old agent tool, which counts like any other item.
+// No update exists here, so the counts do not depend on the tools this computer has.
+const noToolUpdate = { env: { PASEO_HARNESS_LATEST_VERSION: "0.0.1" } };
+
+test.use({
+  e2eInjectPaseoTools: true,
+  e2eDaemonConfig: {
+    version: 1,
+    agents: {
+      providers: {
+        claude: noToolUpdate,
+        codex: noToolUpdate,
+        copilot: noToolUpdate,
+        omp: noToolUpdate,
+        opencode: noToolUpdate,
+        pi: noToolUpdate,
+      },
+    },
+  },
+});
 
 /** The daemon refuses one answer exactly as it would for a stale or withdrawn question. */
 async function rejectNextAnswer(page: Page): Promise<void> {
@@ -238,49 +257,86 @@ for (const [label, width, height] of [
       await expect(
         page.locator('[data-testid="sidebar-footer-quota"]:visible').first(),
       ).toBeVisible();
-      // Each waiting question is one sidebar row.
-      for (const ask of asks) {
-        const row = page.getByTestId(`global-open-question-row-${ask.id}`);
-        await expect(row.getByText(ask.question)).toBeVisible();
+      if (label === "phone") {
+        // On phone widths, global Questions is modal-only: no inline accordion rows or toggle.
+        await expect(page.getByTestId("global-open-questions-card-toggle")).not.toBeAttached();
+        for (const ask of asks) {
+          await expect(page.getByTestId(`global-open-question-row-${ask.id}`)).not.toBeInViewport();
+        }
+        await page.screenshot({ path: info.outputPath(`global-open-questions-${label}.png`) });
+
+        await page.getByTestId("global-open-questions-card-open-all").click();
+        await page.getByTestId(`modal-open-question-send-${asks[1]!.id}`).click();
+        await expect(
+          page.getByTestId(`modal-open-question-send-${asks[1]!.id}`),
+        ).not.toBeAttached();
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("global-open-questions-card-count")).toHaveText("1");
+        await expect
+          .poll(async () => {
+            const timeline = await client.fetchAgentTimeline(second.agentId);
+            return timeline.entries.some(
+              (entry) =>
+                entry.item.type === "user_message" &&
+                entry.item.text.includes("Should the pricing page show annual plans?"),
+            );
+          })
+          .toBe(true);
+
+        await page.getByTestId("global-open-questions-card-open-all").click();
+        await page.getByTestId(`modal-open-question-send-${asks[0]!.id}`).click();
+        await expect(page.getByTestId("global-open-questions-card")).not.toBeAttached();
+      } else {
+        // Each waiting question is one sidebar row.
+        for (const ask of asks) {
+          const row = page.getByTestId(`global-open-question-row-${ask.id}`);
+          await expect(row.getByText(ask.question)).toBeVisible();
+        }
+        await page.screenshot({ path: info.outputPath(`global-open-questions-${label}.png`) });
+
+        // A row opens the full view on its question; answering there reaches the thread that
+        // asked, not the open one.
+        await page.getByTestId(`global-open-question-answer-${asks[1]!.id}`).click();
+        await page.getByTestId(`modal-open-question-send-${asks[1]!.id}`).click();
+        await expect(
+          page.getByTestId(`global-open-question-row-${asks[1]!.id}`),
+        ).not.toBeAttached();
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("global-open-questions-card-count")).toHaveText("1");
+        await expect
+          .poll(async () => {
+            const timeline = await client.fetchAgentTimeline(second.agentId);
+            return timeline.entries.some(
+              (entry) =>
+                entry.item.type === "user_message" &&
+                entry.item.text.includes("Should the pricing page show annual plans?"),
+            );
+          })
+          .toBe(true);
+
+        // The card collapses to its heading and remembers that across a reload.
+        // A folded section keeps its rows mounted and clips them out of sight.
+        await page.getByTestId("global-open-questions-card-toggle").click();
+        await expect(
+          page.getByTestId(`global-open-question-row-${asks[0]!.id}`),
+        ).not.toBeInViewport();
+        await page.reload();
+        await expectComposerVisible(page, { timeout: 30_000 });
+        // Themes with floating cards show the collapsed card as a row in the sidebar's top grid.
+        await expect(
+          page
+            .getByTestId("global-open-questions-card")
+            .or(page.getByTestId("global-open-questions-card-grid-row")),
+        ).toBeVisible();
+        await expect(
+          page.getByTestId(`global-open-question-row-${asks[0]!.id}`),
+        ).not.toBeInViewport();
+        await page.getByTestId("global-open-questions-card-toggle").click();
+
+        await page.getByTestId(`global-open-question-answer-${asks[0]!.id}`).click();
+        await page.getByTestId(`modal-open-question-send-${asks[0]!.id}`).click();
+        await expect(page.getByTestId("global-open-questions-card")).not.toBeAttached();
       }
-      await page.screenshot({ path: info.outputPath(`global-open-questions-${label}.png`) });
-
-      // A row opens the full view on its question; answering there reaches the thread that
-      // asked, not the open one.
-      await page.getByTestId(`global-open-question-answer-${asks[1]!.id}`).click();
-      await page.getByTestId(`modal-open-question-send-${asks[1]!.id}`).click();
-      await expect(page.getByTestId(`global-open-question-row-${asks[1]!.id}`)).not.toBeAttached();
-      await page.keyboard.press("Escape");
-      await expect(page.getByTestId("global-open-questions-card-count")).toHaveText("1");
-      await expect
-        .poll(async () => {
-          const timeline = await client.fetchAgentTimeline(second.agentId);
-          return timeline.entries.some(
-            (entry) =>
-              entry.item.type === "user_message" &&
-              entry.item.text.includes("Should the pricing page show annual plans?"),
-          );
-        })
-        .toBe(true);
-
-      // The card collapses to its heading and remembers that across a reload.
-      // A folded section keeps its rows mounted and clips them out of sight.
-      await page.getByTestId("global-open-questions-card-toggle").click();
-      await expect(
-        page.getByTestId(`global-open-question-row-${asks[0]!.id}`),
-      ).not.toBeInViewport();
-      await page.reload();
-      await expectComposerVisible(page, { timeout: 30_000 });
-      if (width < 768) await openMobileAgentSidebar(page);
-      await expect(page.getByTestId("global-open-questions-card")).toBeVisible();
-      await expect(
-        page.getByTestId(`global-open-question-row-${asks[0]!.id}`),
-      ).not.toBeInViewport();
-      await page.getByTestId("global-open-questions-card-toggle").click();
-
-      await page.getByTestId(`global-open-question-answer-${asks[0]!.id}`).click();
-      await page.getByTestId(`modal-open-question-send-${asks[0]!.id}`).click();
-      await expect(page.getByTestId("global-open-questions-card")).not.toBeAttached();
     } finally {
       for (const mcp of tools) await mcp.close();
       await client.close();

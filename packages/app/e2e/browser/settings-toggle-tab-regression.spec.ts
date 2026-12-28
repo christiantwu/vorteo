@@ -5,6 +5,7 @@ import { buildHostAgentDetailRoute, buildHostWorkspaceRoute } from "@/utils/host
 import { expect, test } from "../support/fixtures";
 import { createMockIdleAgent, openWorkspaceWithAgents } from "../support/helpers/archive-tab";
 import { waitForTabBar, expectAgentTabActive } from "../support/helpers/launcher";
+import { expectAgentIdle } from "../support/helpers/agent-stream";
 import { seedWorkspace } from "../support/helpers/seed-client";
 import { getServerId } from "../support/helpers/server-id";
 
@@ -310,6 +311,16 @@ async function sendDraftWithShortcut(
   await expect(page.getByText(draft, { exact: true })).toBeVisible();
 }
 
+/** The next shortcut has to reach an idle thread, not one still accepting this message. */
+async function sendDraftAndFinish(
+  page: import("@playwright/test").Page,
+  draft: string,
+  shortcut: string,
+) {
+  await sendDraftWithShortcut(page, draft, shortcut);
+  await expectAgentIdle(page);
+}
+
 test("send shortcut selection persists and controls the composer", async ({ page }, testInfo) => {
   test.setTimeout(180_000);
   const workspace = await seedWorkspace({ repoPrefix: "send-shortcut-" });
@@ -330,7 +341,7 @@ test("send shortcut selection persists and controls the composer", async ({ page
     const composer = page.getByRole("textbox", { name: "Message agent..." });
 
     await test.step("Enter sends by default", async () => {
-      await sendDraftWithShortcut(page, "Default Enter submission", "Enter");
+      await sendDraftAndFinish(page, "Default Enter submission", "Enter");
     });
     await test.step("choose the explicit modifier shortcut and retain it after reload", async () => {
       await pressSettingsToggleShortcut(page);
@@ -357,8 +368,8 @@ test("send shortcut selection persists and controls the composer", async ({ page
       await expect(composer).toHaveValue("First line\n");
       await composer.press("Shift+Enter");
       await expect(composer).toHaveValue("First line\n\n");
-      await sendDraftWithShortcut(page, "Sent with Control", "Control+Enter");
-      await sendDraftWithShortcut(page, "Sent with Command", "Meta+Enter");
+      await sendDraftAndFinish(page, "Sent with Control", "Control+Enter");
+      await sendDraftAndFinish(page, "Sent with Command", "Meta+Enter");
     });
     await test.step("switch back to Enter without changing the default send behavior", async () => {
       await pressSettingsToggleShortcut(page);
@@ -368,7 +379,7 @@ test("send shortcut selection persists and controls the composer", async ({ page
       await composer.fill("Shift still edits");
       await composer.press("Shift+Enter");
       await expect(composer).toHaveValue("Shift still edits\n");
-      await sendDraftWithShortcut(page, "Restored Enter submission", "Enter");
+      await sendDraftAndFinish(page, "Restored Enter submission", "Enter");
     });
   } finally {
     await workspace.cleanup();
@@ -425,7 +436,7 @@ test.describe("Phone Settings toggle", () => {
       await expect(page).toHaveURL(buildHostWorkspaceRoute(getServerId(), agent.workspaceId));
       await expect(composer).toHaveValue("Keep this phone draft");
       await expect(
-        page.getByTestId("workspace-tab-switcher-trigger").filter({ visible: true }),
+        page.getByTestId("workspace-header-menu-trigger").filter({ visible: true }),
       ).toBeVisible();
     } finally {
       await agent.cleanup();

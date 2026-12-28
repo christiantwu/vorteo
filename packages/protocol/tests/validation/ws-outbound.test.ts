@@ -547,6 +547,143 @@ const SourceSchema = z.object({
     ).toBe(true);
   });
 
+  it("accepts graph runs with words and fields this app does not know yet", () => {
+    const run = {
+      runId: "run-1",
+      name: "Build one piece",
+      startedByAgentId: "agent-1",
+      questionAgentId: "agent-q",
+      state: "resting",
+      restingUntil: "2027-01-01T00:00:00.000Z",
+    };
+    const nodes = [
+      { id: "0", parentId: null, kind: "step", name: "Plan", doer: { by: "robot" }, state: "odd" },
+      { id: "1", parentId: null, kind: "spiral", turns: 3 },
+      { id: "1.0", parentId: "1", kind: "step", state: "at-work", threadId: "agent-2" },
+    ];
+    for (const message of [
+      { type: "graph.run.changed", payload: { run } },
+      // A run whose record is damaged may say nothing but its id.
+      {
+        type: "graph.run.list.response",
+        payload: { requestId: "r", runs: [run, { runId: "run-2", state: "damaged" }], error: null },
+      },
+      {
+        type: "graph.run.get.response",
+        payload: { requestId: "r", runId: "run-1", run: { ...run, nodes }, error: null },
+      },
+      {
+        type: "graph.run.stop.response",
+        payload: { requestId: "r", runId: "run-1", accepted: false, code: "odd", error: "No." },
+      },
+    ]) {
+      expect(validateWSOutboundMessage({ type: "session", message }).success).toBe(true);
+    }
+    // A graph of a later format, and a problem of a later kind, still arrive whole.
+    const graph = { graphId: "ship", version: 3, starred: true };
+    const answered = { code: null, error: null };
+    const problems = [{ place: "1.p:0", rule: "C99", reason: "No.", hint: "Add a step." }];
+    for (const message of [
+      { type: "graph.changed", payload: { graph } },
+      { type: "graph.list.response", payload: { requestId: "r", graphs: [graph], ...answered } },
+      {
+        type: "graph.get.response",
+        payload: {
+          requestId: "r",
+          graphId: "ship",
+          graph: { format: 9, items: [{ kind: "spiral" }] },
+          versions: [1, 3],
+          ...answered,
+        },
+      },
+      {
+        type: "graph.save.response",
+        payload: { requestId: "r", graph: null, code: "odd", problems, error: "No." },
+      },
+    ]) {
+      const checked = validateWSOutboundMessage({ type: "session", message });
+      expect(checked).toMatchObject({ success: true, data: { message } });
+    }
+    // So does a project in a state, or an issue with a result, that this app has no word for.
+    const issue = { runId: "issue-7-x", issue: 7, graphVersion: 3, beganAt: "now", result: "odd" };
+    const paths = [{ path: "sideways", issues: 1 }];
+    const report = { matchedInARow: 1, matchesNeeded: 20, paths, issues: [issue], likely: true };
+    const about = { projectId: "p", repository: "a/b", graph: { graphId: "ship", version: 3 } };
+    const projects = [{ ...about, state: "resting", since: "now", report }];
+    const [project] = projects;
+    for (const message of [
+      {
+        type: "graph.practice.get.response",
+        payload: { requestId: "r", graphId: "ship", projects, ...answered },
+      },
+      {
+        type: "graph.practice.set.response",
+        payload: { requestId: "r", projectId: "p", project, ...answered },
+      },
+      { type: "graph.practice.changed", payload: { projectId: "p" } },
+    ]) {
+      const checked = validateWSOutboundMessage({ type: "session", message });
+      expect(checked).toMatchObject({ success: true, data: { message } });
+    }
+    // A daemon that does not run graphs, or has them off, says nothing about them.
+    for (const features of [
+      {},
+      { graphRuns: false },
+      { graphRuns: true, graphPractice: true },
+      { worktreeStorage: true },
+    ]) {
+      const payload = { status: "server_info", serverId: "s", features };
+      const message = { type: "status", payload };
+      expect(validateWSOutboundMessage({ type: "session", message }).success).toBe(true);
+    }
+
+    for (const message of [
+      {
+        type: "worktree.storage.report.response",
+        payload: {
+          requestId: "r-storage-1",
+          report: {
+            madeAt: "2026-12-27T00:00:00.000Z",
+            idleDays: 7,
+            stoppedEarly: false,
+            worktrees: [
+              {
+                path: "/wt/demo",
+                repository: "/repo/demo",
+                branch: "feat/demo",
+                clean: true,
+                merged: true,
+                lastUsedAt: "2026-12-10T00:00:00.000Z",
+                threads: [],
+                keptBecause: null,
+                keptReasonText: null,
+                own: null,
+                installed: null,
+              },
+            ],
+            notLookedAt: [],
+            unreadableRepositories: [],
+            damagedThreadRecords: 0,
+            sizes: null,
+            savedFiles: null,
+          },
+          ...answered,
+        },
+      },
+      {
+        type: "worktree.storage.remove.response",
+        payload: {
+          requestId: "r-storage-2",
+          results: [{ path: "/wt/demo", removed: true, keptBecause: null, reason: null }],
+          ...answered,
+        },
+      },
+    ]) {
+      const checked = validateWSOutboundMessage({ type: "session", message });
+      expect(checked).toMatchObject({ success: true, data: { message } });
+    }
+  });
+
   it("accepts a legacy github_search_response envelope", () => {
     const result = validateWSOutboundMessage({
       type: "session",

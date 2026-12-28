@@ -24,6 +24,7 @@ import { HelpSection } from "@/screens/settings/general/help-section";
 import { SystemPane } from "@/screens/settings/system/system-pane";
 import { SharingPane } from "@/sharing/sharing-pane";
 import { useHostFeatureMap } from "@/runtime/host-features";
+import { StorageCleanupSection } from "@/screens/settings/system/storage-cleanup-section";
 import {
   InstallationLiveDevelopment,
   InstallationSystemAdvanced,
@@ -153,8 +154,7 @@ import { PluginSettingsContent } from "@/plugins/settings";
 import { useInstalledPlugins } from "@/plugins/registry";
 import ProjectSettingsScreen from "@/screens/project-settings-screen";
 import { FolderSettingsScreen } from "@/folders-view/settings/folder-settings-screen";
-import { useProjectScreensShown } from "@/projects/project-screens";
-import { ProjectScreensSection } from "@/projects/project-screens-section";
+import { MoveProjectsSection } from "@/folders-view/settings/move-projects-section";
 import { SETTINGS_DESKTOP_SIDEBAR_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
 import { useEnableBuiltInDaemonOption } from "@/desktop/hooks/use-enable-built-in-daemon-option";
 import { buildSettingsHostSectionRoute, buildSettingsSectionRoute } from "@/utils/host-routes";
@@ -188,7 +188,6 @@ import { useSettingsNavigation } from "@/screens/settings/use-settings-navigatio
 import {
   CombinedSettingsContext,
   EDITOR_MIN,
-  PROFILE_SPLIT,
   type CombinedLayout,
 } from "@/screens/settings/combined-layout";
 import { visibleSettingsSections } from "@/screens/settings/navigation-model";
@@ -244,7 +243,6 @@ function useAvailabilityContext(): SettingsAvailabilityContext {
   const hardwareKeyboardPresent = useHardwareKeyboardPresent();
   const hasInstallation = readExecutionInstallation() !== null;
   const isLab = useIsLabInstallation();
-  const projectScreens = useProjectScreensShown();
   // Sharing appears only while a connected host says its owner switched it on.
   const hostIds = useMemo(() => hosts.map((host) => host.serverId), [hosts]);
   const sharingByHost = useHostFeatureMap(hostIds, "sharing");
@@ -252,7 +250,6 @@ function useAvailabilityContext(): SettingsAvailabilityContext {
   return useMemo(
     () => ({
       isLab,
-      projectScreens,
       sharing,
       isDesktopApp,
       hardwareKeyboardPresent,
@@ -261,15 +258,7 @@ function useAvailabilityContext(): SettingsAvailabilityContext {
       hasHosts: hosts.length > 0,
       hasInstallation,
     }),
-    [
-      hasInstallation,
-      hosts.length,
-      isDesktopApp,
-      hardwareKeyboardPresent,
-      isLab,
-      projectScreens,
-      sharing,
-    ],
+    [hasInstallation, hosts.length, isDesktopApp, hardwareKeyboardPresent, isLab, sharing],
   );
 }
 
@@ -1447,13 +1436,9 @@ const PANE_RENDERERS: Record<string, (context: PaneContext) => ReactNode> = {
     <LanguageSection settings={context.settings} handleLanguageChange={context.onLanguageChange} />
   ),
   "workspaces.newWorkspace": () => <WorkspaceDefaultsSection />,
-  // The project list is a bare card; the heading gives it the same rhythm as every other pane.
-  "workspaces.projects": (context) => (
-    <SettingsSection title="Projects">{installationPane("projects")(context)}</SettingsSection>
-  ),
   "workspaces.importConversations": () => <ImportConversationsSection />,
   "workspaces.workspaces": installationPane("workspaces"),
-  "workspaces.projectScreens": () => <ProjectScreensSection />,
+  "workspaces.moveProjects": () => <MoveProjectsSection />,
   // Unified Nodes section under Work (retires the colliding Workers / legacy Environments labels).
   // The section title already reads "Nodes", so the pane body needs no duplicate heading.
   "environments.environments": (context) => (
@@ -1483,6 +1468,7 @@ const PANE_RENDERERS: Record<string, (context: PaneContext) => ReactNode> = {
   // One status card: the Host, restarts, updates and, only when there are any, what needs the
   // owner. The health list keeps its own anchor inside the card, so its address still lands on it.
   "system.overview": (context) => <SystemOverviewPane context={context} />,
+  "system.storage": () => <StorageCleanupSection />,
 };
 
 // ---------------------------------------------------------------------------
@@ -1522,6 +1508,7 @@ function SettingsDetailOverlay({
   if (!shortcutsOpen && view.kind !== "plugin") return null;
   return (
     <AdaptiveModalSheet
+      compactFullScreen
       visible
       header={header}
       desktopMaxWidth={720}
@@ -1642,6 +1629,11 @@ function SettingsDetailPane({
     () => (bounds ? { ...bounds, hasBackHeader, searching } : null),
     [bounds, hasBackHeader, searching],
   );
+  const insets = useSafeAreaInsets();
+  const chromeStyle = useMemo(
+    () => [desktopStyles.chrome, { paddingTop: insets.top }],
+    [insets.top],
+  );
   return (
     <CombinedSettingsContext.Provider value={layout}>
       <View style={styles.container} onLayout={handleLayout}>
@@ -1664,9 +1656,9 @@ function SettingsDetailPane({
               />
             ) : (
               // The sidebar owns the top-left corner, so a desktop header would hold nothing but
-              // height. Reserve space only where window controls overlap the page, and keep the drag
-              // region over that space.
-              <View style={desktopStyles.chrome}>
+              // height. Reserve space only where window controls or a camera cutout overlap the page,
+              // and keep the drag region over that space.
+              <View style={chromeStyle}>
                 <TitlebarDragRegion />
                 <WindowChromeSafeArea placement="below" />
               </View>
@@ -1725,12 +1717,12 @@ function useSettingsLayout(
 ) {
   const { query, request } = navigation;
   const { width } = useWindowDimensions();
+  // Keep the 2-column Settings layout whenever both the Settings sidebar and detail editor fit
+  // (e.g. unfolded Galaxy Fold landscape at 933px); Profiles handles its own inner split.
   const foldMenu =
     view.kind === "section" &&
     !isCompactLayout &&
-    width <
-      SETTINGS_DESKTOP_SIDEBAR_WIDTH +
-        (request.section === "profiles" ? PROFILE_SPLIT : EDITOR_MIN);
+    width < SETTINGS_DESKTOP_SIDEBAR_WIDTH + EDITOR_MIN;
   const [menuRequest, setMenuRequest] = useState<typeof request | null>(null);
   if (menuRequest && (!foldMenu || menuRequest !== request)) setMenuRequest(null);
   const menuOpen = foldMenu && menuRequest === request;

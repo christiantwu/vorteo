@@ -18,6 +18,7 @@ import {
   AppDiagnosticHost,
   ProjectMoveModalHost,
   SidebarFolderDialogHost,
+  PartsPreload,
 } from "@/components/root-overlays/hosts";
 import { ScheduledWorkspaceProvider } from "@/workspace/lifecycle/scheduled";
 import { InstallationSessionHost } from "@/execution-installation/panel";
@@ -105,6 +106,7 @@ import { UpdateCalloutSource } from "@/desktop/updates/update-callout-source";
 import { useActiveWorktreeNewAction } from "@/hooks/use-active-worktree-new-action";
 import { useGlobalNewWorkspaceAction } from "@/hooks/use-global-new-workspace-action";
 import { useLatchedBoolean } from "@/hooks/use-latched-boolean";
+import { useNoteOpenAtStart } from "@/folders-view/state/use-reveal-on-open";
 import { useFaviconStatus } from "@/hooks/use-favicon-status";
 import { useKeyboardShortcuts } from "@/keyboard/use-shortcuts";
 import { usePointerDictationToggle } from "@/keyboard/use-pointer-dictation-toggle";
@@ -148,6 +150,7 @@ import { buildOpenProjectRoute, parseServerIdFromPathname } from "@/utils/host-r
 import { PluginCatalogSync } from "@/plugins";
 import { NotificationOpenRouter } from "@/notification-open/react";
 import { RequestedQuestionModal } from "@/open-questions/global-card";
+import { ModelReleaseNotices } from "@/agent-profiles/model-release-notices";
 import { ensureOsNotificationPermission } from "@/utils/os-notifications";
 
 polyfillCrypto();
@@ -585,6 +588,7 @@ function AppContainer({ children, chromeEnabled: chromeEnabledOverride }: AppCon
       <InstallationSessionHost />
       <BrowserTimeZoneReporter />
       <QuittingOverlay />
+      <PartsPreload />
     </View>
   );
 
@@ -871,6 +875,12 @@ function FaviconStatusSync() {
   return null;
 }
 
+/** Notes the thread open at start before the sidebar is drawn; see `useNoteOpenAtStart`. */
+function OpenAtStartNote() {
+  useNoteOpenAtStart();
+  return null;
+}
+
 const ROOT_STACK_SCREEN_OPTIONS = {
   headerShown: false,
   animation: "none" as const,
@@ -927,8 +937,11 @@ function AppShell() {
         <OpenProjectListener />
         <AgentNavigationListener />
         <RequestedQuestionModal />
+        {/* Lists its prompts in Questions, which screens without the sidebar show too. */}
+        <ModelReleaseNotices />
         <AppWithSidebar>
           <WorkspaceRouteNavigationBridge />
+          <OpenAtStartNote />
           <RootStack />
         </AppWithSidebar>
       </HorizontalScrollProvider>

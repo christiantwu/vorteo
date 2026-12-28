@@ -1,6 +1,7 @@
 import { expect, test } from "../support/fixtures";
+import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import { connectDaemonClient } from "../support/helpers/daemon-client-loader";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 
 for (const width of [1900, 390]) {
   test(`card tooltips preserve keyboard focus and fit the viewport at ${width}px`, async ({
@@ -14,18 +15,15 @@ for (const width of [1900, 390]) {
       title: "Tooltip card review",
       initialPrompt: "emit 2 agent stream updates",
     });
+    const client = await connectDaemonClient<DaemonClient>({ clientIdPrefix: "tooltip-cards" });
     try {
-      await agent.client.createAgent({
-        provider: "mock",
-        cwd: agent.cwd,
-        workspaceId: agent.workspaceId,
-        title: "Tooltip fixture child",
-        modeId: "load-test",
-        model: "e2e-fast-stream",
-        labels: { [PARENT_AGENT_ID_LABEL]: agent.agentId },
+      await client.mutateAgentChecklist(agent.agentId, {
+        operation: "create",
+        id: "tooltip",
+        text: "Tooltip fixture task",
       });
       await openAgentRoute(page, agent);
-      const trigger = page.getByTestId("subagents-group-paseo-info");
+      const trigger = page.getByTestId("checklist-edit-mode").filter({ visible: true });
       await expect(trigger).toBeVisible();
       await page.keyboard.press("Tab");
       await trigger.focus();
@@ -46,14 +44,17 @@ for (const width of [1900, 390]) {
       await page.keyboard.press("Escape");
       await expect(tooltip).toHaveCount(0);
       await expect(trigger).toBeFocused();
-      await expect(page.getByTestId("subagents-group-paseo-toggle")).toBeVisible();
+      await expect(page.getByTestId("checklist-toggle").filter({ visible: true })).toBeVisible();
     } finally {
+      await client.close();
       await agent.cleanup();
     }
   });
 }
 
-test("Files and Changes share the floating conversation card group", async ({ page }) => {
+test("Files and Diff open as tabs beside the floating conversation card group", async ({
+  page,
+}) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1900, height: 1000 });
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -67,24 +68,18 @@ test("Files and Changes share the floating conversation card group", async ({ pa
     const group = page.getByTestId("workspace-supporting-cards");
     await expect(group).toBeVisible();
     await expect(group.getByTestId("agent-task-progress-card")).toBeVisible();
-    const files = group.getByTestId("supporting-card-files");
-    const mac = await page.evaluate(() => /Mac/.test(navigator.platform));
-    if (!(await files.isVisible())) {
-      // The sidebar toggle controls the whole group; Files/Changes commands reveal cards.
-      await page.keyboard.press(mac ? "Meta+Shift+E" : "Control+Shift+E");
-    }
-    await expect(files).toBeVisible();
-    await page.keyboard.press(mac ? "Meta+Shift+G" : "Control+Shift+G");
-    await expect(group.getByTestId("supporting-card-changes_tree")).toBeVisible();
-    await expect(page.getByTestId("workspace-explorer-sidebar")).toHaveCount(0);
-    const toggle = files.getByTestId("supporting-card-files-toggle");
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-    const tree = files.getByTestId("file-explorer-tree-scroll");
+    // Files and Changes left this group for ordinary tabs in 311058fb3; it keeps the thread's cards.
+    await page.keyboard.press("ControlOrMeta+Shift+E");
+    const tree = page.getByTestId("file-explorer-tree-scroll").filter({ visible: true });
     await expect(tree).toBeVisible();
+    await expect(group.getByTestId("agent-task-progress-card")).toBeVisible();
+    await expect(page.getByTestId("workspace-explorer-sidebar")).toHaveCount(0);
     await tree.evaluate((element) => element.setAttribute("data-retention-probe", "retained"));
-    await toggle.click();
-    await expect(tree).toBeHidden();
-    await toggle.click();
+    await page.keyboard.press("ControlOrMeta+Shift+G");
+    await expect(page.getByTestId("working-diff-panel").filter({ visible: true })).toBeVisible();
+    await expect(group.getByTestId("agent-task-progress-card")).toBeVisible();
+    await expect(tree).toHaveCount(0);
+    await page.keyboard.press("ControlOrMeta+Shift+E");
     await expect(tree).toHaveAttribute("data-retention-probe", "retained");
   } finally {
     await agent.cleanup();

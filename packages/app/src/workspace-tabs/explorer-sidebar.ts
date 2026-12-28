@@ -165,7 +165,7 @@ export function toggleExplorerSidebar(input: ExplorerSidebarInput): void {
 export function useIsExplorerSidebarOpen(input: ExplorerSidebarQuery): boolean {
   const compactOpen = usePanelStore(selectIsCompactFileExplorerOpen);
   const inlineOpen = usePanelStore((state) =>
-    Boolean(state.inlineCardExpanded.files || state.inlineCardExpanded.changes),
+    Boolean(state.supportingCardExpanded.files || state.supportingCardExpanded.changes),
   );
   const workspaceOpen = useWorkspaceLayoutStore((state) => {
     if (!input.workspaceKey) return false;
@@ -183,8 +183,8 @@ export function isExplorerSidebarOpen(input: ExplorerSidebarQuery): boolean {
     if (!hasInlineDetailTiles(input.workspaceKey)) {
       return explorerSheetId(useWorkspaceLayoutStore.getState(), input.workspaceKey) !== null;
     }
-    const { inlineCardExpanded } = usePanelStore.getState();
-    return Boolean(inlineCardExpanded.files || inlineCardExpanded.changes);
+    const { supportingCardExpanded } = usePanelStore.getState();
+    return Boolean(supportingCardExpanded.files || supportingCardExpanded.changes);
   }
   if (usesCompactExplorerSidebar(input)) {
     return selectIsCompactFileExplorerOpen(usePanelStore.getState());

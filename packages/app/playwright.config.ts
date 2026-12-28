@@ -1,7 +1,9 @@
 import { defineConfig, devices } from "@playwright/test";
 import { stripHostEnvironment } from "./e2e/support/host-environment";
+import { isolateProvidersForRun } from "./e2e/support/provider-isolation";
 
 stripHostEnvironment();
+isolateProvidersForRun();
 
 // E2E_METRO_PORT is set dynamically by global-setup.ts after finding a free port
 // This allows multiple test runs in parallel across different worktrees
@@ -33,6 +35,11 @@ const retiredUpstreamTests = [
   /context-window-meter\.spec\.ts.* the context window hover card shows the agent's usage \((light|dark)\)/,
   /context-window-meter\.spec\.ts.* context details support keyboard entry and dismiss when the viewport moves/,
   /context-window-meter\.spec\.ts.* Find remains available after dismissing context details/,
+  // The Context window card has since replaced the meter, so no hover opens these details.
+  /context-window-meter\.spec\.ts.* pointer hovering context details preserves composer focus/,
+  // Opening the details reads the shared usage cache on purpose: each forced read polled every
+  // Claude login's usage endpoint and ran into its rate limit (aff14aba4).
+  /provider-usage-tooltip\.spec\.ts.* refreshes usage again each time the tooltip is shown/,
   // Its setup waits for "Select agent mode", but the composer shows the profile picker since
   // 471d7f22a. The file's other tests on that helper are already fixme'd for the same commit.
   /command-center-agent-controls\.spec\.ts.* keeps an action first when the action is the best match/,

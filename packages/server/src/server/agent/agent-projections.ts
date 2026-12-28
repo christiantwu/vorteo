@@ -1,3 +1,5 @@
+import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
+import { activeDeleteCheckOff } from "./delete-check.js";
 import { resolveHistoryLookupAccess } from "./history/access.js";
 import { pendingCodexAsyncQuestions } from "./providers/codex/async-questions.js";
 import { projectQueueGoalState } from "../message-queue/goal-hold.js";
@@ -78,6 +80,27 @@ export function resolveEffectiveThinkingOptionId(options: {
   return normalizeThinkingOptionId(options.configuredThinkingOptionId);
 }
 
+/** What is not known is left out, so the record goes on saying nothing about it. */
+function storedAttention(
+  attention: ManagedAgent["attention"],
+): Pick<
+  StoredAgentRecord,
+  "requiresAttention" | "attentionReason" | "attentionTimestamp" | "markedUnread"
+> {
+  if (attention.requiresAttention)
+    return {
+      requiresAttention: true,
+      attentionReason: attention.attentionReason,
+      attentionTimestamp: attention.attentionTimestamp.toISOString(),
+      markedUnread: attention.markedUnread,
+    };
+  return {
+    requiresAttention: attention.unknown ? undefined : false,
+    attentionReason: null,
+    attentionTimestamp: null,
+  };
+}
+
 export function toStoredAgentRecord(
   agent: ManagedAgent,
   options?: ProjectionOptions,
@@ -92,6 +115,7 @@ export function toStoredAgentRecord(
     ...(agent.journal === undefined ? {} : { journal: agent.journal }),
     ...(agent.questions === undefined ? {} : { questions: agent.questions }),
     goalSubmissions: agent.goalSubmissions,
+    ownerAnsweredPermissionAt: agent.ownerAnsweredPermissionAt,
     profileSwitches: agent.profileSwitches,
     blockedGoalReviewNeeded: agent.blockedGoalReviewNeeded,
     queueGoalHold: agent.queueGoalHold,
@@ -114,11 +138,7 @@ export function toStoredAgentRecord(
     persistence,
     lastError: agent.lastError ?? undefined,
     ...(agent.lastUsage ? { lastUsage: storedUsage(agent.lastUsage) } : {}),
-    requiresAttention: agent.attention.requiresAttention,
-    attentionReason: agent.attention.requiresAttention ? agent.attention.attentionReason : null,
-    attentionTimestamp: agent.attention.requiresAttention
-      ? agent.attention.attentionTimestamp.toISOString()
-      : null,
+    ...storedAttention(agent.attention),
     internal: options?.internal,
     owner: agent.owner,
     ...(agent.createdByAgentId !== undefined ? { createdByAgentId: agent.createdByAgentId } : {}),
@@ -260,6 +280,7 @@ export function toAgentPayload(
     model: agent.config.model ?? null,
     ...defaultModelField(agent.config),
     ...importHoldField(agent.config),
+    ...deleteCheckField(agent.config, { id: agent.id, modeId: agent.currentModeId }),
     thinkingOptionId,
     effectiveThinkingOptionId,
     ...(runtimeInfo ? { runtimeInfo } : {}),
@@ -284,6 +305,7 @@ export function toAgentPayload(
     archivedAt: options?.archivedAt ?? null,
     ...(agent.internal ? { internal: true } : {}),
     ...creatorFields(agent),
+    ...(agent.quietSince && agent.activeTurnId ? { quietSince: agent.quietSince } : {}),
   };
 
   const usage = sanitizeUsage(agent.lastUsage);
@@ -348,6 +370,45 @@ function projectStoredAttention(record: StoredAgentRecord) {
   };
 }
 
+type StopFacts = Pick<
+  AgentSnapshotPayload,
+  "stopSeenByParentAt" | "stopHandledByParentAt" | "resultSummary"
+>;
+
+/**
+ * What the thread list says about a thread's latest stop, read from its stored record. Left out
+ * while a turn is open: they describe a stop the thread has since moved past.
+ */
+export function storedStopFacts(
+  record:
+    | Pick<StoredAgentRecord, keyof StopFacts | "stopSeenByParentId" | "labels">
+    | null
+    | undefined,
+  turnOpen: boolean,
+): StopFacts {
+  if (!record || turnOpen) return {};
+  // The two times are about one starter; they say nothing once the thread has another or none.
+  const seenAt =
+    record.stopSeenByParentId &&
+    record.stopSeenByParentId === getParentAgentIdFromLabels(record.labels)
+      ? record.stopSeenByParentAt
+      : undefined;
+  return {
+    ...(seenAt ? { stopSeenByParentAt: seenAt } : {}),
+    ...(seenAt && record.stopHandledByParentAt
+      ? { stopHandledByParentAt: record.stopHandledByParentAt }
+      : {}),
+    ...(record.resultSummary ? { resultSummary: record.resultSummary } : {}),
+  };
+}
+
+function storedDeleteCheckField(record: StoredAgentRecord) {
+  return deleteCheckField(record.config, {
+    id: record.id,
+    modeId: record.lastModeId ?? record.config?.modeId,
+  });
+}
+
 export function buildStoredAgentPayload(
   record: StoredAgentRecord,
   validProviders: Iterable<AgentProvider>,
@@ -388,6 +449,7 @@ export function buildStoredAgentPayload(
     model: record.config?.model ?? null,
     ...defaultModelField(record.config),
     ...importHoldField(record.config),
+    ...storedDeleteCheckField(record),
     thinkingOptionId: record.config?.thinkingOptionId ?? null,
     effectiveThinkingOptionId: resolveEffectiveThinkingOptionId({
       runtimeInfo,
@@ -408,6 +470,7 @@ export function buildStoredAgentPayload(
     archivedAt: record.archivedAt ?? null,
     ...(record.internal ? { internal: true } : {}),
     ...(record.createdByAgentId !== undefined ? { createdByAgentId: record.createdByAgentId } : {}),
+    ...storedStopFacts(record, record.lastStatus === "running"),
     labels: normalizeLabels(record.labels),
     ...(typeof record.lastError === "string" ? { lastError: record.lastError } : {}),
     ...storedUsagePayload(record.lastUsage),
@@ -457,14 +520,22 @@ function compactSummaryPersistence(
  * Omits thread journals, closed question history, heavy task prose/metadata,
  * and large prompt strings stored in persistence metadata.
  */
-export function projectAgentSnapshotSummary(snapshot: AgentSnapshotPayload): AgentSnapshotPayload {
+export function projectAgentSnapshotSummary(
+  snapshot: AgentSnapshotPayload,
+  /** `waitingAnswers`: also list answers still queued, for a client that drops them afterwards. */
+  options?: { waitingAnswers?: boolean },
+): AgentSnapshotPayload {
   const { journal: _journal, ...withoutJournal } = snapshot;
   const projected: AgentSnapshotPayload = {
     ...withoutJournal,
     persistence: compactSummaryPersistence(snapshot.persistence),
   };
   if (snapshot.questions !== undefined) {
-    projected.questions = snapshot.questions.filter((question) => question.status === "open");
+    projected.questions = snapshot.questions.filter(
+      (question) =>
+        question.status === "open" ||
+        (options?.waitingAnswers === true && question.answerDelivery !== undefined),
+    );
   }
   if (snapshot.tasks !== undefined) {
     projected.tasks = snapshot.tasks.map(compactSummaryTask);
@@ -605,6 +676,7 @@ function buildSerializableConfig(config: AgentSessionConfig): SerializableAgentC
   copyLaunchState(config, serializable);
   if (config.importHold) serializable.importHold = { ...config.importHold };
   if (config.importHoldLifted) serializable.importHoldLifted = { ...config.importHoldLifted };
+  if (config.deleteCheckOff) serializable.deleteCheckOff = { ...config.deleteCheckOff };
   if (config.mcpServers) {
     serializable.mcpServers = config.mcpServers;
   }
@@ -651,6 +723,14 @@ function importHoldField(
   return lifted
     ? { importHold: { since: lifted.since, liftedAt: lifted.at, ...source(lifted.origin) } }
     : {};
+}
+
+/** Sent only while the thread runs without the delete check. */
+function deleteCheckField(
+  config: Pick<AgentSessionConfig, "deleteCheckOff"> | null | undefined,
+  thread: { id: string; modeId: string | null | undefined },
+) {
+  return activeDeleteCheckOff(config, thread) ? { deleteCheckOff: true } : {};
 }
 
 /** Launch and quota state set by the daemon rather than by the agent's provider settings. */

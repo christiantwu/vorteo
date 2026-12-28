@@ -2,9 +2,12 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { Text, View } from "react-native";
 import { router } from "expo-router";
 import { StyleSheet } from "react-native-unistyles";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { InstallationPlugin } from "@getpaseo/protocol/plugin-installation";
-import type { InstallationSettingsUpdate } from "@getpaseo/protocol/installation-settings";
+import type {
+  InstallationSettings,
+  InstallationSettingsUpdate,
+} from "@getpaseo/protocol/installation-settings";
 import { formatPluginIdentity } from "@getpaseo/protocol/plugin-source-reference";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
@@ -19,7 +22,11 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/component
 import { DropdownTrigger } from "@/components/ui/dropdown-trigger";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { useFetchQuery } from "@/data/query";
-import { useInstallationSettings } from "@/execution-installation/settings";
+import {
+  requestInstallationSettings,
+  syncInstallationSettingsCache,
+  useInstallationSettings,
+} from "@/execution-installation/settings";
 import { resolveInstallationPluginSource } from "@/execution-installation/plugins";
 import { PluginSettingsMenuItems } from "@/plugins/settings";
 import { useHostFeature } from "@/runtime/host-features";
@@ -31,6 +38,8 @@ import { useReportActionError } from "@/hooks/use-action-error";
 import { PluginLogsSheet } from "./plugins-page";
 import {
   closeSharedPluginForm,
+  enablePluginsAsShown,
+  pluginsAsShown,
   retainedSharedPluginForm,
   startSharedPluginForm,
   type OpenSharedPluginForm,
@@ -102,6 +111,7 @@ function SharedPluginForm({
   );
   return (
     <AdaptiveModalSheet
+      compactFullScreen
       visible
       onClose={onClose}
       header={header}
@@ -254,12 +264,15 @@ function environmentStatus(input: EnvironmentStatusInput): string {
   return input.status;
 }
 
+/** Works out a change from the shared settings as they are when it is saved. */
+type SettingsChange = (settings: InstallationSettings) => InstallationSettingsUpdate["settings"];
+
 interface SharedPluginCardProps {
   plugin: InstallationPlugin;
   snapshot: NonNullable<ReturnType<typeof useInstallationSettings>["data"]>;
   installation: NonNullable<ReturnType<typeof useInstallationSettings>["installation"]>;
   pending: boolean;
-  save(update: InstallationSettingsUpdate): void;
+  change(change: SettingsChange): void;
   edit(plugin: InstallationPlugin): void;
 }
 function SharedPluginCard({
@@ -267,23 +280,17 @@ function SharedPluginCard({
   snapshot,
   installation,
   pending,
-  save,
+  change,
   edit,
 }: SharedPluginCardProps) {
   const toggle = useCallback(
-    (enabled: boolean) => {
-      const plugins = snapshot.settings?.plugins;
-      if (!plugins) return;
-      save({
-        expectedRevision: snapshot.revision,
-        settings: {
-          plugins: plugins.map((entry) =>
-            entry.id === plugin.id ? Object.assign({}, entry, { enabled }) : entry,
-          ),
-        },
-      });
-    },
-    [snapshot, save, plugin.id],
+    (enabled: boolean) =>
+      change((settings) => ({
+        plugins: pluginsAsShown(settings, plugin).map((entry) =>
+          entry.id === plugin.id ? Object.assign({}, entry, { enabled }) : entry,
+        ),
+      })),
+    [change, plugin],
   );
   const closeDialog = useCloseSettingsDialog();
   const update = useCallback(() => {
@@ -296,9 +303,6 @@ function SharedPluginCard({
     else router.push("/settings/environments");
   }, [closeDialog, edit, plugin, installation]);
   const remove = useCallback(async () => {
-    const settings = snapshot.settings;
-    const plugins = settings?.plugins;
-    if (!settings || !plugins) return;
     const confirmed = await confirmDialog({
       title: `Remove ${plugin.id}?`,
       message:
@@ -307,19 +311,16 @@ function SharedPluginCard({
       destructive: true,
     });
     if (!confirmed) return;
-    const exclusions = structuredClone(settings.resourceExclusions);
-    for (const environment of Object.values(exclusions)) {
-      if (environment.pluginIds)
-        environment.pluginIds = environment.pluginIds.filter((id) => id !== plugin.id);
-    }
-    save({
-      expectedRevision: snapshot.revision,
-      settings: {
-        plugins: plugins.filter((entry) => entry.id !== plugin.id),
-        resourceExclusions: exclusions,
-      },
+    change((settings) => {
+      const plugins = pluginsAsShown(settings, plugin).filter((entry) => entry.id !== plugin.id);
+      const exclusions = structuredClone(settings.resourceExclusions);
+      for (const environment of Object.values(exclusions)) {
+        if (environment.pluginIds)
+          environment.pluginIds = environment.pluginIds.filter((id) => id !== plugin.id);
+      }
+      return { plugins, resourceExclusions: exclusions };
     });
-  }, [snapshot, save, plugin.id]);
+  }, [change, plugin]);
   return (
     <SettingsSection title={plugin.id} testID={`shared-plugin-${plugin.id}`}>
       <SettingsCard>
@@ -391,8 +392,17 @@ export function SharedPluginsPage() {
   useEffect(() => {
     form?.updatePorts(ports);
   }, [form, ports]);
+  const queryClient = useQueryClient();
+  // A plugin can add its own provider to the shared settings, up to a minute before this page reads
+  // them again. Reading them first keeps the owner's first click from being refused for that.
   const mutation = useMutation({
-    mutationFn: (update: InstallationSettingsUpdate) => save(update),
+    mutationFn: async (change: SettingsChange) => {
+      const latest = await requestInstallationSettings();
+      // Shown before the change is worked out, so a refusal leaves the current plugins to review.
+      syncInstallationSettingsCache(queryClient, installation?.installationId, latest);
+      if (!latest.settings) throw new Error("Shared settings are not ready yet. Try again.");
+      return save({ expectedRevision: latest.revision, settings: change(latest.settings) });
+    },
     onError: (failure) => {
       if (isConnectionError(failure)) reportActionError(failure);
     },
@@ -407,15 +417,15 @@ export function SharedPluginsPage() {
     if (form) closeSharedPluginForm(form);
     setForm(null);
   }, [form]);
+  const { mutate: change } = mutation;
   const toggle = useCallback(
     (pluginsEnabled: boolean) => {
-      if (data)
-        mutation.mutate({
-          expectedRevision: data.revision,
-          settings: { pluginsEnabled },
-        });
+      const shown = data?.settings?.plugins ?? [];
+      change((settings) =>
+        pluginsEnabled ? enablePluginsAsShown(settings, shown) : { pluginsEnabled },
+      );
     },
-    [data, mutation],
+    [change, data],
   );
   const addButton = useMemo(
     () => (
@@ -474,7 +484,7 @@ export function SharedPluginsPage() {
             snapshot={data}
             installation={installation}
             pending={mutation.isPending}
-            save={mutation.mutate}
+            change={change}
             edit={edit}
           />
         ))}

@@ -320,6 +320,7 @@ const StoredAgentSnapshotSchema = z.strictObject({
       source: z.string().optional(),
     })
     .optional(),
+  deleteCheckOff: z.boolean().optional(),
   failedCarrySwitchId: z.string().optional(),
   historyLookup: z
     .object({
@@ -336,6 +337,11 @@ const StoredAgentSnapshotSchema = z.strictObject({
   // approval would be shown as one the owner has to answer.
   createdByAgentId: z.string().nullable(),
   permissionWatchedByCreator: z.boolean().optional(),
+  // `quietSince` is left out: by the time a cache is read, the thread may be working again. See
+  // `wasQuiet`.
+  stopSeenByParentAt: z.string().optional(),
+  stopHandledByParentAt: z.string().optional(),
+  resultSummary: z.string().optional(),
   nodePolicy: z.object({ independent: z.boolean(), shareWithWorkers: z.boolean() }).optional(),
   attachedNodeIds: z.array(z.string()).optional(),
   primaryNodeId: z.string().optional(),
@@ -347,6 +353,7 @@ const StoredAgentSnapshotSchema = z.strictObject({
   attentionReason: z.enum(["finished", "error", "permission"]).nullable().optional(),
   attentionTimestamp: IsoDateSchema.nullable().optional(),
   archivedAt: IsoDateSchema.nullable().optional(),
+  finishedHelperSince: z.string().optional(),
   queuedMessageCount: z.number().int().nonnegative().optional(),
   activeProviderSubagentCount: z.number().int().nonnegative().optional(),
 });
@@ -369,6 +376,9 @@ const StoredAgentSchema = z.strictObject({
   // The requests themselves are not saved: they hold whole commands, and an answered one could be
   // shown again. A thread that had one makes the next load fetch the full list, see readDirectory.
   hasOpenApproval: z.boolean().optional(),
+  // Saved instead of `quietSince`, and leads to a full fetch in the same way. Required so older rows,
+  // which lost what the Host says for a thread's starter, are fetched once more.
+  wasQuiet: z.boolean(),
 });
 
 const WorkspaceScriptSchema = z.strictObject({
@@ -439,6 +449,9 @@ const StoredWorkspaceSchema = z.strictObject({
   // current on reconnect, so the daemon has nothing newer to send back.
   labels: z.array(z.string()).optional(),
   quotaHold: WorkspaceQuotaHoldSchema.nullable().optional(),
+  // Require the flag so older rows, which lost it, are fetched once more. Without it a workspace with
+  // a finished terminal could read Idle.
+  terminalFinished: z.boolean(),
   status: z.enum(["needs_input", "failed", "running", "attention", "done"]),
   statusEnteredAt: IsoDateSchema.nullable(),
   activityAt: z.null(),
@@ -864,17 +877,22 @@ function serializeAgent(agent: Agent): StoredAgent {
     hostExcluded: presentOrAbsent(agent.hostExcluded),
     mismatchedNodeIds: presentOrAbsent(agent.mismatchedNodeIds),
     importHold: agent.importHold,
+    deleteCheckOff: agent.deleteCheckOff,
     failedCarrySwitchId: agent.failedCarrySwitchId,
     historyLookup: agent.historyLookup,
     hosted: agent.hosted,
     createdByAgentId: agent.createdByAgentId ?? null,
     permissionWatchedByCreator: agent.permissionWatchedByCreator,
+    stopSeenByParentAt: agent.stopSeenByParentAt,
+    stopHandledByParentAt: agent.stopHandledByParentAt,
+    resultSummary: agent.resultSummary,
     title: agent.title,
     labels: agent.labels,
     requiresAttention: agent.requiresAttention ?? false,
     attentionReason: agent.attentionReason ?? null,
     attentionTimestamp: agent.attentionTimestamp?.toISOString() ?? null,
     archivedAt: agent.archivedAt?.toISOString() ?? null,
+    finishedHelperSince: agent.finishedHelperSince,
     queuedMessageCount: agent.queuedMessageCount,
     activeProviderSubagentCount: agent.activeProviderSubagentCount,
   };
@@ -885,6 +903,7 @@ function serializeAgent(agent: Agent): StoredAgent {
     lastActivityAt: agent.lastActivityAt.toISOString(),
     isSummary: presentOrAbsent(agent.isSummary),
     hasOpenApproval: (agent.pendingPermissions.length > 0 && !agent.archivedAt) || undefined,
+    wasQuiet: Boolean(agent.quietSince) && !agent.archivedAt,
   };
 }
 
@@ -942,6 +961,7 @@ function serializeWorkspace(workspace: WorkspaceDescriptor): StoredWorkspace {
     pinnedAt: workspace.pinnedAt ?? null,
     labels: workspace.labels,
     quotaHold: workspace.quotaHold ?? undefined,
+    terminalFinished: workspace.terminalFinished ?? false,
     status: workspace.status,
     statusEnteredAt: workspace.statusEnteredAt?.toISOString() ?? null,
     activityAt: null,
@@ -1099,7 +1119,7 @@ function applyDirectoryRow(
       const stored = parseStoredPayload(StoredAgentSchema, row.payload);
       if (stored.snapshot.id !== row.id) throw new Error("Replica agent row id mismatch");
       result.agents.set(row.id, deserializeAgent(serverId, stored));
-      return stored.hasOpenApproval ? "agents" : undefined;
+      return stored.hasOpenApproval || stored.wasQuiet ? "agents" : undefined;
     }
     case "workspace": {
       const stored = parseStoredPayload(StoredWorkspaceSchema, row.payload);

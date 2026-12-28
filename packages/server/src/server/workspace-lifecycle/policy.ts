@@ -224,6 +224,35 @@ export function setWorkspaceLifecycle(
   };
 }
 
+export async function assertThreadArchiveAllowed(
+  dependencies: {
+    workspaces: Pick<WorkspaceRegistry, "get">;
+    schedules: Pick<ScheduleStore, "list">;
+    now?: () => number;
+  },
+  workspaceId: string,
+  agentId: string,
+): Promise<void> {
+  const workspace = await dependencies.workspaces.get(workspaceId);
+  if (!workspace) return;
+  assertWorkspaceNotSystemManaged(workspace);
+  assertWorkspaceNotFactoryManaged(workspace);
+  const schedules = await dependencies.schedules.list();
+  const current = await dependencies.workspaces.get(workspaceId);
+  if (!current) return;
+  assertWorkspaceNotSystemManaged(current);
+  assertWorkspaceNotFactoryManaged(current);
+  const now = dependencies.now?.() ?? Date.now();
+  const scheduled = schedules.some(
+    (schedule) =>
+      isStandingSchedule(schedule, now) &&
+      schedule.target.type === "agent" &&
+      schedule.target.agentId === agentId,
+  );
+  const reason = workspaceArchiveBlockReason({ protected: current.protected, scheduled });
+  if (reason) throw new WorkspaceProtectedError(workspaceId, reason);
+}
+
 export async function assertWorkspaceArchiveAllowed(
   dependencies: {
     workspaces: Pick<WorkspaceRegistry, "get">;
@@ -235,8 +264,14 @@ export async function assertWorkspaceArchiveAllowed(
 ): Promise<void> {
   const workspace = await dependencies.workspaces.get(workspaceId);
   if (!workspace) return;
+  assertWorkspaceNotSystemManaged(workspace);
+  assertWorkspaceNotFactoryManaged(workspace);
   const schedules = await dependencies.schedules.list();
   const agents = await dependencies.agents.listByWorkspace(workspaceId);
+  const current = await dependencies.workspaces.get(workspaceId);
+  if (!current) return;
+  assertWorkspaceNotSystemManaged(current);
+  assertWorkspaceNotFactoryManaged(current);
   const agentIds = new Set(agents.filter((agent) => !agent.archivedAt).map((agent) => agent.id));
   const now = dependencies.now?.() ?? Date.now();
   const scheduled = schedules.some(
@@ -245,6 +280,6 @@ export async function assertWorkspaceArchiveAllowed(
       schedule.target.type === "agent" &&
       agentIds.has(schedule.target.agentId),
   );
-  const reason = workspaceArchiveBlockReason({ protected: workspace.protected, scheduled });
+  const reason = workspaceArchiveBlockReason({ protected: current.protected, scheduled });
   if (reason) throw new WorkspaceProtectedError(workspaceId, reason);
 }

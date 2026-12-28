@@ -48,6 +48,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { Switch } from "@/components/ui/switch";
+import { AccountOrderFloorRow } from "./account-order-floor";
 import { AutomaticEligibilityRow } from "./automatic-primary";
 import {
   canMakePrimary as offersMakePrimary,
@@ -536,6 +537,7 @@ function ConnectionsSection({
       </View>
       {showingAll ? (
         <AdaptiveModalSheet
+          compactFullScreen
           testID="provider-all-connections-sheet"
           visible
           onClose={closeAll}
@@ -901,8 +903,14 @@ function ConnectionRow({
     ],
   );
   const { compact, measure, tileStyle, factsStyle, identityStyle } = useCompactTile();
-  const offersConnection =
-    account.enabled && signInEnvironment && signInId && !connection.signInCatchingUp;
+  // A connection the owner has switched off reads nothing about its sign-in.
+  const signInServerId =
+    account.enabled && signInEnvironment && signInId ? signInEnvironment.serverId : null;
+  const offersConnection = signInServerId !== null && !connection.signInCatchingUp;
+  const renderTrigger = useCallback(
+    (trigger: ReconnectTrigger | null) => renderControls(offersConnection ? trigger : null),
+    [offersConnection, renderControls],
+  );
   const facts = (
     <View style={factsStyle}>
       <View style={identityStyle}>
@@ -953,17 +961,16 @@ function ConnectionRow({
           {compact ? null : facts}
         </View>
         <View style={styles.controls}>
-          {offersConnection ? (
-            <ProviderReconnectControl
-              serverId={signInEnvironment.serverId}
-              providerId={signInId}
-              name={name}
-              usage={connection.signInUsage}
-              renderTrigger={renderControls}
-            />
-          ) : (
-            renderControls(null)
-          )}
+          {/* Always here, even with no connection to offer: moving the switch and menu elsewhere
+              would close a menu the owner has just opened. */}
+          <ProviderReconnectControl
+            serverId={signInServerId}
+            withdrawn={!account.enabled}
+            providerId={signInId}
+            name={name}
+            usage={connection.signInUsage}
+            renderTrigger={renderTrigger}
+          />
         </View>
       </View>
       {compact ? facts : null}
@@ -989,6 +996,7 @@ function ConnectionSignInSheet({
   if (!login) return null;
   return (
     <AdaptiveModalSheet
+      compactFullScreen
       testID="provider-connection-sign-in-sheet"
       visible
       onClose={onClose}
@@ -1293,6 +1301,7 @@ function AddConnectionSheet({
   const header = useMemo(() => ({ title: "Add connection" }), []);
   return (
     <AdaptiveModalSheet
+      compactFullScreen
       testID="provider-add-connection-sheet"
       visible={visible}
       onClose={onClose}
@@ -1362,7 +1371,13 @@ function ApiKeysSheet({
     [environments],
   );
   return (
-    <AdaptiveModalSheet testID="provider-keys-sheet" visible onClose={onClose} header={header}>
+    <AdaptiveModalSheet
+      compactFullScreen
+      testID="provider-keys-sheet"
+      visible
+      onClose={onClose}
+      header={header}
+    >
       <Text style={settingsStyles.rowHint}>
         Save a key once. Vorteo stores it on Host. Saved values are never shown again.
       </Text>
@@ -1537,7 +1552,13 @@ function EnvironmentAccessSheet({
   const provider = primaryDefinition(account, environments);
   const header = useMemo(() => ({ title: `${account.name}: environment access` }), [account.name]);
   return (
-    <AdaptiveModalSheet testID="provider-manage-sheet" visible onClose={onClose} header={header}>
+    <AdaptiveModalSheet
+      compactFullScreen
+      testID="provider-manage-sheet"
+      visible
+      onClose={onClose}
+      header={header}
+    >
       <Text style={settingsStyles.rowHint}>
         Connections are shared by every environment. Turn one off here only when an environment must
         not use it.
@@ -1557,6 +1578,7 @@ function EnvironmentAccessSheet({
         ))}
       </View>
       <AutomaticEligibilityRow account={account} snapshot={snapshot} busy={busy} save={save} />
+      <AccountOrderFloorRow account={account} snapshot={snapshot} busy={busy} save={save} />
       {/* Removing a connection from one environment, or restoring it there, is rare repair work. */}
       <SettingsAdvancedGroup testID="provider-manage-advanced">
         <View style={settingsStyles.card}>
@@ -1769,8 +1791,9 @@ function ProviderConnectionActions({
   if (!canRemove && !removed)
     return fallback ? <Text style={settingsStyles.rowHint}>{fallback}</Text> : null;
   return (
-    <View>
+    <View style={styles.connectionActions}>
       <SettingsStatusLine
+        unclipped
         testID={`shared-provider-remove-error-${provider.id}-${environment.serverId}`}
         message={error ? toErrorMessage(error) : null}
       />
@@ -2018,6 +2041,8 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: CONTROL_HEIGHTS.md,
   },
   overflowHint: { flex: 1, marginTop: 0 },
+  // Stays inside the row, so a refusal wraps instead of running past its edge.
+  connectionActions: { flexShrink: 1, minWidth: 0 },
   removal: {
     flexDirection: "row",
     flexWrap: "wrap",

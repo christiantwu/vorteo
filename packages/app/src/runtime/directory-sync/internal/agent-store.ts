@@ -9,10 +9,11 @@ import {
   normalizeAgentSnapshot,
 } from "@/utils/agent-snapshots";
 import { resolveProjectPlacement } from "@/utils/project-placement";
-import { clearArchiveAgentPending } from "@/hooks/use-archive-agent";
+import { clearArchiveAgentPending, isAgentArchiving } from "@/hooks/use-archive-agent";
 import { queryClient } from "@/data/query-client";
 import { buildDraftStoreKey } from "@/stores/draft-keys";
 import { useDraftStore } from "@/stores/draft-store";
+import { isAgentOpenInTab } from "@/stores/workspace-layout-store";
 import type { PendingPermission } from "@/types/shared";
 import { getInitDeferred, getInitKey, rejectInitDeferred } from "@/utils/agent-initialization";
 import { reduceTurnLiveness, type TurnLivenessTransition } from "@/timeline/turn-liveness";
@@ -39,6 +40,12 @@ function mergeSnapshotTurn(previous: Agent | undefined, incoming: Agent): Agent 
 export class AgentStoreProjection {
   constructor(private readonly serverId: string) {}
 
+  // COMPAT(agentQuestionDelivery): added December 2026; older Hosts omit every answered question.
+  private listsWaitingAnswers(): boolean {
+    const session = useSessionStore.getState().sessions[this.serverId];
+    return session?.serverInfo?.features?.agentQuestionDelivery === true;
+  }
+
   snapshot(): Map<string, Agent> {
     return useSessionStore.getState().sessions[this.serverId]?.agents ?? new Map();
   }
@@ -62,15 +69,27 @@ export class AgentStoreProjection {
 
   accept(agent: Agent): Agent {
     let accepted = agent;
-    useSessionStore.getState().setAgents(this.serverId, (current) => {
+    const store = useSessionStore.getState();
+    // A thread opened before it was listed has a copy of its own, which nothing updates again.
+    const detail = store.sessions[this.serverId]?.agentDetails.get(agent.id);
+    store.setAgents(this.serverId, (current) => {
       const previous = current.get(agent.id);
-      const merged = mergeSummaryAgentDetail(previous, mergeSnapshotTurn(previous, agent));
+      const known = previous ?? detail;
+      const merged = mergeSummaryAgentDetail(
+        known,
+        mergeSnapshotTurn(known, agent),
+        this.listsWaitingAnswers(),
+      );
       accepted = acceptAgentDirectoryUpdate(previous, merged);
       if (accepted === previous) return current;
       const next = new Map(current);
       next.set(agent.id, accepted);
       return next;
     });
+    // Views that read that copy first would go on showing its old questions.
+    if (detail && accepted.updatedAt >= detail.updatedAt) {
+      store.setAgentDetails(this.serverId, withoutAgent(agent.id));
+    }
     return accepted;
   }
 
@@ -130,6 +149,7 @@ export class AgentStoreProjection {
     const store = useSessionStore.getState();
     const current = store.sessions[this.serverId]?.agents ?? new Map<string, Agent>();
     const agents = new Map<string, Agent>();
+    const listsWaitingAnswers = this.listsWaitingAnswers();
     for (const [agentId, fetchedAgent] of fetched) {
       const existing = current.get(agentId);
       const carriedForwardUntouched =
@@ -145,7 +165,11 @@ export class AgentStoreProjection {
               ? { summaryRevision: existing.summaryRevision }
               : {}),
           }
-        : mergeSummaryAgentDetail(existing, mergeSnapshotTurn(existing, fetchedAgent));
+        : mergeSummaryAgentDetail(
+            existing,
+            mergeSnapshotTurn(existing, fetchedAgent),
+            listsWaitingAnswers,
+          );
       agents.set(agentId, existing && equal(existing, merged) ? existing : merged);
       if (fetchedAgent.archivedAt) {
         clearArchiveAgentPending({ queryClient, serverId: this.serverId, agentId });
@@ -201,7 +225,22 @@ export class AgentStoreProjection {
     useSessionStore.getState().setPendingPermissions(this.serverId, pending);
   }
 
-  removeFromDirectory(agentId: string): void {
+  /**
+   * A sub-agent that is open here can leave with its parent, before the server heard of the tab.
+   * Nobody here chose that, so what was typed is kept for when the thread is opened again. The
+   * server may say more than once that a thread left. Only the first time decides about its draft.
+   */
+  private keepsDraftOnLeaving(agentId: string): boolean {
+    const agent = this.get(agentId);
+    if (!agent) return true;
+    return (
+      Boolean(agent.parentAgentId) &&
+      !isAgentArchiving({ queryClient, serverId: this.serverId, agentId }) &&
+      isAgentOpenInTab(this.serverId, agentId)
+    );
+  }
+
+  removeFromDirectory(agentId: string, keepsDraft = this.keepsDraftOnLeaving(agentId)): void {
     const store = useSessionStore.getState();
     const removeKey = withoutAgent(agentId);
     clearArchiveAgentPending({ queryClient, serverId: this.serverId, agentId });
@@ -220,9 +259,11 @@ export class AgentStoreProjection {
       agentLastActivity.delete(agentId);
       return { ...state, agentLastActivity };
     });
-    useDraftStore.getState().clearDraftInput({
-      draftKey: buildDraftStoreKey({ serverId: this.serverId, agentId }),
-    });
+    if (!keepsDraft) {
+      useDraftStore.getState().clearDraftInput({
+        draftKey: buildDraftStoreKey({ serverId: this.serverId, agentId }),
+      });
+    }
     const initKey = getInitKey(this.serverId, agentId);
     if (getInitDeferred(initKey)) {
       rejectInitDeferred(initKey, new Error("Agent was removed during initialization"));
@@ -230,7 +271,7 @@ export class AgentStoreProjection {
   }
 
   remove(agentId: string): void {
-    this.removeFromDirectory(agentId);
+    this.removeFromDirectory(agentId, false);
     // Only entity deletion destroys the transcript. A filtered active-list
     // response can arrive after a fresh history response for an archived agent.
     const store = useSessionStore.getState();

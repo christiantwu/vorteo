@@ -27,17 +27,17 @@ function makePanelState(overrides: Partial<PanelCoreState> = {}): PanelCoreState
 }
 
 describe("panel-store migration", () => {
-  it("keeps the Setup & skills disclosure preference for each card placement", () => {
+  it("unifies the Setup & skills disclosure preference across card placements on v22 upgrade", () => {
     const state = migratePanelState(
       {
         supportingCardExpanded: { setupSkills: true },
         inlineCardExpanded: { setupSkills: false },
       },
-      19,
+      21,
     );
 
     expect(state.supportingCardExpanded).toEqual({ setupSkills: true });
-    expect(state.inlineCardExpanded).toEqual({ setupSkills: false });
+    expect(state.inlineCardExpanded).toEqual({ setupSkills: true });
   });
 
   it("defaults hidden-file visibility to showing hidden files", () => {
@@ -186,13 +186,16 @@ describe("responsive sidebar presentation", () => {
 });
 
 describe("device-local card preferences", () => {
-  it("seeds inline choices once without coupling later layout preferences", () => {
+  it("merges sidebar and inline choices into one shared map on v22 upgrade", () => {
     const upgraded = migratePanelState({ supportingCardExpanded: { tasks: false } }, 18);
     expect(upgraded.inlineCardExpanded).toEqual({ tasks: false });
     expect(upgraded.inlineCardExpanded).not.toBe(upgraded.supportingCardExpanded);
-    const restored = migratePanelState({ ...upgraded, inlineCardExpanded: { tasks: true } }, 19);
-    expect(restored.supportingCardExpanded).toEqual({ tasks: false });
-    expect(restored.inlineCardExpanded).toEqual({ tasks: true });
+    const merged = migratePanelState(
+      { supportingCardExpanded: { tasks: false }, inlineCardExpanded: { journal: true } },
+      21,
+    );
+    expect(merged.supportingCardExpanded).toEqual({ tasks: false, journal: true });
+    expect(merged.inlineCardExpanded).toEqual({ tasks: false, journal: true });
   });
   it("preserves independent disclosure choices while migrating existing panel settings", () => {
     const state = migratePanelState(
@@ -235,8 +238,8 @@ describe("retired focus mode preferences", () => {
       expect(state.desktop).toEqual({ agentListOpen: true });
       expect(state.sidebarWidth).toBe(412);
       expect(state.sidebarCompact).toBe(false);
-      expect(state.supportingCardExpanded).toEqual({ tasks: false });
-      expect(state.inlineCardExpanded).toEqual({ journal: false });
+      expect(state.supportingCardExpanded).toEqual({ tasks: false, journal: false });
+      expect(state.inlineCardExpanded).toEqual({ tasks: false, journal: false });
     },
   );
 });

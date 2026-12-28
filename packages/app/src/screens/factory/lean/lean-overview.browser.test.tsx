@@ -119,6 +119,16 @@ function LeanFloorHarness({
   );
 }
 
+/** The board draws its lanes only once Chromium has measured its width, which a busy computer delays. */
+async function showQueuedLane(container: HTMLElement): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  const tab = container.querySelector<HTMLElement>('[data-testid="factory-lane-tab-queued"]');
+  if (tab) act(() => tab.click());
+  expect(container.querySelector('[data-testid="factory-issue-prioritize-211"]')).not.toBeNull();
+}
+
 describe("Lean Factory Floor Board browser rendering", () => {
   it.each([
     { label: "desktop", width: 1280, height: 800 },
@@ -139,18 +149,8 @@ describe("Lean Factory Floor Board browser rendering", () => {
           root.render(<LeanFloorHarness onOpenAgent={openAgent} onReprioritized={reprioritized} />);
         });
 
-        // Allow ResizeObserver / onLayout width measurement in Chromium
-        await act(async () => {
-          await new Promise((resolve) => setTimeout(resolve, 60));
-        });
-
         // Queued issues render in order (#210 then #211); clicking Top on #211 promotes it.
-        const queuedTab = container.querySelector(
-          '[data-testid="factory-lane-tab-queued"]',
-        ) as HTMLElement | null;
-        if (queuedTab) {
-          act(() => queuedTab.click());
-        }
+        await vi.waitFor(() => showQueuedLane(container), { timeout: 5000 });
         const promote211 = container.querySelector(
           '[data-testid="factory-issue-prioritize-211"]',
         ) as HTMLElement | null;

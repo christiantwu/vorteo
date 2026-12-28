@@ -28,7 +28,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from "react-native";
-import { useWindowDimensions } from "@/appearance/interface-geometry";
+import { useVisibleArea } from "./visible-area";
 import { FadeIn, FadeOut, ReduceMotion } from "react-native-reanimated";
 import { StyleSheet } from "react-native-unistyles";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -115,6 +115,13 @@ function isHoverPointer(event: unknown): boolean {
   return typeof type === "string" && type.startsWith("mouse");
 }
 
+function isTouchPress(event: unknown): boolean {
+  if (!event || typeof event !== "object") return false;
+  const native = Reflect.get(event, "nativeEvent");
+  const source = native && typeof native === "object" ? native : event;
+  return Reflect.get(source, "pointerType") === "touch";
+}
+
 function isCallable(fn: unknown): fn is (...args: unknown[]) => void {
   return typeof fn === "function";
 }
@@ -153,11 +160,13 @@ function useControllableOpenState({
   return [value, setValue];
 }
 
+function measureWebElement(element: HTMLElement): Rect {
+  const { x, y, width, height } = element.getBoundingClientRect();
+  return interfaceRect({ x, y, width, height });
+}
+
 function measureElement(element: TooltipTriggerElement): Promise<Rect> {
-  if (isWeb && element instanceof HTMLElement) {
-    const { x, y, width, height } = element.getBoundingClientRect();
-    return Promise.resolve(interfaceRect({ x, y, width, height }));
-  }
+  if (isWeb && element instanceof HTMLElement) return Promise.resolve(measureWebElement(element));
   if ("measureInWindow" in element) {
     return new Promise((resolve) => {
       element.measureInWindow((x, y, width, height) => {
@@ -166,6 +175,15 @@ function measureElement(element: TooltipTriggerElement): Promise<Rect> {
     });
   }
   throw new Error("A DOM tooltip trigger requires the web platform");
+}
+
+const TRIGGER_MOVED_THRESHOLD_PX = 2;
+
+function hasMoved(from: Rect, to: Rect): boolean {
+  return (
+    Math.abs(to.x - from.x) > TRIGGER_MOVED_THRESHOLD_PX ||
+    Math.abs(to.y - from.y) > TRIGGER_MOVED_THRESHOLD_PX
+  );
 }
 
 function resolveActualSide(args: {
@@ -258,7 +276,10 @@ function computePosition({
   }
 
   const padding = 12;
-  x = Math.max(padding, Math.min(displayArea.width - contentWidth - padding, x));
+  x = Math.max(
+    displayArea.x + padding,
+    Math.min(displayArea.x + displayArea.width - contentWidth - padding, x),
+  );
   y = Math.max(
     displayArea.y + padding,
     Math.min(displayArea.y + displayArea.height - contentHeight - padding, y),
@@ -411,11 +432,38 @@ export function TooltipTrigger({
   // On a narrow window with a mouse, hover opens the tooltip just before the click that should
   // show it; that click must not toggle it shut. Only a press-opened tooltip toggles closed.
   const openedByHoverRef = useRef(false);
+  // After a tap, a browser whose mouse rests elsewhere sends a mouse-out of its own, without a
+  // pointer type. Only a real mouse or pen leaving may close what a finger opened.
+  const touchPressedRef = useRef(false);
+  useEffect(() => {
+    if (!ctx.open) touchPressedRef.current = false;
+  }, [ctx.open]);
+  // A press puts the label away until the mouse leaves. When the press swaps the icon under the
+  // mouse, the browser reports the mouse as entering again, which would bring the label back. It
+  // may then report no leaving at all, so a mouse move elsewhere on the page ends this too.
+  const stopDismissalRef = useRef<(() => void) | null>(null);
+  const endDismissal = useCallback(() => {
+    stopDismissalRef.current?.();
+    stopDismissalRef.current = null;
+  }, []);
+  const dismissUntilLeave = useCallback(() => {
+    endDismissal();
+    if (!isWeb) return;
+    const handleMove = (event: PointerEvent) => {
+      const trigger: unknown = ctx.triggerRef.current;
+      const inside =
+        trigger instanceof Node && event.target instanceof Node && trigger.contains(event.target);
+      if (!inside) endDismissal();
+    };
+    document.addEventListener("pointermove", handleMove, true);
+    stopDismissalRef.current = () => document.removeEventListener("pointermove", handleMove, true);
+  }, [ctx.triggerRef, endDismissal]);
+  useEffect(() => endDismissal, [endDismissal]);
   const handleHoverIn = useCallback(
     (e?: unknown) => {
       if (isCallable(onHoverIn)) onHoverIn(e);
       const hovering = ctx.interactive ? !ctx.touch || isHoverPointer(e) : isMousePointer(e);
-      if (hovering) {
+      if (hovering && !stopDismissalRef.current) {
         openedByHoverRef.current = true;
         scheduleOpen();
       }
@@ -427,9 +475,11 @@ export function TooltipTrigger({
     (e?: unknown) => {
       if (isCallable(onHoverOut)) onHoverOut(e);
       openedByHoverRef.current = false;
-      if (!ctx.touch || isHoverPointer(e)) close();
+      endDismissal();
+      const left = touchPressedRef.current ? isMousePointer(e) : isHoverPointer(e);
+      if (!ctx.touch || left) close();
     },
-    [onHoverOut, close, ctx.touch],
+    [onHoverOut, close, ctx.touch, endDismissal],
   );
 
   const handleFocus = useCallback(
@@ -454,6 +504,8 @@ export function TooltipTrigger({
   const handlePress = useCallback(
     (e: unknown) => {
       if (isCallable(onPress)) onPress(e);
+      const dismisses = !ctx.interactive || disabled || !ctx.openOnPress;
+      if (dismisses && openedByHoverRef.current) dismissUntilLeave();
       if (!ctx.interactive || disabled) {
         // A press dismisses the label even if the hover delay hasn't elapsed.
         if (ctx.open) close();
@@ -462,14 +514,19 @@ export function TooltipTrigger({
       }
       if (ctx.openOnPress) {
         clearOpenTimer();
+        const tapped = isTouchPress(e);
+        // With a mouse resting elsewhere, every tap brings a mouse-over just before its click, so
+        // that alone does not mean a mouse opened what this tap should close.
+        const closesTap = tapped && touchPressedRef.current && ctx.open;
+        touchPressedRef.current = tapped;
         const hoverOpened = openedByHoverRef.current;
         openedByHoverRef.current = false;
-        ctx.setOpen(ctx.touch && !hoverOpened ? !ctx.open : true);
+        ctx.setOpen(ctx.touch && (closesTap || !hoverOpened) ? !ctx.open : true);
         return;
       }
       close();
     },
-    [clearOpenTimer, close, ctx, disabled, onPress],
+    [clearOpenTimer, close, ctx, disabled, dismissUntilLeave, onPress],
   );
 
   const triggerProps = {
@@ -576,7 +633,7 @@ function OpenTooltipContent({
 }: TooltipContentProps): ReactElement {
   const ctx = useTooltipContext("TooltipContent");
   const host = useContext(TooltipHostContext);
-  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
+  const area = useVisibleArea();
   const handleOverlayKey = useCallback(
     (event: KeyboardInputEvent) => {
       if (event.key !== "Escape") return false;
@@ -613,35 +670,39 @@ function OpenTooltipContent({
     return () => {
       cancelled = true;
     };
-  }, [ctx.triggerRef, screenWidth, screenHeight]);
+  }, [ctx.triggerRef, area]);
 
   useEffect(() => {
     if (!isWeb) return;
-    // Vorteo: close only when the scroll moves the trigger. A streaming chat scrolls beside
-    // task cards many times a second, and dismissing on every scroll made hovered tooltips vanish.
+    // Vorteo: close only when the scroll moves the trigger. A streaming chat scrolls many times a
+    // second, beside task cards on a wide screen and around them on a phone, where they stay in
+    // place below the new text. Dismissing on every scroll made their tooltips vanish.
     const dismissOnScroll = (event: Event) => {
       const trigger: unknown = ctx.triggerRef.current;
       const source = event.target;
-      if (trigger instanceof Node && source instanceof Node && !source.contains(trigger)) return;
+      if (trigger instanceof HTMLElement) {
+        if (source instanceof Node && !source.contains(trigger)) return;
+        // Without a rect the tooltip is not on screen yet.
+        if (!triggerRect || !hasMoved(triggerRect, measureWebElement(trigger))) return;
+      }
       ctx.setOpen(false);
     };
     window.addEventListener("scroll", dismissOnScroll, true);
     return () => window.removeEventListener("scroll", dismissOnScroll, true);
-  }, [ctx]);
+  }, [ctx, triggerRect]);
 
   useEffect(() => {
     if (!triggerRect || !contentSize) return;
-    const displayArea = { x: 0, y: 0, width: screenWidth, height: screenHeight };
     const result = computePosition({
       triggerRect,
       contentSize,
-      displayArea,
+      displayArea: area,
       side,
       align,
       offset,
     });
     setPosition(result);
-  }, [triggerRect, contentSize, side, align, offset, screenWidth, screenHeight]);
+  }, [triggerRect, contentSize, side, align, offset, area]);
 
   const handleLayout = useCallback(
     (event: { nativeEvent: { layout: { width: number; height: number } } }) => {
@@ -657,10 +718,10 @@ function OpenTooltipContent({
         position: "absolute" as const,
         top: position?.y ?? -9999,
         left: position?.x ?? -9999,
-        maxWidth: Math.min(maxWidth, Math.max(0, screenWidth - 24)),
+        maxWidth: Math.min(maxWidth, Math.max(0, area.width - 24)),
       },
     ],
-    [maxWidth, position?.x, position?.y, screenWidth],
+    [area.width, maxWidth, position?.x, position?.y],
   );
   const contentStyle = useMemo(() => [styles.content, style], [style]);
 

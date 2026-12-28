@@ -118,11 +118,11 @@ describe("control geometry", () => {
     }
   });
 
-  it("keeps segmented controls ghost with button-radius segments in a button-sized track", () => {
+  it("insets button-radius segments in a button-sized track", () => {
     const geometry = createControlGeometry(theme);
 
-    expect(geometry.segmentedContainerSm.padding).toBe(0);
-    expect(geometry.segmentedContainerMd.padding).toBe(0);
+    expect(geometry.segmentedContainerSm.padding).toBe(2);
+    expect(geometry.segmentedContainerMd.padding).toBe(2);
     expect(geometry.segmentedSegmentSm.borderRadius).toBe(geometry.buttonSm.borderRadius);
     expect(geometry.segmentedSegmentMd.borderRadius).toBe(geometry.buttonMd.borderRadius);
     expect(geometry.segmentedContainerSm.minHeight).toBe(geometry.buttonSm.minHeight);

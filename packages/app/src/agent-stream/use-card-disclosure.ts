@@ -9,15 +9,16 @@ import {
 
 export const CardDisclosureLayoutContext = createContext<"sidebar" | "inline" | null>(null);
 
-/** Select by actual placement, so responsive moves restore the right preference immediately. */
+/**
+ * Shared open/closed preference for a supporting card across desktop side-column and compact/inline
+ * placements, so resizing the window or rotating between landscape and portrait preserves state.
+ */
 export function useCardDisclosure(kind: SupportingCardKind) {
   const column = useContext(CardColumnContext);
   const inheritedLayout = useContext(CardDisclosureLayoutContext);
   const layout = inheritedLayout ?? (column ? "sidebar" : "inline");
   const expanded = usePanelStore(
-    (state) =>
-      (layout === "inline" ? state.inlineCardExpanded : state.supportingCardExpanded)[kind] ??
-      SUPPORTING_CARD_DEFAULTS[kind],
+    (state) => state.supportingCardExpanded[kind] ?? SUPPORTING_CARD_DEFAULTS[kind],
   );
   const setExpanded = useCallback(
     (update: SupportingCardUpdate) => {

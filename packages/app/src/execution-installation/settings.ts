@@ -51,7 +51,14 @@ export type GatewayAwareInstallationSettings = InstallationSettingsSnapshot & {
   gatewayAccountsSupported?: true;
   /** Saved gateways are paused until the coordinator restarts with a readable definitions file. */
   gatewayDefinitionsPaused?: true;
+  /** COMPAT(accountOrderFloor): the coordinator stores a floor on a connection's policy. */
+  accountOrderFloorSupported?: true;
 };
+
+/** Whether this installation stores account order floors, so the control has somewhere to save. */
+export function supportsAccountOrderFloor(snapshot: InstallationSettingsSnapshot): boolean {
+  return "accountOrderFloorSupported" in snapshot && snapshot.accountOrderFloorSupported === true;
+}
 
 export async function requestInstallationSettings(
   update?: InstallationSettingsUpdate,
@@ -72,6 +79,8 @@ export async function requestInstallationSettings(
       // COMPAT(paidUsage): "When a plan runs out" (Settings › Accounts).
       "X-Vorteo-Paid-Usage": "1",
       "X-Vorteo-Automatic-Primary": "1",
+      // COMPAT(accountOrderFloor): a connection's "Move threads on at" floor.
+      "X-Vorteo-Account-Order-Floor": "1",
       ...GATEWAY_SETTINGS_READER_HEADERS,
     },
     body: JSON.stringify(update ?? {}),
@@ -100,10 +109,14 @@ function withGatewaySettings(
   snapshot: InstallationSettingsSnapshot,
   headers: Headers,
 ): GatewayAwareInstallationSettings {
-  if (!supportsManagedGatewaySettings(headers)) return snapshot;
+  const floors: GatewayAwareInstallationSettings =
+    headers.get("X-Vorteo-Account-Order-Floor") === "1"
+      ? { ...snapshot, accountOrderFloorSupported: true }
+      : snapshot;
+  if (!supportsManagedGatewaySettings(headers)) return floors;
   return gatewayDefinitionsPaused(headers)
-    ? { ...snapshot, gatewayAccountsSupported: true, gatewayDefinitionsPaused: true }
-    : { ...snapshot, gatewayAccountsSupported: true };
+    ? { ...floors, gatewayAccountsSupported: true, gatewayDefinitionsPaused: true }
+    : { ...floors, gatewayAccountsSupported: true };
 }
 
 async function readRefusal(response: Response): Promise<Error> {
@@ -117,12 +130,25 @@ async function readRefusal(response: Response): Promise<Error> {
   return new Error(message);
 }
 
+/** Just past the coordinator's next pass after a save. */
+const SKILL_REVIEW_RECHECK_MS = 6_000;
+
+function holdsSkillReview(snapshot: InstallationSettingsSnapshot): boolean {
+  return Object.values(snapshot.sources).some(
+    (source) => source.error === "skill_removal_review_required",
+  );
+}
+
 function isInstallationSettingsSyncPending(
   snapshot: InstallationSettingsSnapshot | undefined,
 ): boolean {
   if (!snapshot) return false;
   if (snapshot.settings === null && !snapshot.conflicts) return true;
-  return Object.values(snapshot.sources).some((source) => source.pendingRevision !== null);
+  // A change held for the owner's skill review is not syncing: it moves only when they decide,
+  // so it must not keep every open app on the fast poll.
+  return Object.values(snapshot.sources).some(
+    (source) => source.pendingRevision !== null && source.error !== "skill_removal_review_required",
+  );
 }
 
 export function useInstallationSettings(enabled = true) {
@@ -174,6 +200,15 @@ export function useInstallationSettings(enabled = true) {
       try {
         const saved = await requestInstallationSettings(update);
         syncInstallationSettingsCache(queryClient, installationId, saved);
+        // Confirming a review without changing the selection comes back still held; the
+        // coordinator clears it on its next pass, which the slow poll would miss for a minute.
+        if (holdsSkillReview(saved)) {
+          setTimeout(() => {
+            void queryClient.invalidateQueries({
+              queryKey: ["installation-settings", installationId],
+            });
+          }, SKILL_REVIEW_RECHECK_MS);
+        }
         return saved;
       } catch (error) {
         if (error instanceof InstallationSettingsConflictError) {

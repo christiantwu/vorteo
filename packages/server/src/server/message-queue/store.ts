@@ -10,6 +10,7 @@ import {
   QueueSnapshotSchema as SnapshotSchema,
   QueueOperationSchema as OperationSchema,
   QUEUE_EDIT_HOLD_EXPIRED_CODE,
+  QUEUE_PICKUP_RECEIPT_LIMIT,
   type QueueEditHoldOperation,
   type QueueOperation,
   type QueueSnapshot,
@@ -26,6 +27,8 @@ const RestartContinuationSchema = z.object({
 
 const RecordSchema = z.object({
   restartContinuation: RestartContinuationSchema.optional(),
+  /** The waiting switch in the snapshot came from an agent, not the owner. */
+  switchAskedByAgent: z.boolean().optional(),
   snapshot: SnapshotSchema,
   messageIds: z.array(IdSchema),
   receipts: z.array(
@@ -38,6 +41,8 @@ const RecordSchema = z.object({
     QueueAcceptedMessageSchema.extend({
       restoreMissing: z.boolean().optional(),
       clientMessageId: z.string().optional(),
+      /** Taken by the agent mid-turn: the provider holds no echo of it to join. */
+      takenInTurn: z.boolean().optional(),
     }),
   ),
   providerMessageIds: z.array(z.object({ messageId: IdSchema, providerMessageId: z.string() })),
@@ -50,6 +55,13 @@ const RecordSchema = z.object({
       }),
     )
     .optional(),
+  /** Messages deleted before any delivery whose sender still has to be told. */
+  removed: z.array(z.object({ messageId: IdSchema, removedAt: z.string() })).optional(),
+  /**
+   * Messages whose failed or unconfirmed attempt the owner retried or discarded. Such a message
+   * may have reached its thread, so its later absence is never read as "deleted before delivery".
+   */
+  resolved: z.array(IdSchema).optional(),
 });
 const OutcomeSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("accepted"), turnId: z.string().nullable() }),
@@ -65,6 +77,11 @@ interface Settlement {
 }
 type QueueRecord = z.infer<typeof RecordSchema>;
 type RestartContinuation = z.infer<typeof RestartContinuationSchema>;
+
+export type QueueMessageState =
+  | { kind: "pending"; item: QueueItem }
+  | { kind: "accepted" }
+  | { kind: "absent" };
 
 export class QueueStoreError extends Error {
   constructor(
@@ -95,6 +112,120 @@ export interface QueueMutationOptions {
   insertAtFront?: boolean;
   /** Runs in the queue lane after a new mutation is saved and before delivery can read it. */
   afterCommit?: () => void;
+  /**
+   * For a delete: record the removal, so the message's sender can act on it. The ID stays used
+   * until the sender calls `clearRemovedMessage`, so nothing can queue the deleted message again
+   * in between.
+   */
+  recordRemoval?: boolean;
+  /**
+   * For an enqueue: start the item's revision at the queue's revision, which only grows. An ID
+   * that is used again then never matches a saved operation on its earlier message.
+   */
+  revisionFromQueue?: boolean;
+  /** The owner's app wrote this enqueue or edit. Review shows only what stays the owner's words. */
+  composed?: boolean;
+  /** The account the thread runs on now; turning queue review on ties it to this account. */
+  reviewScope?: QueueReviewScope;
+}
+
+/** The account queue review is tied to. */
+export interface QueueReviewScope {
+  provider: string;
+  profileId?: string;
+}
+
+/** What a review or pickup is checked against: the thread's account now and its running turn. */
+export interface QueueReviewGate extends QueueReviewScope {
+  turnId: string | null;
+}
+
+/** The most excerpts one review returns, and the most characters of each message it shows. */
+export const REVIEW_EXCERPT_LIMIT = 20;
+export const REVIEW_EXCERPT_CHARS = 400;
+/**
+ * The longest message the agent may take, in UTF-8 bytes. A provider may cut a longer tool result,
+ * and the message would count as received though the agent saw only part. The smallest known limit
+ * is Codex's 10,000 tokens, about 40,000 bytes; this stays far below it for the ones not published.
+ */
+export const PICKUP_BYTE_LIMIT = 8000;
+const TOO_LONG_TO_TAKE =
+  "Too long to take into a turn. It stays queued and is sent whole in its turn.";
+
+export interface QueueReviewExcerpt {
+  id: string;
+  /** One-based place in the queue, counting every waiting message. */
+  position: number;
+  createdAt: string;
+  excerpt: string;
+  /** Characters in the whole message; more than the excerpt when it was cut. */
+  length: number;
+  /** Why this message can be read here but not taken. */
+  notTakeable?: string;
+}
+
+export type QueueReviewResult =
+  | { available: false; reason: string }
+  | {
+      available: true;
+      messages: QueueReviewExcerpt[];
+      /** Reviewable messages beyond the ones shown. */
+      more: number;
+      /** Waiting messages that review does not show. */
+      withheld: number;
+      /** Set when showing an excerpt changed the saved queue. */
+      snapshot: QueueSnapshot | null;
+    };
+
+/** Why the queue as a whole cannot be reviewed now, or null when it can. */
+export function reviewUnavailable(
+  record: Pick<QueueRecord, "snapshot" | "restartContinuation">,
+  gate: QueueReviewGate,
+): string | null {
+  const { snapshot } = record;
+  const review = snapshot.review;
+  if (!review?.enabled) return "Queue review is off for this thread.";
+  if (review.provider !== gate.provider || (review.profileId ?? null) !== (gate.profileId ?? null))
+    return "Queue review was turned on for a different account. The owner must turn it on again for this one.";
+  if (record.restartContinuation?.phase === "held")
+    return "The queue is held for an installation restart.";
+  if (snapshot.pendingProfileSwitch)
+    return "A profile switch is waiting, so queued messages stay for the next account.";
+  if (snapshot.paused) return "The owner paused the queue.";
+  // Send now stops the running turn to start its own.
+  if (snapshot.items.some((item) => item.sendNow))
+    return "The owner is sending a message now, which ends this turn.";
+  if (gate.turnId === null)
+    return "No turn is running. Queued messages are delivered in order when the thread is idle.";
+  return null;
+}
+
+/**
+ * Whether review may show this message. Only plain text the owner typed qualifies: a message
+ * with files or context cannot be handed over as text, and one from another source has no
+ * record of who wrote it. A provider runs a slash command only when it is sent as a message.
+ */
+export function reviewable(item: QueueItem, now: number): boolean {
+  return (
+    item.review?.composed === true &&
+    item.review.private !== true &&
+    item.delivery.status === "queued" &&
+    !item.sendNow &&
+    !activeEditHold(item, now) &&
+    item.attachments.length === 0 &&
+    (item.context?.length ?? 0) === 0 &&
+    item.text.trim().length > 0 &&
+    !item.text.trimStart().startsWith("/")
+  );
+}
+
+function tooLongToTake(item: QueueItem): boolean {
+  return Buffer.byteLength(item.text, "utf8") > PICKUP_BYTE_LIMIT;
+}
+
+function excerptOf(text: string): string {
+  const flat = text.trim();
+  return flat.length > REVIEW_EXCERPT_CHARS ? `${flat.slice(0, REVIEW_EXCERPT_CHARS - 1)}…` : flat;
 }
 
 // The daemon is the single writer. Each task's read/modify/commit belongs in this
@@ -154,6 +285,16 @@ function editHeldSince(item: QueueItem, holderId: string, now: number): number {
   return Number.isFinite(since) && since <= now ? since : now;
 }
 
+/** Gives a message's next delivery attempt a client ID that no earlier attempt used. */
+function useNextDispatchId(record: QueueRecord, messageId: string): void {
+  const entries = (record.dispatchClientMessageIds ??= []);
+  const existing = entries.find((entry) => entry.messageId === messageId);
+  const retryCount = (existing?.retryCount ?? 0) + 1;
+  const clientMessageId = `${messageId}:retry:${retryCount}`;
+  if (existing) Object.assign(existing, { retryCount, clientMessageId });
+  else entries.push({ messageId, clientMessageId, retryCount });
+}
+
 export class MessageQueueStore {
   private readonly tails = new Map<string, Promise<void>>();
   /**
@@ -165,6 +306,10 @@ export class MessageQueueStore {
   private restartRecordsComplete = false;
   /** Called after an acceptance commits, whether by delivery, steering or history repair. */
   onAccepted?: (agentId: string, item: QueueItem) => void;
+  /** Called after an unproductive quota rejection returns an accepted item to the queue. */
+  onQuotaRequeued?: (agentId: string, item: QueueItem, turnId?: string | null) => void;
+  /** Called after recovery commits without the switch an agent had asked to wait for its turn. */
+  onSwitchDropped?: (agentId: string) => void;
   constructor(
     private readonly root: string,
     private readonly now: () => number = Date.now,
@@ -173,6 +318,9 @@ export class MessageQueueStore {
   private notifyAccepted(agentId: string, items: readonly QueueItem[]): void {
     for (const item of items) this.onAccepted?.(agentId, item);
   }
+
+  /** Absent messages whose receipts did not prove a delete; the receipts never change. */
+  private readonly unprovenRemovals = new Set<string>();
 
   private serial<T>(agentId: string, action: () => Promise<T>): Promise<T> {
     IdSchema.parse(agentId);
@@ -336,13 +484,14 @@ export class MessageQueueStore {
   setProfileSwitch(
     agentId: string,
     pending: QueueSnapshot["pendingProfileSwitch"],
-    failure?: string,
+    options: { failure?: string; askedByAgent?: boolean } = {},
   ): Promise<QueueSnapshot> {
     return this.serial(agentId, async () => {
       const record = await this.load(agentId);
       const snapshot = record.snapshot;
       snapshot.pendingProfileSwitch = pending;
-      if (failure) holdFailedSwitch(snapshot, failure);
+      record.switchAskedByAgent = pending && options.askedByAgent ? true : undefined;
+      if (options.failure) holdFailedSwitch(snapshot, options.failure);
       snapshot.revision += 1;
       await this.commit(record);
       return snapshot;
@@ -431,6 +580,47 @@ export class MessageQueueStore {
     });
   }
 
+  /**
+   * Claim one named item for the turn that is already running. Only the item at the front
+   * qualifies, so an answer never overtakes a message queued before it. Refused whenever
+   * another delivery could be under way.
+   */
+  claimForRunningTurn(agentId: string, messageId: string): Promise<QueueItem | null> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      const { snapshot } = record;
+      if (record.restartContinuation?.phase === "held") return null;
+      if (snapshot.pendingProfileSwitch || snapshot.paused || snapshot.deliveryError) return null;
+      if (snapshot.items.some((entry) => entry.delivery.status !== "queued" || entry.sendNow))
+        return null;
+      const item = snapshot.items[0];
+      if (item?.id !== messageId || activeEditHold(item, this.now())) return null;
+      delete item.editHold;
+      item.delivery = {
+        status: "dispatching",
+        attemptId: randomUUID(),
+        startedAt: new Date().toISOString(),
+      };
+      item.revision += 1;
+      snapshot.revision += 1;
+      await this.commit(record);
+      return item;
+    });
+  }
+
+  /** Whether a pause, a restart hold or a profile switch saved since the claim now forbids it. */
+  canStillDeliver(agentId: string): Promise<boolean> {
+    return this.serial(agentId, async () => {
+      const { snapshot, restartContinuation } = await this.load(agentId);
+      return !(
+        restartContinuation?.phase === "held" ||
+        snapshot.pendingProfileSwitch ||
+        snapshot.paused ||
+        snapshot.deliveryError
+      );
+    });
+  }
+
   // Only the admission owner may release an attempt, and only before invoking
   // the provider. Recovery never calls this method.
   release(agentId: string, claimed: QueueItem): Promise<QueueSnapshot> {
@@ -451,8 +641,241 @@ export class MessageQueueStore {
     });
   }
 
+  /**
+   * Removes an obsolete queued or claimed item that must not start a turn, without recording an
+   * acceptance receipt. Null when the item already changed or left the queue.
+   */
+  drop(agentId: string, target: QueueItem): Promise<QueueSnapshot | null> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      const item = record.snapshot.items.find((candidate) => candidate.id === target.id);
+      if (!item) return null;
+      const matchesQueued =
+        target.delivery.status === "queued" &&
+        item.delivery.status === "queued" &&
+        item.revision === target.revision;
+      const matchesClaimed =
+        target.delivery.status === "dispatching" &&
+        item.delivery.status === "dispatching" &&
+        item.delivery.attemptId === target.delivery.attemptId;
+      if (!matchesQueued && !matchesClaimed) return null;
+      record.snapshot.items = record.snapshot.items.filter((candidate) => candidate.id !== item.id);
+      record.snapshot.revision += 1;
+      await this.commit(record);
+      return record.snapshot;
+    });
+  }
+
+  /**
+   * Shows the agent bounded excerpts of the messages it may take into its running turn, and
+   * records which revision of each it saw. Nothing is delivered or reordered.
+   */
+  reviewQueue(agentId: string, gate: QueueReviewGate): Promise<QueueReviewResult> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      const reason = reviewUnavailable(record, gate);
+      if (reason) return { available: false, reason };
+      const now = this.now();
+      const messages: QueueReviewExcerpt[] = [];
+      let eligible = 0;
+      let changed = false;
+      record.snapshot.items.forEach((item, index) => {
+        if (!reviewable(item, now)) return;
+        eligible += 1;
+        if (messages.length >= REVIEW_EXCERPT_LIMIT) return;
+        messages.push({
+          id: item.id,
+          position: index + 1,
+          createdAt: item.createdAt,
+          excerpt: excerptOf(item.text),
+          length: item.text.length,
+          ...(tooLongToTake(item) ? { notTakeable: TOO_LONG_TO_TAKE } : {}),
+        });
+        if (item.review?.previewedRevision !== item.revision) {
+          item.review = { ...item.review, previewedRevision: item.revision };
+          changed = true;
+        }
+      });
+      // Like an edit hold, a preview changes no content, so no revision moves.
+      if (changed) await this.commit(record);
+      return {
+        available: true,
+        messages,
+        more: eligible - messages.length,
+        withheld: record.snapshot.items.length - eligible,
+        snapshot: changed ? record.snapshot : null,
+      };
+    });
+  }
+
+  /**
+   * Takes one reviewed message out of the queue into the running turn and records it as
+   * received, with the agent's reason. Every other message keeps its place. The message must
+   * be the revision the agent was last shown, so an edit made since is never taken unseen.
+   */
+  pickup(
+    agentId: string,
+    input: { messageId: string; reason: string; gate: QueueReviewGate; heldBack?: () => boolean },
+  ): Promise<{ item: QueueItem; snapshot: QueueSnapshot }> {
+    const reason = input.reason.trim().slice(0, 500);
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      const unavailable = reviewUnavailable(record, input.gate);
+      if (unavailable) throw new QueueStoreError("delivery_conflict", unavailable);
+      // Checked last, because a Stop can begin while this waits its turn. A message taken then
+      // would leave with a turn that never handles it.
+      if (input.heldBack?.())
+        throw new QueueStoreError(
+          "delivery_conflict",
+          "This turn is ending or the queue is being changed. The message stays in the queue.",
+        );
+      if (!reason)
+        throw new QueueStoreError("missing", "Give the reason this message belongs in this turn.");
+      const item = record.snapshot.items.find((candidate) => candidate.id === input.messageId);
+      if (!item) throw new QueueStoreError("missing", "The queued message no longer exists.");
+      if (!reviewable(item, this.now()))
+        throw new QueueStoreError(
+          "delivery_conflict",
+          "This message is not open to queue review. It stays in the queue.",
+        );
+      if (tooLongToTake(item)) throw new QueueStoreError("delivery_conflict", TOO_LONG_TO_TAKE);
+      if (item.review?.previewedRevision !== item.revision)
+        throw new QueueStoreError(
+          "revision_conflict",
+          "The queued message changed since it was reviewed. Review the queue again.",
+        );
+      const acceptedAt = new Date(this.now()).toISOString();
+      const taken: QueueItem = { ...item };
+      delete taken.editHold;
+      record.accepted.push({
+        messageId: item.id,
+        attemptId: `pickup-${randomUUID()}`,
+        turnId: input.gate.turnId,
+      });
+      record.submissions.push({
+        item: taken,
+        turnId: input.gate.turnId,
+        acceptedAt,
+        takenInTurn: true,
+      });
+      record.snapshot.items = record.snapshot.items.filter((entry) => entry.id !== item.id);
+      const review = record.snapshot.review ?? { enabled: true };
+      record.snapshot.review = {
+        ...review,
+        pickups: [
+          ...(review.pickups ?? []),
+          {
+            messageId: item.id,
+            excerpt: excerptOf(item.text),
+            reason,
+            acceptedAt,
+            turnId: input.gate.turnId,
+          },
+        ].slice(-QUEUE_PICKUP_RECEIPT_LIMIT),
+      };
+      record.snapshot.revision += 1;
+      await this.commit(record);
+      this.notifyAccepted(agentId, [taken]);
+      return { item: taken, snapshot: record.snapshot };
+    });
+  }
+
+  /**
+   * Returns a claimed message the provider gave back unread to the queue, in place. Unlike
+   * `release` this also takes an attempt already marked uncertain, since the provider's own
+   * word that it withdrew the message settles the doubt. Null when the attempt is not current.
+   */
+  requeueWithdrawn(input: {
+    agentId: string;
+    messageId: string;
+    attemptId: string;
+  }): Promise<QueueSnapshot | null> {
+    return this.serial(input.agentId, async () => {
+      const record = await this.load(input.agentId);
+      const item = record.snapshot.items.find((candidate) => candidate.id === input.messageId);
+      if (!item) return null;
+      const { delivery } = item;
+      if (delivery.status !== "dispatching" && delivery.status !== "uncertain") return null;
+      if (delivery.attemptId !== input.attemptId) return null;
+      // The withdrawn attempt keeps its timeline row, so the next one, which may carry an edited
+      // or newly given answer, needs a row of its own.
+      useNextDispatchId(record, input.messageId);
+      item.delivery = { status: "queued" };
+      item.revision += 1;
+      record.snapshot.revision += 1;
+      await this.commit(record);
+      return record.snapshot;
+    });
+  }
+
+  /**
+   * When a message was deleted before any delivery, if it was. A file written before removals
+   * were recorded holds no such note: there, a message whose ID is used but that is neither
+   * queued nor accepted counts as deleted only when its saved operation receipts prove a plain
+   * delete and no retry or discard. That removal is saved before it is reported, so its time
+   * never moves. Anything less certain reports nothing: a question left answered is better
+   * than an answer erased after its thread acted on it.
+   */
+  removedMessage(agentId: string, messageId: string): Promise<{ removedAt: string } | null> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      const recorded = record.removed?.find((entry) => entry.messageId === messageId);
+      if (recorded) return { removedAt: recorded.removedAt };
+      const key = `${agentId}\n${messageId}`;
+      if (this.unprovenRemovals.has(key)) return null;
+      const gone =
+        record.messageIds.includes(messageId) &&
+        !record.snapshot.items.some((item) => item.id === messageId) &&
+        !record.accepted.some((receipt) => receipt.messageId === messageId);
+      if (!gone) return null;
+      if (!provesPlainDelete(record, messageId)) {
+        this.unprovenRemovals.add(key);
+        return null;
+      }
+      const removedAt = new Date(this.now()).toISOString();
+      record.removed = [...(record.removed ?? []), { messageId, removedAt }];
+      await this.commit(record);
+      return { removedAt };
+    });
+  }
+
+  /** The sender has acted on the removal; the ID is free for a replacement. */
+  clearRemovedMessage(agentId: string, messageId: string): Promise<void> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      if (record.snapshot.items.some((item) => item.id === messageId)) return;
+      if (record.accepted.some((receipt) => receipt.messageId === messageId)) return;
+      const recorded = record.removed?.some((entry) => entry.messageId === messageId);
+      if (!recorded) return;
+      forgetMessage(record, messageId);
+      const remaining = record.removed?.filter((entry) => entry.messageId !== messageId);
+      if (remaining?.length) record.removed = remaining;
+      else delete record.removed;
+      await this.commit(record);
+    });
+  }
+
   acceptedHistory(agentId: string): Promise<QueueRecord["submissions"]> {
     return this.serial(agentId, async () => (await this.load(agentId)).submissions);
+  }
+
+  /**
+   * Reads one message's state across pending items and accepted history in a single serialized
+   * store operation, so a concurrent `requeueQuotaRejected` cannot slip between two separate reads.
+   */
+  messageState(agentId: string, messageId: string): Promise<QueueMessageState> {
+    return this.serial(agentId, async () => {
+      const record = await this.load(agentId);
+      const item = record.snapshot.items.find((candidate) => candidate.id === messageId);
+      if (item) return { kind: "pending", item };
+      if (
+        record.accepted.some((receipt) => receipt.messageId === messageId) ||
+        record.submissions.some((entry) => entry.item.id === messageId)
+      ) {
+        return { kind: "accepted" };
+      }
+      return { kind: "absent" };
+    });
   }
 
   suppressHistoryRestoration(agentId: string, messageIds: readonly string[]): Promise<void> {
@@ -591,20 +1014,7 @@ export class MessageQueueStore {
       record.providerMessageIds = record.providerMessageIds.filter(
         (entry) => entry.messageId !== input.messageId,
       );
-      const entries = (record.dispatchClientMessageIds ??= []);
-      const existingDispatch = entries.find((entry) => entry.messageId === input.messageId);
-      const nextRetryCount = (existingDispatch?.retryCount ?? 0) + 1;
-      const nextClientMessageId = `${input.messageId}:retry:${nextRetryCount}`;
-      if (existingDispatch) {
-        existingDispatch.retryCount = nextRetryCount;
-        existingDispatch.clientMessageId = nextClientMessageId;
-      } else {
-        entries.push({
-          messageId: input.messageId,
-          clientMessageId: nextClientMessageId,
-          retryCount: nextRetryCount,
-        });
-      }
+      useNextDispatchId(record, input.messageId);
       const restored: QueueItem = { ...submission.item };
       delete restored.sendNow;
       restored.delivery = { status: "queued" };
@@ -612,6 +1022,7 @@ export class MessageQueueStore {
       record.snapshot.items = [restored, ...restItems];
       record.snapshot.revision += 1;
       await this.commit(record);
+      this.onQuotaRequeued?.(input.agentId, restored, submission.turnId);
       return record.snapshot;
     });
   }
@@ -716,11 +1127,18 @@ export class MessageQueueStore {
     return this.serial(agentId, async () => {
       const record = await this.load(agentId);
       let changed = false;
+      const droppedSwitch = Boolean(
+        record.snapshot.pendingProfileSwitch && record.switchAskedByAgent,
+      );
       if (record.snapshot.pendingProfileSwitch) {
-        holdFailedSwitch(
-          record.snapshot,
-          "The Host restarted during a scheduled switch. Check the account before resuming.",
-        );
+        // The owner decides about their own switch. An unattended thread keeps working instead.
+        if (record.switchAskedByAgent) delete record.snapshot.pendingProfileSwitch;
+        else
+          holdFailedSwitch(
+            record.snapshot,
+            "The Host restarted during a scheduled switch. Check the account before resuming.",
+          );
+        delete record.switchAskedByAgent;
         changed = true;
       }
       for (const item of record.snapshot.items) {
@@ -737,6 +1155,7 @@ export class MessageQueueStore {
         record.snapshot.revision += 1;
         await this.commit(record);
       }
+      if (droppedSwitch) this.onSwitchDropped?.(agentId);
       return record.snapshot;
     });
   }
@@ -872,6 +1291,10 @@ function apply(
     if (operation.paused) clearImmediateRequests(snapshot);
     return;
   }
+  if (operation.kind === "set_review") {
+    setReview(snapshot, operation, options?.reviewScope);
+    return;
+  }
   const item = snapshot.items.find((candidate) => candidate.id === operation.messageId);
   if (!item) throw new QueueStoreError("missing", "The queued message no longer exists.");
   if (item.revision !== operation.expectedRevision)
@@ -880,19 +1303,7 @@ function apply(
       "The queued message changed. Review the current version.",
     );
   if (operation.kind === "resolve") {
-    const resolvable = item.delivery.status === "uncertain" || item.delivery.status === "failed";
-    if (!resolvable)
-      throw new QueueStoreError(
-        "delivery_conflict",
-        "Only failed or uncertain attempts can be resolved.",
-      );
-    if (operation.action === "discard") {
-      snapshot.items = snapshot.items.filter((candidate) => candidate.id !== item.id);
-    } else {
-      item.delivery = { status: "queued" };
-      delete item.sendNow;
-      item.revision += 1;
-    }
+    resolveAttempt(record, item, operation.action);
     return;
   }
   if (item.delivery.status !== "queued")
@@ -901,7 +1312,14 @@ function apply(
       "Delivery has already been attempted. Resolve its outcome before changing the message.",
     );
   if (operation.kind === "delete") {
-    snapshot.items = snapshot.items.filter((candidate) => candidate.id !== operation.messageId);
+    removeQueued(record, item, now, options?.recordRemoval === true);
+    return;
+  }
+  if (operation.kind === "set_private") {
+    // The revision moves, so an excerpt the agent already saw no longer lets it take the message.
+    item.review = { ...item.review, private: operation.private };
+    delete item.review.previewedRevision;
+    item.revision += 1;
     return;
   }
   if (operation.kind === "send_now") {
@@ -918,13 +1336,89 @@ function apply(
     snapshot.items = [item, ...snapshot.items.filter((entry) => entry.id !== item.id)];
     return;
   }
+  editContent(item, operation, options?.composed === true);
+}
+
+function editContent(
+  item: QueueItem,
+  operation: Extract<QueueOperation, { kind: "edit" }>,
+  byOwner: boolean,
+): void {
   assertContent(operation);
   item.text = operation.text;
   item.attachments = operation.attachments;
   item.context = operation.context;
+  // Words another client wrote are no longer the owner's own.
+  if (item.review && !byOwner) delete item.review.composed;
   // Submitting the edit releases its hold in the same commit.
   delete item.editHold;
   item.revision += 1;
+}
+
+/** The owner's Retry or Discard on a failed or unconfirmed attempt. */
+function resolveAttempt(record: QueueRecord, item: QueueItem, action: "retry" | "discard"): void {
+  const resolvable = item.delivery.status === "uncertain" || item.delivery.status === "failed";
+  if (!resolvable)
+    throw new QueueStoreError(
+      "delivery_conflict",
+      "Only failed or uncertain attempts can be resolved.",
+    );
+  if (!record.resolved?.includes(item.id)) record.resolved = [...(record.resolved ?? []), item.id];
+  if (action === "discard") {
+    record.snapshot.items = record.snapshot.items.filter((candidate) => candidate.id !== item.id);
+    return;
+  }
+  item.delivery = { status: "queued" };
+  delete item.sendNow;
+  item.revision += 1;
+}
+
+function removeQueued(record: QueueRecord, item: QueueItem, now: number, note: boolean): void {
+  record.snapshot.items = record.snapshot.items.filter((candidate) => candidate.id !== item.id);
+  // After a retry the message may already be with its thread, so this is not a clean removal.
+  if (!note || record.resolved?.includes(item.id)) return;
+  record.removed = [
+    ...(record.removed ?? []).filter((entry) => entry.messageId !== item.id),
+    { messageId: item.id, removedAt: new Date(now).toISOString() },
+  ];
+}
+
+const OPERATION_PROOF_LIMIT = 500_000;
+
+/**
+ * Whether the saved receipts prove that `messageId` left the queue by a plain delete, with no
+ * retry or discard of an attempt before it. A receipt keeps only its operation's hash, so each
+ * candidate operation is rebuilt and compared. Only receipts after the message's own enqueue can
+ * name it. Too many candidates proves nothing.
+ */
+function provesPlainDelete(record: QueueRecord, messageId: string): boolean {
+  if (record.resolved?.includes(messageId)) return false;
+  // An answer is queued under its own message ID; without that receipt, every one is searched.
+  const queuedAt = record.receipts.findIndex((receipt) => receipt.operationId === messageId);
+  const receipts = record.receipts.slice(queuedAt + 1);
+  // An operation names a message revision below the queue revision its receipt recorded.
+  const candidates = receipts.reduce((sum, receipt) => sum + receipt.revision * 3, 0);
+  if (candidates > OPERATION_PROOF_LIMIT) return false;
+  const hash = (operation: QueueOperation) =>
+    createHash("sha256")
+      .update(JSON.stringify(OperationSchema.parse(operation)))
+      .digest("hex");
+  let deleted = false;
+  for (const { operationId, fingerprint, revision } of receipts) {
+    for (let expectedRevision = 0; expectedRevision < revision; expectedRevision += 1) {
+      const target = { operationId, messageId, expectedRevision };
+      if (hash({ kind: "resolve", ...target, action: "retry" }) === fingerprint) return false;
+      if (hash({ kind: "resolve", ...target, action: "discard" }) === fingerprint) return false;
+      if (hash({ kind: "delete", ...target }) === fingerprint) deleted = true;
+    }
+  }
+  return deleted;
+}
+
+/** Only for a message that was never handed to a provider. */
+function forgetMessage(record: QueueRecord, messageId: string): void {
+  record.messageIds = record.messageIds.filter((id) => id !== messageId);
+  record.receipts = record.receipts.filter((receipt) => receipt.operationId !== messageId);
 }
 
 function enqueue(
@@ -942,9 +1436,10 @@ function enqueue(
     text: operation.text,
     attachments: operation.attachments,
     ...(operation.context ? { context: operation.context } : {}),
-    revision: 0,
+    revision: options?.revisionFromQueue ? snapshot.revision : 0,
     createdAt: new Date().toISOString(),
     delivery: { status: "queued" },
+    ...(options?.composed ? { review: { composed: true } } : {}),
   };
   if (options?.insertAtFront) {
     snapshot.items.splice(frontInsertIndex(snapshot.items), 0, created);
@@ -952,6 +1447,34 @@ function enqueue(
     snapshot.items.push(created);
   }
   record.messageIds.push(operation.messageId);
+}
+
+function setReview(
+  snapshot: QueueSnapshot,
+  operation: Extract<QueueOperation, { kind: "set_review" }>,
+  scope: QueueReviewScope | undefined,
+): void {
+  if (snapshot.revision !== operation.expectedRevision)
+    throw new QueueStoreError(
+      "revision_conflict",
+      "The queue changed. Refresh before changing queue review.",
+    );
+  const pickups = snapshot.review?.pickups;
+  if (!operation.enabled) {
+    snapshot.review = { enabled: false, ...(pickups ? { pickups } : {}) };
+    return;
+  }
+  if (!scope)
+    throw new QueueStoreError(
+      "delivery_conflict",
+      "Open the thread before turning on queue review, so it can be tied to its account.",
+    );
+  snapshot.review = {
+    enabled: true,
+    provider: scope.provider,
+    ...(scope.profileId ? { profileId: scope.profileId } : {}),
+    ...(pickups ? { pickups } : {}),
+  };
 }
 
 function frontInsertIndex(items: readonly QueueItem[]): number {

@@ -13,24 +13,18 @@ import {
 import { daemonLaunchEnvironment } from "./config-environment.js";
 import { readPersistedConfig } from "./persisted-config.js";
 import { reapTerminalWorkers } from "../terminal/terminal-worker-reaper.js";
-import treeKill from "tree-kill";
-const killTree = (pid: number, signal: string): Promise<void> =>
-  new Promise((resolve, reject) =>
-    treeKill(pid, signal, (error) => {
-      if (error) {
-        reject(error);
-        return;
-      }
-      resolve();
-    }),
-  );
+import { killProcessTree } from "../utils/tree-kill.js";
 
 // Process ownership only: desktop and CLI load this entry in their own processes.
 // Keep daemon bootstrap and WebSocket schemas out of its dependency tree.
 export { resolvePaseoHome } from "./paseo-home.js";
 export { ensurePrivateDirectory } from "./private-files.js";
 export { daemonLaunchEnvironment } from "./config-environment.js";
-export { readLocalCredentialForTarget } from "./local-credential.js";
+export {
+  generateDesktopCredential,
+  matchesListenTarget,
+  readLocalCredentialForTarget,
+} from "./local-credential.js";
 export {
   TerminalCleanupNotConfirmedError,
   retryUnconfirmedTerminalCleanup,
@@ -133,7 +127,7 @@ async function requestInstanceStop(
             "DAEMON_REPLACED",
             `Supervisor changed for ${home}; refusing forced cleanup.`,
           );
-        await killTree(instance.pid, "SIGKILL");
+        await killProcessTree(instance.pid, "SIGKILL");
         forced = true;
       }
     } else if (!options.force) {
@@ -142,7 +136,7 @@ async function requestInstanceStop(
         `PID ${instance.pid} for ${home} has no graceful shutdown channel. Use --force explicitly to terminate it.`,
       );
     } else {
-      await killTree(instance.pid, "SIGKILL");
+      await killProcessTree(instance.pid, "SIGKILL");
       forced = true;
     }
   } else {
@@ -214,7 +208,7 @@ export async function stopDaemonInstance(
   };
   let stopped = await waitForExit(forced ? killTimeoutMs : Math.max(0, deadline - Date.now()));
   if (!stopped && options.force && !forced) {
-    await killTree(instance.pid, "SIGKILL");
+    await killProcessTree(instance.pid, "SIGKILL");
     forced = true;
     stopped = await waitForExit(killTimeoutMs);
   }
@@ -247,6 +241,33 @@ async function closeLeftoverTerminals(
   await reapTerminalWorkers({ paseoHome: home, gracefulMs: options.forced ? 0 : undefined });
 }
 
+function spawnDaemonProcess(input: {
+  home: string;
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  mode: "managed" | "deployment";
+  desktopManaged?: boolean;
+  desktopOwnerCredential?: string;
+  foreground: boolean;
+}) {
+  const pipeDesktopCredential = !input.foreground && Boolean(input.desktopOwnerCredential);
+  let stdio: "inherit" | "ignore" | ["pipe", "ignore", "ignore"] = "ignore";
+  if (input.foreground) stdio = "inherit";
+  else if (pipeDesktopCredential) stdio = ["pipe", "ignore", "ignore"];
+  const child = spawn(input.command, input.args, {
+    env: daemonLaunchEnvironment(input),
+    detached: !input.foreground,
+    stdio,
+    windowsHide: true,
+  });
+  if (pipeDesktopCredential && child.stdin) {
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(`${input.desktopOwnerCredential}\n`);
+  }
+  return child;
+}
+
 export async function startDaemonInstance(input: {
   home: string;
   command: string;
@@ -254,11 +275,17 @@ export async function startDaemonInstance(input: {
   env: NodeJS.ProcessEnv;
   mode: "managed" | "deployment";
   desktopManaged?: boolean;
+  /**
+   * Memory-only owner credential piped over stdin to a desktop-managed supervisor.
+   * Never written to disk, argv, or process.env.
+   */
+  desktopOwnerCredential?: string;
   foreground?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
   onAcquired?: (instance: PidLockInfo) => void;
   onReady?: (instance: PidLockInfo & { listen: string }) => void;
+  onExit?: () => void;
 }): Promise<{ instance: PidLockInfo; spawned: boolean; exitCode?: number }> {
   input.signal?.throwIfAborted();
   const existing = await readDaemonInstance(input.home);
@@ -269,21 +296,25 @@ export async function startDaemonInstance(input: {
     signal,
     onAcquired = () => {},
     onReady = () => {},
+    onExit = () => {},
   } = input;
-  const child = spawn(input.command, input.args, {
-    env: daemonLaunchEnvironment(input),
-    detached: !foreground,
-    stdio: foreground ? "inherit" : "ignore",
-    windowsHide: true,
-  });
+  const child = spawnDaemonProcess({ ...input, foreground });
   let exit: { code: number; error?: Error } | undefined;
+  let exitNotified = false;
+  const notifyExit = () => {
+    if (exitNotified) return;
+    exitNotified = true;
+    onExit();
+  };
   const exited = new Promise<number>((resolve) => {
     child.once("error", (error) => {
       exit = { code: 1, error };
+      notifyExit();
       resolve(1);
     });
     child.once("exit", (code) => {
       exit = { code: code ?? 1 };
+      notifyExit();
       resolve(code ?? 1);
     });
   });
@@ -343,7 +374,7 @@ export async function startDaemonInstance(input: {
         delay(15_000, false, { ref: false }),
       ]);
       if (!stopped && child.pid) {
-        await killTree(child.pid, "SIGKILL");
+        await killProcessTree(child.pid, "SIGKILL");
         await exited;
       }
     }

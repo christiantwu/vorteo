@@ -54,6 +54,8 @@ Launches, status checks and sign-in for these accounts remove inherited `CLAUDE_
 
 Usage reads only the account's own credentials. On macOS, Claude Code (checked from 2.1.284 through 2.1.321) stores them in the Keychain item `Claude Code-credentials-<first eight hex digits of SHA-256 over the raw CLAUDE_CONFIG_DIR>` for account `$USER`. It uses `.credentials.json` in the account directory only as a fallback. Vorteo reads both in the same order and never queries the default item. Linux builds use only the file. A missing grant reports that sign-in is needed; a rejected grant asks for sign-in again. An expired access token with a refresh grant reports that usage will refresh on the account's next turn, because the CLI refreshes only when it runs. Removing a full sign-in account first runs that account's own CLI `auth logout`, because its macOS Keychain item outlives the deleted directory. A failed sign-out does not block removal; the response carries a warning naming the item, and the daemon logs it. The hash input, store order and file layout are compatibility obligations: recheck them when upgrading Claude.
 
+Claude limits how often each sign-in may read its usage. Vorteo reads each Claude account every three minutes (`CLAUDE_USAGE_POLL_INTERVAL_MS`), with accounts spread across the interval, and reuses that reading for reset credits. After a refusal it waits as long as Claude's `Retry-After` asks and logs that number of seconds. An accepted reading stays current for its normal five minutes even if a later check was refused. A refresh requested in the app skips the interval, not Claude's own wait.
+
 Managed installations still refuse environment-local sign-in. This type is therefore limited to unmanaged daemons until the Host owns refresh and delivers short-lived access tokens to Dev. In installations the app offers the choice once Host-owned refresh is enabled (below); the protocol accepts `signIn: "full"` on account creation. Live sign-in, granted scopes and usage acceptance have not been verified.
 
 ### Host-owned refresh for installations
@@ -176,7 +178,7 @@ A shared provider definition stores `policy.enabled` only when the owner sets it
 This is the required contract for provider accounts on an installation.
 
 - An account connects once to the installation. The Host uses that verified account. The connection flow has no environment choice. Older paired installations may still have synchronization obligations until migration completes. An explicit exclusion, set after connection, is the only reason to disable it in one environment. Keep the existing profile selector for environment, account and profile; never silently substitute another account.
-- A connection is ready only after every non-excluded environment verifies the account. An offline environment leaves synchronization pending and resumes when it returns, without a second sign-in or a duplicate account record.
+- A connection is ready only after every non-excluded environment verifies the account. An offline environment leaves synchronization pending and resumes when it returns, without a second sign-in or a duplicate account record. A new account starts on the Host alone. A legacy Dev container needs only the accounts already set up in it, so an account it never had does not leave synchronization pending. Signing in to a Claude or Codex account through the installation also sets it up in a container that is still installed, and from then on the container needs it too.
 - Credential payloads stay out of shared settings, browser state, logs and source control. Only the selected account's authentication moves, through the installation's authenticated transport; daemon, coordinator, Docker and unrelated Host credentials never do.
 - One refresh writer per rotating credential: the Host. Copying an authentication file once is not lasting synchronization.
 - Reconnect, sign-out and recovery run as one durable operation. A retry keeps the same account identity, and a stale result never restores a signed-out credential or undoes a later exclusion.
@@ -244,6 +246,27 @@ The optional snapshot field also survives compact encoding; older clients ignore
 daemons can omit it. This check describes known model compatibility, not whether every installed
 CLI matches its vendor's latest release. An unreadable version does not establish that a CLI is
 outdated. Providers with replacement model catalogs retain their existing discovery behavior.
+
+A separate check compares the installed CLI with its latest release and reports a newer one in
+the same field. It is optional, so it never holds an account back: a refresh waits at most one
+second for it, then publishes the account as ready and adds the notice when the answer arrives.
+A newer refresh discards that late answer. Until it arrives, an earlier notice is not shown.
+
+Every `--version` run has a time limit, five seconds unless the caller sets its own. At the limit
+the daemon kills the CLI together with its children, because npm launchers and wrapper scripts run
+the real tool as their own child. On macOS and Linux it does this through a process group, so a
+child that starts a group of its own is not reached. A CLI that has already exited is judged by its
+exit code, and a background process it left behind keeps running. The search for an installed CLI
+stops a silent one the same way after two seconds and still counts it as installed. Use
+`readVersionOutput` for new version checks; it applies the limit.
+
+The daemon remembers which models a Claude CLI advertises, so refreshes do not each start one. An
+answer is reused for ten minutes, or for one minute when the refresh is forced, as a reconnecting
+client's is. A failed attempt is not repeated for one minute. Each answer or failure belongs to the
+CLI version that gave it, so the next forced refresh after an upgrade asks the new CLI. While the
+version cannot be read, the account's latest answer is reused for those times, so an upgrade behind
+a wrapper that prints its own version can take that long to show. While an account's sign-in is
+about to renew, no CLI is started, and the account keeps its last list whatever the version.
 
 ## Claude instructions across resumes
 

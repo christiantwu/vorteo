@@ -1,4 +1,13 @@
-import { appendFile, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -11,8 +20,9 @@ import {
 } from "./store.js";
 
 const AT = "2026-01-02T03:04:05.000Z";
-const paused: MoveBody = { move: "paused" };
-const resumed: MoveBody = { move: "resumed" };
+const by = { kind: "owner" } as const;
+const paused: MoveBody = { move: "paused", by };
+const resumed: MoveBody = { move: "resumed", by };
 
 let home: string;
 let store: RunRecordStore;
@@ -41,7 +51,7 @@ function movesFile(runId: string): string {
 }
 
 function line(n: number): string {
-  return `${JSON.stringify({ n, at: AT, move: "paused" })}\n`;
+  return `${JSON.stringify({ n, at: AT, move: "paused", by })}\n`;
 }
 
 beforeEach(async () => {
@@ -102,7 +112,12 @@ describe("run record store", () => {
     await Promise.all(bodies.map((body) => store.append("run-a", body)));
 
     const restarted = openStore();
-    expect(await restarted.append("run-a", resumed)).toEqual({ n: 21, at: AT, move: "resumed" });
+    expect(await restarted.append("run-a", resumed)).toEqual({
+      n: 21,
+      at: AT,
+      move: "resumed",
+      by,
+    });
     expect((await restarted.read("run-a")).moves).toEqual(
       [...bodies, resumed].map((body, index) => Object.assign({ n: index + 1, at: AT }, body)),
     );
@@ -113,11 +128,11 @@ describe("run record store", () => {
     await store.append("run-a", paused);
     await appendFile(movesFile("run-a"), '{"n":2,"at":"2026');
 
-    const first = { n: 1, at: AT, move: "paused" };
+    const first = { n: 1, at: AT, move: "paused", by };
     expect(await store.read("run-a")).toMatchObject({ moves: [first], tornTail: true });
 
     await store.append("run-a", resumed);
-    const second = { n: 2, at: AT, move: "resumed" };
+    const second = { n: 2, at: AT, move: "resumed", by };
     expect(await readFile(movesFile("run-a"), "utf8")).toBe(
       `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`,
     );
@@ -181,6 +196,28 @@ describe("run record store", () => {
     await symlink(outside, movesFile("run-b"));
     await expect(store.append("run-b", paused)).rejects.toMatchObject({ problem: "linked-file" });
     await expect(readFile(outside)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("removes a run and nothing outside it", async () => {
+    const outside = path.join(home, "outside");
+    await mkdir(outside);
+    await store.create(runStart("run-a"));
+    await store.create(runStart("run-b"));
+    await symlink(outside, path.join(home, "runs", "run-a", "attached"));
+    await symlink(outside, path.join(home, "runs", "run-c"));
+
+    await store.remove("run-a");
+    await store.remove("run-a");
+    await expect(store.remove("../outside")).rejects.toThrow(RunNotFoundError);
+    await expect(store.remove("run-c")).rejects.toMatchObject({ problem: "linked-file" });
+    expect((await readdir(path.join(home, "runs"))).toSorted()).toEqual(["run-b", "run-c"]);
+
+    const other = createRunRecordStore({ home: path.join(home, "other"), now: () => new Date(AT) });
+    await mkdir(path.join(home, "other"));
+    await symlink(path.join(home, "runs"), path.join(home, "other", "runs"));
+    await expect(other.remove("run-b")).rejects.toMatchObject({ problem: "linked-file" });
+    expect(await readdir(home)).toContain("outside");
+    expect((await store.read("run-b")).moves).toEqual([]);
   });
 
   it("keeps every step directory inside its run and apart from the others", () => {

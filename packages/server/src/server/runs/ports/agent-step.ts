@@ -1,8 +1,9 @@
-import { stepLabels, ticketLabel } from "../daemon/labels.js";
+import { stepKey, stepLabels, stepMessageId } from "../daemon/labels.js";
 import type { RunDriver, StepToCheck, StepToStart, StepToStop } from "../engine/driver.js";
 import type { StepDoer } from "../graph/schema.js";
-import type { StepLink, Ticket } from "../record/moves.js";
+import { starterAgentIdOf, starterServiceOf, type StepLink, type Ticket } from "../record/moves.js";
 import { stepBrief, stepReminder } from "./agent-step-brief.js";
+import type { RunClock } from "./run-clock.js";
 
 /**
  * Does a step with an agent thread. The thread carries the run and the ticket as labels, so a
@@ -10,7 +11,8 @@ import { stepBrief, stepReminder } from "./agent-step-brief.js";
  */
 
 export interface ThreadToCreate {
-  parentAgentId: string;
+  /** Null when an internal daemon service started the run without a calling thread. */
+  parentAgentId: string | null;
   profileId: string;
   title: string;
   directory: string;
@@ -120,11 +122,20 @@ export interface AgentStepOptions {
   isOpen(runId: string, ticket: Ticket): Promise<boolean>;
   /** The account that did the step of that name. Null when no thread did it in this run. */
   accountOfStep(runId: string, stepName: string): Promise<string | null>;
+  /** Resolves once the step may begin: at once, unless its profile does one step at a time. */
+  waitForTurn(input: StepToStart, signal: AbortSignal): Promise<void>;
   onError(runId: string, error: unknown): void;
-  schedule?: (delayMs: number, expire: () => void) => () => void;
+  /** Stands still while the run is paused, and so do the waits, looks and limits below. */
+  schedule: RunClock["schedule"];
+  /** Holds back a reminder that was on its way when the run was paused. */
+  whileGoing: RunClock["whileGoing"];
+  /** A step began or stopped waiting for room. No move is written for that. */
+  onWaiting?: (runId: string) => void;
 }
 
 export interface AgentStepPort {
+  /** Whether the step was refused a thread for now and will be tried again. */
+  isWaitingForRoom(runId: string, ticket: Ticket): boolean;
   start(input: StepToStart): Promise<StepLink>;
   stop(input: StepToStop): Promise<void>;
   check(input: AgentStepToCheck): Promise<void>;
@@ -168,20 +179,8 @@ const MOST_REMINDERS = 2;
 /** How long a step waits for room when it has no time limit of its own. */
 const LONGEST_WAIT_MINUTES = 60;
 
-/** A longer delay overflows the timer, which then fires at once. */
-const LONGEST_TIMEOUT_MS = 2 ** 31 - 1;
-
-function scheduleTimeout(delayMs: number, expire: () => void) {
-  const timer = setTimeout(expire, Math.min(delayMs, LONGEST_TIMEOUT_MS));
-  return () => clearTimeout(timer);
-}
-
-function stepKey(runId: string, ticket: Ticket): string {
-  return `${runId}/${ticketLabel(ticket)}`;
-}
-
 function messageId({ run, ticket }: StepToStart, part: string): string {
-  return `graph-run:${stepKey(run.runId, ticket)}:${part}`;
+  return stepMessageId(run.runId, ticket, part);
 }
 
 function linkTo(agentId: string): StepLink {
@@ -192,9 +191,6 @@ function agentDoer({ step }: StepToStart): AgentProfileDoer {
   const { doer, name } = step;
   if (doer.by !== "agent-profile") {
     throw new UnsupportedDoerError(name, "only a step done by an agent profile gets a thread.");
-  }
-  if (doer.oneAtATime) {
-    throw new UnsupportedDoerError(name, "one at a time is not built.");
   }
   return doer;
 }
@@ -208,16 +204,20 @@ export function createAgentStepPort({
   report,
   isOpen,
   accountOfStep,
+  waitForTurn,
   onError,
-  schedule = scheduleTimeout,
+  schedule,
+  whileGoing,
+  onWaiting,
 }: AgentStepOptions): AgentStepPort {
   const beginnings = new Map<string, Beginning>();
+  const waitingForRoom = new Set<string>();
   const watched = new Map<string, WatchedStep>();
   const closing = new AbortController();
 
-  function pause(delayMs: number, signal: AbortSignal): Promise<void> {
+  function pause(runId: string, delayMs: number, signal: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
-      const cancel = schedule(delayMs, wake);
+      const cancel = schedule(delayMs, wake, runId);
       function wake() {
         cancel();
         signal.removeEventListener("abort", wake);
@@ -228,8 +228,17 @@ export function createAgentStepPort({
     });
   }
 
+  function setWaiting({ run, ticket }: StepToStart, isWaiting: boolean): void {
+    const key = stepKey(run.runId, ticket);
+    if (waitingForRoom.has(key) === isWaiting) return;
+    if (isWaiting) waitingForRoom.add(key);
+    else waitingForRoom.delete(key);
+    onWaiting?.(run.runId);
+  }
+
   /** Waiting is not failing: a refusal for now is tried again, until `overdue` aborts. */
   async function whenRoom<T>(
+    input: StepToStart,
     signal: AbortSignal,
     overdue: AbortSignal,
     action: () => Promise<T>,
@@ -246,7 +255,8 @@ export function createAgentStepPort({
         if (!(error instanceof NoRoomYetError) || overdue.aborted) throw error;
         refusal = error;
       }
-      await pause(delayMs, waiting);
+      setWaiting(input, true);
+      await pause(input.run.runId, delayMs, waiting);
     }
   }
 
@@ -256,7 +266,8 @@ export function createAgentStepPort({
     text: string,
     until: AbortSignal = released.signal,
   ) {
-    const fromAgentId = input.run.startedBy.agentId;
+    const fromAgentId =
+      starterAgentIdOf(input.run) ?? `service:${starterServiceOf(input.run) ?? "daemon"}`;
     const message = { agentId, fromAgentId, messageId: messageId(input, part), text };
     return host.deliver(message, until);
   }
@@ -278,9 +289,9 @@ export function createAgentStepPort({
     await report.trouble(entry.input.run.runId, entry.input.ticket, "failed", summary);
   }
 
-  async function remind(entry: WatchedStep): Promise<Delivery> {
+  async function remind(entry: WatchedStep, until: AbortSignal): Promise<Delivery> {
     if (!entry.briefed) {
-      const delivery = await deliver(entry, "brief", stepBrief(entry.input));
+      const delivery = await deliver(entry, "brief", stepBrief(entry.input), until);
       if (delivery === "busy") return delivery;
       entry.briefed = true;
       if (delivery === "sent") return delivery;
@@ -288,7 +299,7 @@ export function createAgentStepPort({
     while (entry.reminders < MOST_REMINDERS) {
       const next = entry.reminders + 1;
       const text = stepReminder(entry.input, next === MOST_REMINDERS);
-      const delivery = await deliver(entry, `reminder-${next}`, text);
+      const delivery = await deliver(entry, `reminder-${next}`, text, until);
       if (delivery === "busy") return delivery;
       entry.reminders = next;
       if (delivery === "sent") return delivery;
@@ -296,14 +307,23 @@ export function createAgentStepPort({
     return "already";
   }
 
-  async function nudge(entry: WatchedStep): Promise<void> {
+  async function nudge(entry: WatchedStep, paused: AbortSignal): Promise<void> {
     try {
-      if ((await remind(entry)) !== "already") {
+      paused.throwIfAborted();
+      const delivery = await remind(entry, AbortSignal.any([entry.released.signal, paused]));
+      if (delivery !== "already") {
         lookIn(entry, LOOK_AGAIN_MS);
         return;
       }
+      paused.throwIfAborted();
     } catch (error) {
       if (!isWatched(entry)) return;
+      if (paused.aborted) {
+        // Nothing is asked of the thread during a pause. This look waits for Resume, and a
+        // reminder that did get through is found by its id and not given twice.
+        lookIn(entry, AFTER_TURN_MS);
+        return;
+      }
       if (error instanceof NoRoomYetError) {
         lookIn(entry, LOOK_AGAIN_MS);
         return;
@@ -315,7 +335,7 @@ export function createAgentStepPort({
     await giveUp(entry, "The thread kept ending its turn without finishing the step.");
   }
 
-  async function lookAt(entry: WatchedStep): Promise<void> {
+  async function lookAt(entry: WatchedStep, paused: AbortSignal): Promise<void> {
     if (!isWatched(entry)) return;
     const { run, ticket } = entry.input;
     if (!(await isOpen(run.runId, ticket))) {
@@ -333,21 +353,23 @@ export function createAgentStepPort({
         await giveUp(entry, "The thread was archived or deleted before it finished the step.");
         return;
       case "idle":
-        await nudge(entry);
+        await nudge(entry, paused);
     }
   }
 
   function lookIn(entry: WatchedStep, delayMs: number): void {
     if (!isWatched(entry)) return;
     entry.cancelLook();
-    entry.cancelLook = schedule(delayMs, () => {
+    const { runId } = entry.input.run;
+    const look = () => {
       entry.looking = entry.looking
-        .then(() => lookAt(entry))
+        .then(() => whileGoing(runId, (paused) => lookAt(entry, paused)))
         .catch((error: unknown) => {
-          onError(entry.input.run.runId, error);
+          onError(runId, error);
           lookIn(entry, LOOK_AGAIN_MS);
         });
-    });
+    };
+    entry.cancelLook = schedule(delayMs, look, runId);
   }
 
   function watch(input: StepToStart, agentId: string): WatchedStep {
@@ -372,17 +394,21 @@ export function createAgentStepPort({
     return entry;
   }
 
-  /** Time spent waiting for room does not count. After a restart the limit starts from zero. */
+  /**
+   * Time spent waiting for room does not count, and neither does time the run was paused. After a
+   * restart the limit starts from zero.
+   */
   function limitTime(entry: WatchedStep): void {
     const { run, ticket, step } = entry.input;
     const minutes = step.timeLimitMinutes;
     if (minutes === null) return;
-    entry.cancelLimit = schedule(minutes * 60_000, () => {
+    const expire = () => {
       release(entry);
       report
         .trouble(run.runId, ticket, "timed out", `The step was not done in ${minutes} minutes.`)
         .catch((error: unknown) => onError(run.runId, error));
-    });
+    };
+    entry.cancelLimit = schedule(minutes * 60_000, expire, run.runId);
   }
 
   async function findOrCreate(
@@ -398,11 +424,11 @@ export function createAgentStepPort({
     if (otherAccountThan !== null && avoidProvider === null) {
       throw new UnknownAccountError(step.name, otherAccountThan);
     }
-    return whenRoom(signal, overdue, async () => {
+    return whenRoom(input, signal, overdue, async () => {
       const thread =
         (await host.findThread(labels)) ??
         (await host.createThread({
-          parentAgentId: run.startedBy.agentId,
+          parentAgentId: starterAgentIdOf(run),
           profileId: profile,
           title: step.name,
           directory: run.directory,
@@ -418,15 +444,19 @@ export function createAgentStepPort({
   }
 
   async function begin(input: StepToStart, signal: AbortSignal): Promise<StepLink> {
+    // Before the time a step may wait for room starts to run: the steps ahead take what they take.
+    await waitForTurn(input, signal);
     const overdue = new AbortController();
     const minutes = input.step.timeLimitMinutes ?? LONGEST_WAIT_MINUTES;
-    const cancelWait = schedule(minutes * 60_000, () => {
+    const giveUpWaiting = () => {
       overdue.abort(new Error(`The step waited ${minutes} minutes and could not begin.`));
-    });
+    };
+    const cancelWait = schedule(minutes * 60_000, giveUpWaiting, input.run.runId);
     try {
       return await beginBefore(overdue.signal, input, signal);
     } finally {
       cancelWait();
+      setWaiting(input, false);
     }
   }
 
@@ -442,7 +472,7 @@ export function createAgentStepPort({
     // until the thread is carried on after a restart.
     const untilGiven = AbortSignal.any([entry.released.signal, overdue]);
     try {
-      const delivery = await whenRoom(signal, overdue, async () => {
+      const delivery = await whenRoom(input, signal, overdue, async () => {
         const result = await deliver(entry, "brief", stepBrief(input), untilGiven);
         if (result === "busy") throw new NoRoomYetError("The thread is in the middle of a turn.");
         return result;
@@ -468,6 +498,8 @@ export function createAgentStepPort({
   }
 
   return {
+    isWaitingForRoom: (runId, ticket) => waitingForRoom.has(stepKey(runId, ticket)),
+
     async start(input) {
       agentDoer(input);
       const key = stepKey(input.run.runId, input.ticket);

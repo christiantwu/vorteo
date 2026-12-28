@@ -16,10 +16,14 @@ import { APP_SETTINGS_QUERY_KEY } from "@/hooks/use-settings/storage";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { useSidebarThreadOrderStore } from "@/stores/sidebar-thread-order-store";
 import { useSidebarThreadFoldStore } from "@/stores/sidebar-thread-fold-store";
+import { useProviderSubagentStore } from "@/subagents/provider-store";
 import {
   WorkspaceThreadFoldToggle,
+  WorkspaceThreadLine,
   WorkspaceThreadLines,
 } from "@/components/sidebar/workspace-thread-rows";
+import { activeRelativeTimeTickerCount } from "@/utils/relative-time-ticker";
+import { describeStartTime, formatMessageTimestamp } from "@/utils/time";
 
 const navigation = vi.hoisted(() => ({ opened: [] as string[] }));
 
@@ -142,6 +146,7 @@ vi.mock("@/hooks/use-archive-agent", () => ({
   useArchiveAgent: () => ({ mutate: () => undefined, isPending: false }),
 }));
 vi.mock("@/utils/navigate-to-agent", () => ({
+  shownWorkspaceIdOf: () => null,
   navigateToAgent: ({ agentId }: { agentId: string }) => {
     navigation.opened.push(agentId);
     return agentId;
@@ -159,8 +164,10 @@ const STATE_WORDS: Record<string, string> = {
 vi.mock("react-i18next", () => ({
   initReactI18next: { type: "3rdParty", init: () => undefined },
   useTranslation: () => ({
-    t: (key: string, params?: Record<string, unknown>) =>
-      STATE_WORDS[key] ?? (params?.count === undefined ? key : `${key}:${String(params.count)}`),
+    t: (key: string, params?: Record<string, unknown>) => {
+      const value = params?.count ?? params?.time;
+      return STATE_WORDS[key] ?? (value === undefined ? key : `${key}:${String(value)}`);
+    },
   }),
 }));
 
@@ -385,14 +392,89 @@ describe("folding a workspace's threads out in the sidebar", () => {
   });
 });
 
+describe("a thread's system sub-agents in the sidebar", () => {
+  const listed = (id: string, status: "running" | "completed") => ({
+    id,
+    parentAgentId: "only",
+    provider: "claude",
+    title: id,
+    description: null,
+    status,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    toolCallId: null,
+  });
+
+  afterEach(() => {
+    useProviderSubagentStore.setState({ descriptors: new Map(), hiddenFromTrack: new Set() });
+  });
+
+  it("asks the Host for them only when the thread folds out, and clears the finished ones", async () => {
+    const asked: string[] = [];
+    const client = {
+      listProviderSubagents: async (agentId: string) => {
+        asked.push(agentId);
+        return { subagents: [listed("explore", "running"), listed("review", "completed")] };
+      },
+    };
+    const helped = { activeProviderSubagentCount: 1 } as Partial<Agent>;
+    seed([thread("only", "w", helped), thread("other", "w"), thread("alone", "solo", helped)]);
+    useSessionStore.setState(
+      (state) =>
+        ({
+          sessions: {
+            srv: {
+              ...state.sessions.srv,
+              client,
+              serverInfo: {
+                features: {
+                  providerSubagents: true,
+                  providerSubagentNesting: true,
+                  agentSnapshotBadgeCounts: true,
+                },
+              },
+            },
+          },
+        }) as never,
+    );
+    const container = mountRows(
+      <>
+        <Row entry={workspace("w")} />
+        <Row entry={workspace("solo")} />
+      </>,
+    );
+    const find = (id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    act(() => find("sidebar-workspace-threads-toggle-srv:w")?.click());
+    expect(find("sidebar-workspace-thread-only")).not.toBeNull();
+    expect(asked).toEqual([]);
+
+    await act(async () => find("sidebar-system-helpers-toggle-only")?.click());
+    expect(asked).toEqual(["only"]);
+    expect(find("sidebar-system-helper-explore")).not.toBeNull();
+    expect(find("sidebar-system-helper-review")).not.toBeNull();
+
+    await act(async () => find("sidebar-system-helpers-clear-only")?.click());
+    expect(find("sidebar-system-helper-explore")).not.toBeNull();
+    expect(find("sidebar-system-helper-review")).toBeNull();
+
+    // A workspace with one thread folds out for what is under it, in one press.
+    expect(asked).toEqual(["only"]);
+    await act(async () => find("sidebar-workspace-threads-toggle-srv:solo")?.click());
+    expect(asked).toEqual(["only", "alone"]);
+  });
+});
+
 describe("sidebar rows as glyphs", () => {
-  function mountWithSettings(settings: Partial<AppSettings>): HTMLDivElement {
-    const client = new QueryClient();
-    client.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_CLIENT_SETTINGS, ...settings });
-    seed([
+  function mountWithSettings(
+    settings: Partial<AppSettings>,
+    agents = [
       thread("working", "w", { status: "running", turn: OPEN_TURN as Agent["turn"] }),
       thread("quiet", "w"),
-    ]);
+    ],
+  ): HTMLDivElement {
+    const client = new QueryClient();
+    client.setQueryData(APP_SETTINGS_QUERY_KEY, { ...DEFAULT_CLIENT_SETTINGS, ...settings });
+    seed(agents);
     useSidebarThreadFoldStore.setState({ openWorkspaceKeys: new Set(["srv:w"]) });
     return mount(
       <QueryClientProvider client={client}>
@@ -412,6 +494,17 @@ describe("sidebar rows as glyphs", () => {
     const container = mountWithSettings({ sidebarRows: "word" });
     expect(line(container).textContent).toContain("Working");
     expect(container.querySelector('[data-testid^="sidebar-guide-"]')).toBeNull();
+  });
+
+  // No conversation lists the threads a thread started, so without folders this is the way to them.
+  it.each(["mark", "word"] as const)("opens a workspace's only started thread (%s)", (rows) => {
+    const agents = [thread("lead", "w"), thread("helper", "w", { parentAgentId: "lead" })];
+    const container = mountWithSettings({ sidebarRows: rows }, agents);
+    const press = (testID: string) =>
+      act(() => container.querySelector<HTMLElement>(`[data-testid="${testID}"]`)?.click());
+    press("sidebar-thread-subagents-toggle-lead");
+    press("sidebar-subagent-row-helper");
+    expect(navigation.opened).toEqual(["sidebar hidden", "helper"]);
   });
 
   it("draws the state as a mark alone on a tree line by default, and still says it to a reader", () => {
@@ -463,16 +556,20 @@ function fullWorkspace(
 }
 
 const rowHoverGroupClass = `vorteo-hover-${SIDEBAR_WORKSPACE_HOVER_GROUP}`;
+// Stands in for the sidebar's edge, which cuts off whatever leaves the row.
+const clippedRowStyle = { overflow: "clip" } as const;
 const noopArchive = (): void => undefined;
 
 function ProductionSidebarRows({
   alpha,
   harbor,
   width = 320,
+  indentLevel = 0,
 }: {
   alpha: SidebarWorkspaceEntry;
   harbor: SidebarWorkspaceEntry;
   width?: number;
+  indentLevel?: number;
 }) {
   const [selectedId, setSelectedId] = useState(alpha.workspaceId);
   const [queryClient] = useState(
@@ -516,7 +613,7 @@ function ProductionSidebarRows({
                 />
                 <WorkspaceThreadLines workspace={alpha} indentLevel={0} />
               </div>
-              <div className={rowHoverGroupClass}>
+              <div className={rowHoverGroupClass} style={clippedRowStyle}>
                 <WorkspaceRowInner
                   workspace={harbor}
                   selected={selectedId === harbor.workspaceId}
@@ -528,7 +625,7 @@ function ProductionSidebarRows({
                   menuController={null}
                   archiveLabel="Archive"
                   onArchive={noopArchive}
-                  indentLevel={0}
+                  indentLevel={indentLevel}
                 />
                 <WorkspaceThreadLines
                   workspace={harbor}
@@ -678,6 +775,29 @@ describe("production workspace row thread fold interaction", () => {
     expect(fixture.getAttribute("data-selected-workspace")).toBe("harbor");
   });
 
+  it("shortens a long name before its last activity, and keeps the menu in reach in a deep folder", async () => {
+    const alpha = fullWorkspace("alpha", "Alpha workspace");
+    const harbor = fullWorkspace(
+      "harbor",
+      "Harbor launch support for every packaged release channel",
+    );
+    harbor.protected = true;
+    harbor.statusEnteredAt = new Date();
+    seed([thread("one", "harbor"), thread("two", "harbor")]);
+
+    const shallow = mount(<ProductionSidebarRows alpha={alpha} harbor={harbor} />);
+    const time = shallow.querySelector('[data-testid="sidebar-workspace-timestamp"]');
+    // Text wider than its box is cut off.
+    expect(time?.scrollWidth).toBeLessThanOrEqual(time?.clientWidth ?? 0);
+
+    // A deep folder leaves no room for the time. Hovering the menu fails if it left the row.
+    const deep = mount(<ProductionSidebarRows alpha={alpha} harbor={harbor} indentLevel={12} />);
+    const row = page.elementLocator(deep).getByTestId("sidebar-workspace-row-srv:harbor");
+    await userEvent.hover(row.getByRole("button", { name: "Workspace actions" }), {
+      timeout: 2000,
+    });
+  });
+
   it("keeps count and caret uncovered by the narrow-sidebar hover overlay menu", async () => {
     const alpha = fullWorkspace("alpha", "Alpha workspace", "done");
     const harbor = fullWorkspace("harbor", "Harbor workspace", "needs_input");
@@ -726,5 +846,48 @@ describe("production workspace row thread fold interaction", () => {
       toggleRect.top + toggleRect.height / 2,
     );
     expect(hit && toggle.contains(hit)).toBe(true);
+  });
+});
+
+const RUN_STARTED = new Date(2026, 4, 13, 20, 5);
+const RUN_ROW = {
+  agentId: "run",
+  title: "Nightly",
+  state: "running" as const,
+  openQuestions: 0,
+  enteredAt: RUN_STARTED,
+  run: { runId: "run", state: "working", startedAt: RUN_STARTED.toISOString() },
+};
+
+describe("when a run in the sidebar started", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("says the same day on the line, in its tooltip and aloud after midnight", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval"] });
+    vi.setSystemTime(new Date(2026, 4, 13, 23, 30));
+    mountRows(
+      <PortalProvider>
+        <WorkspaceThreadLine serverId="srv" row={RUN_ROW} indentLevel={0} />
+      </PortalProvider>,
+    );
+    const line = page.getByTestId("sidebar-workspace-thread-run");
+    await userEvent.hover(line);
+    const said = () => ({
+      line: page.getByTestId("sidebar-run-start-run").element().textContent,
+      aloud: line.element().getAttribute("aria-label")?.split("startedAt:")[1],
+      tooltip: page.getByRole("tooltip").element().textContent?.split("startedAt:")[1],
+    });
+    const now = () => ({
+      line: describeStartTime(RUN_STARTED).label,
+      aloud: formatMessageTimestamp(RUN_STARTED),
+      tooltip: formatMessageTimestamp(RUN_STARTED),
+    });
+    const today = now();
+    expect(said()).toEqual(today);
+
+    act(() => vi.advanceTimersByTime(60 * 60_000));
+    expect(now()).not.toEqual(today);
+    expect(said()).toEqual(now());
+    expect(activeRelativeTimeTickerCount()).toBe(1);
   });
 });

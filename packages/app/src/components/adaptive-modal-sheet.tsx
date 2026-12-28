@@ -28,6 +28,8 @@ import {
   type ContextBridge,
   useIsolatedBottomSheetVisibility,
 } from "@/components/ui/isolated-bottom-sheet-modal";
+import { useFullScreenSheet } from "@/components/ui/isolated-bottom-sheet-modal/use-full-screen-sheet";
+import { useIsInsideFullScreenSheet } from "@/components/ui/bottom-sheet-scope";
 import { getCompactSheetSafeAreaPadding } from "@/components/adaptive-modal-sheet-layout";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { isWeb } from "@/constants/platform";
@@ -36,6 +38,7 @@ import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area
 import { AdaptiveTextInput } from "@/components/adaptive-text-input";
 import { FixedActionFooterContext } from "@/components/ui/action-footer";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import { hoverStyle } from "@/styles/hover";
 export { AdaptiveTextInput, type AdaptiveTextInputProps } from "@/components/adaptive-text-input";
 
 // Horizontal indent token shared by the sheet header (title, back arrow,
@@ -78,16 +81,24 @@ export interface SheetHeader {
   /** How far through a multi-step sheet the owner is, from 0 to 1, drawn as a thin bar. */
   progress?: number;
   /**
+   * The sheet refuses to close for now, while a save runs. A full-screen sheet has no other way
+   * out to try, so its Close button shows as busy until the sheet can close again.
+   */
+  closeBusy?: boolean;
+  /**
    * "compact" keeps the whole header to one row for sheets whose body needs the height: the
    * subtitle sits beside the title, `inline` content fills the middle, and search folds into an
    * icon that swaps the title for the field while it is open.
    */
   layout?: "default" | "compact";
+  /** Compact layout only: custom title/breadcrumb node replacing the plain title + subtitle. */
+  titleContent?: ReactNode;
   /** Compact layout only: content between the title and the trailing actions, such as filters. */
   inline?: ReactNode;
 }
 
 const SCROLL_CONTENT_GROW = { flexGrow: 1 };
+const BUSY_BUTTON_STATE = { busy: true, disabled: true };
 const ABSOLUTE_FILL_STYLE = { ...StyleSheet.absoluteFill };
 const NATIVE_DIALOG_SNAP_POINTS = ["100%"];
 
@@ -134,7 +145,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   headerContainer: {
     flexShrink: 0,
-    borderBottomWidth: 1,
+    borderBottomWidth: theme.docked ? 1 : 0,
     borderBottomColor: theme.colors.divider,
   },
   headerRow: {
@@ -234,11 +245,38 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     justifyContent: "center",
   },
+  closeButtonHover: theme.docked
+    ? {}
+    : hoverStyle(
+        {
+          backgroundColor: theme.colors.interactionHighlight,
+          color: theme.colors.foreground,
+        },
+        { color: theme.colors.foregroundMuted },
+      ),
+  // Lets the 28px X SVG size itself without flex-shrinking on web while keeping a 20x20 layout box
+  // (28 - 4 - 4) so button hitboxes, hover pills, and header heights match neighboring 20px icons.
+  closeGlyphFrame: {
+    margin: -4,
+  },
+  // A full-screen sheet's header buttons are finger-sized everywhere, native apps included.
+  fullScreenHeaderButton: {
+    minWidth: 44,
+    minHeight: 44,
+  },
+  busyHeaderButton: {
+    opacity: theme.opacity[50],
+  },
   // Without a header the close button floats over the card's top-right corner.
   floatingClose: {
     position: "absolute",
     top: theme.spacing[4],
     right: theme.spacing[4],
+  },
+  // On a full-screen sheet it sits where a header would have put it.
+  fullScreenFloatingClose: {
+    top: theme.spacing[1],
+    right: theme.spacing[2],
   },
   searchRow: {
     flexDirection: "row",
@@ -268,7 +306,7 @@ const styles = StyleSheet.create((theme) => ({
     gap: theme.spacing[2],
     paddingHorizontal: theme.spacing[3],
     paddingVertical: theme.spacing[2],
-    borderBottomWidth: 1,
+    borderBottomWidth: theme.docked ? 1 : 0,
     borderBottomColor: theme.colors.divider,
   },
   inlineTitle: {
@@ -380,16 +418,19 @@ export function SheetHandle({
  */
 export function SheetDragArea({ children }: { children: ReactNode }) {
   const { handlePanGestureHandler } = useBottomSheetGestureHandlers();
+  // A sheet that fills the screen has nowhere to be dragged to.
+  const draggable = !useIsInsideFullScreenSheet();
   const gesture = useMemo(
     () =>
       Gesture.Pan()
+        .enabled(draggable)
         .shouldCancelWhenOutside(false)
         .runOnJS(false)
         .onStart(handlePanGestureHandler.handleOnStart)
         .onChange(handlePanGestureHandler.handleOnChange)
         .onEnd(handlePanGestureHandler.handleOnEnd)
         .onFinalize(handlePanGestureHandler.handleOnFinalize),
-    [handlePanGestureHandler],
+    [draggable, handlePanGestureHandler],
   );
   return (
     <GestureDetector gesture={gesture}>
@@ -431,6 +472,23 @@ function SheetContent({ style, children }: { style: StyleProp<ViewStyle>; childr
 }
 
 /**
+ * Optical size and stroke for Lucide's `X` glyph on standard themes: Lucide draws `X` inside
+ * 12/24 of its viewBox (vs 18/24 for `Search`), so 28px at strokeWidth 1.45 renders a ~15.7px
+ * visual glyph with the same ~1.69px stroke weight as 20px icons (1.67px).
+ */
+export const MODAL_CLOSE_ICON_SIZE = 28;
+export const MODAL_CLOSE_ICON_STROKE = 1.45;
+
+/** Optically matched modal close X glyph for standard themes (20x20 layout box, 28x28 SVG). */
+export function ModalCloseGlyph({ color }: { color: string }) {
+  return (
+    <View style={styles.closeGlyphFrame} pointerEvents="none">
+      <X size={MODAL_CLOSE_ICON_SIZE} strokeWidth={MODAL_CLOSE_ICON_STROKE} color={color} />
+    </View>
+  );
+}
+
+/**
  * An icon action in a sheet header's trailing rail, drawn like the Close button so a header's
  * actions line up with it at one size. Pass it through `SheetHeader.actions`.
  */
@@ -438,26 +496,56 @@ export function SheetHeaderIconButton({
   icon: Icon,
   accessibilityLabel,
   onPress,
+  busy = false,
   testID,
 }: {
   icon: LucideIcon;
   accessibilityLabel: string;
   onPress: () => void;
+  /** Dims the button and ignores presses until its action is possible again. */
+  busy?: boolean;
   testID?: string;
 }) {
   const { theme } = useUnistyles();
+  const fullScreen = useIsInsideFullScreenSheet();
+  const opticalClose = !theme.docked && Icon === X;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
-      style={styles.closeButton}
+      accessibilityState={busy ? BUSY_BUTTON_STATE : undefined}
+      aria-busy={busy || undefined}
+      disabled={busy}
+      style={[
+        styles.closeButton,
+        !busy && styles.closeButtonHover,
+        fullScreen && styles.fullScreenHeaderButton,
+        busy && styles.busyHeaderButton,
+      ]}
       onPress={onPress}
       testID={testID}
     >
-      {({ pressed }) => (
-        <Icon size={16} color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted} />
-      )}
+      {({ pressed }) => {
+        let color = pressed ? theme.colors.foreground : theme.colors.foregroundMuted;
+        if (isWeb && !theme.docked && !pressed && !busy) color = "currentColor";
+        if (opticalClose) return <ModalCloseGlyph color={color} />;
+        return <Icon size={theme.docked ? 16 : 20} color={color} />;
+      }}
     </Pressable>
+  );
+}
+
+/** A sheet header's Close button. Drawers and desktop cards never show it as busy. */
+function SheetCloseButton({ header, onClose }: { header: SheetHeader; onClose: () => void }) {
+  const { t } = useTranslation();
+  const fullScreen = useIsInsideFullScreenSheet();
+  return (
+    <SheetHeaderIconButton
+      icon={X}
+      accessibilityLabel={t("common.actions.close")}
+      onPress={onClose}
+      busy={fullScreen && header.closeBusy === true}
+    />
   );
 }
 
@@ -541,7 +629,10 @@ function CompactSheetHeaderView({
         ) : null}
         {search && searching ? (
           <View style={styles.compactSearchField}>
-            <Search size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
+            <Search
+              size={theme.docked ? theme.iconSize.sm : 18}
+              color={theme.colors.foregroundMuted}
+            />
             <AdaptiveTextInput
               // @ts-expect-error - outlineStyle is web-only
               style={[styles.compactSearchInput, isWeb && { outlineStyle: "none" }]}
@@ -567,18 +658,22 @@ function CompactSheetHeaderView({
         ) : (
           <>
             {header.leading ? <View style={styles.headerLeadingSlot}>{header.leading}</View> : null}
-            <View style={styles.compactTitleGroup}>
-              <Text style={titleStyle} numberOfLines={1}>
-                {header.title}
-              </Text>
-              {typeof header.subtitle === "string" || typeof header.subtitle === "number" ? (
-                <Text style={[styles.subtitle, styles.compactSubtitle]} numberOfLines={1}>
-                  {header.subtitle}
+            {header.titleContent ? (
+              <View style={styles.compactTitleGroup}>{header.titleContent}</View>
+            ) : (
+              <View style={styles.compactTitleGroup}>
+                <Text style={titleStyle} numberOfLines={1}>
+                  {header.title}
                 </Text>
-              ) : (
-                header.subtitle
-              )}
-            </View>
+                {typeof header.subtitle === "string" || typeof header.subtitle === "number" ? (
+                  <Text style={[styles.subtitle, styles.compactSubtitle]} numberOfLines={1}>
+                    {header.subtitle}
+                  </Text>
+                ) : (
+                  header.subtitle
+                )}
+              </View>
+            )}
             {/* Always there: it takes the free width, so the actions stay at the row's end. */}
             <View style={styles.compactInline}>{header.inline}</View>
             {search ? (
@@ -592,13 +687,7 @@ function CompactSheetHeaderView({
           </>
         )}
         {header.actions ? <View style={styles.headerActions}>{header.actions}</View> : null}
-        {showCloseButton ? (
-          <SheetHeaderIconButton
-            icon={X}
-            accessibilityLabel={t("common.actions.close")}
-            onPress={onClose}
-          />
-        ) : null}
+        {showCloseButton ? <SheetCloseButton header={header} onClose={onClose} /> : null}
       </View>
     </View>
   );
@@ -645,7 +734,7 @@ function DefaultSheetHeaderView({
           >
             {({ pressed }) => (
               <ArrowLeft
-                size={18}
+                size={theme.docked ? 18 : 20}
                 color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted}
               />
             )}
@@ -665,13 +754,7 @@ function DefaultSheetHeaderView({
           )}
         </View>
         {header.actions ? <View style={styles.headerActions}>{header.actions}</View> : null}
-        {showCloseButton ? (
-          <SheetHeaderIconButton
-            icon={X}
-            accessibilityLabel={t("common.actions.close")}
-            onPress={onClose}
-          />
-        ) : null}
+        {showCloseButton ? <SheetCloseButton header={header} onClose={onClose} /> : null}
       </View>
       {header.progress === undefined ? null : (
         <View style={styles.progressTrack} testID="sheet-header-progress">
@@ -790,17 +873,26 @@ export interface AdaptiveModalSheetProps {
   /**
    * The title row with the close button. Leave it out when the body draws its own chrome, such as
    * a full-height side rail: the desktop card then floats the close button over its top-right
-   * corner, and the compact sheet closes from its handle.
+   * corner, and so does a full-screen compact sheet. A compact drawer closes from its handle.
    */
   header?: SheetHeader;
   visible: boolean;
   onClose: () => void;
+  /** Optional Escape override; returning true consumes Escape without closing the modal. */
+  onEscape?: () => boolean;
   onDismiss?: () => void;
   children: ReactNode;
   /** Sticky footer rendered below the scrollable content. */
   footer?: ReactNode;
   footerContainerStyle?: StyleProp<ViewStyle>;
   snapPoints?: string[];
+  /**
+   * Covers the whole phone screen on compact layouts, with the X in the upper right as the one way
+   * to close it, instead of rising as a drawer. For long or scrolling content, forms and media;
+   * short confirmations and small pickers stay drawers. Wide layouts are unaffected, and themes
+   * that keep the drawer (see `useFullScreenSheet`) still use `snapPoints`.
+   */
+  compactFullScreen?: boolean;
   testID?: string;
   /** Override the max width of the desktop card. */
   desktopMaxWidth?: number;
@@ -871,6 +963,8 @@ function CompactSheetBody({
   contentStyle?: StyleProp<ViewStyle>;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
+  const fullScreen = useIsInsideFullScreenSheet();
   const insets = useSafeAreaInsets();
   const { contentPaddingBottom = 0, footerPaddingBottom = 0 } = getCompactSheetSafeAreaPadding({
     isCompact: true,
@@ -913,6 +1007,8 @@ function CompactSheetBody({
               style={styles.bottomSheetVisibleScroll}
               contentContainerStyle={SCROLL_CONTENT_GROW}
               keyboardShouldPersistTaps="handled"
+              // iOS scrolls the focused field above the keyboard; Android and the web do it anyway.
+              automaticallyAdjustKeyboardInsets={fullScreen}
               showsVerticalScrollIndicator={false}
             >
               <View style={[styles.contentGrow, bodyClearanceStyle]}>
@@ -927,9 +1023,66 @@ function CompactSheetBody({
             </View>
           )}
         </View>
+        {fullScreen && !header ? (
+          <View style={[styles.floatingClose, styles.fullScreenFloatingClose]}>
+            <SheetHeaderIconButton
+              icon={X}
+              accessibilityLabel={t("common.actions.close")}
+              onPress={onClose}
+            />
+          </View>
+        ) : null}
       </SheetVisibleFrame>
     </View>
   );
+}
+
+type CompactSheetProps = Pick<
+  ComponentProps<typeof IsolatedBottomSheetModal>,
+  | "contextBridge"
+  | "snapPoints"
+  | "onChange"
+  | "onDismiss"
+  | "enableContentPanningGesture"
+  | "presentation"
+> & {
+  sheetRef: ReturnType<typeof useIsolatedBottomSheetVisibility>["sheetRef"];
+  layer: number;
+  children: ReactNode;
+};
+
+/** The phone's presentation: a drawer, or the whole screen when `fullScreen`. */
+function CompactSheet({
+  sheetRef,
+  layer,
+  fullScreen = false,
+  children,
+  ...sheetProps
+}: CompactSheetProps & { fullScreen?: boolean }) {
+  return (
+    <IsolatedBottomSheetModal
+      {...sheetProps}
+      ref={sheetRef}
+      fullScreen={fullScreen}
+      index={0}
+      enableDynamicSizing={false}
+      backdropOpacity={0.45}
+      enablePanDownToClose
+      backgroundComponent={SheetBackground}
+      handleComponent={SheetHandle}
+      keyboardBehavior="extend"
+      keyboardBlurBehavior="restore"
+      accessible={false}
+    >
+      <OverlayLayerProvider layer={layer}>{children}</OverlayLayerProvider>
+    </IsolatedBottomSheetModal>
+  );
+}
+
+/** Reads the theme only for sheets that ask for the full screen. */
+function FullScreenCompactSheet(props: CompactSheetProps) {
+  const fullScreen = useFullScreenSheet();
+  return <CompactSheet {...props} fullScreen={fullScreen} />;
 }
 
 export function AdaptiveModalSheet({
@@ -939,11 +1092,13 @@ export function AdaptiveModalSheet({
   header,
   visible,
   onClose,
+  onEscape,
   onDismiss,
   children,
   footer,
   footerContainerStyle,
   snapPoints,
+  compactFullScreen = false,
   testID,
   desktopMaxWidth,
   desktopHeight,
@@ -1030,10 +1185,11 @@ export function AdaptiveModalSheet({
       if (event.key !== "Escape") return false;
       event.preventDefault();
       event.stopPropagation();
+      if (onEscape?.()) return true;
       onClose();
       return true;
     },
-    [onClose],
+    [onClose, onEscape],
   );
   const setOverlayScope = useOverlayRegistration({
     keys: ["Escape"],
@@ -1061,44 +1217,35 @@ export function AdaptiveModalSheet({
   }, [visible, isMobile, onDismiss, shouldRenderWeb]);
 
   if (isMobile) {
+    const PhoneSheet = compactFullScreen ? FullScreenCompactSheet : CompactSheet;
     return (
-      <IsolatedBottomSheetModal
-        ref={sheetRef}
+      <PhoneSheet
+        sheetRef={sheetRef}
+        layer={modalLayer}
         contextBridge={contextBridge}
         snapPoints={resolvedSnapPoints}
-        index={0}
-        enableDynamicSizing={false}
         onChange={handleSheetChange}
         onDismiss={handleDismiss}
-        backdropOpacity={0.45}
-        enablePanDownToClose
         enableContentPanningGesture={enableContentPanningGesture}
-        backgroundComponent={SheetBackground}
-        handleComponent={SheetHandle}
-        keyboardBehavior="extend"
-        keyboardBlurBehavior="restore"
-        accessible={false}
         presentation={presentation}
       >
-        <OverlayLayerProvider layer={modalLayer}>
-          <CompactSheetBody
-            dialogRef={setOverlayScope}
-            accessibilityLabel={dialogLabel}
-            describedBy={describedBy}
-            header={header}
-            onClose={onClose}
-            testID={testID}
-            footer={footerView}
-            isKeyboardVisible={isKeyboardVisible}
-            onScroll={onScroll}
-            scrollable={scrollable}
-            bodyStyle={bodyStyle}
-            contentStyle={contentStyle}
-          >
-            {children}
-          </CompactSheetBody>
-        </OverlayLayerProvider>
-      </IsolatedBottomSheetModal>
+        <CompactSheetBody
+          dialogRef={setOverlayScope}
+          accessibilityLabel={dialogLabel}
+          describedBy={describedBy}
+          header={header}
+          onClose={onClose}
+          testID={testID}
+          footer={footerView}
+          isKeyboardVisible={isKeyboardVisible}
+          onScroll={onScroll}
+          scrollable={scrollable}
+          bodyStyle={bodyStyle}
+          contentStyle={contentStyle}
+        >
+          {children}
+        </CompactSheetBody>
+      </PhoneSheet>
     );
   }
 

@@ -17,11 +17,13 @@ import {
   KeyboardSensor,
   MouseSensor,
   TouchSensor,
+  getClientRect,
   pointerWithin,
   useDraggable,
   useDroppable,
   useSensor,
   useSensors,
+  type ClientRect,
   type CollisionDetection,
   type DragEndEvent,
   type DragOverEvent,
@@ -130,7 +132,9 @@ interface TreeGesture<P> {
   keyboardKey: string | null;
   startX: number;
   activeDepth: number;
-  startOffsetTop: number;
+  startTop: number;
+  /** Where the held row stood once the drag had started, for dnd-kit to go on using. */
+  heldRect: ClientRect | null;
   pointerX: number;
   pointerY: number;
   placement: P | null;
@@ -155,6 +159,22 @@ function sameIndicator(left: TreeIndicator | null, right: TreeIndicator | null):
   return false;
 }
 
+/** Where an element is laid out on the page, whatever is scrolled and however a row is dragged. */
+function layoutTop(node: HTMLElement): number {
+  let top = 0;
+  let at: Element | null = node;
+  while (at instanceof HTMLElement) {
+    top += at.offsetTop;
+    at = at.offsetParent;
+  }
+  return top;
+}
+
+/** dnd-kit's own measure for a dragged row: where it stands without its drag transform. */
+function measureRow(node: HTMLElement): ClientRect {
+  return getClientRect(node, { ignoreTransform: true });
+}
+
 /** The listed row under `y`, treating the dragged row's empty slot as its own. */
 function locatePointer(input: {
   y: number;
@@ -162,8 +182,9 @@ function locatePointer(input: {
   activeKey: string;
   nodes: ReadonlyMap<string, HTMLElement>;
   container: HTMLElement;
+  edgeBuffer: number;
 }): PointerTarget {
-  const { y, keys, activeKey, nodes, container } = input;
+  const { y, keys, activeKey, nodes, container, edgeBuffer } = input;
   const activeNode = nodes.get(activeKey);
   const containerTop = container.getBoundingClientRect().top;
   const slotTop = containerTop + (activeNode?.offsetTop ?? 0);
@@ -186,10 +207,12 @@ function locatePointer(input: {
       };
     }
   }
-  if (y < Math.min(first.rect.top, slotTop))
-    return { overKey: first.key, overFraction: 0, outside: true };
-  if (y >= Math.max(last.rect.bottom, slotBottom)) {
-    return { overKey: last.key, overFraction: 1, outside: true };
+  const topEdge = Math.min(first.rect.top, slotTop);
+  if (y < topEdge)
+    return { overKey: first.key, overFraction: 0, outside: y < topEdge - edgeBuffer };
+  const bottomEdge = Math.max(last.rect.bottom, slotBottom);
+  if (y >= bottomEdge) {
+    return { overKey: last.key, overFraction: 1, outside: y >= bottomEdge + edgeBuffer };
   }
   const nearest = rows.reduce((best, row) => {
     const distance = Math.min(Math.abs(y - row.rect.top), Math.abs(y - row.rect.bottom));
@@ -260,7 +283,7 @@ function TreeItemInner<T>({
     },
     [setNodeRef, setActivatorNodeRef, registerNode, id],
   );
-  // Rows above may fold when the drag starts; the shift keeps this row under the pointer.
+  // Rows above may fold or open during the drag; the shift keeps this row under the pointer.
   const y = isActive && transform ? transform.y + layoutShift : 0;
   const style = useMemo<CSSProperties>(
     () => ({
@@ -314,7 +337,13 @@ function ExternalDropTarget({ id, element }: DraggableListDropTarget) {
   return null;
 }
 
-function TreeDropIndicator({ indicator }: { indicator: TreeIndicator }) {
+function TreeDropIndicator({
+  indicator,
+  clampTop,
+}: {
+  indicator: TreeIndicator;
+  clampTop: boolean;
+}) {
   if (indicator.kind === "into") {
     return (
       <View
@@ -324,10 +353,11 @@ function TreeDropIndicator({ indicator }: { indicator: TreeIndicator }) {
       />
     );
   }
+  const rawTop = indicator.top - LINE_THICKNESS / 2;
   return (
     <View
       pointerEvents="none"
-      style={[styles.line, { top: indicator.top - LINE_THICKNESS / 2, left: indicator.left }]}
+      style={[styles.line, { top: clampTop ? Math.max(0, rawTop) : rawTop, left: indicator.left }]}
       testID="draggable-tree-line"
     />
   );
@@ -400,6 +430,7 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
       activeKey: gesture.activeKey,
       nodes: nodes.current,
       container,
+      edgeBuffer: drop.edgeBuffer ?? 0,
     });
     const left = container.getBoundingClientRect().left;
     const rowContentStartX = left + drop.baseInset;
@@ -418,6 +449,7 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
             previousDepth: gesture.placement?.depth ?? null,
           });
     gesture.placement = placement;
+    drop.onOver?.(gesture.overExternal ? null : placement);
     const next =
       placement && !gesture.overExternal
         ? indicatorFor({
@@ -433,9 +465,10 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
     setIndicator((current) => (sameIndicator(current, next) ? current : next));
   }, []);
 
+  // A drag by keyboard goes from row to row: only an arrow key gives it another place.
   const schedule = useCallback(() => {
     const gesture = gestureRef.current;
-    if (!gesture || gesture.frame !== null) return;
+    if (!gesture || gesture.keyboardKey !== null || gesture.frame !== null) return;
     gesture.frame = requestAnimationFrame(update);
   }, [update]);
 
@@ -455,19 +488,39 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
 
   useEffect(() => () => listenerRef.current?.(), []);
 
-  // Folding rows above the dragged one moves it; measure after layout, before paint.
+  // Rows that fold, open or change places above the dragged one move it, and so does a notice or a
+  // section that appears above the list.
+  const followLayout = useCallback(() => {
+    const gesture = gestureRef.current;
+    const node = gesture ? nodes.current.get(gesture.activeKey) : undefined;
+    if (!gesture || !node) return;
+    setLayoutShift(gesture.startTop - layoutTop(node));
+    schedule();
+  }, [schedule]);
+
+  // Other rows first, before paint: a row that passes the dragged one leaves the height as it was.
+  useLayoutEffect(followLayout, [followLayout, keys]);
+
+  // A row that grows or shrinks changes the list's height alone, and what stands above the list
+  // changes the height of something around it.
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (activeId === null || !container || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      const gesture = gestureRef.current;
-      const node = gesture ? nodes.current.get(gesture.activeKey) : undefined;
-      if (!gesture || !node) return;
-      setLayoutShift(gesture.startOffsetTop - node.offsetTop);
-      schedule();
-    });
-    observer.observe(container);
+    const started = gestureRef.current;
+    const held = nodes.current.get(activeId);
+    if (started && held) started.heldRect = measureRow(held);
+    const observer = new ResizeObserver(followLayout);
+    for (let around: Element | null = container; around; around = around.parentElement) {
+      observer.observe(around);
+    }
     return () => observer.disconnect();
+  }, [activeId, followLayout]);
+
+  // A list that scrolls under a still pointer brings another row to it.
+  useEffect(() => {
+    if (activeId === null) return;
+    document.addEventListener("scroll", schedule, { capture: true, passive: true });
+    return () => document.removeEventListener("scroll", schedule, { capture: true });
   }, [activeId, schedule]);
 
   const onDragStart = useCallback(
@@ -475,7 +528,8 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
       const activeKey = String(event.active.id);
       const item = itemFor(activeKey);
       const keyboard = isKeyboardEvent(event.activatorEvent);
-      const rect = nodes.current.get(activeKey)?.getBoundingClientRect();
+      const held = nodes.current.get(activeKey);
+      const rect = held?.getBoundingClientRect();
       const start =
         keyboard && rect
           ? { x: rect.left, y: rect.top + rect.height / 2 }
@@ -486,7 +540,8 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
         keyboardKey: keyboard ? activeKey : null,
         startX: start.x,
         activeDepth: latest.current.treeDrop.depthOf(item),
-        startOffsetTop: nodes.current.get(activeKey)?.offsetTop ?? 0,
+        startTop: held ? layoutTop(held) : 0,
+        heldRect: null,
         pointerX: start.x,
         pointerY: start.y,
         placement: null,
@@ -542,6 +597,16 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
     [update],
   );
 
+  // dnd-kit measures the held row again when rows come or go and takes the difference off its
+  // transform. `layoutShift` already does that, so dnd-kit keeps the row's place from the start.
+  const measuring = useMemo(
+    () => ({
+      draggable: {
+        measure: (node: HTMLElement) => gestureRef.current?.heldRect ?? measureRow(node),
+      },
+    }),
+    [],
+  );
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: activation.mouse }),
     useSensor(TouchSensor, { activationConstraint: activation.touch }),
@@ -579,7 +644,7 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
     (event: DragEndEvent) => {
       const gesture = gestureRef.current;
       if (gesture?.frame != null) cancelAnimationFrame(gesture.frame);
-      update();
+      if (gesture?.keyboardKey === null) update();
       const overId = event.over ? String(event.over.id) : null;
       const item = itemFor(String(event.active.id));
       const { externalDrop: external, treeDrop: drop } = latest.current;
@@ -601,6 +666,7 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
         sensors={sensors}
         collisionDetection={collisionDetection}
         modifiers={DND_MODIFIERS}
+        measuring={measuring}
         autoScroll={!liftCard}
         onDragStart={onDragStart}
         onDragOver={onDragOver}
@@ -628,7 +694,9 @@ export function DraggableTreeList<T, P extends DraggableTreePlacement>({
               />
             );
           })}
-          {indicator ? <TreeDropIndicator indicator={indicator} /> : null}
+          {indicator ? (
+            <TreeDropIndicator indicator={indicator} clampTop={Boolean(treeDrop.edgeBuffer)} />
+          ) : null}
         </div>
       </DndContext>
       {ListFooterComponent}

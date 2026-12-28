@@ -288,3 +288,91 @@ test("an account left for billing takes the thread again once it qualifies and t
     }),
   ).toMatchObject({ kind: "move", toProviderId: "studio", why: "below" });
 });
+
+test("a thread that went back and was refused leaves again and needs new proof to return", () => {
+  const move = (from: string, to: string, minutes: number, returnAfter: number) => ({
+    switchedAt: at(minutes),
+    accountOrderReturnAfter: at(returnAfter),
+    marker: { reason: "auto", from: { provider: from }, to: { provider: to } },
+  });
+  const history = [move("home", "studio", -20, 120), move("studio", "home", -10, 90)];
+  const thread = (profileSwitches: unknown[]) => ({ profileSwitches }) as unknown as ThreadView;
+  // Back on Home with nothing proved about any account: the move back itself ends Home's
+  // departure, so the order governs the thread there, and only Studio is still left behind.
+  expect([...accountCooldowns(thread(history), NOW).keys()]).toEqual(["studio"]);
+  // Home refused it and it left again: proof is asked about that departure, not the first.
+  const leftAgain = [...history, move("home", "studio", -0.5, 120)];
+  const asked: number[] = [];
+  const recovered = (since: number) => (provider: string, leftAtMs: number) => {
+    if (provider === "home") asked.push(leftAtMs);
+    return provider === "home" && leftAtMs <= since;
+  };
+  const afterFirst = accountCooldowns(thread(leftAgain), NOW, recovered(Date.parse(at(-20))));
+  expect(afterFirst.has("home")).toBe(true);
+  expect(asked).toContain(Date.parse(at(-0.5)));
+  const afterLast = accountCooldowns(thread(leftAgain), NOW, recovered(Date.parse(at(-0.5))));
+  expect(afterLast.has("home")).toBe(false);
+});
+
+test("a connection with a floor is left at the floor, never picked at it, and waits when last", () => {
+  const floored = (ref: string, left: number, floorPct: number) => account(ref, left, { floorPct });
+  // Without a floor, 25% left is room and the thread stays, as before floors.
+  expect(select([account("home", 25), account("next", 80)])).toEqual({
+    kind: "stay",
+    reason: "room",
+  });
+  expect(select([floored("home", 25, 25), account("next", 80)])).toMatchObject({
+    kind: "move",
+    toProviderId: "next",
+  });
+  // A family whose move starts a new session moves at a floor too: the owner asked for it.
+  expect(
+    select([floored("home", 25, 25), account("next", 80)], { movesBeforeRefusal: false }),
+  ).toMatchObject({ kind: "move", toProviderId: "next" });
+  // A row at its own floor is passed over for the next one with room.
+  expect(
+    select([floored("home", 25, 25), floored("second", 15, 15), account("third", 80)]),
+  ).toMatchObject({ kind: "move", toProviderId: "third" });
+  // Nowhere to go: the thread waits at its floor instead of draining what is kept back.
+  expect(select([floored("home", 20, 25), floored("next", 10, 15)])).toMatchObject({
+    kind: "wait",
+    floorPct: 25,
+  });
+  // The wait lasts down to the last percent: 1% left is still kept back, not spent.
+  expect(select([floored("home", 1, 25), floored("next", 10, 15)])).toMatchObject({
+    kind: "wait",
+    floorPct: 25,
+  });
+  // A floor is kept back only on the last connection in the order. On an earlier one it is
+  // where threads move on, and what is under it is used up once nothing has room.
+  const yields = (ref: string, left: number, floorPct: number) =>
+    account(ref, left, { floorPct, floorYields: true });
+  const usedUp = [yields("home", 20, 25), floored("next", 10, 15)];
+  expect(select(usedUp)).toEqual({ kind: "stay", reason: "no-room" });
+  expect(select(usedUp, { providerId: "next" })).toMatchObject({
+    kind: "move",
+    toProviderId: "home",
+  });
+  // With room on the last connection the thread still leaves the earlier one at its floor.
+  expect(select([yields("home", 20, 25), floored("next", 60, 15)])).toMatchObject({
+    kind: "move",
+    toProviderId: "next",
+  });
+  // The earlier connection is out: the last one's floor is kept, and the thread waits.
+  expect(
+    select([yields("home", 0, 25), floored("next", 10, 15)], { providerId: "next" }),
+  ).toMatchObject({ kind: "wait", floorPct: 15 });
+  // Codex's code review allowance is not a limit on the thread's turns: no floor applies to it.
+  const review = { id: "code_review", label: "Code review", remainingPct: 20, resetsAt: at(120) };
+  const usage = { fetchedAt: at(-1), windows: [window(80), review] };
+  expect(select([account("home", 80, { floorPct: 25, usage }), account("next", 80)])).toEqual({
+    kind: "stay",
+    reason: "room",
+  });
+  // Used up, it does not hide the floor either: the connection is at its floor, not out.
+  const spentReview = { fetchedAt: at(-1), windows: [window(14), { ...review, remainingPct: 0 }] };
+  expect(select([account("home", 14, { floorPct: 15, usage: spentReview })])).toMatchObject({
+    kind: "wait",
+    floorPct: 15,
+  });
+});

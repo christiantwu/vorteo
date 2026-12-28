@@ -2,8 +2,15 @@ import { describe, expect, it } from "vitest";
 import type { MutableDaemonConfig } from "@getpaseo/protocol/messages";
 import type { ProviderOverride } from "@getpaseo/protocol/provider-config";
 import type { StoredAgentRecord } from "../agent-storage.js";
-import { hasAccountOrderCandidate, type AccountOrderTurnOptions } from "./owner-send.js";
+import {
+  accountOrderReservationHold,
+  accountOrderTurnAdmits,
+  hasAccountOrderCandidate,
+  storedView,
+  type AccountOrderTurnOptions,
+} from "./owner-send.js";
 import { readSharedAccountOrder } from "./shared-order.js";
+import { KEPT_READING_DETAIL } from "../../../services/quota-fetcher/kept-reading.js";
 
 // The money boundary: with the thread's own account out, the mover picks the next account in the
 // order only when it is a Claude web sign-in on Anthropic's address with a measured Pro or Max
@@ -51,7 +58,11 @@ function options(destination: Destination): AccountOrderTurnOptions {
     status: "available" as const,
     planLabel: plan.planLabel ?? "Max 20x",
     fetchedAt: at(-1),
-    windows: [{ id: "weekly", label: "Weekly", remainingPct, resetsAt: at(20 * 60) }],
+    // Session and weekly both: a return needs every window a refusal could name in the reading.
+    windows: [
+      { id: "five_hour", label: "Session", remainingPct, resetsAt: at(20 * 60) },
+      { id: "weekly", label: "Weekly", remainingPct, resetsAt: at(20 * 60) },
+    ],
     details:
       plan.extraUsage === null
         ? []
@@ -92,6 +103,26 @@ describe("where a thread may move when its account is out", () => {
     expect(await hasAccountOrderCandidate(options({ binding: plain }), onHome)).toBe(true);
   });
 
+  // While checks fail, the usage reader hands out the last good reading with the time it was
+  // taken. The order moves on one up to half an hour old, and on an unmarked one only to five.
+  it.each([
+    ["a reading kept through a failed check, 20 minutes old", true, 20, true],
+    ["an ordinary reading that old", false, 20, false],
+    ["a kept reading past half an hour", true, 31, false],
+  ])("judges %s as room: %s", async (_name, kept, minutes, moves) => {
+    const order = options({ binding: plain });
+    const usage = order.readUsage()!;
+    const next = usage.providers.find(({ providerId }) => providerId === "claude-next")!;
+    next.fetchedAt = at(-minutes);
+    if (kept)
+      next.details = [
+        ...(next.details ?? []),
+        { id: KEPT_READING_DETAIL, label: "Updates", value: "kept" },
+      ];
+    order.readUsage = () => usage;
+    expect(await hasAccountOrderCandidate(order, onHome)).toBe(moves);
+  });
+
   it("moves to a Pro or Max account whose reading does not say whether extra usage is on", async () => {
     expect(
       await hasAccountOrderCandidate(options({ binding: plain, extraUsage: null }), onHome),
@@ -121,6 +152,109 @@ describe("where a thread may move when its account is out", () => {
     ["a plan other than Pro or Max", { binding: plain, planLabel: "Team" }],
   ])("never moves to %s", async (_name, destination) => {
     expect(await hasAccountOrderCandidate(options(destination), onHome)).toBe(false);
+  });
+});
+
+// The floor is met in the one check every turn's reservation makes: a turn Vorteo or another
+// agent starts is held there, the owner's own is not, and losing the reading releases nothing.
+describe("a turn on a connection at its owner's floor", () => {
+  it("holds what Vorteo starts, with or without a reading, and never the owner's own words", async () => {
+    const order = options({ binding: plain });
+    const config = order.getSettings();
+    // Home is the last connection in the order, so its floor is kept back.
+    Object.assign(config.providers!["claude-home"] as ProviderOverride, {
+      moveOnAtPct: 25,
+      order: 5,
+    });
+    order.store.readNow = () => readSharedAccountOrder(config);
+    const usage = order.readUsage()!;
+    // Home has 20% left, under its floor of 25; Next is out, so nothing can take the thread.
+    for (const [index, left] of [20, 0].entries())
+      for (const window of usage.providers[index]!.windows ?? []) window.remainingPct = left;
+    order.readUsage = () => usage;
+    const view = storedView(onHome);
+    expect(accountOrderReservationHold(order, view)).toMatchObject({ cause: "floor" });
+    expect(accountOrderReservationHold(order, view, "owner")).toBeNull();
+    expect(await accountOrderTurnAdmits(order, onHome)).toBe(false);
+    // The usage list is emptied for a recheck: the connection is read as it last was.
+    order.readUsage = () => null;
+    expect(accountOrderReservationHold(order, view)).toMatchObject({ cause: "floor" });
+    expect(await accountOrderTurnAdmits(order, onHome)).toBe(false);
+    // On an earlier connection the floor is where threads move on, not a reserve: with nothing
+    // else to move to, the order lets the thread use it up, and unjudged turns then pass too.
+    (config.providers!["claude-home"] as ProviderOverride).order = 0;
+    order.readUsage = () => usage;
+    // A connection after it that is signed out can take no thread, so Home still counts as last.
+    const manager = order.switchDependencies.agentManager;
+    Object.assign(manager, { isAccountSignedOut: (id: string) => id === "claude-next" });
+    expect(await accountOrderTurnAdmits(order, onHome)).toBe(false);
+    Object.assign(manager, { isAccountSignedOut: () => false });
+    expect(await accountOrderTurnAdmits(order, onHome)).toBe(true);
+    expect(accountOrderReservationHold(order, view)).toBeNull();
+    (config.providers!["claude-home"] as ProviderOverride).order = 5;
+    // A reading with room ends it.
+    for (const window of usage.providers[0]!.windows ?? []) window.remainingPct = 60;
+    order.readUsage = () => usage;
+    expect(accountOrderReservationHold(order, view)).toBeNull();
+    expect(await accountOrderTurnAdmits(order, onHome)).toBe(true);
+  });
+});
+
+// A thread that left an account at its limit goes back before the recorded reset only on a
+// reading that proves the account recovered since (usage-limit/early-reset.ts): an owner's usage
+// reset, or a limit lifted early.
+describe("returning to an account the thread left earlier", () => {
+  /** On Home, refused at its limit; it left Next at `switchedAt`, whose recorded reset is ahead. */
+  const leftNext = (switchedAt: string) =>
+    ({
+      ...onHome,
+      config: {
+        model: MODEL,
+        usageLimitHold: { stoppedAt: at(-2), resetsAt: at(20 * 60), attempts: 0 },
+      },
+      profileSwitches: [
+        {
+          switchedAt,
+          accountOrderReturnAfter: at(120),
+          marker: {
+            reason: "auto",
+            from: { provider: "claude-next" },
+            to: { provider: "claude-home" },
+          },
+        },
+      ],
+    }) as unknown as StoredAgentRecord;
+
+  it.each([
+    ["goes back on a reading with room taken well after it left", at(-30), true, []],
+    [
+      "stays away while the reading is under ten minutes newer than its departure",
+      at(-5),
+      false,
+      [[{ account: "Next", reason: "left-earlier" }]],
+    ],
+    [
+      "stays away until the recorded reset when no reading is newer than its departure",
+      at(-0.5),
+      false,
+      [[{ account: "Next", reason: "left-earlier" }]],
+    ],
+  ])("%s", async (_name, switchedAt, moves, waits) => {
+    // A floor asks more of a return: the reading (90% left) must be ten points above it.
+    const floored = (moveOnAtPct: number) =>
+      hasAccountOrderCandidate(
+        options({ binding: { ...plain, moveOnAtPct } as ProviderOverride }),
+        leftNext(at(-30)),
+      );
+    expect(await floored(75)).toBe(true);
+    expect(await floored(85)).toBe(false);
+    const order = options({ binding: plain });
+    const passedOver: unknown[] = [];
+    Object.assign(order.switchDependencies, {
+      logger: { info: (fields: { passedOver: unknown }) => passedOver.push(fields.passedOver) },
+    });
+    expect(await hasAccountOrderCandidate(order, leftNext(switchedAt))).toBe(moves);
+    expect(passedOver).toEqual(waits);
   });
 });
 

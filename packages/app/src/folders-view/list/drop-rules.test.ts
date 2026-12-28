@@ -281,6 +281,7 @@ describe("what a drop in the folder sidebar does", () => {
           placement,
           parents: parents ?? BUILT.parents,
           entries: (folderId) => folderTreeEntries(BUILT, folderId),
+          everyEntry: (folderId) => folderTreeEntries(BUILT, folderId),
           topFolderId: topFolderId ?? null,
           threadsStay: threadsStay ?? true,
         }),
@@ -329,6 +330,7 @@ describe("where the existing drop resolver lands a folder-sidebar row", () => {
         placement: placement!,
         parents: BUILT.parents,
         entries: (folderId) => folderTreeEntries(BUILT, folderId),
+        everyEntry: (folderId) => folderTreeEntries(BUILT, folderId),
         topFolderId: null,
         threadsStay: true,
       }),
@@ -336,6 +338,24 @@ describe("where the existing drop resolver lands a folder-sidebar row", () => {
       kind: "thread",
       moves: [{ targetFolderId: null }],
     });
+  });
+  test("P6 a row dropped last under a project filter lands before the folders it hides", () => {
+    const every = [folderKey("roof"), folderKey("kitchen"), folderKey("hidden"), folderKey("far")];
+    const drawn = every.slice(0, 2);
+    const plan = (dragged: string, beforeKey: string | null) =>
+      planFolderDrop({
+        dragged: row(folderKey(dragged)),
+        placement: between(null, beforeKey),
+        parents: BUILT.parents,
+        entries: () => drawn,
+        everyEntry: () => every,
+        topFolderId: null,
+        threadsStay: true,
+      });
+    expect(plan("roof", null)).toMatchObject({
+      move: { position: { before: folderKey("hidden") } },
+    });
+    expect(plan("kitchen", null)).toBeNull();
   });
   test("P5 no drop line crosses the pinned rows' boundary, in either direction", () => {
     const pinnedTree = buildFolderTree({
@@ -346,6 +366,42 @@ describe("where the existing drop resolver lands a folder-sidebar row", () => {
     // roof is pinned, so it is drawn first at the top, before permit and kitchen.
     expect(land(threadKey("permit"), folderKey("roof"), 0.1, pinnedIndex)).toBeNull();
     expect(land(folderKey("roof"), threadKey("permit"), 0.9, pinnedIndex)).toBeNull();
+  });
+
+  test("P5b with pinsAtTop false, an unpinned thread drops into slot 0 above a pinned row", () => {
+    const pinnedThreads = new Set([threadKey("permit")]);
+    const topThreads = [thread("permit", null), thread("other", null)];
+    const standardTree = buildFolderTree({
+      tree: {
+        ...TREE,
+        treeOrder: { root: [threadKey("permit"), threadKey("other"), folderKey("roof")] },
+      },
+      threads: topThreads,
+      pinnedThreads,
+      pinsAtTop: false,
+    });
+    const standardRows = flattenFolderTree(standardTree);
+    const standardIndex = folderDropIndex(standardRows, { pinsAtTop: false });
+    const placement = land(threadKey("other"), threadKey("permit"), 0.1, standardIndex);
+    expect(placement).toMatchObject({
+      mode: "between",
+      beforeKey: threadKey("permit"),
+      index: 0,
+    });
+    // Without spot support, a pinned thread still needs spots to reorder when pinsAtTop is false.
+    const pinnedRow = standardRows.find((candidate) => candidate.key === threadKey("permit"))!;
+    expect(
+      planFolderDrop({
+        dragged: pinnedRow,
+        placement: between(null, folderKey("roof")),
+        parents: standardTree.parents,
+        entries: (folderId) => folderTreeEntries(standardTree, folderId),
+        everyEntry: (folderId) => folderTreeEntries(standardTree, folderId),
+        topFolderId: null,
+        threadsStay: false,
+        pinsAtTop: false,
+      }),
+    ).toEqual({ kind: "refused", words: DROP_HOST_KEEPS_NO_SPOTS });
   });
 });
 

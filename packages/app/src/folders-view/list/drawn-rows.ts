@@ -1,8 +1,9 @@
 import { shallow } from "zustand/shallow";
 import {
+  countThreadFamily,
   NO_OPEN_THREAD,
-  threadWantsYou,
   type OpenThread,
+  type ThreadFamilyCounts,
 } from "@/components/sidebar/thread-outline-model";
 import type { DirectoryMarks } from "@/folders-view/model/directory-mark";
 import type { FolderRollup } from "@/folders-view/model/rollup";
@@ -68,15 +69,14 @@ export interface DrawnFolderRow extends PlacedRow, FolderMenuRow {
 }
 
 /** What a thread holds: how many threads at any depth, and how many need the owner or are working. */
-interface ThreadsBelow {
+interface ThreadsBelow extends ThreadFamilyCounts {
   /**
-   * How a thread drawn with threads under it stands, or null for any other thread. The focused one
-   * is the top of the list and stays open.
+   * How a thread with something to fold out stands: threads it started, or its system sub-agents.
+   * Null for any other thread. The focused one is the top of the list and stays open.
    */
   fold: "open" | "folded" | "focused" | null;
-  count: number;
-  needYou: number;
-  working: number;
+  /** What waits for the owner in the threads under it, at any depth; its own is on its row already. */
+  questionsBelow: number;
   /**
    * The thread's own state or, while it is folded, the most urgent one among it and the threads
    * under it, so a folded thread never hides one that waits for the owner.
@@ -104,15 +104,37 @@ export interface DrawnFinishedRow extends DrawnRow {
   kind: "finished";
   starterKey: string;
   threads: readonly FolderSidebarThread[];
+  ofRun: boolean;
   open: boolean;
 }
 
+/** The line that shows the rest of one group under a starter, or takes them back. */
+export interface DrawnMoreRow extends DrawnRow {
+  kind: "more";
+  hidden: number;
+}
+
+/** An open thread's system sub-agents, drawn by a section that keeps itself up to date. */
+export interface DrawnSystemRow extends DrawnRow {
+  kind: "system";
+  serverId: string;
+  agentId: string;
+  besideThreads: boolean;
+}
+
 /** One row with everything it draws. Every field is compared, so a row is new only when it changed. */
-export type DrawnFolderListRow = DrawnFolderRow | DrawnThreadRow | DrawnFinishedRow;
+export type DrawnFolderListRow =
+  | DrawnFolderRow
+  | DrawnThreadRow
+  | DrawnFinishedRow
+  | DrawnMoreRow
+  | DrawnSystemRow;
 
 export interface OpenThreadInList {
   selection: ActiveWorkspaceSelection | null;
   thread: OpenThread;
+  /** The run whose drawing is on screen, which has a page of its own outside any workspace. */
+  run?: { serverId: string; open: OpenThread } | null;
 }
 
 interface DrawFolderRowsInput {
@@ -131,41 +153,65 @@ interface DrawFolderRowsInput {
   starterTitleOf: (threadKey: string) => string | null;
   /** Threads opened over the threads under them, by row key. Every other one is folded. */
   openedThreads: Readonly<Record<string, true>>;
+  /** Whether a thread has system sub-agents to fold out. Absent where nothing folds out. */
+  hasSystemHelpers?: (thread: FolderSidebarThread) => boolean;
   /** The thread the list is focused on, which is then its top. */
   focusedThread: FolderTreeThreadNode<FolderSidebarThread> | null;
 }
 
+/** A run and the thread doing its step are one piece of work, so the counts take the thread. */
+function isCountedByItsStep({ thread, helpers }: FolderTreeThreadNode<FolderSidebarThread>) {
+  return (
+    thread.isRun === true && helpers.some((step) => step.thread.row.state === thread.row.state)
+  );
+}
+
 function threadsBelow(
   { key, node }: FolderViewThreadRow<FolderSidebarThread>,
-  { openedThreads, focusedThread }: DrawFolderRowsInput,
+  { openedThreads, focusedThread, hasSystemHelpers }: DrawFolderRowsInput,
 ): ThreadsBelow {
   const own = node.thread.row.state;
-  if (node.helpers.length === 0) {
-    return { fold: null, count: 0, needYou: 0, working: 0, state: own };
+  if (node.helpers.length === 0 && !hasSystemHelpers?.(node.thread)) {
+    return { fold: null, count: 0, needYou: 0, working: 0, questionsBelow: 0, state: own };
   }
   let fold: ThreadsBelow["fold"] = openedThreads[key] === true ? "open" : "folded";
   if (key === focusedThread?.key) fold = "focused";
-  const states = threadWithHelpers(node)
-    .slice(1)
+  const below = threadWithHelpers(node).slice(1);
+  const states = below.map(({ thread }) => thread.row.state);
+  const counted = below
+    .filter((entry) => !isCountedByItsStep(entry))
     .map(({ thread }) => thread.row.state);
   return {
     fold,
-    count: states.length,
-    needYou: states.filter(threadWantsYou).length,
-    working: states.filter((state) => state === "running").length,
-    state: fold === "folded" ? rollUpFolderStatus([own, ...states]) : own,
+    ...countThreadFamily(counted),
+    // Each thread's count already holds what is under it.
+    questionsBelow: node.helpers.reduce((sum, helper) => sum + (helper.thread.ownerWait ?? 0), 0),
+    state: fold === "folded" && states.length > 0 ? rollUpFolderStatus([own, ...states]) : own,
   };
 }
 
 /** The open thread for the rows it changes: its own and those above it. */
 function openThreadOf(
   thread: FolderSidebarThread,
-  { selection, thread: open }: OpenThreadInList,
+  { selection, thread: open, run }: OpenThreadInList,
 ): OpenThread {
+  if (thread.isRun) {
+    return run?.serverId === thread.serverId && run.open.agentId === thread.id
+      ? run.open
+      : NO_OPEN_THREAD;
+  }
   const inOpenSpace =
     selection?.serverId === thread.serverId && selection.workspaceId === thread.workspaceId;
   const drawsIt = open.agentId === thread.id || open.ancestorIds.has(thread.id);
   return inOpenSpace && drawsIt ? open : NO_OPEN_THREAD;
+}
+
+/**
+ * A folded folder speaks for what is in it, and a Space's folder for its Space also while open. A
+ * folder held open during a drag is folded in the tree but not in its row.
+ */
+function rowSummary(summary: FolderSummary | undefined, collapsed: boolean): FolderSummary | null {
+  return summary && (collapsed || summary.ofSpace) ? summary : null;
 }
 
 export function drawFolderRows(input: DrawFolderRowsInput): DrawnFolderListRow[] {
@@ -194,15 +240,21 @@ export function drawFolderRows(input: DrawFolderRowsInput): DrawnFolderListRow[]
         hasChildren: children.length > 0,
         state: rollup?.state ?? null,
         threadCount: rollup?.threadCount ?? 0,
-        summary: collapsed ? (summaries.get(folder.id) ?? null) : null,
+        summary: rowSummary(summaries.get(folder.id), collapsed),
         // An open Project leaves it to the folders in it, as its row always did.
         wantsYou: rollup?.wantsYou === true && (collapsed || facts.project === undefined),
         ...facts,
       };
     }
     if (row.kind === "finished") {
-      const { under: starterKey, threads, open } = row;
-      return { kind: "finished", key, depth, level, starterKey, threads, open };
+      const { under: starterKey, threads, ofRun, open } = row;
+      return { kind: "finished", key, depth, level, starterKey, threads, ofRun, open };
+    }
+    if (row.kind === "more") return { kind: "more", key, depth, level, hidden: row.hidden };
+    if (row.kind === "system") {
+      const { serverId, id: agentId } = row.thread;
+      const { besideThreads } = row;
+      return { kind: "system", key, depth, level, serverId, agentId, besideThreads };
     }
     const { thread, pinned } = row.node;
     const placeKey = marks.threads.has(key) ? thread.directoryKey : null;

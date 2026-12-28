@@ -4,12 +4,14 @@ import { markDirectories } from "./directory-mark";
 import { threadLocation } from "./location";
 import { folderRailEntries } from "./rail";
 import { foldedFolderAround, foldersAbove } from "./reveal";
+import { byThreadNeed } from "../state/folder-status";
 import { rollUpFolders } from "./rollup";
 import {
   buildFolderTree,
   finishedHelperFolds,
   flattenFolderTree,
   foldFinishedHelpers,
+  limitStartedThreads,
   folderViewThreadKey,
   hideFoldedThreadRows,
   threadsBelow,
@@ -231,11 +233,73 @@ describe("the folder sidebar's rows", () => {
       key("deep"),
       "3 finished",
     ]);
+    // The minimum is the caller's: grouped by need every done thread folds, however few.
+    expect(finishedHelperFolds(built, (entry) => entry.state === "done", 4).size).toBe(0);
+    expect(
+      finishedHelperFolds(built, (entry) => entry.id === "done-1", 1).get(key("coordinator")),
+    ).toEqual(new Set([key("done-1")]));
     const open = foldFinishedHelpers(rows, folds, () => true);
     expect(open.map((row) => row.key).slice(-3)).toEqual([
       key("done-1"),
       key("done-2"),
       key("done-3"),
+    ]);
+  });
+
+  test("an open starter shows the newest few of each group, the rest behind a line", () => {
+    const built = buildFolderTree({
+      tree: treeOf([folder("lead")]),
+      threads: [
+        filed("coordinator", "lead"),
+        filed("asks", "lead", { starterId: "coordinator", state: "needs_input" }),
+        filed("busy-1", "lead", { starterId: "coordinator", state: "running" }),
+        filed("below", "lead", { starterId: "busy-1", state: "running" }),
+        filed("busy-2", "lead", { starterId: "coordinator", state: "running" }),
+        filed("busy-3", "lead", { starterId: "coordinator", state: "running" }),
+        filed("run", "lead", { starterId: "coordinator", state: "running", isRun: true }),
+      ],
+    });
+    const rows = flattenFolderTree(built);
+    const shown = (all = false) =>
+      limitStartedThreads(rows, {
+        groupOf: (entry) => (entry.state === "needs_input" ? 0 : 2),
+        isAlwaysShown: (entry) => entry.isRun === true,
+        limit: 2,
+        showsAll: () => all,
+      }).map((row) => (row.kind === "more" ? `more:${row.hidden}` : row.key));
+    // A thread kept back takes what is under it along; one shown keeps it.
+    expect(shown()).toEqual([
+      "folder:lead",
+      key("coordinator"),
+      key("asks"),
+      key("busy-1"),
+      key("below"),
+      key("busy-2"),
+      "more:1",
+      // A run of a graph that is going is never kept back.
+      key("run"),
+    ]);
+    expect(shown(true).slice(-3)).toEqual([key("busy-3"), key("run"), "more:0"]);
+  });
+
+  test("threads under a starter go by need: the owner's first, then stopped, working, waiting, done", () => {
+    const at = (ms: number) => new Date(ms);
+    const rows = [
+      { id: "done-new", row: { state: "done", enteredAt: at(9) } },
+      { id: "working", row: { state: "running", enteredAt: at(1) } },
+      { id: "done-old", row: { state: "done", enteredAt: at(2) } },
+      { id: "waiting", row: { state: "waiting", enteredAt: at(8) } },
+      { id: "failed", row: { state: "failed", enteredAt: at(3) } },
+      // Done itself, with a question waiting in a thread under it.
+      { id: "question-below", ownerWait: 1, row: { state: "done", enteredAt: at(0) } },
+    ] as const;
+    expect([...rows].sort(byThreadNeed).map((row) => row.id)).toEqual([
+      "question-below",
+      "failed",
+      "working",
+      "waiting",
+      "done-new",
+      "done-old",
     ]);
   });
 
@@ -417,5 +481,45 @@ describe("the folder sidebar's rows", () => {
     expect([...threadsWithHelpers(built).keys()].toSorted()).toEqual(
       [key("coordinator"), key("helper")].toSorted(),
     );
+  });
+
+  test("pinsAtTop false keeps pinned flags while letting unpinned entries sit at slot 0", () => {
+    const pinnedThreads = new Set([key("t1")]);
+    const tree = treeOf([folder("a")], {
+      treePinned: { a: true },
+      treeOrder: { root: [key("t2"), key("t1"), "folder:a"] },
+      treeSpots: {
+        [key("t2")]: { container: "root", below: null, at: 0 },
+        [key("t1")]: { container: "root", below: null, at: 1 },
+      },
+    });
+    const threads = [thread("t1"), thread("t2"), thread("t3")];
+
+    const manual = buildFolderTree({ tree, threads, pinnedThreads, pinsAtTop: false });
+    expect(manual.pinsAtTop).toBe(false);
+    expect(manual.pinned).toEqual(new Set([key("t1"), "folder:a"]));
+    expect(manual.threads.get(key("t1"))?.pinned).toBe(true);
+    expect(manual.folders.get("a")?.pinned).toBe(true);
+    expect(flattenFolderTree(manual).map((row) => row.key)).toEqual([
+      key("t3"),
+      key("t2"),
+      key("t1"),
+      "folder:a",
+    ]);
+
+    const sorted = buildFolderTree({
+      tree,
+      threads,
+      pinnedThreads,
+      pinsAtTop: false,
+      keepsSpots: true,
+      threadOrder: (left, right) => left.id.localeCompare(right.id),
+    });
+    expect(flattenFolderTree(sorted).map((row) => row.key)).toEqual([
+      key("t2"),
+      key("t1"),
+      key("t3"),
+      "folder:a",
+    ]);
   });
 });

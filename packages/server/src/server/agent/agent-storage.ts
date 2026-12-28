@@ -20,13 +20,21 @@ import {
   answerQuestion,
   escalateQuestion,
   markAnswerDelivered,
+  reopenUndeliveredAnswer,
+  markOwnerReminded,
+  markDefaultNotice,
   mutateQuestions,
   QuestionError,
   resolveQuestionBySupervisor,
+  setQuestionPostponed,
   type AnsweredQuestions,
+  type DefaultNotice,
+  type DefaultNoticeMark,
   type EscalateQuestionInput,
   type EscalatedQuestions,
   type InitialQuestionRouting,
+  type PostponeQuestionInput,
+  type PostponedQuestions,
   type OwnerAnswerInput,
   type SupervisorAnswerInput,
 } from "./questions/model.js";
@@ -139,6 +147,9 @@ const SERIALIZABLE_CONFIG_SCHEMA = z
     importHoldLifted: z
       .object({ since: z.string(), at: z.string(), origin: IMPORT_ORIGIN_SCHEMA.optional() })
       .optional(),
+    deleteCheckOff: z
+      .object({ threadId: z.string(), at: z.string(), ended: z.boolean().optional() })
+      .optional(),
     factoryReviewHead: z
       .string()
       .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
@@ -217,6 +228,8 @@ const STORED_AGENT_SCHEMA = z.object({
   // Discovery hint only. Admission always re-reads the native goal.
   blockedGoalReviewNeeded: z.boolean().optional(),
   queueGoalHold: QueueGoalHoldSchema.optional(),
+  // When someone stopped this thread. The next turn clears it.
+  manuallyStoppedAt: z.string().datetime().optional(),
   id: z.string(),
   provider: z.string(),
   cwd: z.string(),
@@ -254,16 +267,46 @@ const STORED_AGENT_SCHEMA = z.object({
    * with the record's other changes, not on every streamed update, so it can trail the live value.
    */
   lastUsage: z.record(z.string(), z.number()).optional(),
+  /**
+   * When the owner last answered an approval here, or a client that may be the owner's did. Never an
+   * agent's tool. Absent for one answered before this was kept.
+   */
+  ownerAnsweredPermissionAt: z.string().optional(),
   requiresAttention: z.boolean().optional(),
   attentionReason: z.enum(["finished", "error", "permission"]).nullable().optional(),
   attentionTimestamp: z.string().nullable().optional(),
+  /** Somebody marked the result unread. Counts only while `requiresAttention` is true. */
+  markedUnread: z.boolean().optional(),
   internal: z.boolean().optional(),
   archivedAt: z.string().nullable().optional(),
   owner: AgentOwnerSchema.optional(),
   // The creating agent, set by the daemon at creation. Absent for a thread nobody created and
   // for threads created before it existed; their approvals go to the owner.
   createdByAgentId: z.string().nullable().optional(),
+  // What the thread list says about this thread's latest stop. Only updateStopFacts writes
+  // them; every other write keeps the stored values.
+  // `stopSeenByParentId` names the starter the two times are about; they count only while it is
+  // still the thread's parent, so a detached or re-parented thread needs no clean-up.
+  stopSeenByParentId: z.string().optional(),
+  stopSeenByParentAt: z.string().optional(),
+  stopHandledByParentAt: z.string().optional(),
+  resultSummary: z.string().optional(),
+  // The thread's `updatedAt` when it last left a stop: a turn began, a start failed, or its
+  // conversation was rewound. A report describing an older state is about an earlier stop.
+  // Never sent to clients.
+  stopFactsResetAt: z.string().optional(),
 });
+
+const STOP_FACT_KEYS = [
+  "stopSeenByParentId",
+  "stopSeenByParentAt",
+  "stopHandledByParentAt",
+  "resultSummary",
+  "stopFactsResetAt",
+] as const;
+
+/** A thread's stop facts; a null value clears the stored one. */
+export type StopFactsPatch = Partial<Record<(typeof STOP_FACT_KEYS)[number], string | null>>;
 
 export type SerializableAgentConfig = Pick<
   AgentSessionConfig,
@@ -294,6 +337,7 @@ export type SerializableAgentConfig = Pick<
   | "hostExcluded"
   | "importHold"
   | "importHoldLifted"
+  | "deleteCheckOff"
 >;
 
 export type StoredAgentRecord = z.infer<typeof STORED_AGENT_SCHEMA>;
@@ -327,6 +371,9 @@ export class AgentStorage {
   // Appends are refused and the journal file is never written until a later load succeeds.
   private unavailableJournals: Map<string, AgentJournalEntry[] | undefined> = new Map();
   private loaded = false;
+  /** A record or a folder of records was there and could not be read. */
+  private recordsMissing = false;
+  private readonly savedListeners = new Set<(agentId: string) => void>();
   private baseDir: string;
   private loadPromise: Promise<StoredAgentRecord[]> | null = null;
   private logger: Logger;
@@ -354,6 +401,22 @@ export class AgentStorage {
   async list(): Promise<StoredAgentRecord[]> {
     await this.load();
     return Array.from(this.cache.values());
+  }
+
+  /** What `list` returns, without waiting. Empty until the records are loaded. */
+  loadedRecords(): StoredAgentRecord[] {
+    return Array.from(this.cache.values());
+  }
+
+  /** Told of every saved record, once `getLoadedRecord` answers with it. */
+  onRecordSaved(listener: (agentId: string) => void): () => void {
+    this.savedListeners.add(listener);
+    return () => this.savedListeners.delete(listener);
+  }
+
+  /** False when a record could not be read, so nobody knows what it says. */
+  hasEveryRecord(): boolean {
+    return this.loaded && !this.recordsMissing;
   }
 
   async get(agentId: string): Promise<StoredAgentRecord | null> {
@@ -686,6 +749,40 @@ export class AgentStorage {
     return this.queueRecordMutation(record.id, () => record);
   }
 
+  /**
+   * Changes what the thread list says about a thread's latest stop, in the thread's write queue so
+   * a snapshot save cannot undo it. `change` sees the stored record and returns the fields to set
+   * or clear, or null to leave it alone. Resolves to the saved record, or null when nothing changed.
+   */
+  async updateStopFacts(
+    agentId: string,
+    change: (record: StoredAgentRecord) => StopFactsPatch | null,
+  ): Promise<StoredAgentRecord | null> {
+    await this.load();
+    let saved: StoredAgentRecord | null = null;
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        const patch = record && change(record);
+        if (!record || !patch) return null;
+        const next = { ...record };
+        let changed = false;
+        for (const key of STOP_FACT_KEYS) {
+          const value = patch[key];
+          if (value === undefined || (value ?? undefined) === record[key]) continue;
+          if (value === null) delete next[key];
+          else next[key] = value;
+          changed = true;
+        }
+        if (!changed) return null;
+        saved = next;
+        return next;
+      },
+      { stopFactsWrite: true },
+    );
+    return saved;
+  }
+
   async setProviderLimitReviewAt(agentId: string, at: string | undefined): Promise<void> {
     await this.load();
     await this.queueRecordMutation(
@@ -695,6 +792,19 @@ export class AgentStorage {
           ? { ...record, providerLimitReviewAt: at }
           : null,
       { blockedReviewWrite: true },
+    );
+  }
+
+  /** Kept across restarts, so a restart cannot undo a Stop. Null once the thread runs again. */
+  async setManuallyStopped(agentId: string, at: string | null): Promise<void> {
+    await this.load();
+    await this.queueRecordMutation(
+      agentId,
+      (record) =>
+        record && Boolean(record.manuallyStoppedAt) !== (at !== null)
+          ? { ...record, manuallyStoppedAt: at ?? undefined }
+          : null,
+      { manualStopWrite: true },
     );
   }
 
@@ -925,6 +1035,30 @@ export class AgentStorage {
     return structuredClone(committed);
   }
 
+  async setQuestionPostponed(
+    agentId: string,
+    input: PostponeQuestionInput,
+  ): Promise<PostponedQuestions> {
+    await this.load();
+    let committed: PostponedQuestions | null = null;
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        if (!record || record.archivedAt)
+          throw new QuestionError("not_found", "Only an active thread's questions can change.");
+        const questions = record.questions ?? [];
+        committed = setQuestionPostponed(questions, { ...input, now: new Date().toISOString() });
+        return committed.questions === questions
+          ? null
+          : { ...record, questions: committed.questions };
+      },
+      { questionsWrite: true },
+    );
+    if (committed === null)
+      throw new QuestionError("not_found", "The thread was deleted before the change was saved.");
+    return structuredClone(committed);
+  }
+
   /**
    * Records the governance a Host forwarded with this thread's creation (#360 C2). Write-once:
    * returns false, changing nothing, when the thread is gone or already has a value.
@@ -1090,8 +1224,9 @@ export class AgentStorage {
           failureCode: "expired",
           decidedAt: at,
         };
+        const { postponedAt: _postponed, ...asked } = question;
         closed = {
-          ...question,
+          ...asked,
           status: "answered",
           answer: LEAD_LAUNCH_EXPIRED_ANSWER,
           answeredAt: at,
@@ -1184,6 +1319,59 @@ export class AgentStorage {
     return structuredClone(committed);
   }
 
+  /** Null when the question is not waiting on the removed answer; see the model function. */
+  async reopenUndeliveredAnswer(
+    agentId: string,
+    questionId: string,
+    removedAt: string,
+  ): Promise<AgentQuestion[] | null> {
+    await this.load();
+    let committed: AgentQuestion[] | null = null;
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        if (!record) return null;
+        committed = reopenUndeliveredAnswer(
+          record.questions ?? [],
+          questionId,
+          removedAt,
+          new Date().toISOString(),
+        );
+        return committed ? { ...record, questions: committed } : null;
+      },
+      { questionsWrite: true },
+    );
+    return committed === null ? null : structuredClone(committed);
+  }
+
+  /**
+   * Marks a question as reminded if the owner is due its one reminder, and returns it; null when
+   * the thread is archived or the question is not due. The mark is saved before anything is sent,
+   * so a restart can lose a reminder but never repeat one.
+   */
+  async claimQuestionReminder(
+    agentId: string,
+    questionId: string,
+    now: number,
+    since: string,
+  ): Promise<AgentQuestion | null> {
+    await this.load();
+    let claimed: AgentQuestion | null = null;
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        if (!record || record.archivedAt) return null;
+        const questions = record.questions ?? [];
+        const marked = markOwnerReminded(questions, questionId, now, since);
+        if (marked === questions) return null;
+        claimed = marked.find((question) => question.id === questionId) ?? null;
+        return { ...record, questions: marked };
+      },
+      { questionsWrite: true },
+    );
+    return claimed ? structuredClone(claimed) : null;
+  }
+
   async markAnswerDelivered(agentId: string, questionId: string): Promise<AgentQuestion[]> {
     await this.load();
     let committed: AgentQuestion[] | null = null;
@@ -1200,6 +1388,29 @@ export class AgentStorage {
     if (committed === null)
       throw new QuestionError("not_found", "The thread was deleted before delivery was saved.");
     return structuredClone(committed);
+  }
+
+  /** The saved questions, or null when there was nothing to change. A null time takes it back. */
+  async markDefaultNotice(
+    agentId: string,
+    notice: DefaultNotice,
+    mark: DefaultNoticeMark,
+    at: string | null,
+  ): Promise<AgentQuestion[] | null> {
+    await this.load();
+    let committed: AgentQuestion[] | null = null;
+    await this.queueRecordMutation(
+      agentId,
+      (record) => {
+        const questions = record?.questions ?? [];
+        const marked = markDefaultNotice(questions, notice, mark, at);
+        if (!record || marked === questions) return null;
+        committed = marked;
+        return { ...record, questions: marked };
+      },
+      { questionsWrite: true },
+    );
+    return committed ? structuredClone(committed) : null;
   }
 
   async mutateChecklist(
@@ -1407,7 +1618,18 @@ export class AgentStorage {
       const record = mutate(existing);
       if (!record) return;
       completeRecordWrite({ record, existing, options });
-      await this.writeRecord(record);
+      try {
+        await this.writeRecord(record);
+      } catch (error) {
+        // What was known of a stop is over when it is taken back, saved or not. Forgotten here, it
+        // also leaves the file with the next write of any kind. A fact that was to be added is not
+        // known until it is saved.
+        const addsFact =
+          record.stopSeenByParentAt ||
+          (record.resultSummary && record.resultSummary !== existing?.resultSummary);
+        if (options.stopFactsWrite && !addsFact) this.cache.set(agentId, record);
+        throw error;
+      }
     });
   }
 
@@ -1465,6 +1687,13 @@ export class AgentStorage {
     this.cache.set(agentId, record);
     this.indexOwner(record);
     this.pathById.set(agentId, nextPath);
+    for (const listener of this.savedListeners) {
+      try {
+        listener(agentId);
+      } catch (error) {
+        this.logger.warn({ err: error, agentId }, "A listener for saved records failed");
+      }
+    }
   }
 
   beginDelete(agentId: string): void {
@@ -1592,6 +1821,7 @@ export class AgentStorage {
     this.persistedJournalLength.clear();
     this.writtenRecordDigests.clear();
     this.unavailableJournals.clear();
+    this.recordsMissing = false;
 
     try {
       const records = await this.scanDisk();
@@ -1603,6 +1833,7 @@ export class AgentStorage {
         return [];
       }
       this.logger.error({ err: error }, "Failed to load agents");
+      this.recordsMissing = true;
       this.loaded = true;
       return [];
     }
@@ -1636,6 +1867,7 @@ export class AgentStorage {
             .filter((file) => file.isFile() && file.name.endsWith(".json"))
             .map((file) => path.join(projectDir, file.name));
         } catch {
+          this.recordsMissing = true;
           return [];
         }
       }),
@@ -1668,6 +1900,7 @@ export class AgentStorage {
       const parsed = JSON.parse(content);
       return await this.attachJournal(parseStoredAgentRecord(parsed));
     } catch (error) {
+      this.recordsMissing = true;
       this.logger.error({ err: error, filePath }, "Skipping invalid agent record");
       return null;
     }
@@ -1931,6 +2164,8 @@ interface RecordMutationOptions {
   journalWrite?: boolean;
   questionsWrite?: boolean;
   blockedReviewWrite?: boolean;
+  stopFactsWrite?: boolean;
+  manualStopWrite?: boolean;
   forwardedGovernanceWrite?: boolean;
   factoryRunnerWrite?: boolean;
   workerGovernanceWrite?: boolean;
@@ -1974,10 +2209,16 @@ function preserveOwnedRecordFields({ record, existing, options }: OwnedRecordFie
   }
   // The creator is recorded with the thread's first write and never changes afterwards (#659).
   if (existing.createdByAgentId !== undefined) record.createdByAgentId = existing.createdByAgentId;
+  if (!options.manualStopWrite) record.manuallyStoppedAt = existing.manuallyStoppedAt;
+  // A session loaded again does not know of it, and an owner who took part did so for good.
+  record.ownerAnsweredPermissionAt ??= existing.ownerAnsweredPermissionAt;
   if (!options.blockedReviewWrite) {
     record.providerLimitReviewAt = existing.providerLimitReviewAt;
     record.lastBlockedReviewAt = existing.lastBlockedReviewAt;
     record.blockedReviewCount = existing.blockedReviewCount;
+  }
+  if (!options.stopFactsWrite) {
+    for (const key of STOP_FACT_KEYS) record[key] = existing[key];
   }
 }
 

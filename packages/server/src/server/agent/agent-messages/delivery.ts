@@ -17,7 +17,12 @@ interface Message {
   clearPendingPermissions?: boolean;
   activeTurnBehavior?: "steer" | "interrupt";
   beforeDispatch?: () => void;
-  onDispatch?: (disposition: PromptDispatchDisposition) => void;
+  /** A turn took the message. One saved in the recipient's queue reports this when it goes out. */
+  onDispatch?: (disposition: PromptDispatchDisposition, acceptanceToken?: unknown) => void;
+  /** See `StartAgentRunOptions.onSteerTaken`. */
+  onSteerTaken?: () => void;
+  /** The message was saved in the recipient's queue and removed there before it was sent. */
+  onRemovedUnsent?: () => void;
   onOwnerCommandSettled?: (outcome: OwnerCommandDeliveryOutcome) => void;
   /**
    * The sender sends this message again after a daemon restart, as finish subscriptions do. A
@@ -29,12 +34,15 @@ interface Message {
 interface Receipt {
   status: "queued";
   messageId: string;
+  /** Settles once the message cannot be lost: a turn took it, or the recipient's queue saved it. */
   dispatched: Promise<PromptDispatchDisposition>;
 }
 interface Admitted extends Message {
   receipt: Receipt;
   resolve(disposition: PromptDispatchDisposition): void;
   reject(error: unknown): void;
+  /** The recipient's queue saved it: settles the receipt, while completion waits follow `turn`. */
+  saved(turn: Promise<void>): void;
   /** Admission order, so deferred messages rejoin later ones without reordering. */
   sequence: number;
   /** When delivery was first deferred. */
@@ -57,9 +65,15 @@ export const AGENT_MESSAGE_OWNER_YIELD_RETRY_MS = 5_000;
 /**
  * "deferred": the running turn could not take the batch and was left alone. "yield_to_owner":
  * the recipient is at a turn boundary with owner messages waiting, which go first.
- * Neither reached the provider, so the batch is redelivered later.
+ * Neither reached the provider, so the batch is redelivered later. `savedInQueue`: the batch is
+ * saved in the recipient's message queue, which survives a restart and starts its turn when it
+ * may. The promise tells when that turn takes it (true) or that it was removed unsent (false).
  */
-export type AgentMessageDispatchResult = PromptDispatchDisposition | "deferred" | "yield_to_owner";
+export type AgentMessageDispatchResult =
+  | PromptDispatchDisposition
+  | "deferred"
+  | "yield_to_owner"
+  | { savedInQueue: Promise<boolean>; takeAcceptanceToken?: () => unknown };
 interface DispatchRequest {
   recipientId: string;
   messageIds: readonly string[];
@@ -86,7 +100,9 @@ interface DispatchRequest {
    * comes back as still waiting is refused to its sender.
    */
   lastAttempt: boolean;
-  onDispatch(disposition: PromptDispatchDisposition): void;
+  onDispatch(disposition: PromptDispatchDisposition, acceptanceToken?: unknown): void;
+  /** Absent when no message of the batch asks for it. */
+  onSteerTaken?: () => void;
   onOwnerCommandSettled(id: string, outcome: OwnerCommandDeliveryOutcome): void;
 }
 interface Dependencies {
@@ -110,7 +126,10 @@ export interface AgentMessageDelivery {
   enqueue(message: Message): Receipt;
   /** Queued messages and provider dispatches still owned by this recipient. */
   hasPending(recipientId: string): boolean;
-  /** Stop admission, flush pending messages, and await provider dispatch acknowledgments. */
+  /**
+   * Stop admission, flush pending messages, and await provider dispatch acknowledgments. A message
+   * saved in a queue is not waited for: the queue sends it after the restart.
+   */
   close(): Promise<void>;
   /** Existing completion waits include agent messages admitted before the wait. */
   waitForDispatch(recipientId: string, signal: AbortSignal): Promise<void>;
@@ -121,6 +140,40 @@ export interface AgentMessageDelivery {
    * can store it for delivery after restart. Shutdown calls this ahead of finish subscriptions.
    */
   refuseReplayable(reason: Error): void;
+}
+
+/**
+ * Saved is not started: the sender's receipt settles now, because nobody should send the text
+ * again, but its finish watch and anyone waiting on the recipient follow the queue, or they would
+ * report the recipient's previous turn as this message's result.
+ */
+function followSavedBatch(
+  request: Pick<DispatchRequest, "onDispatch">,
+  messages: readonly Admitted[],
+  savedInQueue: Promise<boolean>,
+  takeAcceptanceToken?: () => unknown,
+): "delivered" {
+  const turn = savedInQueue.then((started) => {
+    if (started) {
+      request.onDispatch("turn_started", takeAcceptanceToken?.());
+      return;
+    }
+    for (const message of messages) message.onRemovedUnsent?.();
+    throw new Error("The message was removed from the recipient's queue before it was sent.");
+  });
+  void turn.catch(() => undefined);
+  for (const message of messages) message.saved(turn);
+  return "delivered";
+}
+
+/** Tells each message that asks for it. Absent when none does. */
+function steerTakenBy(messages: readonly Message[]): Pick<DispatchRequest, "onSteerTaken"> {
+  if (!messages.some((message) => message.onSteerTaken)) return {};
+  return {
+    onSteerTaken: () => {
+      for (const message of messages) message.onSteerTaken?.();
+    },
+  };
 }
 
 /** Recipient-owned agent delivery. Human prompts never enter this module. */
@@ -147,8 +200,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     woken: boolean;
   }
   const lanes = new Map<string, Lane>();
-  // Receipts not yet settled, so completion waits cover messages handed back for redelivery.
-  const undelivered = new Map<string, Set<Promise<PromptDispatchDisposition>>>();
+  // Messages no turn has taken yet, so completion waits cover those handed back for redelivery or
+  // saved in the recipient's queue.
+  const undelivered = new Map<string, Set<Promise<unknown>>>();
   let closed = false;
   let closing: Promise<void> | undefined;
   let sequence = 0;
@@ -348,16 +402,17 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         );
         message?.onOwnerCommandSettled?.(outcome);
       },
-      onDispatch: (disposition) => {
+      onDispatch: (disposition, acceptanceToken) => {
         handedOff = true;
         for (const message of messages) {
           try {
-            message.onDispatch?.(disposition);
+            message.onDispatch?.(disposition, acceptanceToken);
           } catch (error) {
             dependencies.onError(error, request);
           }
         }
       },
+      ...steerTakenBy(messages),
     };
     try {
       for (const message of messages) message.beforeDispatch?.();
@@ -372,6 +427,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         }
         return disposition;
       }
+      if (typeof disposition === "object")
+        return followSavedBatch(
+          request,
+          messages,
+          disposition.savedInQueue,
+          disposition.takeAcceptanceToken,
+        );
       for (const message of messages) message.resolve(disposition);
       return "delivered";
     } catch (error) {
@@ -421,18 +483,32 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         dependencies.admit?.(message.recipientId, message.source);
       let resolve!: Admitted["resolve"];
       let reject!: Admitted["reject"];
+      let saved!: Admitted["saved"];
+      let taken!: Promise<unknown>;
       const dispatched = new Promise<PromptDispatchDisposition>((accepted, failed) => {
-        resolve = accepted;
-        reject = failed;
+        taken = new Promise<unknown>((take, refuse) => {
+          resolve = (disposition) => {
+            accepted(disposition);
+            take(disposition);
+          };
+          reject = (error) => {
+            failed(error);
+            refuse(error);
+          };
+          saved = (turn) => {
+            accepted("turn_started");
+            take(turn);
+          };
+        });
       });
       void dispatched.catch(() => undefined);
       const waiting = undelivered.get(message.recipientId) ?? new Set();
-      waiting.add(dispatched);
+      waiting.add(taken);
       undelivered.set(message.recipientId, waiting);
-      void dispatched
+      void taken
         .catch(() => undefined)
         .finally(() => {
-          waiting.delete(dispatched);
+          waiting.delete(taken);
           if (!waiting.size && undelivered.get(message.recipientId) === waiting)
             undelivered.delete(message.recipientId);
         });
@@ -444,7 +520,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         messageId: message.messageId || randomUUID(),
         dispatched,
       };
-      const admitted: Admitted = { ...message, receipt, resolve, reject, sequence };
+      const admitted: Admitted = { ...message, receipt, resolve, reject, saved, sequence };
       const current = lane(message.recipientId);
       current.messages.push(admitted);
       // Steady child traffic must not postpone a message already waiting for a turn boundary:
@@ -469,7 +545,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     async waitForDispatch(recipientId, signal) {
       signal.throwIfAborted();
-      // Every receipt admitted before the wait, including batches deferred and handed back.
+      // Every message admitted before the wait, including batches deferred, handed back or saved.
       const admitted = [...(undelivered.get(recipientId) ?? [])];
       let aborted!: () => void;
       const cancellation = new Promise<never>((_resolve, reject) => {

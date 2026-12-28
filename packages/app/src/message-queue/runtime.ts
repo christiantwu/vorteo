@@ -1,5 +1,9 @@
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import type { QueueEditHoldOperation, QueueSnapshot } from "@getpaseo/protocol/message-queue";
+import type {
+  QueueEditHoldOperation,
+  QueueReviewOperation,
+  QueueSnapshot,
+} from "@getpaseo/protocol/message-queue";
 import { queryClient } from "@/data/query-client";
 import { acceptQueuedAnswers } from "@/open-questions/send-answer";
 import { queueAttachmentStore } from "./attachment-store";
@@ -146,6 +150,27 @@ export async function sendQueueEditHold(
   applyQueueSnapshot(serverId, editHoldSnapshot(result));
 }
 
+// COMPAT(messageQueueReview): added 2026-12-23, remove after 2027-06-23 once the daemon floor
+// includes queue review. Older daemons reject the review operations.
+export function queueReviewSupported(serverId: string): boolean {
+  return clients.get(serverId)?.getLastServerInfoMessage()?.features?.messageQueueReview === true;
+}
+
+/**
+ * Review settings are sent straight to the host and never replayed from the outbox: a choice
+ * about what an agent may read early must not take effect later than the owner made it.
+ */
+export async function sendQueueReview(
+  serverId: string,
+  agentId: string,
+  operation: QueueReviewOperation,
+): Promise<void> {
+  const result = await requireQueueClient(serverId).mutateMessageQueue(agentId, operation);
+  if (result.error) throw new Error(result.error.message);
+  if (!result.snapshot) throw new Error("Queue state is unavailable.");
+  applyQueueSnapshot(serverId, result.snapshot);
+}
+
 export function applyQueueSnapshot(serverId: string, snapshot: QueueSnapshot): void {
   const current = queryClient.getQueryData<QueueSnapshot>(
     messageQueueKey(serverId, snapshot.agentId),
@@ -171,7 +196,8 @@ export const messageOutbox = new QueueOutbox(createOutboxStorage(), {
       attachment: attachment.metadata,
     });
     const binary = atob(base64);
-    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
     const result = await requireQueueClient(serverId).uploadFile({
       fileName: attachment.metadata.fileName ?? `${attachment.metadata.id}.bin`,
       mimeType: attachment.metadata.mimeType,

@@ -28,8 +28,14 @@ import { hoverStyle } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
 import type { TodoEntry } from "@/types/stream";
 import { formatTimeAgo } from "@/utils/time";
-import { AnsweredMediaStrip } from "./answer-media-strip";
-import { UnsavedAnswerNotice, useIsAnswerOnItsWay } from "./answer-status";
+import { AnsweredMediaStrip, AnsweredOptionMediaStrip } from "./answer-media-strip";
+import {
+  AnswerProgressSpinner,
+  AnswerWhereaboutsNote,
+  UnsavedAnswerNotice,
+  useAnswerProgress,
+  useAnswerWhereabouts,
+} from "./answer-status";
 import { TriageQuestionItem, useQuestionAnswer, useQuestionDismiss } from "./card";
 import {
   openConversationTarget,
@@ -42,7 +48,7 @@ import {
   useInlineQuestionVisibilityStore,
   useTriageOverrideStore,
 } from "./inline-visibility";
-import { answeredMetaText, answeredRowSummary, supervisorAnswerLabel } from "./model";
+import { answeredMetaText, answeredRowSummary, isPostponed, supervisorAnswerLabel } from "./model";
 
 const EMPTY_QUESTIONS: AgentQuestion[] = [];
 const EMPTY_TASKS: TodoEntry[] = [];
@@ -128,6 +134,7 @@ function focusThreadQuestionCard({
       id: question.id,
       seq: question.askedSeq ?? null,
       epoch: question.askedEpoch ?? null,
+      opensFullView: true,
     },
     NOOP_NAVIGATE,
   );
@@ -345,7 +352,7 @@ function InlineOpenQuestionAnchor({
   isCompact: boolean;
   onPress: () => void;
 }) {
-  const actionLabel = isCompact ? "View question" : "Answer on right";
+  const actionLabel = isCompact || isPostponed(question) ? "View question" : "Answer on right";
   const rowStyle = useMemo(() => [styles.anchorRow, styles.anchorRowHoverable], []);
   return (
     <PressHighlight
@@ -382,27 +389,37 @@ function InlineAnsweredQuestion({
   expanded: boolean;
   onToggle: () => void;
 }) {
-  const sending = useIsAnswerOnItsWay(question);
+  const progress = useAnswerProgress(question);
+  const whereabouts = useAnswerWhereabouts(serverId, question);
   const answeredAgo = question.answeredAt
     ? formatTimeAgo(new Date(question.answeredAt))
     : undefined;
-  const relativeTime = sending ? "Sending…" : answeredAgo;
+  const relativeTime = progress ?? answeredAgo;
+  const heldNote = whereabouts.stuck && !progress ? `${whereabouts.text}. ` : "";
   if (!expanded) {
     return (
       <PressHighlight
         onPress={onToggle}
         style={styles.answeredRow}
         accessibilityRole="button"
-        accessibilityLabel={`Answered question: ${question.question}. Tap to expand.`}
+        accessibilityLabel={`Answered question: ${question.question}. ${heldNote}Tap to expand.`}
       >
         <ThemedChevronRight size={16} uniProps={mutedIcon} />
         <View style={styles.answeredBody}>
           <Text style={styles.answeredQuestion} numberOfLines={1}>
             {question.question}
           </Text>
-          <Text style={styles.answeredAnswer} numberOfLines={1}>
-            {formatInlineAnsweredSummary(question, relativeTime)}
-          </Text>
+          <View style={styles.answeredAnswerRow}>
+            {progress ? <AnswerProgressSpinner size={12} accent /> : null}
+            <Text style={styles.answeredAnswer} numberOfLines={1}>
+              {formatInlineAnsweredSummary(question, relativeTime)}
+            </Text>
+          </View>
+          {heldNote ? (
+            <Text style={styles.answeredAnswer}>
+              <AnswerWhereaboutsNote {...whereabouts} separator="" />
+            </Text>
+          ) : null}
         </View>
       </PressHighlight>
     );
@@ -423,15 +440,21 @@ function InlineAnsweredQuestion({
         {supervisor ? `Answered by ${supervisor}: ` : "Answer: "}
         <LinkedText>{question.answer ?? ""}</LinkedText>
       </Text>
+      <AnsweredOptionMediaStrip
+        question={question}
+        serverId={serverId}
+        testIDPrefix={`inline-answered-option-media-${question.id}`}
+      />
       <AnsweredMediaStrip
         media={question.answerMedia}
         serverId={serverId}
         testIDPrefix={`inline-answered-media-${question.id}`}
       />
-      {sending ? <Text style={styles.answeredMeta}>Sending…</Text> : null}
-      {supervisor && relativeTime ? (
+      {progress ? <Text style={styles.answeredMeta}>{progress}</Text> : null}
+      {!progress && answeredAgo && (supervisor || (whereabouts.reported && whereabouts.text)) ? (
         <Text selectable={isNative || undefined} style={styles.answeredMeta}>
-          {answeredMetaText(question, relativeTime)}
+          {answeredMetaText(question, answeredAgo)}
+          <AnswerWhereaboutsNote {...whereabouts} />
         </Text>
       ) : null}
       <UnsavedAnswerNotice serverId={serverId} question={question} />
@@ -465,7 +488,13 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
   },
+  answeredAnswerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[1.5],
+  },
   answeredAnswer: {
+    flexShrink: 1,
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
   },

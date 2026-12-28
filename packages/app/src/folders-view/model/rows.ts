@@ -34,6 +34,11 @@ export interface FolderViewThread {
    */
   helperOnly?: boolean;
   archived: boolean;
+  /**
+   * A run of a graph, which stands in the list as a thread does. It has no conversation, so it is
+   * not dragged, pinned, filed or archived.
+   */
+  isRun?: boolean;
 }
 
 export type FolderViewThreadKey = string;
@@ -78,6 +83,8 @@ export interface FolderTree<T extends FolderViewThread> {
   folderOfThread: ReadonlyMap<FolderViewThreadKey, string | null>;
   /** Every pinned entry, threads and folders. */
   pinned: ReadonlySet<string>;
+  /** Pinned entries stay first in every container and block crossing drops (docked themes). */
+  pinsAtTop: boolean;
   /** The threads are sorted, so only a spot holds one in place. */
   sorted: boolean;
 }
@@ -87,6 +94,12 @@ export interface BuildFolderTreeInput<T extends FolderViewThread> {
   threads: readonly T[];
   /** Pinned threads, as thread keys. The storage is the sidebar's own pin store. */
   pinnedThreads?: ReadonlySet<FolderViewThreadKey>;
+  /**
+   * Pinned entries move ahead of unpinned ones in every container (default true, for docked
+   * themes). When false, entries keep their `pinned` flag for menus and the Pinned section,
+   * while ordering and dragging freely with the rest of the list.
+   */
+  pinsAtTop?: boolean;
   /**
    * The thread-order setting. A comparator sorts every thread except the pinned ones and those
    * the owner dragged, which keep their spots. Absent, the order given is the sorted one.
@@ -234,6 +247,7 @@ export function buildFolderTree<T extends FolderViewThread>(
   input: BuildFolderTreeInput<T>,
 ): FolderTree<T> {
   const { tree, threadOrder, pinnedThreads } = input;
+  const pinsAtTop = input.pinsAtTop ?? true;
   const sorted = sortsThreads(input);
   const parents = drawnFolderParents(tree);
   const threadByKey = new Map<FolderViewThreadKey, T>();
@@ -261,11 +275,17 @@ export function buildFolderTree<T extends FolderViewThread>(
   function isPinnedThread(key: FolderViewThreadKey): boolean {
     return pinnedThreads?.has(key) === true;
   }
+  function isTopPinnedThread(key: FolderViewThreadKey): boolean {
+    return pinsAtTop && isPinnedThread(key);
+  }
   function sortThreads(
     keys: readonly FolderViewThreadKey[],
     order = threadOrder,
   ): FolderViewThreadKey[] {
     if (!order) return [...keys];
+    if (!pinsAtTop) {
+      return keys.toSorted((left, right) => order(threadByKey.get(left)!, threadByKey.get(right)!));
+    }
     const unpinned = keys
       .filter((key) => !isPinnedThread(key))
       .toSorted((left, right) => order(threadByKey.get(left)!, threadByKey.get(right)!));
@@ -293,7 +313,7 @@ export function buildFolderTree<T extends FolderViewThread>(
   for (const [starterKey, keys] of helperKeys) {
     const helpers = pinnedFirst(
       sortThreads(keys, input.helperOrder ?? threadOrder),
-      isPinnedThread,
+      isTopPinnedThread,
     );
     threadNodes.get(starterKey)!.helpers = helpers.map((key) => threadNodes.get(key)!);
   }
@@ -318,6 +338,9 @@ export function buildFolderTree<T extends FolderViewThread>(
     const folderId = parseTreeFolderEntry(entry);
     return folderId === null ? isPinnedThread(entry) : tree.treePinned[folderId] === true;
   }
+  function isTopPinnedEntry(entry: string): boolean {
+    return pinsAtTop && isPinnedEntry(entry);
+  }
   function entriesOf(parentId: string | null): string[] {
     const container = treeContainerKey(parentId);
     const saved = tree.treeOrder[container] ?? [];
@@ -328,19 +351,20 @@ export function buildFolderTree<T extends FolderViewThread>(
       folders: (childFolders.get(parentId) ?? [])
         .toSorted(byAge)
         .map((folder) => treeFolderEntry(folder.id)),
-      isPinned: isPinnedEntry,
+      isPinned: isTopPinnedEntry,
     });
     if (!sorted) return ordered;
     const mentioned = new Set(saved);
     return [
-      ...ordered.filter(isPinnedEntry),
+      ...ordered.filter(isTopPinnedEntry),
       ...sortAroundSpots({
         container,
         arranged: ordered.filter(
           (entry) =>
-            !isPinnedEntry(entry) && (mentioned.has(entry) || parseTreeFolderEntry(entry) !== null),
+            !isTopPinnedEntry(entry) &&
+            (mentioned.has(entry) || parseTreeFolderEntry(entry) !== null),
         ),
-        threads: threads.filter((key) => !isPinnedThread(key)),
+        threads: threads.filter((key) => !isTopPinnedThread(key)),
         spots: tree.treeSpots,
       }),
     ];
@@ -362,6 +386,7 @@ export function buildFolderTree<T extends FolderViewThread>(
     pinned: new Set(
       [...threadNodes.keys(), ...[...folders.keys()].map(treeFolderEntry)].filter(isPinnedEntry),
     ),
+    pinsAtTop,
     sorted,
   };
 }
@@ -455,7 +480,8 @@ interface PendingRow<T extends FolderViewThread> {
 
 /** The tree as one flat list with depth, for a single virtual list. A collapsed folder hides its contents. */
 export function flattenFolderTree<T extends FolderViewThread>(
-  tree: FolderTree<T>,
+  tree: Pick<FolderTree<T>, "children">,
+  topDepth = 0,
 ): FolderViewRow<T>[] {
   const rows: FolderViewRow<T>[] = [];
   const pending: PendingRow<T>[] = [];
@@ -464,7 +490,7 @@ export function flattenFolderTree<T extends FolderViewThread>(
       pending.push({ node: nodes[index]!, depth, under });
     }
   }
-  queue(tree.children, 0, null);
+  queue(tree.children, topDepth, null);
   while (pending.length > 0) {
     const { node, depth, under } = pending.pop()!;
     if (node.kind === "folder") {
@@ -537,10 +563,68 @@ export interface FolderViewFinishedRow<T extends FolderViewThread> {
   under: FolderViewThreadKey;
   /** The finished threads it stands for, each without what is under it. */
   threads: T[];
+  /** The starter is a run of a graph, and the threads do its steps. */
+  ofRun: boolean;
   open: boolean;
 }
 
-export type FolderListRow<T extends FolderViewThread> = FolderViewRow<T> | FolderViewFinishedRow<T>;
+/** The line that stands for the rest of one group under a starter, or takes them back. */
+export interface FolderViewMoreRow {
+  kind: "more";
+  key: string;
+  depth: number;
+  under: FolderViewThreadKey;
+  group: number;
+  /** How many rows it holds back; zero once they are all shown, when it offers fewer. */
+  hidden: number;
+}
+
+/** Where an open thread lists its system sub-agents, which are not threads. */
+export interface FolderViewSystemRow<T extends FolderViewThread> {
+  kind: "system";
+  key: string;
+  depth: number;
+  thread: T;
+  /** The thread also has threads under it, so its sub-agents wait behind their line. */
+  besideThreads: boolean;
+}
+
+export type FolderListRow<T extends FolderViewThread> =
+  | FolderViewRow<T>
+  | FolderViewFinishedRow<T>
+  | FolderViewMoreRow
+  | FolderViewSystemRow<T>;
+
+/** Whether a list row is a folder or a thread: a row of the tree, not a line the list adds. */
+export function isTreeRow<T extends FolderViewThread>(
+  row: FolderListRow<T>,
+): row is FolderViewRow<T> {
+  return row.kind === "folder" || row.kind === "thread";
+}
+
+export function moreRowKey(starterKey: FolderViewThreadKey, group: number): string {
+  return `more:${group}:${starterKey}`;
+}
+
+/** The rows with a place for system sub-agents right under each open thread that has them. */
+export function addSystemHelperRows<T extends FolderViewThread>(
+  rows: readonly FolderListRow<T>[],
+  listsThem: (row: FolderViewThreadRow<T>) => boolean,
+): FolderListRow<T>[] {
+  return rows.flatMap((row) => {
+    if (row.kind !== "thread" || !listsThem(row)) return [row];
+    return [
+      row,
+      {
+        kind: "system" as const,
+        key: `system:${row.key}`,
+        depth: row.depth + 1,
+        thread: row.node.thread,
+        besideThreads: row.node.helpers.length > 0,
+      },
+    ];
+  });
+}
 
 export function finishedRowKey(starterKey: FolderViewThreadKey): string {
   return `finished:${starterKey}`;
@@ -553,14 +637,26 @@ export function finishedRowKey(starterKey: FolderViewThreadKey): string {
 export function finishedHelperFolds<T extends FolderViewThread>(
   tree: FolderTree<T>,
   isFinished: (thread: T) => boolean,
+  /** Fewer finished threads than this under one starter keep their rows. */
+  minimum = FINISHED_FOLD_MINIMUM,
 ): Map<FolderViewThreadKey, ReadonlySet<FolderViewThreadKey>> {
   const folds = new Map<FolderViewThreadKey, ReadonlySet<FolderViewThreadKey>>();
-  for (const [key, { node }] of threadsWithHelpers(tree)) {
-    const finished = node.helpers.filter(
-      (helper) =>
-        !helper.pinned && threadWithHelpers(helper).every((row) => isFinished(row.thread)),
+  const starters = [...threadsWithHelpers(tree)];
+  // Starters come top down, so walking them backwards settles each thread after those under it:
+  // one pass, however deep a chain runs or however many threads one starter holds.
+  const unfinished = new Set<FolderViewThreadKey>();
+  for (let index = starters.length - 1; index >= 0; index -= 1) {
+    const [key, { node }] = starters[index]!;
+    const settled = node.helpers.every(
+      (helper) => isFinished(helper.thread) && !unfinished.has(helper.key),
     );
-    if (finished.length >= FINISHED_FOLD_MINIMUM) {
+    if (!settled) unfinished.add(key);
+  }
+  for (const [key, { node }] of starters) {
+    const finished = node.helpers.filter(
+      (helper) => !helper.pinned && isFinished(helper.thread) && !unfinished.has(helper.key),
+    );
+    if (finished.length >= minimum) {
       folds.set(key, new Set(finished.map((helper) => helper.key)));
     }
   }
@@ -614,11 +710,119 @@ export function foldFinishedHelpers<T extends FolderViewThread>(
             const helper = rows[start]!;
             return helper.kind === "thread" ? [helper.node.thread] : [];
           }),
+          ofRun: row.kind === "thread" && row.node.thread.isRun === true,
           open,
         });
         if (open) for (const [start, stop] of finished) walk(start, stop);
       }
       index = end;
+    }
+  }
+  walk(0, rows.length);
+  return shown;
+}
+
+/** The group the done threads behind a starter's line are counted in. */
+export const DONE_THREAD_GROUP = -1;
+
+interface StartedThreadLimits<T extends FolderViewThread> {
+  /** A thread's group among its siblings; a group is cut on its own. */
+  groupOf: (thread: T) => number;
+  /** A thread that is neither cut nor counted towards the limit. */
+  isAlwaysShown: (thread: T) => boolean;
+  /** How many rows one group shows before the rest go behind a line. */
+  limit: number;
+  showsAll: (starterKey: FolderViewThreadKey, group: number) => boolean;
+}
+
+/**
+ * The rows with each open starter's threads cut to the newest few of each group, the rest behind
+ * a line. It reads the rows as `foldFinishedHelpers` leaves them, so the done threads shown under
+ * their line are one more group.
+ */
+export function limitStartedThreads<T extends FolderViewThread>(
+  rows: readonly FolderListRow<T>[],
+  limits: StartedThreadLimits<T>,
+): FolderListRow<T>[] {
+  const shown: FolderListRow<T>[] = [];
+  function endOf(index: number, limit: number): number {
+    const { depth } = rows[index]!;
+    let end = index + 1;
+    while (end < limit && rows[end]!.depth > depth) end += 1;
+    return end;
+  }
+  function walk(from: number, to: number): void {
+    let index = from;
+    while (index < to) {
+      const row = rows[index]!;
+      shown.push(row);
+      const end = endOf(index, to);
+      if (row.kind !== "thread" || end === index + 1) {
+        index += 1;
+        continue;
+      }
+      under(row.key, row.depth + 1, index + 1, end);
+      index = end;
+    }
+  }
+  function under(starter: FolderViewThreadKey, depth: number, from: number, to: number): void {
+    // Its threads, each with what is under it; those after the done line are the done group.
+    const children: { start: number; stop: number; group: number; thread: T | null }[] = [];
+    let pastDoneLine = false;
+    for (let child = from; child < to; ) {
+      const stop = endOf(child, to);
+      const row = rows[child]!;
+      if (row.kind === "finished") pastDoneLine = true;
+      const thread = row.kind === "thread" ? row.node.thread : null;
+      let group = DONE_THREAD_GROUP;
+      if (!pastDoneLine && thread) group = limits.groupOf(thread);
+      children.push({ start: child, stop, group, thread });
+      child = stop;
+    }
+    const taken = new Map<number, number>();
+    const more = new Map<number, FolderViewMoreRow>();
+    for (const { start, stop, group, thread } of children) {
+      if (thread === null) {
+        shown.push(rows[start]!);
+        continue;
+      }
+      if (limits.isAlwaysShown(thread)) {
+        walk(start, stop);
+        continue;
+      }
+      const count = (taken.get(group) ?? 0) + 1;
+      taken.set(group, count);
+      if (count <= limits.limit || limits.showsAll(starter, group)) {
+        walk(start, stop);
+        continue;
+      }
+      let line = more.get(group);
+      if (!line) {
+        line = {
+          kind: "more",
+          key: moreRowKey(starter, group),
+          depth,
+          under: starter,
+          group,
+          hidden: 0,
+        };
+        more.set(group, line);
+        shown.push(line);
+      }
+      line.hidden += 1;
+    }
+    // A group shown in full offers to go back, after everything of the starter's.
+    for (const [group, count] of taken) {
+      if (count > limits.limit && !more.has(group)) {
+        shown.push({
+          kind: "more",
+          key: moreRowKey(starter, group),
+          depth,
+          under: starter,
+          group,
+          hidden: 0,
+        });
+      }
     }
   }
   walk(0, rows.length);

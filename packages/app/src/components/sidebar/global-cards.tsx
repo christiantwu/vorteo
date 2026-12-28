@@ -1,4 +1,4 @@
-import { useCallback, useContext, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useId, useLayoutEffect, useMemo, useState } from "react";
 import { View, useWindowDimensions } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
@@ -16,7 +16,7 @@ import {
   SidebarHeightContext,
   globalCardLayout,
   isSectionExpanded,
-  useGlobalCardsPresence,
+  reportGlobalCardsPresence,
   type GlobalCardKind,
 } from "./global-card-shell";
 import { SidebarSectionRule } from "./sidebar-separator";
@@ -50,13 +50,10 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   const measuredSidebarHeight = useContext(SidebarHeightContext);
   const sidebarHeight = measuredSidebarHeight ?? windowHeight;
   const [shown, setShownState] = useState<ReadonlySet<GlobalCardKind>>(() => new Set());
-  const [scrolling, setScrollingState] = useState<ReadonlySet<GlobalCardKind>>(() => new Set());
-  const [trailingContentShown, setTrailingContentShown] = useState(false);
-  const [trailingHeight, setTrailingHeight] = useState(0);
-  const reportTrailingContentHeight = useCallback(
-    (height: number) => setTrailingHeight(Math.max(0, Math.ceil(height))),
-    [],
+  const [nonExpandable, setNonExpandableState] = useState<ReadonlySet<GlobalCardKind>>(
+    () => new Set(),
   );
+  const [scrolling, setScrollingState] = useState<ReadonlySet<GlobalCardKind>>(() => new Set());
   const [buildQueueShown, setBuildQueueShown] = useState(false);
   const [draggedHeights, setDraggedHeights] = useState<HeightByKind>({});
   const [contentHeights, setContentHeights] = useState<HeightByKind>({});
@@ -67,6 +64,16 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
       if (current.has(kind) === visible) return current;
       const next = new Set(current);
       if (visible) next.add(kind);
+      else next.delete(kind);
+      return next;
+    });
+  }, []);
+
+  const reportModalOnly = useCallback((kind: GlobalCardKind, modalOnly: boolean) => {
+    setNonExpandableState((current) => {
+      if (current.has(kind) === modalOnly) return current;
+      const next = new Set(current);
+      if (modalOnly) next.add(kind);
       else next.delete(kind);
       return next;
     });
@@ -106,7 +113,9 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   const expandedFlags = usePanelStore(
     useShallow((state) =>
       GLOBAL_CARD_KINDS.map(
-        (kind) => shown.has(kind) && isSectionExpanded(state, kind, baseLayout.exclusive, shown),
+        (kind) =>
+          shown.has(kind) &&
+          isSectionExpanded(state, kind, baseLayout.exclusive, shown, nonExpandable),
       ),
     ),
   );
@@ -116,15 +125,9 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   );
   // A row that opens a page takes the same room as a folded section's header.
   const shownCount = shown.size + Number(buildQueueShown);
-  const updateHeight = trailingContentShown ? trailingHeight : 0;
   const totalBodyBudget = useMemo(
-    () =>
-      computeGlobalCardBudget({
-        sidebarHeight,
-        shownCount,
-        trailingHeight: updateHeight,
-      }),
-    [shownCount, sidebarHeight, updateHeight],
+    () => computeGlobalCardBudget({ sidebarHeight, shownCount }),
+    [shownCount, sidebarHeight],
   );
   const allocations = useMemo(
     () =>
@@ -151,10 +154,10 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
       ...baseLayout,
       shown,
       setShown,
+      nonExpandable,
+      reportModalOnly,
       scrolling,
       setScrolling,
-      setTrailingContentShown,
-      reportTrailingContentHeight,
       reportBodyShare,
       allocations,
       reportDraggedHeight,
@@ -163,10 +166,11 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
     [
       allocations,
       baseLayout,
+      nonExpandable,
       reportBodyShare,
-      reportTrailingContentHeight,
       reportContentHeight,
       reportDraggedHeight,
+      reportModalOnly,
       scrolling,
       setScrolling,
       setShown,
@@ -175,16 +179,17 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   );
 
   const exclusive = baseLayout.exclusive;
+  const reporter = useId();
   useLayoutEffect(() => {
-    useGlobalCardsPresence.setState({ shown, exclusive });
-  }, [exclusive, shown]);
-  useLayoutEffect(() => () => useGlobalCardsPresence.setState({ shown: new Set() }), []);
+    reportGlobalCardsPresence(reporter, { shown, exclusive });
+  }, [exclusive, reporter, shown]);
+  useLayoutEffect(() => () => reportGlobalCardsPresence(reporter, null), [reporter]);
   const docked = useIsDockedChrome();
   const last = GLOBAL_CARD_KINDS.findLast((kind) => shown.has(kind));
   const endRuleShown = last ? scrolling.has(last) : false;
   const reportShown = useReportSectionsShown();
   const reportEndRuleShown = useReportSectionsEndRuleShown();
-  const anyShown = shown.size > 0 || buildQueueShown || trailingContentShown;
+  const anyShown = shown.size > 0 || buildQueueShown;
   useLayoutEffect(() => {
     reportShown?.(anyShown);
   }, [anyShown, reportShown]);
@@ -200,7 +205,7 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
           onBeforeNavigate={onBeforeNavigate}
           onShownChange={setBuildQueueShown}
         />
-        {/* A docked frame keeps pins in the list. */}
+        {/* A docked frame keeps pins with the list. */}
         {docked ? null : <GlobalPinnedCard onBeforeNavigate={onBeforeNavigate} />}
         <GlobalLivePreviewsCard onBeforeNavigate={onBeforeNavigate} />
         <GlobalOpenQuestionsCard onBeforeNavigate={onBeforeNavigate} />

@@ -3,7 +3,13 @@ import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import type { Agent, WorkspaceDescriptor } from "@/stores/session-store";
 import type { TodoEntry } from "@/types/stream";
 import { resolveQuestionForgeContext, type QuestionForgeContext } from "./forge-references";
-import { compareOpenQuestionsFifo, isOwnerOpenQuestion } from "./model";
+import {
+  compareOpenQuestionsFifo,
+  comparePostponedLast,
+  isOwnerOpenQuestion,
+  isPostponed,
+  isWaitingQuestion,
+} from "./model";
 
 /** One host's threads, as the global card reads them from the session store. */
 export interface QuestionHostInput {
@@ -218,6 +224,105 @@ export function countOtherWaitingGlobalItems(
     }
   }
   return count;
+}
+
+/**
+ * Something waiting for the owner that no thread asked as a question: the installation's update,
+ * a System item, a prompt, a tool approval. It stands in the same list as thread questions.
+ */
+export interface StandaloneQuestionItem {
+  /** Unique across the whole list and stable while the item lasts. */
+  key: string;
+  kind: "update" | "system" | "prompt" | "approval";
+  /** The item in one line, as its row and its thumbnail show it. */
+  title: string;
+  /** Something is broken: it leads the list and gives the count its warning tone. */
+  fault: boolean;
+  /** False for something listed without waiting, such as an install in progress. */
+  counts: boolean;
+  /** The owner put it off. */
+  postponed?: boolean;
+}
+
+/** One member of the global Questions list, whatever it came from. */
+export type GlobalListItem =
+  | { key: string; source: "question"; entry: GlobalOpenQuestion }
+  | { key: string; source: "standalone"; item: StandaloneQuestionItem };
+
+/**
+ * The one list every Questions surface reads: the sidebar section, the full view's thumbnails,
+ * cards and pager, its search and filters, every count, and Next. A kind of item added here is in
+ * all of them; nothing may be listed beside this list instead of in it.
+ *
+ * Order: faults first, then the installation's update and System decisions as given, then tool
+ * approvals, since each is a thread stopped mid-work, then thread questions oldest first, then
+ * prompts, which hold nothing up. What the owner put off comes after all of that, in the same order.
+ */
+export function buildGlobalQuestionList(input: {
+  questions: readonly GlobalOpenQuestion[];
+  standalone: readonly StandaloneQuestionItem[];
+}): GlobalListItem[] {
+  const member = (item: StandaloneQuestionItem): GlobalListItem => ({
+    key: item.key,
+    source: "standalone",
+    item,
+  });
+  const approvals = input.standalone.filter((item) => item.kind === "approval");
+  const isPrompt = (item: StandaloneQuestionItem) => item.kind === "prompt" && !item.fault;
+  const prompts = input.standalone.filter(isPrompt);
+  const others = input.standalone.filter((item) => item.kind !== "approval" && !isPrompt(item));
+  const list = [
+    ...others.filter((item) => item.fault).map(member),
+    ...others.filter((item) => !item.fault).map(member),
+    ...approvals.map(member),
+    ...input.questions.map(
+      (entry): GlobalListItem => ({ key: entry.key, source: "question", entry }),
+    ),
+    ...prompts.map(member),
+  ];
+  return [
+    ...list.filter((item) => !isPostponedMember(item)),
+    ...list.filter((item) => isPostponedMember(item)),
+  ];
+}
+
+export function isPostponedMember(member: GlobalListItem): boolean {
+  return member.source === "question"
+    ? isPostponed(member.entry.question)
+    : member.item.postponed === true;
+}
+
+/** What Next opens: the first member that waits. An install in progress waits for nothing. */
+export function nextGlobalMember(list: readonly GlobalListItem[]): GlobalListItem | null {
+  return (
+    list.find(
+      (member) =>
+        !isPostponedMember(member) && (member.source === "question" || member.item.counts),
+    ) ?? null
+  );
+}
+
+/**
+ * What the list's members add up to: the number beside Questions everywhere, and beside it how
+ * many the owner put off, which are in no other count.
+ */
+export function globalListSummary(list: readonly GlobalListItem[]): {
+  count: number;
+  fault: boolean;
+  postponed: number;
+} {
+  let count = 0;
+  let fault = false;
+  let postponed = 0;
+  for (const member of list) {
+    if (isPostponedMember(member)) postponed += 1;
+    else if (member.source === "question") count += 1;
+    else {
+      if (member.item.counts) count += 1;
+      if (member.item.fault) fault = true;
+    }
+  }
+  return { count, fault, postponed };
 }
 
 /** Thread questions and outstanding tool approvals in the resizable questions section. */
@@ -558,7 +663,7 @@ export function collectSubThreadQuestions(input: {
     pending.push(...(children.get(agent.id) ?? []));
     const source = agent.questions ?? [];
     if (source.length === 0 || agent.archivedAt || input.pendingArchive?.has(agent.id)) continue;
-    const open = source.filter(isOwnerOpenQuestion).sort(compareOpenQuestionsFifo);
+    const open = source.filter(isOwnerOpenQuestion).sort(comparePostponedLast);
     const answered = source
       .filter((question) => question.status === "answered")
       .sort((left, right) => (right.answeredAt ?? "").localeCompare(left.answeredAt ?? ""));
@@ -585,8 +690,9 @@ export function collectSubThreadQuestions(input: {
     });
   }
   return threads.sort((left, right) => {
-    const leftOldest = left.open[0];
-    const rightOldest = right.open[0];
+    // Postponed questions come last in `open`, so the first one says whether the thread waits.
+    const leftOldest = left.open.find(isWaitingQuestion);
+    const rightOldest = right.open.find(isWaitingQuestion);
     if (leftOldest && rightOldest) {
       const byOldest = compareOpenQuestionsFifo(leftOldest, rightOldest);
       if (byOldest !== 0) return byOldest;
@@ -595,4 +701,98 @@ export function collectSubThreadQuestions(input: {
     }
     return left.agentId.localeCompare(right.agentId);
   });
+}
+
+type SubThreadApprovalAgent = Pick<
+  Agent,
+  "id" | "title" | "workspaceId" | "archivedAt" | "parentAgentId"
+> &
+  Partial<
+    Pick<
+      Agent,
+      | "pendingPermissions"
+      | "createdByAgentId"
+      | "permissionWatchedByCreator"
+      | "status"
+      | "currentModeId"
+      | "availableModes"
+      | "cwd"
+    >
+  >;
+
+function collectDescendants<T extends { id: string; parentAgentId?: string | null }>(
+  rootAgentId: string,
+  agents: readonly T[],
+): T[] {
+  const children = new Map<string, T[]>();
+  for (const agent of agents) {
+    if (!agent.parentAgentId) continue;
+    const siblings = children.get(agent.parentAgentId);
+    if (siblings) siblings.push(agent);
+    else children.set(agent.parentAgentId, [agent]);
+  }
+  const descendants: T[] = [];
+  const seen = new Set([rootAgentId]);
+  const pending = [...(children.get(rootAgentId) ?? [])];
+  for (let agent = pending.pop(); agent; agent = pending.pop()) {
+    if (seen.has(agent.id)) continue;
+    seen.add(agent.id);
+    descendants.push(agent);
+    pending.push(...(children.get(agent.id) ?? []));
+  }
+  return descendants;
+}
+
+function buildThreadApprovals(
+  serverId: string,
+  agent: SubThreadApprovalAgent,
+  requests: readonly AgentPermissionRequest[],
+  workspaces: QuestionHostInput["workspaces"] | undefined,
+): ThreadApproval[] {
+  const workspace = agent.workspaceId && workspaces ? workspaces.get(agent.workspaceId) : undefined;
+  const modeLabel = agent.currentModeId
+    ? (agent.availableModes?.find((mode) => mode.id === agent.currentModeId)?.label ??
+      agent.currentModeId)
+    : null;
+  const threadTitle = agent.title?.trim() || "Untitled thread";
+  const label = workspace ? projectLabel(workspace) : null;
+  const cwd = agent.cwd ?? null;
+  return requests.map((request) => ({
+    key: `${serverId}:${agent.id}:${request.id}`,
+    serverId,
+    agentId: agent.id,
+    threadTitle,
+    projectLabel: label,
+    modeLabel,
+    cwd,
+    request,
+  }));
+}
+
+/**
+ * Pending owner-facing approvals (including bypass safety stops and owner-escalated approvals)
+ * from every thread beneath `rootAgentId`, at any depth. Mirrors `collectThreadApprovals` and
+ * `buildOwnerWaitIndex` so a parent's Questions card surfaces the exact approvals the sidebar
+ * counts under it.
+ */
+export function collectSubThreadApprovals(input: {
+  serverId: string;
+  rootAgentId: string;
+  agents: Iterable<SubThreadApprovalAgent>;
+  workspaces?: QuestionHostInput["workspaces"];
+  pendingArchive?: ReadonlySet<string>;
+  /** The host records who created each thread (server_info.features.agentCreatedBy). */
+  approvalsSupported?: boolean;
+}): ThreadApproval[] {
+  if (input.approvalsSupported === false) return [];
+  const allAgents = [...input.agents];
+  const byId = new Map(allAgents.map((agent) => [agent.id, agent]));
+  const approvals: ThreadApproval[] = [];
+  for (const agent of collectDescendants(input.rootAgentId, allAgents)) {
+    if (agent.archivedAt || input.pendingArchive?.has(agent.id)) continue;
+    const requests = ownerPendingRequests(agent, byId);
+    if (requests.length === 0) continue;
+    approvals.push(...buildThreadApprovals(input.serverId, agent, requests, input.workspaces));
+  }
+  return approvals.sort((left, right) => left.key.localeCompare(right.key));
 }

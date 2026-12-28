@@ -10,6 +10,7 @@ import {
   type GraphStep,
   type SavedGraph,
 } from "./schema.js";
+import { inspectSignalTarget } from "./signal.js";
 
 export interface GraphCheckContext {
   lookupGraph(id: string): SavedGraph | undefined;
@@ -19,7 +20,7 @@ export interface GraphCheckContext {
 }
 
 export interface GraphProblem {
-  rule: `C${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15}` | "K2";
+  rule: `C${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15}` | "K2" | "T6";
   place: string;
   reason: string;
 }
@@ -34,6 +35,8 @@ interface Scope {
   place: string;
   container: "graph" | "path" | "repeat" | "side" | "for-each";
   above: GraphStep[];
+  /** Entry aliases bound by enclosing For each shapes on this path. */
+  bound: ReadonlySet<string>;
   repeat: RepeatState | null;
   parallelDepth: number;
   reachable: boolean;
@@ -76,6 +79,21 @@ export function checkGraph(graph: SavedGraph, context: GraphCheckContext): Graph
   const problems: GraphProblem[] = [];
   const maxDepth = context.maxDepth ?? 3;
 
+  /** The ends of each called graph, by the graphs that lead to it. */
+  const endsOfCalled = new Map<string, Set<string>>();
+
+  /**
+   * A graph that many steps call is walked once for each way that leads to it, and its problems
+   * are told at the first of those steps. Walked again for every step, a graph that calls a
+   * second a thousand times, which calls a third as often, would hold up the daemon for minutes.
+   */
+  function inspectCalled(called: SavedGraph, chain: string[], root: string): Set<string> {
+    const way = [...chain, called.id].join("/");
+    const ends = endsOfCalled.get(way) ?? inspect(called, chain, root);
+    endsOfCalled.set(way, ends);
+    return new Set(ends);
+  }
+
   function inspect(current: SavedGraph, ancestors: string[], root: string): Set<string> {
     const chain = [...ancestors, current.id];
     const ends = new Set<string>();
@@ -84,18 +102,55 @@ export function checkGraph(graph: SavedGraph, context: GraphCheckContext): Graph
       problems.push({ rule, place, reason });
     }
 
-    /** What a check and You report is fixed, so a graph cannot count on more. */
+    /** What a check, a wait and You report is fixed, so a graph cannot count on more. */
     function checkReported({ doer, outcomes, gives }: GraphStep, place: string): void {
-      const isCheck = doer.by === "command" && doer.command.kind === "check";
-      if (isCheck && outcomes.some((word) => word !== "passed")) {
+      const kind = doer.by === "command" ? doer.command.kind : null;
+      const onlyPasses = kind === "check" || kind === "wait";
+      if (onlyPasses && outcomes.some((word) => word !== "passed")) {
         report(
           "C3",
           place,
-          'A check has only one normal outcome. Leave its outcomes empty to use "passed".',
+          `A ${kind} has only one normal outcome. Leave its outcomes empty to use "passed".`,
         );
       }
-      if (gives.length && (isCheck || doer.by === "you")) {
+      if (gives.length && (onlyPasses || doer.by === "you")) {
         report("C15", place, "Only a step that reports values can give them. Leave gives empty.");
+      }
+    }
+
+    function checkCommand(
+      { command, retries }: Extract<GraphStep["doer"], { by: "command" }>,
+      scope: Scope,
+      hasWorktree: boolean,
+    ): void {
+      const { place, above, bound } = scope;
+      if (command.kind === "change" && retries !== 0) {
+        report("K2", place, "Set retries to zero for a change command.");
+      }
+      if (command.kind === "wait") {
+        const target = inspectSignalTarget(command);
+        if (!target.valid) {
+          report(
+            "T6",
+            place,
+            target.reason ?? `Nothing can be waited for by the target "${command.target}".`,
+          );
+        }
+        for (const name of target.references) {
+          if (!bound.has(name) && !above.some((prior) => prior.gives.includes(name))) {
+            report("C15", place, `An earlier step on this path must give the value "${name}".`);
+          }
+        }
+      }
+      if (command.kind === "action" && !context.actions.has(command.action)) {
+        report("C3", place, `Unknown action "${command.action}". Choose an available action.`);
+      }
+      if (command.kind === "action" && command.action === "merge" && !hasWorktree) {
+        report(
+          "C13",
+          place,
+          "Merge requires a graph that changes files and must run outside parallel sides.",
+        );
       }
     }
 
@@ -115,22 +170,7 @@ export function checkGraph(graph: SavedGraph, context: GraphCheckContext): Graph
           );
         }
       }
-      if (doer.by === "command") {
-        const { command, retries } = doer;
-        if (command.kind === "change" && retries !== 0) {
-          report("K2", place, "Set retries to zero for a change command.");
-        }
-        if (command.kind === "action" && !context.actions.has(command.action)) {
-          report("C3", place, `Unknown action "${command.action}". Choose an available action.`);
-        }
-        if (command.kind === "action" && command.action === "merge" && !hasWorktree) {
-          report(
-            "C13",
-            place,
-            "Merge requires a graph that changes files and must run outside parallel sides.",
-          );
-        }
-      }
+      if (doer.by === "command") checkCommand(doer, scope, hasWorktree);
       if (doer.by !== "graph") return troubleFor(step);
       if (step.outcomes.some((word) => word !== DONE_END)) {
         report(
@@ -163,7 +203,7 @@ export function checkGraph(graph: SavedGraph, context: GraphCheckContext): Graph
         report("C9", place, `Saved graph "${doer.graph}" was not found.`);
         return [];
       }
-      const childEnds = inspect(child, chain, `${place}.graph(${child.id})`);
+      const childEnds = inspectCalled(child, chain, `${place}.graph(${child.id})`);
       childEnds.delete(DONE_END);
       // Stopping an inner run does not require an explicit end in its outline.
       childEnds.add("Stopped");
@@ -358,6 +398,7 @@ export function checkGraph(graph: SavedGraph, context: GraphCheckContext): Graph
             // The entry alias is local to the body and is not a list given by a step.
             walk(item.items, {
               ...here,
+              bound: new Set([...scope.bound, item.as]),
               container: "for-each",
               parallelDepth: scope.parallelDepth + 1,
             });
@@ -377,6 +418,7 @@ export function checkGraph(graph: SavedGraph, context: GraphCheckContext): Graph
       place: root,
       container: "graph",
       above: [],
+      bound: new Set(),
       repeat: null,
       parallelDepth: 0,
       reachable: true,

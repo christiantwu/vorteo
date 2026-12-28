@@ -15,11 +15,12 @@ export async function gotoWorkspace(page: Page, workspaceId: string): Promise<vo
 
 // ─── Tab bar queries ───────────────────────────────────────────────────────
 
-/** Wait for the workspace tab bar, or the compact header's tab switcher on phones, to be visible. */
+/** Wait for the workspace tab bar, or the compact header menu trigger on phones, to be visible. */
 export async function waitForTabBar(page: Page): Promise<void> {
   await expect(
     page
       .getByTestId("workspace-tabs-row")
+      .or(page.getByTestId("workspace-header-menu-trigger"))
       .or(page.getByTestId("workspace-tab-switcher-trigger"))
       .filter({ visible: true })
       .first(),

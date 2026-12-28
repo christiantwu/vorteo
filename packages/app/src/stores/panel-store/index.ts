@@ -172,16 +172,20 @@ export const usePanelStore = create<PanelState>()(
     (set) => ({
       supportingCardExpanded: {},
       inlineCardExpanded: {},
-      setSupportingCardExpanded: (kind, update, layout = "sidebar") =>
+      setSupportingCardExpanded: (kind, update, _layout = "sidebar") =>
         set((state) => {
-          const key = layout === "inline" ? "inlineCardExpanded" : "supportingCardExpanded";
-          const current = state[key][kind] ?? SUPPORTING_CARD_DEFAULTS[kind];
+          const current = state.supportingCardExpanded[kind] ?? SUPPORTING_CARD_DEFAULTS[kind];
           const expanded = typeof update === "function" ? update(current) : update;
-          return state[key][kind] === expanded
-            ? state
-            : {
-                [key]: { ...state[key], [kind]: expanded },
-              };
+          if (
+            state.supportingCardExpanded[kind] === expanded &&
+            state.inlineCardExpanded[kind] === expanded
+          ) {
+            return state;
+          }
+          return {
+            supportingCardExpanded: { ...state.supportingCardExpanded, [kind]: expanded },
+            inlineCardExpanded: { ...state.inlineCardExpanded, [kind]: expanded },
+          };
         }),
       cardHeights: {},
       setCardHeight: (key, height) =>
@@ -380,7 +384,7 @@ export const usePanelStore = create<PanelState>()(
     }),
     {
       name: "panel-state",
-      version: 21,
+      version: 22,
       storage: createValidatedPersistStorage(AsyncStorage, PanelPersistedStateSchema),
       migrate: (persistedState, version) => migratePanelState(persistedState, version),
       partialize: (state) => ({

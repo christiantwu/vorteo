@@ -1,9 +1,15 @@
+import { flowBoard } from "./flow-board/ar";
+import { flowChat } from "./flow-chat/ar";
+import { graphFlows } from "./graph-flows/ar";
 import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const ar: TranslationResources = {
   previewStatus: previewStatus.ar,
+  flowBoard,
+  flowChat,
+  graphFlows,
   projectFactory: {
     ...en.projectFactory,
     lean: {
@@ -62,6 +68,7 @@ export const ar: TranslationResources = {
   vorteoSetup: en.vorteoSetup,
   // Draft English until the wording is approved, then translated.
   automaticPrimary: en.automaticPrimary,
+  accountOrderFloor: en.accountOrderFloor,
   paneFind: {
     connectionFailure: "تعذر البحث في هذه المحادثة. تحقق من الاتصال بالمضيف وأعد المحاولة.",
     historyChangedFailure: "تغيّرت المحادثة أثناء البحث. أعد البحث.",
@@ -127,7 +134,7 @@ export const ar: TranslationResources = {
       daemonClientUnavailable: "عميل Daemon غير متوفر",
       daemonClientDisconnected: "تم قطع اتصال عميل Daemon",
       noFileFound: "لم يتم العثور على ملف لـ{{token}}",
-      folderOutsideWorkspace: "{{path}} خارج مساحة العمل هذه",
+      folderOutsideWorkspace: "{{path}} خارج هذه المحادثة",
       unexpectedDictationError: "حدث خطأ غير متوقع أثناء معالجة الإملاء.",
       hostConnectionLost: "انقطع الاتصال بالمضيف. حاول مرة أخرى بعد إعادة الاتصال.",
       hostRequestTimeout: "لم يستجب المضيف في الوقت المحدد. تحقق من الاتصال وحاول مرة أخرى.",
@@ -148,13 +155,13 @@ export const ar: TranslationResources = {
       close: "إغلاق القائمة",
     },
     commandCenter: {
-      placeholder: "ابحث في الأوامر والملفات ومساحات العمل والوكلاء...",
+      placeholder: "ابحث في الأوامر والملفات والمحادثات...",
       filePlaceholder: "البحث في الملفات...",
       searchingFiles: "جارٍ البحث في الملفات...",
       noMatches: "لا توجد مباريات",
       actions: "الإجراءات",
       files: "الملفات",
-      workspaces: "مساحات العمل",
+      workspaces: "المحادثات ذات المستوى الأعلى",
       agents: "المحادثات",
       newAgent: "محادثة جديدة",
       open: "فتح {{name}}",
@@ -290,6 +297,7 @@ export const ar: TranslationResources = {
     },
   },
   agentControls: {
+    offline: "أعد الاتصال بهذه البيئة لاختيار ملف تعريف",
     provider: {
       fallback: "مزود",
       select: "حدد مزود الوكيل",
@@ -314,6 +322,22 @@ export const ar: TranslationResources = {
       title: "وضع",
       searchPlaceholder: "أوضاع البحث...",
       selectWithValue: "حدد وضع الوكيل ({{value}})",
+    },
+    deleteCheck: {
+      bypass: "يشغّل الأوامر دون سؤال. لكنه يتوقف عند عمليات الحذف التي تبدو خطرة.",
+      label: "Bypass، دون فحص الحذف",
+      description:
+        "يشغّل كل أمر دون سؤال، حتى الأوامر التي تحذف مجلدات كاملة، بما فيها مجلدك الرئيسي.",
+      disconnected: "هذا المضيف غير متصل. أعد المحاولة عند اتصاله.",
+      confirm: {
+        title: "هل تريد إيقاف فحص الحذف؟",
+        risk: "ستشغّل هذه المحادثة كل أمر دون سؤال. يشمل ذلك الأوامر التي تحذف مجلدات كاملة، بما فيها مجلدك الرئيسي. قد لا يمكن استعادة ما يُحذف.",
+        questions: "الأسئلة والموافقات على الخطط والأوامر التي ضبطتها على السؤال دائمًا تظل تصل إليك.",
+        scope: "يسري التغيير على هذه المحادثة فقط. الوكلاء الذين تبدؤهم يستخدمون وضع Bypass العادي.",
+        until:
+          "يبقى الفحص متوقفًا، حتى بعد إعادة التشغيل، إلى أن تغيّر وضع هذه المحادثة أو ملفها الشخصي أو مزوّدها.",
+        action: "إيقاف فحص الحذف",
+      },
     },
     hints: {
       thinking: "وضع التفكير",
@@ -411,6 +435,7 @@ export const ar: TranslationResources = {
     },
     badges: {
       archived: "مؤرشف",
+      finishedHelper: "مساعد أنهى عمله",
       pending: "{{count}}معلق",
       attention: "انتباه",
       hosted: "يستمر بعد إعادة التشغيل",
@@ -992,7 +1017,7 @@ export const ar: TranslationResources = {
     searchPlaceholder: "البحث في الجلسات...",
     scope: {
       host: "الجلسات على {{host}}",
-      workspace: "مساحة العمل هذه",
+      workspace: "هذه المحادثة",
     },
     filters: {
       all: "الجميع",
@@ -1026,15 +1051,15 @@ export const ar: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "جارٍ تحميل مساحة العمل",
+      loading: "جارٍ تحميل المحادثة",
       connecting: "الاتصال",
       hostOffline: "{{hostName}}غير متواجد حالياً",
       cannotReachHost: "لا يمكن الوصول إلى{{hostName}}",
       hostStatus: "حالة Host:{{status}}",
-      needsHostUpgrade: "قم بتحديث مضيفك لاستعادة مساحة العمل هذه",
+      needsHostUpgrade: "قم بتحديث مضيفك لاستعادة هذه المحادثة",
       manageHost: "إدارة المضيف",
       recovery: {
-        archivedTitle: "مساحة العمل مؤرشفة",
+        archivedTitle: "المحادثة مؤرشفة",
         restoreDescription:
           "استعد {{workspaceName}} للعودة إلى وكلائها. ستستخدم شجرة العمل الفرع {{branch}}.",
         restoreWithoutBranchDescription:
@@ -1044,14 +1069,14 @@ export const ar: TranslationResources = {
         keptNamedFiles: "تم الاحتفاظ بملفاتها: {{files}}",
         restoreAction: "استعادة",
         unarchiveAction: "إلغاء الأرشفة",
-        restoringTitle: "جارٍ استعادة مساحة العمل",
+        restoringTitle: "جارٍ استعادة المحادثة",
         restoringAction: "جارٍ الاستعادة...",
-        unavailableTitle: "مساحة العمل غير متاحة",
-        checkFailedTitle: "تعذر التحقق من مساحة العمل",
+        unavailableTitle: "المحادثة غير متاحة",
+        checkFailedTitle: "تعذر التحقق من المحادثة",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "البرامج النصية Workspace",
+      scriptsAccessibility: "البرامج النصية المحادثة",
       copyPath: "نسخ المسار",
       copyBranchName: "نسخ اسم الفرع",
       copied: "تم النسخ",
@@ -1111,7 +1136,7 @@ export const ar: TranslationResources = {
         noVisibleFiles: "لا توجد ملفات مرئية",
       },
       states: {
-        unavailable: "Workspace غير متوفر",
+        unavailable: "المحادثة غير متوفرة",
         loading: "جارٍ تحميل الملفات...",
       },
       errors: {
@@ -1128,12 +1153,12 @@ export const ar: TranslationResources = {
       },
     },
     setup: {
-      updateHost: "حدّث المضيف لعرض تفاصيل إعداد مساحة العمل",
+      updateHost: "حدّث المضيف لعرض تفاصيل إعداد المحادثة",
       descriptor: {
         label: "يثبت",
         completed: "اكتمل الإعداد",
         failed: "فشل الإعداد",
-        workspace: "إعداد Workspace",
+        workspace: "إعداد المحادثة",
         blocked: "تم حظر الإعداد",
       },
       status: {
@@ -1143,20 +1168,20 @@ export const ar: TranslationResources = {
         waiting: "في انتظار إخراج الإعداد",
         blocked: "محظور",
       },
-      waiting: "جارٍ إعداد مساحة العمل...",
+      waiting: "جارٍ إعداد المحادثة...",
       blocked: {
         title: "لم يتم تشغيل الإعداد",
         description:
           "يأتي طلب السحب هذا من {{repository}}، وهو مستودع مختلف. قد يشغّل الإعداد والبرامج النصية تعليمات برمجية لم تراجعها.",
         run: "تشغيل الإعداد",
-        runFailed: "فشل تشغيل إعداد مساحة العمل",
+        runFailed: "فشل تشغيل إعداد المحادثة",
       },
       empty: {
-        noCommands: "لم يتم تشغيل أي أوامر إعداد لمساحة العمل هذه.",
+        noCommands: "لم يتم تشغيل أي أوامر إعداد لهذه المحادثة.",
       },
       accessibility: {
-        noCommands: "لم يتم تشغيل أي أوامر إعداد لمساحة العمل هذه",
-        log: "سجل إعداد Workspace",
+        noCommands: "لم يتم تشغيل أي أوامر إعداد لهذه المحادثة",
+        log: "سجل إعداد المحادثة",
       },
       log: {
         noOutput: "لا يوجد إخراج",
@@ -1165,7 +1190,7 @@ export const ar: TranslationResources = {
     browser: {
       unavailable: {
         title: "المتصفح مخصص لسطح المكتب فقط",
-        subtitle: "افتح مساحة العمل هذه في Electron لاستخدام المتصفح المدمج.",
+        subtitle: "افتح هذه المحادثة في Electron لاستخدام المتصفح المدمج.",
       },
       session: "جلسة المتصفح{{browserId}}",
       controls: {
@@ -1220,15 +1245,15 @@ export const ar: TranslationResources = {
       fallback: {
         newAgent: "محادثة جديدة",
         setup: "يثبت",
-        workspaceSetup: "إعداد Workspace",
+        workspaceSetup: "إعداد المحادثة",
         terminal: "Terminal",
         browser: "المتصفح",
         agent: "محادثة",
-        workspace: "Workspace",
+        workspace: "المحادثة",
       },
       switcher: {
         trigger: "تبديل علامات التبويب (فتح{{count}})",
-        title: "علامات تبويب الـ Workspace",
+        title: "علامات تبويب المحادثة",
         searchPlaceholder: "علامات تبويب البحث",
       },
       menu: {
@@ -1254,7 +1279,7 @@ export const ar: TranslationResources = {
       actions: {
         exitFocusMode: "إنهاء وضع التركيز",
         newTab: "علامة تبويب جديدة",
-        newAgent: "محادثة جديدة",
+        newAgent: "محادثة جديدة في علامة تبويب",
         newTerminal: "محطة جديدة",
         preparingTerminal: "إعداد علامة التبويب المحطة الطرفية",
         preparingTerminalTooltip: "جارٍ تحضير المحطة...",
@@ -1326,24 +1351,24 @@ export const ar: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "إجراءات Workspace",
-        workspaceTools: "أدوات Workspace",
-        workspaceActionsUnhealthy: "إجراءات Workspace، توجد خدمة غير سليمة",
-        workspaceActionsRunning: "إجراءات Workspace، يوجد سكربت قيد التشغيل",
-        workspaceActionsChanged: "إجراءات Workspace، توجد ملفات تم تغييرها",
+        workspaceActions: "إجراءات المحادثة",
+        workspaceTools: "أدوات المحادثة",
+        workspaceActionsUnhealthy: "إجراءات المحادثة، توجد خدمة غير سليمة",
+        workspaceActionsRunning: "إجراءات المحادثة، يوجد سكربت قيد التشغيل",
+        workspaceActionsChanged: "إجراءات المحادثة، توجد ملفات تم تغييرها",
         newAgent: "محادثة جديدة",
         newTerminal: "محطة جديدة",
         newBrowser: "علامة تبويب متصفح جديدة",
         importSession: "جلسة الاستيراد",
-        copyPath: "نسخ مسار مساحة العمل",
+        copyPath: "نسخ مسار المحادثة",
         copyBranchName: "انسخ اسم الفرع",
         showSetup: "إظهار الإعداد",
       },
       toasts: {
-        workspacePathUnavailable: "مسار Workspace غير متاح بعد",
+        workspacePathUnavailable: "مسار المحادثة غير متاح بعد",
         branchNameUnavailable: "اسم الفرع غير متوفر",
-        terminalQueued: "تحضير مساحة العمل، وفتح الوحدة الطرفية عندما تكون جاهزة...",
-        workspacePathCopiedLabel: "مسار Workspace",
+        terminalQueued: "تحضير المحادثة، وفتح الوحدة الطرفية عندما تكون جاهزة...",
+        workspacePathCopiedLabel: "مسار المحادثة",
         branchNameCopiedLabel: "اسم الفرع",
       },
     },
@@ -1359,7 +1384,7 @@ export const ar: TranslationResources = {
         view: "عرض الوحدة الطرفية",
       },
       accessibility: {
-        trigger: "البرامج النصية Workspace",
+        trigger: "البرامج النصية المحادثة",
         openService: "عرض خدمة {{scriptName}}",
         viewTerminal: "عرض محطة{{scriptName}}",
         runScript: "قم بتشغيل البرنامج النصي{{scriptName}}",
@@ -1430,7 +1455,7 @@ export const ar: TranslationResources = {
           success: "تم التحديث",
         },
         archive: {
-          label: "أرشفة مساحة العمل",
+          label: "أرشفة المحادثة",
           pending: "أرشفة...",
           success: "مؤرشف",
         },
@@ -1481,8 +1506,7 @@ export const ar: TranslationResources = {
           updateDirty: "التحديث غير متاح أثناء وجود تغييرات محلية، لذا قم بتنفيذها أو تخزينها أولاً",
           updateCurrent: "التحديث غير متاح لأن هذا الفرع محدث بالفعل باستخدام{{baseRef}}",
           mergePrNoGithub: "دمج PR غير متاح الآن لأن GitHub غير متصل",
-          archiveNotWorktree:
-            "الأرشيف غير متاح هنا لأنه لم يتم إنشاء مساحة العمل هذه كشجرة عمل Vorteo",
+          archiveNotWorktree: "الأرشيف غير متاح هنا لأنه لم يتم إنشاء هذه المحادثة كشجرة عمل Vorteo",
           mergePrNoForge: "دمج {{noun}} غير متاح الآن لأن {{brand}} غير متصل",
           mergePrMissing: "دمج PR غير متاح لأنه لا يوجد طلب سحب حتى الآن",
           mergePrDraft: "دمج PR غير متاح لأن طلب السحب لا يزال مسودة",
@@ -1510,6 +1534,13 @@ export const ar: TranslationResources = {
           title: 'الأرشيف "{{workspaceName}}"؟',
           confirm: "أرشيف",
           cancel: "يلغي",
+          archivedThread: "ستتم أرشفة {{count}} محادثة",
+          archivedThreads: "ستتم أرشفة {{count}} من المحادثات",
+          threadElsewhere: "{{count}} منها في مكان آخر في الشريط الجانبي",
+          threadsElsewhere: "{{count}} منها في مكان آخر في الشريط الجانبي",
+          runningThread: "{{count}} منها قيد التشغيل وسيتم إيقافها",
+          runningThreads: "{{count}} منها قيد التشغيل وسيتم إيقافها",
+          threadsLoading: "لا تزال المحادثات قيد التحميل. ستتم أرشفتها كلها",
           uncommittedChanges: "تغييرات غير ملتزم بها",
           uncommittedChangesWithDiff: "التغييرات غير الملتزم بها ({{diffStat}})",
           addedLine: "تمت إضافة خط{{count}}",
@@ -1570,7 +1601,7 @@ export const ar: TranslationResources = {
         modifiedFile: "معدّل",
         commits: {
           title: "الإيداعات",
-          countLabel: "{{count}} من إيداعات مساحة العمل",
+          countLabel: "{{count}} من الإيداعات في هذه المحادثة",
           noneAhead: "لا توجد إيداعات متقدمة على {{baseRef}} بعد",
           fileDiffEmpty: "لا توجد تغييرات لعرضها",
           fileDiffError: "تعذّر تحميل فروق الملف",
@@ -1582,9 +1613,9 @@ export const ar: TranslationResources = {
       openInEditor: {
         open: "يفتح",
         chooseEditor: "اختر المحرر",
-        openIn: "افتح مساحة العمل في{{target}}",
+        openIn: "افتح المحادثة في{{target}}",
         openFileIn: "Open {{fileName}} in {{target}}",
-        failedOpen: "فشل في فتح مساحة العمل",
+        failedOpen: "فشل في فتح المحادثة",
       },
       pr: {
         actions: {
@@ -1756,12 +1787,77 @@ export const ar: TranslationResources = {
       description: "تحقق من اتصالك وحاول مرة أخرى.",
     },
   },
+  graphRuns: {
+    kind: "تشغيل مخطط",
+    untitled: "تشغيل مخطط",
+    unavailable: "هذا المضيف لا يعرض عمليات تشغيل المخططات.",
+    missing: "لم يعد هذا التشغيل موجودًا على هذا المضيف.",
+    loadFailed: "تعذّر تحميل هذا التشغيل",
+    startedAt: "بدأ {{time}}",
+    endedAt: "انتهى {{time}}",
+    limit: "الحد: {{tokens}} من الرموز. لا يُحسب الاستخدام بعد.",
+    damagedTitle: "سجل هذا التشغيل تالف",
+    damagedDescription: "لا يستطيع المضيف متابعة هذا التشغيل. ما يمكن قراءته معروض أدناه.",
+    openQuestion: "سؤال مفتوح",
+    state: {
+      working: "يعمل",
+      needsInput: "يحتاج إدخالاً",
+      paused: "متوقف مؤقتًا",
+      stopping: "جارٍ الإيقاف",
+      damaged: "تالف",
+      stopped: "تم الإيقاف",
+      stoppedByYou: "أوقفته أنت",
+      stoppedByThread: "أوقفته المحادثة التي بدأته",
+      ended: "انتهى",
+      endedWith: "انتهى: {{end}}",
+      failed: "فشل",
+    },
+    step: {
+      notStarted: "لم يبدأ",
+      waitingForRoom: "بانتظار مكان",
+      done: "تم",
+      doneWith: "تم: {{outcome}}",
+      failedWith: "فشل: {{outcome}}",
+      skipped: "تم التخطي",
+    },
+    doer: {
+      you: "أنت",
+      thread: "محادثة: {{name}}",
+      command: "أمر: {{name}}",
+      graph: "مخطط: {{name}}",
+    },
+    group: {
+      choose: "اختيار مسار",
+      path: "إذا كان {{outcome}}",
+      repeat: "تكرار",
+      repeatUpTo: "تكرار، حتى {{limit}} محاولات",
+      repeatTry: "تكرار، المحاولة {{number}} من {{limit}}",
+      together: "معًا",
+      forEach: "لكل عنصر: {{name}}",
+      eachOne: "كل عنصر",
+      end: "النهاية: {{name}}",
+      taken: "المسار المتّبع",
+      notTaken: "لم يُتّبع",
+    },
+    stop: {
+      action: "إيقاف",
+      title: "إيقاف {{name}}؟",
+      message: "ستتوقف أيضًا المحادثات التي تعمل على خطواته. لا يمكن استئناف تشغيل تم إيقافه.",
+      confirm: "إيقاف التشغيل",
+      keep: "متابعة",
+      failed: "تعذّر إيقاف هذا التشغيل: {{reason}}",
+      noReason: "لم يذكر المضيف سببًا.",
+    },
+  },
   sidebar: {
     factoryCard: en.sidebar.factoryCard,
+    questions: en.sidebar.questions,
     threadFamily: en.sidebar.threadFamily,
     statusGroupAccessibility: "مجموعة {{label}}",
     statusBucket: {
       unfinished: "غير مكتمل",
+      stalled: "متوقف بلا نشاط",
+      failedSeen: "فشل، تم الإبلاغ عنه",
       needsInput: "تحتاج إدخالاً",
       failed: "فشل",
       readyToReview: "جاهزة للمراجعة",
@@ -1778,7 +1874,7 @@ export const ar: TranslationResources = {
       show: "عرض {{count}} من المحادثات",
       hide: "إخفاء المحادثات",
       untitled: "محادثة بلا عنوان",
-      foldHint: "{{count}} من المحادثات. اضغط على العدد لعرضها تحت مساحة العمل هذه.",
+      foldHint: "{{count}} من المحادثات. اضغط على العدد لعرضها تحت هذه المحادثة.",
       openQuestions: "{{count}} من الأسئلة المفتوحة",
       migratedFromDevBadge: "مستوردة",
       migratedFromDevTooltip: "محادثة مستوردة",
@@ -1794,7 +1890,7 @@ export const ar: TranslationResources = {
       undoArchive: "التراجع عن الأرشفة",
     },
     display: {
-      showBackground: "إظهار مساحات العمل في الخلفية",
+      showBackground: "إظهار المحادثات في الخلفية",
       trigger: "تفضيلات العرض",
       viewPreferences: "تفضيلات العرض",
       heading: "العرض",
@@ -1803,7 +1899,7 @@ export const ar: TranslationResources = {
         created: "تاريخ الإنشاء",
         manual: "يدوي",
         lastPrompt: "آخر طلب",
-        updateHost: "حدّث المضيفين لترتيب مساحات العمل",
+        updateHost: "حدّث المضيفين لترتيب المحادثات",
       },
       grouping: {
         label: "التجميع",
@@ -1845,11 +1941,18 @@ export const ar: TranslationResources = {
     },
     filterEmpty: {
       title: "لا توجد مساحات عمل مطابقة",
-      description: "غيّر عوامل تصفية الشريط الجانبي أو امسحها لعرض مساحات العمل.",
+      description: "غيّر عوامل تصفية الشريط الجانبي أو امسحها لعرض المحادثات.",
       clear: "مسح عوامل التصفية",
     },
     pinned: {
       title: "المثبتة",
+    },
+    listHeader: {
+      folders: "المجلدات",
+      showPinned: "إظهار المثبتة",
+      hidePinned: "إخفاء المثبتة",
+      showStatus: "العرض حسب الحالة",
+      showFolders: "إظهار المجلدات",
     },
     host: {
       noHost: "لا مضيف",
@@ -1893,7 +1996,7 @@ export const ar: TranslationResources = {
         collapse: "طي {{name}}",
         expand: "توسيع {{name}}",
         newFolder: "مجلد جديد",
-        newWorkspaceFolder: "مجلد جديد لمساحات العمل",
+        newWorkspaceFolder: "مجلد جديد للمحادثات",
         newSubfolder: "مجلد جديد بداخله",
         rename: "إعادة تسمية المجلد",
         delete: "حذف المجلد",
@@ -1940,7 +2043,7 @@ export const ar: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "Host غير متصل",
-        removeFailed: "فشل في إزالة بعض مساحات العمل",
+        removeFailed: "فشل في إزالة بعض المحادثات",
         updateHostToRemove: "قم بتحديث Host لإزالة المشاريع.",
       },
       empty: {
@@ -1963,41 +2066,41 @@ export const ar: TranslationResources = {
         pending: "قيد الانتظار: {{count}}",
       },
       actions: {
-        menu: "إجراءات Workspace",
+        menu: "إجراءات المحادثة",
         newWorkspace: "مساحة عمل جديدة",
         showMore: "عرض المزيد",
         showLess: "عرض أقل",
         createWorkspaceFor: "قم بإنشاء مساحة عمل جديدة لـ{{projectName}}",
         copyPath: "نسخ المسار",
         copyBranchName: "انسخ اسم الفرع",
-        rename: "إعادة تسمية مساحة العمل",
+        rename: "إعادة تسمية المحادثة",
         pin: "تثبيت في الأعلى",
         unpin: "إلغاء التثبيت",
         archive: "أرشيف",
-        archiveWorkspace: "أرشفة مساحة العمل",
+        archiveWorkspace: "أرشفة المحادثة",
         hideFromSidebar: "إخفاء من الشريط الجانبي",
         archiving: "أرشفة...",
         hiding: "إخفاء...",
       },
       confirmations: {
-        hideTitle: "إخفاء مساحة العمل؟",
+        hideTitle: "إخفاء المحادثة؟",
         hideMessage:
           'إخفاء "{{workspaceName}}" من الشريط الجانبي؟\n\n لن يتم تغيير الملفات الموجودة على القرص.',
         hideConfirm: "يخفي",
         cancel: "يلغي",
       },
       rename: {
-        title: "إعادة تسمية مساحة العمل",
+        title: "إعادة تسمية المحادثة",
         submit: "إعادة تسمية",
         invalidBranchName: "اسم الفرع غير صالح",
       },
       toasts: {
-        workspacePathUnavailable: "مسار Workspace غير متوفر",
+        workspacePathUnavailable: "مسار المحادثة غير متوفرة",
         pathCopied: "تم نسخ المسار",
         branchNameCopied: "تم نسخ اسم الفرع",
         hostDisconnected: "Host غير متصل",
-        hideFailed: "فشل في إخفاء مساحة العمل",
-        archiveFailed: "فشل في أرشفة مساحة العمل",
+        hideFailed: "فشل في إخفاء المحادثة",
+        archiveFailed: "فشل في أرشفة المحادثة",
       },
     },
   },
@@ -2255,7 +2358,7 @@ export const ar: TranslationResources = {
     openPath: "فتح المسار",
   },
   branchSwitcher: {
-    triggerTooltip: "تبديل فرع مساحة العمل",
+    triggerTooltip: "تبديل فرع المحادثة",
     currentBranch: "الفرع الحالي:{{branchName}}. اضغط لتبديل الفرع.",
     placeholder: "تبديل الفرع...",
     searchPlaceholder: "تصفية الفروع...",
@@ -2273,7 +2376,7 @@ export const ar: TranslationResources = {
     stashRestored: "تمت استعادة التغييرات المخفية",
   },
   agentAutocomplete: {
-    searchingWorkspace: "جارٍ البحث في مساحة العمل...",
+    searchingWorkspace: "جارٍ البحث في المحادثة...",
     loadingCommands: "جارٍ تحميل الأوامر...",
     noFiles: "لم يتم العثور على ملفات أو أدلة",
     noCommands: "لم يتم العثور على أي أوامر",
@@ -2299,8 +2402,8 @@ export const ar: TranslationResources = {
       failedOpenProject: "فشل في فتح المشروع",
       selectModel: "اختر نموذجا",
       hostDisconnected: "Host غير متصل",
-      pendingRequired: "لا يوجد إعداد معلق لمساحة العمل",
-      composerStateRequired: "مطلوب حالة مؤلف إعداد Workspace",
+      pendingRequired: "لا يوجد إعداد معلق للمحادثة",
+      composerStateRequired: "مطلوب حالة مؤلف إعداد المحادثة",
     },
   },
   onboarding: {
@@ -2427,8 +2530,9 @@ export const ar: TranslationResources = {
       initialPromptRequired: "مطلوب موجه الأولي",
       noProviders: "لا يوجد موفري خدمة متاحين على المضيف المحدد",
       modelDefaultsLoading: "لا يزال يتم تحميل الإعدادات الافتراضية للنموذج",
+      waitingForModels: "ستُرسل رسالتك عند انتهاء تحميل النماذج.",
       noModelAvailable: "لا يوجد نموذج متاح للموفر المحدد",
-      workspaceDirectoryNotFound: "لم يتم العثور على دليل Workspace",
+      workspaceDirectoryNotFound: "لم يتم العثور على دليل المحادثة",
       hostDisconnected: "Host غير متصل",
     },
   },
@@ -2666,8 +2770,6 @@ export const ar: TranslationResources = {
       parentAgent: "المشرف",
       openParent: "فتح الوكيل الأصلي",
     },
-    title: "السلاسل",
-    currentThread: "الحالي",
     pillLabelOne: "سلسلة واحدة",
     pillLabelMany: "{{count}} سلاسل",
     pillLabelWorking: "{{count}} قيد التشغيل",
@@ -2677,10 +2779,6 @@ export const ar: TranslationResources = {
     pillLabelNeedsInputOne: "واحد يحتاج إدخالاً",
     pillLabelNeedsInputMany: "{{count}} تحتاج إدخالاً",
     pillLabelReadyToReview: "{{count}} جاهزة للمراجعة",
-    detachAction: "فصل {{label}}",
-    detachTooltip: "فصل الوكيل الفرعي",
-    archiveAction: "أرشيف{{label}}",
-    archiveTooltip: "أرشفة الوكيل الفرعي",
     archiveFinishedAction: "مسح المكتمل",
   },
   backgroundWork: {
@@ -2736,7 +2834,7 @@ export const ar: TranslationResources = {
           source: "المصدر",
         },
       },
-      directoryMissing: "لم يتم العثور على دليل Workspace.",
+      directoryMissing: "لم يتم العثور على دليل المحادثة.",
       loading: "جارٍ تحميل الملف...",
       noPreview: "لا تتوفر معاينة",
       binaryPreviewUnavailable: "المعاينة الثنائية غير متاحة",
@@ -2770,15 +2868,15 @@ export const ar: TranslationResources = {
     },
     files: {
       label: "الملفات",
-      subtitle: "ملفات مساحة العمل",
-      tooltip: "تصفح ملفات مساحة العمل",
+      subtitle: "ملفات المحادثة",
+      tooltip: "تصفح ملفات المحادثة",
       chooseFile: "اختر ملفًا",
     },
     sharedFiles: {
       incomplete: "تعذرت قراءة سجل بعض المحادثات.",
       label: "الملفات المشتركة",
-      subtitle: "الملفات المشتركة في مساحة العمل هذه",
-      tooltip: "تصفح الملفات المشتركة في محادثات مساحة العمل هذه",
+      subtitle: "الملفات المشتركة في هذه المحادثة",
+      tooltip: "تصفح الملفات المشتركة في هذه المحادثة",
       filterLabel: "النوع",
       filterAll: "الكل",
       filterImages: "الصور",
@@ -2813,7 +2911,7 @@ export const ar: TranslationResources = {
       commitSubtitle: "فروقات الالتزام",
       uncommittedSubtitle: "تغييرات غير ملتزم بها",
       baseSubtitle: "مقارنة مع {{baseRef}}",
-      directoryMissing: "لم يتم العثور على دليل Workspace.",
+      directoryMissing: "لم يتم العثور على دليل المحادثة.",
       empty: "لا توجد تغييرات",
       loadError: "فشل تحميل الفروقات",
       capabilityMissing: "حدّث المضيف لعرض فروقات الالتزامات.",
@@ -2954,7 +3052,7 @@ export const ar: TranslationResources = {
       sending: "جارٍ إرسال الملاحظات ({{count}})",
       chooseAgent: "اختر محادثة",
       sent: "تم إرسال الملاحظات إلى {{recipient}}",
-      "no-agents": "افتح علامة تبويب وكيل في مساحة العمل هذه لإرسال الملاحظات.",
+      "no-agents": "افتح علامة تبويب محادثة هنا لإرسال الملاحظات.",
       disconnected: "اتصل بالمضيف لإرسال الملاحظات.",
       "no-context": "لم تعد التعليقات المحفوظة تتطابق مع هذا الفرق.",
       failed: "تعذر إرسال الملاحظات. حاول مرة أخرى.",
@@ -3186,7 +3284,7 @@ export const ar: TranslationResources = {
       agents: "Agents",
       metadata: "البيانات الوصفية",
       voice: "الصوت",
-      workspaces: "Workspaces",
+      workspaces: "المحادثات",
       providers: "مقدمي الخدمات",
       usage: "الاستخدام",
       terminals: "Terminals",
@@ -3197,12 +3295,12 @@ export const ar: TranslationResources = {
     metadataGeneration: {
       title: "تسمية المحادثات تلقائيًا",
       description:
-        "اختر النموذج الذي يستخدمه Vorteo لعناوين مساحات العمل وأسماء الفروع ورسائل الالتزام ومسودات طلبات السحب",
+        "اختر النموذج الذي يستخدمه Vorteo لعناوين المحادثات وأسماء الفروع ورسائل الالتزام ومسودات طلبات السحب",
       selection: "اختيار النموذج",
       automatic: "تلقائي",
       preferred: "يدوي",
       automaticHint:
-        "يسمّي Haiku محادثات Claude باستخدام حساب المحادثة نفسها. تحتفظ المحادثات الأخرى بسطرها الأول. يستخدم عنوان مساحة العمل الجديدة واسم الفرع حساب المحادثة الأولى.",
+        "يسمّي Haiku محادثات Claude باستخدام حساب المحادثة نفسها. تحتفظ المحادثات الأخرى بسطرها الأول. يستخدم عنوان المحادثة الجديدة واسم الفرع حساب المحادثة الأولى.",
       preferredHint:
         "تكتب النماذج التي أعددتها الأسماء والبيانات الوصفية للمحادثات في جميع الحسابات. تستخدم التسمية التلقائية للمحادثات النماذج التي يمكنها العمل دون أدوات فقط.",
       model: "النموذج",
@@ -3550,7 +3648,7 @@ export const ar: TranslationResources = {
       },
       sections: {
         general: "عام",
-        workspaces: "المشاريع ومساحات العمل",
+        workspaces: "المشاريع والمحادثات",
         tabsPanes: "علامات التبويب والأجزاء",
         layout: "التخطيط",
         agentInput: "إدخال Agent",
@@ -3560,13 +3658,13 @@ export const ar: TranslationResources = {
         openProject: "مشروع مفتوح",
         newWorkspace: "مساحة عمل جديدة",
         newWorktree: "شجرة عمل جديدة",
-        archiveWorkspace: "أرشفة مساحة العمل",
+        archiveWorkspace: "أرشفة المحادثة",
         newTab: "علامة تبويب جديدة",
         closeCurrentTab: "إغلاق علامة التبويب الحالية",
-        jumpToWorkspace: "انتقل إلى مساحة العمل",
+        jumpToWorkspace: "انتقل إلى المحادثة",
         jumpToTab: "انتقل إلى علامة التبويب",
-        previousWorkspace: "مساحة العمل السابقة",
-        nextWorkspace: "مساحة العمل التالية",
+        previousWorkspace: "المحادثة السابقة",
+        nextWorkspace: "المحادثة التالية",
         previousTab: "علامة التبويب السابقة",
         nextTab: "علامة التبويب التالية",
         splitPaneRight: "تقسيم الجزء الأيمن",
@@ -3673,7 +3771,7 @@ export const ar: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "my-workspace",
+          workspaceName: "my-thread",
         },
       },
       notFound: "لم يتم العثور على Host",
@@ -3782,9 +3880,13 @@ export const ar: TranslationResources = {
           title: "العثور على الأسئلة المكتوبة في الرد",
           hint: "معطّل افتراضيًا. عندما يسألك وكيل شيئًا في رده فقط، يُضاف السؤال إلى الأسئلة المفتوحة. يستهلك ذلك استدعاءً قصيرًا واحدًا للنموذج على الأكثر في كل دور.",
         },
+        bypassApprovals: {
+          title: "الموافقة على الأوامر غير الضارة في وضع Bypass",
+          hint: "مفعّل افتراضيًا. يوقف Claude Code أحيانًا أمرًا لا يستطيع قراءته بالكامل. إذا لم يكن فيه ما يحذف شيئًا، فإنه يعمل وتُسجَّل الموافقة في المحادثة. الأوامر التي قد تحذف تظل تطلب موافقتك.",
+        },
       },
       workspaces: {
-        unavailable: "Connect to this host to manage workspaces",
+        unavailable: "اتصل بهذا المضيف لإدارة المحادثات",
       },
       terminalProfiles: {
         unavailable: "Connect to this host to manage terminal profiles",
@@ -4021,13 +4123,13 @@ export const ar: TranslationResources = {
           "هذا المشروع مخصص لتطوير تثبيت Vorteo هذا. يعتمد على النسخة المصدرية التي بُني منها التثبيت، ويحتوي أيضًا على مساحات عمل الصيانة التي يديرها البرنامج الخفي، مثل Vorteo :: Mechanic. يعيد البرنامج الخفي إنشاءه ويعتمد عليه، لذا لا يمكن إزالته أو إعادة تسميته.",
       },
       readFailures: {
-        invalidTitle: "تعذر تحليل paseo.json",
+        invalidTitle: "تعذر تحليل {{file}}",
         invalidDescription: "قم بإصلاح الملف على القرص، ثم أعد تحميله.",
         missingTitle: "هذا المضيف ليس لديه هذا المشروع",
         missingSingleHost: "المضيف المحدد ليس لديه سجل لهذا المشروع.",
-        transportTitle: "تعذر تحميل paseo.json",
+        transportTitle: "تعذر تحميل {{file}}",
         transportFallback: "المضيف لم يستجب.",
-        failedTitle: "تعذر تحميل paseo.json",
+        failedTitle: "تعذر تحميل {{file}}",
         failedDescription: "أعد التحميل للمحاولة مرة أخرى.",
       },
       worktree: {
@@ -4037,7 +4139,7 @@ export const ar: TranslationResources = {
         docsTooltip: "راجع المستندات لمزيد من التفاصيل ومتغيرات البيئة المتاحة لهذه الأوامر",
         setup: "يثبت",
         setupAccessibility: "أوامر إعداد شجرة العمل",
-        uncommittedTitle: "ثبّت تغييرات paseo.json",
+        uncommittedTitle: "ثبّت تغييرات {{file}}",
         uncommittedDescription:
           "تستخدم أشجار العمل الجديدة نص الإعداد البرمجي من الفرع الأساسي الذي تحدده.",
         teardown: "هدم",
@@ -4081,8 +4183,8 @@ export const ar: TranslationResources = {
       },
       writeFailures: {
         staleTitle: "تم تغيير التكوين على القرص",
-        staleDescription: "أعد التحميل لجلب أحدث ملف paseo.json قبل الحفظ.",
-        failedTitle: "تعذر حفظ paseo.json",
+        staleDescription: "أعد التحميل لجلب أحدث ملف {{file}} قبل الحفظ.",
+        failedTitle: "تعذر حفظ {{file}}",
         failedDescription: "حاول مرة أخرى، أو أعد تحميل الإصدار الأحدث من القرص.",
       },
       actions: {

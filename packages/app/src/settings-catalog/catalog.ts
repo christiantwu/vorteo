@@ -58,8 +58,6 @@ export interface SettingsAvailability {
   requiresInstallation?: boolean;
   /** Lab installations only: the tools for developing Vorteo itself. */
   labOnly?: boolean;
-  /** A screen that names projects: offered only while "Show project screens" is on. */
-  projectScreensOnly?: boolean;
   /** Replaced by an installation-wide page when an installation exists. */
   withoutInstallation?: boolean;
   /** Only while a connected host advertises `features.sharing`: its owner switched sharing on. */
@@ -272,7 +270,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDefinition[] = [
     id: "system",
     group: "System",
     label: "Host & Updates",
-    subtitle: "Health · Updates · Restarts · Host info",
+    subtitle: "Health · Updates · Restarts · Storage",
     keywords: [
       "system",
       "host",
@@ -283,6 +281,9 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDefinition[] = [
       "name",
       "time zone",
       "maintenance",
+      "storage",
+      "worktrees",
+      "cleanup",
       "advanced",
     ],
   },
@@ -364,14 +365,6 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     requiresHost: true,
   },
   {
-    id: "workspaces.projects",
-    section: "projects",
-    label: "Projects",
-    legacySlugs: ["workspaces.projects", "projects"],
-    requiresHost: true,
-    projectScreensOnly: true,
-  },
-  {
     // Opens the Bring in conversations sheet; conversations land in projects, so it sits by them.
     id: "workspaces.importConversations",
     section: "projects",
@@ -395,12 +388,13 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     requiresHost: true,
   },
   {
-    // The one switch that brings the screens naming projects back, while folders stand in.
-    id: "workspaces.projectScreens",
+    id: "workspaces.moveProjects",
     section: "projects",
-    label: "Project screens",
+    label: "Projects without a folder",
+    // The Projects list and the project screens' switch were here; their links still lead here.
+    legacySlugs: ["workspaces.projects", "projects", "workspaces.projectScreens"],
     requiresHost: true,
-    keywords: ["projects", "folders", "repositories", "group by project", "project picker"],
+    keywords: ["projects", "repositories", "folders", "move", "migrate"],
   },
   {
     id: "sharing.people",
@@ -582,6 +576,24 @@ export const SETTINGS_PANES: readonly SettingsPaneDefinition[] = [
     keywords: ["status", "health", "restart", "update", "daemon", "host", "dev", "upstream"],
   },
   {
+    // On-demand worktree storage report and owner-selected cleanup. Never automatic.
+    id: "system.storage",
+    section: "system",
+    label: "Storage",
+    legacySlugs: ["system.storage", "storage"],
+    requiresHost: true,
+    keywords: [
+      "storage",
+      "disk",
+      "worktrees",
+      "cleanup",
+      "prune",
+      "reclaim",
+      "conversations",
+      "space",
+    ],
+  },
+  {
     id: "general.installation",
     legacySlugs: ["general.installation"],
     section: "system",
@@ -688,14 +700,6 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
     labelKey: "sidebar.help.diagnostics",
     keywords: ["help", "debug", "support", "logs"],
     scope: device,
-  },
-  {
-    id: "general.help.launchTest",
-    pane: "general.about",
-    label: "Test worker launches",
-    hint: "Opens Profiles, where the test checks each profile and account.",
-    keywords: ["help", "launch", "worker", "self-test", "delegation", "refused", "profiles"],
-    scope: installation,
   },
   {
     id: "general.help.discord",
@@ -1386,11 +1390,10 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
   },
   // No per-account "Default profile" rows.
   {
-    id: "workspaces.projects.list",
-    pane: "workspaces.projects",
-    label: "Projects",
-    labelKey: "settings.hostSections.projects",
-    keywords: ["repositories", "folders", "project settings"],
+    id: "workspaces.moveProjects.move",
+    pane: "workspaces.moveProjects",
+    label: "Move projects into folders",
+    keywords: ["projects", "repositories", "folders", "migrate"],
     scope: installation,
   },
   {
@@ -1423,13 +1426,6 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
     hint: "Keep a workspace out of a shared folder's audience.",
     keywords: ["private", "hide", "stop sharing", "shared folder"],
     scope: environment,
-  },
-  {
-    id: "workspaces.projectScreens.show",
-    pane: "workspaces.projectScreens",
-    label: "Show project screens",
-    keywords: ["projects", "folders", "repositories", "project picker", "group by project"],
-    scope: device,
   },
 
   // Environments
@@ -1586,6 +1582,15 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
     scope: environment,
   },
   {
+    id: "system.overview.bypassApprovals",
+    pane: "system.overview",
+    label: "Approve harmless commands in Bypass mode",
+    labelKey: "settings.host.agents.bypassApprovals.title",
+    hint: "On by default. Commands that delete still ask you.",
+    keywords: ["permission", "approval", "prompt", "bypass", "shell", "delete", "rm"],
+    scope: environment,
+  },
+  {
     id: "maintenance.installation.access",
     pane: "maintenance.installation",
     label: "Installation owner",
@@ -1687,6 +1692,14 @@ export const SETTINGS_ENTRIES: readonly SettingsEntryDefinition[] = [
     requiresInstallation: true,
     scope: installation,
   },
+  {
+    id: "system.storage.cleanup",
+    pane: "system.storage",
+    label: "Worktree storage",
+    keywords: ["storage", "worktrees", "disk", "cleanup", "delete", "prune", "reclaim"],
+    requiresHost: true,
+    scope: environment,
+  },
 ];
 
 export interface SettingsTarget {
@@ -1726,8 +1739,6 @@ export interface SettingsAvailabilityContext {
   hasInstallation: boolean;
   /** Absent means not a Lab. */
   isLab?: boolean;
-  /** The device's "Show project screens" setting. Absent means off. */
-  projectScreens?: boolean;
   /** Whether a connected host advertises `features.sharing`. Absent means none does. */
   sharing?: boolean;
 }
@@ -1750,7 +1761,6 @@ export function isAvailable(
 /** Screens shown only where the installation or the device has asked for them. */
 function isOptedIn(item: SettingsAvailability, context: SettingsAvailabilityContext): boolean {
   if (item.labOnly && !context.isLab) return false;
-  if (item.projectScreensOnly && !context.projectScreens) return false;
   if (item.sharingOnly && !context.sharing) return false;
   return true;
 }

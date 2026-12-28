@@ -4,14 +4,7 @@ import { Text, View, type GestureResponderEvent } from "react-native";
 import { useTranslation } from "react-i18next";
 import { useStoreWithEqualityFn } from "zustand/traditional";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import {
-  Archive,
-  ChevronDown,
-  ChevronRight,
-  MessageCircleQuestion,
-  Pin,
-  PinOff,
-} from "lucide-react-native";
+import { Archive, ChevronDown, ChevronRight, Pin, PinOff, Workflow } from "lucide-react-native";
 import { StatusMark } from "@/components/status-mark";
 import {
   ContextMenu,
@@ -22,6 +15,8 @@ import {
 } from "@/components/ui/context-menu";
 import type { MenuPageDefinition } from "@/components/ui/dropdown-menu";
 import { isWeb } from "@/constants/platform";
+import { VORTON_INLINE_PILL } from "@/vorton-touch";
+import { useStartTime } from "@/hooks/use-time-ago";
 import {
   useSidebarThreadPinController,
   useThreadPinState,
@@ -38,6 +33,7 @@ import {
   useArchiveAgent,
   usePendingArchiveAgentIds,
 } from "@/hooks/use-archive-agent";
+import { confirmArchiveOverWaitingQuestions } from "@/open-questions/archive-questions";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import {
   commitSidebarArchive,
@@ -49,17 +45,23 @@ import {
 } from "./undoable-archive";
 import { toErrorMessage } from "@/utils/error-messages";
 import type { SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
+import { openGraphRun } from "@/graph-runs/routes";
+import { OpenQuestionCountBadge } from "@/open-questions/workspace-count";
 import { useSessionStore } from "@/stores/session-store";
+import { reportsFinishedTerminals } from "@/workspace-status";
 import { useSidebarThreadFoldStore } from "@/stores/sidebar-thread-fold-store";
 import type { Theme } from "@/styles/theme";
+import { useHasSystemHelpers } from "@/subagents/system-helpers";
 import { useIsDockedChrome } from "@/appearance/shape";
 import { hoverSurface, rowSurface } from "@/styles/hover";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
-import { agentStateWord } from "@/utils/sidebar-agent-state";
-import { STATUS_EXPLANATION } from "./explanations";
+import { threadRowStateWord } from "@/utils/sidebar-agent-state";
+import { startedThreadNote, STATUS_EXPLANATION } from "./explanations";
 import {
+  buildWorkspaceHelperRows,
   buildWorkspaceThreadRows,
   sameWorkspaceThreadRows,
+  threadRowBuilder,
   type WorkspaceThreadRow,
 } from "@/utils/workspace-agent-activity";
 import { useVortonTouch } from "@/vorton-touch";
@@ -69,6 +71,8 @@ import { SidebarDisclosureBody } from "./disclosure-body";
 import { sidebarIndentStyle } from "./indent";
 import { useQuotaHoldSummary } from "@/usage-limit/use-quota-hold-summary";
 import { SidebarLeadingSlot } from "./leading-slot";
+import { ClearSystemHelpersMenuItems } from "./system-helpers";
+import { ThreadDetailLines } from "./thread-detail-lines";
 import {
   ThreadOutlineRow,
   threadOutlineLineStyles,
@@ -78,7 +82,7 @@ import {
 } from "./thread-outline";
 
 /** A workspace folds its threads out only when it has more than one; one thread is its own row. */
-export const MIN_FOLDABLE_THREADS = 2;
+const MIN_FOLDABLE_THREADS = 2;
 
 const NO_ROWS: readonly WorkspaceThreadRow[] = [];
 
@@ -92,37 +96,57 @@ export function useWorkspaceThreadRows(
   workspaceId: string,
 ): readonly WorkspaceThreadRow[] {
   const pending = usePendingArchiveAgentIds(serverId);
+  const docked = useIsDockedChrome();
   return useStoreWithEqualityFn(
     useSessionStore,
     (state) => {
-      const agents = state.sessions[serverId]?.agents;
-      return agents ? buildWorkspaceThreadRows(agents, workspaceId, pending) : NO_ROWS;
+      const session = state.sessions[serverId];
+      if (!session?.agents) return NO_ROWS;
+      const forOwner = !docked && reportsFinishedTerminals(session);
+      return threadRowBuilder(forOwner)(session.agents, workspaceId, pending);
     },
     sameWorkspaceThreadRows,
   );
 }
 
 /**
- * How many threads the workspace would fold out. The count on a row and in its hover card
- * subscribe to this number, not to the rows, so a thread changing title or state leaves them
- * alone.
+ * How many threads the workspace would fold out, with the ones its threads started. The count on a
+ * row and in its hover card subscribe to this number, not to the rows, so a thread changing title
+ * or state leaves them alone.
  */
-export function useWorkspaceThreadCount(serverId: string, workspaceId: string): number {
+function useWorkspaceThreadCount(serverId: string, workspaceId: string): number {
   const pending = usePendingArchiveAgentIds(serverId);
   return useSessionStore((state) => {
     const agents = state.sessions[serverId]?.agents;
-    return agents ? buildWorkspaceThreadRows(agents, workspaceId, pending).length : 0;
+    const own = agents ? buildWorkspaceThreadRows(agents, workspaceId, pending).length : 0;
+    // Started threads are drawn under the workspace's own threads, so without those none show.
+    if (!agents || own === 0) return 0;
+    return own + buildWorkspaceHelperRows(agents, workspaceId, pending).length;
   });
+}
+
+/**
+ * How many threads a workspace row folds out: none for a workspace with one thread, which is its
+ * own row, unless that thread has system sub-agents to show under it.
+ */
+export function useFoldableThreadCount(serverId: string, workspaceId: string): number {
+  const count = useWorkspaceThreadCount(serverId, workspaceId);
+  const pending = usePendingArchiveAgentIds(serverId);
+  const onlyThreadId = useSessionStore((state) => {
+    const agents = count === 1 ? state.sessions[serverId]?.agents : undefined;
+    return agents ? buildWorkspaceThreadRows(agents, workspaceId, pending)[0]?.agentId : undefined;
+  });
+  const hasSystemHelpers = useHasSystemHelpers(serverId, onlyThreadId ?? "");
+  return count >= MIN_FOLDABLE_THREADS || hasSystemHelpers ? count : 0;
 }
 
 const ThemedChevronDown = withUnistyles(ChevronDown);
 const ThemedChevronRight = withUnistyles(ChevronRight);
-const ThemedQuestion = withUnistyles(MessageCircleQuestion);
 const ThemedPin = withUnistyles(Pin);
 const ThemedPinOff = withUnistyles(PinOff);
 const ThemedArchive = withUnistyles(Archive);
+const ThemedWorkflow = withUnistyles(Workflow);
 const mutedColor = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-const warningColor = (theme: Theme) => ({ color: theme.colors.statusWarning });
 const PIN_THREAD_ICON = <ThemedPin size={14} uniProps={mutedColor} />;
 const UNPIN_THREAD_ICON = <ThemedPinOff size={14} uniProps={mutedColor} />;
 const ARCHIVE_THREAD_ICON = <ThemedArchive size={14} uniProps={mutedColor} />;
@@ -133,7 +157,7 @@ const ARCHIVE_THREAD_ICON = <ThemedArchive size={14} uniProps={mutedColor} />;
  */
 export function WorkspaceThreadFoldToggle({ workspace }: { workspace: SidebarWorkspaceEntry }) {
   const { t } = useTranslation();
-  const count = useWorkspaceThreadCount(workspace.serverId, workspace.workspaceId);
+  const count = useFoldableThreadCount(workspace.serverId, workspace.workspaceId);
   const open = useSidebarThreadFoldStore((state) =>
     state.openWorkspaceKeys.has(workspace.workspaceKey),
   );
@@ -148,8 +172,11 @@ export function WorkspaceThreadFoldToggle({ workspace }: { workspace: SidebarWor
   );
   const handlePressIn = useCallback((event: GestureResponderEvent) => event.stopPropagation(), []);
   const accessibilityState = useMemo(() => ({ expanded: open }), [open]);
-  if (count < MIN_FOLDABLE_THREADS) return null;
-  const label = open ? t("sidebar.threads.hide") : t("sidebar.threads.show", { count });
+  if (count === 0) return null;
+  let label = open ? t("sidebar.threads.hide") : t("sidebar.threads.show", { count });
+  if (count === 1) {
+    label = t(open ? "sidebar.threadFamily.hideSystem" : "sidebar.threadFamily.showSystem");
+  }
   const Caret = open ? ThemedChevronDown : ThemedChevronRight;
   return (
     <Tooltip enabledOnMobile={false}>
@@ -175,7 +202,10 @@ export function WorkspaceThreadFoldToggle({ workspace }: { workspace: SidebarWor
   );
 }
 
-/** The threads folded out under a workspace row, one line each. */
+/**
+ * The threads folded out under a workspace row, one line each, with the threads each one started
+ * under it. No other list shows those on a Host that does not file threads in folders.
+ */
 export function WorkspaceThreadLines({
   workspace,
   indentLevel = 0,
@@ -192,13 +222,14 @@ export function WorkspaceThreadLines({
 }) {
   const threadRows = useWorkspaceThreadRows(workspace.serverId, workspace.workspaceId);
   const rows = useThreadRowsInOrder(workspace.serverId, threadRows);
+  const count = useFoldableThreadCount(workspace.serverId, workspace.workspaceId);
   const open = useSidebarThreadFoldStore((state) =>
     state.openWorkspaceKeys.has(workspace.workspaceKey),
   );
   // Thread rows as marks: each line sits on a tree line, lit for the thread on screen, with its
   // state as a mark alone and its helpers as an outline below.
   const glyphs = useLayoutSetting("sidebarRows") === "mark";
-  if (rows.length < MIN_FOLDABLE_THREADS) return null;
+  if (count === 0) return null;
   const Lines = glyphs ? OutlinedThreadLines : StockThreadLines;
   return (
     <SidebarDisclosureBody expanded={open}>
@@ -206,6 +237,7 @@ export function WorkspaceThreadLines({
         <Lines
           workspace={workspace}
           rows={rows}
+          unfolded={count === 1}
           indentLevel={indentLevel + 1}
           onBeforeNavigate={onBeforeNavigate}
         />
@@ -217,27 +249,20 @@ export function WorkspaceThreadLines({
 interface ThreadLinesProps {
   workspace: SidebarWorkspaceEntry;
   rows: readonly WorkspaceThreadRow[];
+  /** Each line starts unfolded: the workspace folds out only for what is under its one thread. */
+  unfolded: boolean;
   indentLevel: number;
   onBeforeNavigate?: () => void;
 }
 
-/** The stock lines. They mark no thread as open, so they read nothing about the open thread. */
-function StockThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: ThreadLinesProps) {
-  const openThread = useOpenThread(workspace);
-  return rows.map((row) => (
-    <WorkspaceThreadLine
-      key={row.agentId}
-      serverId={workspace.serverId}
-      row={row}
-      indentLevel={indentLevel}
-      selected={openThread.agentId === row.agentId}
-      onBeforeNavigate={onBeforeNavigate}
-    />
-  ));
-}
-
-/** The lines as an outline; only these follow which thread is on screen. */
-function OutlinedThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }: ThreadLinesProps) {
+/** The lines with their state in words. They hang off no tree line. */
+function StockThreadLines({
+  workspace,
+  rows,
+  unfolded,
+  indentLevel,
+  onBeforeNavigate,
+}: ThreadLinesProps) {
   const openThread = useOpenThread(workspace);
   return rows.map((row) => (
     <ThreadOutlineRow
@@ -247,6 +272,45 @@ function OutlinedThreadLines({ workspace, rows, indentLevel, onBeforeNavigate }:
       agentId={row.agentId}
       indentLevel={indentLevel}
       open={openThread}
+      unfoldedAtFirst={unfolded}
+      rail={false}
+      onBeforeNavigate={onBeforeNavigate}
+    >
+      {({ lit, disclosure }) => (
+        <View style={styles.stockLine}>
+          <WorkspaceThreadLine
+            serverId={workspace.serverId}
+            row={row}
+            indentLevel={indentLevel}
+            selected={lit}
+            disclosure={disclosure}
+            rowOwnsSurface
+            onBeforeNavigate={onBeforeNavigate}
+          />
+        </View>
+      )}
+    </ThreadOutlineRow>
+  ));
+}
+
+/** The lines as an outline, each on its tree line. */
+function OutlinedThreadLines({
+  workspace,
+  rows,
+  unfolded,
+  indentLevel,
+  onBeforeNavigate,
+}: ThreadLinesProps) {
+  const openThread = useOpenThread(workspace);
+  return rows.map((row) => (
+    <ThreadOutlineRow
+      key={row.agentId}
+      serverId={workspace.serverId}
+      workspaceId={workspace.workspaceId}
+      agentId={row.agentId}
+      indentLevel={indentLevel}
+      open={openThread}
+      unfoldedAtFirst={unfolded}
       onBeforeNavigate={onBeforeNavigate}
     >
       {({ lit, disclosure }) => (
@@ -298,6 +362,8 @@ export function useSidebarArchiveThreadAction({
       // Interrupting work needs the owner's yes.
       const interruptConfirmed = isRunning();
       if (interruptConfirmed && !(await confirmInterrupt())) return;
+      // Questions on the thread or beneath it would leave the list unanswered.
+      if (!(await confirmArchiveOverWaitingQuestions(serverId, [agentId]))) return;
 
       setAgentArchiving({ queryClient, serverId, agentId, isArchiving: true });
       const commitArchive = () =>
@@ -369,7 +435,7 @@ export function PinnedThreadLines({
   );
 }
 
-function PinnedThreadLine({
+export function PinnedThreadLine({
   thread,
   indentLevel,
   onBeforeNavigate,
@@ -389,9 +455,17 @@ function PinnedThreadLine({
       title: thread.title,
       state: thread.state,
       openQuestions: thread.openQuestions,
+      questionsSince: thread.questionsSince,
       enteredAt: new Date(thread.pinnedAt),
     }),
-    [thread.agentId, thread.openQuestions, thread.pinnedAt, thread.state, thread.title],
+    [
+      thread.agentId,
+      thread.openQuestions,
+      thread.pinnedAt,
+      thread.questionsSince,
+      thread.state,
+      thread.title,
+    ],
   );
   return (
     <WorkspaceThreadLine
@@ -520,6 +594,8 @@ export function WorkspaceThreadLine({
     agentId: row.agentId,
     title: resolveAgentLabel(row.title) ?? t("sidebar.threads.untitled"),
   });
+  // A run is neither pinned nor archived, so it has only the menu its list gives it, if any.
+  const hasMenu = contextMenu ? contextMenu.content !== null : row.run === undefined;
   return (
     <ContextMenu onOpenChange={contextMenu?.onOpenChange}>
       <WorkspaceThreadLineBody
@@ -534,6 +610,7 @@ export function WorkspaceThreadLine({
         projectName={projectName}
         quietState={quietState}
         showPinMarker={isPinned && !projectName}
+        hasMenu={hasMenu}
       />
       <ContextMenuContent
         align="start"
@@ -545,6 +622,12 @@ export function WorkspaceThreadLine({
           contextMenu.content
         ) : (
           <>
+            <ClearSystemHelpersMenuItems
+              serverId={serverId}
+              agentId={row.agentId}
+              surface="context"
+              testID={`sidebar-thread-context-clear-system-helpers-${row.agentId}`}
+            />
             {canPin ? (
               <ContextMenuItem
                 leading={isPinned ? UNPIN_THREAD_ICON : PIN_THREAD_ICON}
@@ -595,10 +678,14 @@ function useThreadLineDescription({
     enabled: held,
   });
   const tooltipLabel = quotaSummary?.heading ?? word;
-  const a11yLabel = row.migratedFromDev
-    ? `${title}, ${migratedTooltip}, ${tooltipLabel}`
-    : `${title}, ${tooltipLabel}`;
+  const startTime = useStartTime(runStartedAt(row));
+  const started = startTime.full && t("graphRuns.startedAt", { time: startTime.full });
+  const a11yLabel = [title, row.migratedFromDev && migratedTooltip, tooltipLabel, started]
+    .filter(Boolean)
+    .join(", ");
   const tipParts: string[] = [];
+  if (row.run !== undefined) tipParts.push(t("graphRuns.kind"));
+  if (started) tipParts.push(started);
   if (projectName) tipParts.push(projectName);
   if (quotaSummary?.description) tipParts.push(quotaSummary.description);
   // Waiting and Unfinished look alike at a glance; the tooltip says which one it is.
@@ -609,14 +696,41 @@ function useThreadLineDescription({
   if (row.openQuestions > 0) {
     tipParts.push(t("sidebar.threads.openQuestions", { count: row.openQuestions }));
   }
+  const note = startedThreadNote(row);
+  if (note) tipParts.push(note);
   const description = tipParts.length > 0 ? tipParts.join(" · ") : undefined;
-  return { tooltipLabel, a11yLabel, description };
+  return { tooltipLabel, a11yLabel, description, runStart: startTime.short };
 }
 
 /** An outlined line never prints its state; a quiet stock line prints it only in a docked frame. */
 function showsStateWord(outlined: boolean, quietState: boolean, docked: boolean): boolean {
   if (outlined) return false;
   return docked || !quietState;
+}
+
+/** Tells a run of a graph from a thread. */
+function RunIcon({ row }: { row: WorkspaceThreadRow }) {
+  return row.run === undefined ? null : <ThemedWorkflow size={12} uniProps={mutedColor} />;
+}
+
+/** When a run started, or null for a thread and for a run whose Host does not say. */
+function runStartedAt({ run }: WorkspaceThreadRow): Date | null {
+  const at = run?.startedAt === undefined ? null : new Date(run.startedAt);
+  return at && Number.isFinite(at.getTime()) ? at : null;
+}
+
+/** Tells the runs of one graph apart, which share its name. */
+function RunStart({ row, time }: { row: WorkspaceThreadRow; time: string }) {
+  return time ? (
+    <Text style={styles.word} numberOfLines={1} testID={`sidebar-run-start-${row.agentId}`}>
+      {time}
+    </Text>
+  ) : null;
+}
+
+/** Keeps the 24px fold-toggle box from inflating to 44px on touch web (shifting parent rows right). */
+function disclosureSlotDataSet(docked: boolean) {
+  return docked ? undefined : VORTON_INLINE_PILL;
 }
 
 function WorkspaceThreadLineBody({
@@ -631,6 +745,7 @@ function WorkspaceThreadLineBody({
   projectName,
   quietState,
   showPinMarker,
+  hasMenu,
 }: {
   serverId: string;
   row: WorkspaceThreadRow;
@@ -643,15 +758,17 @@ function WorkspaceThreadLineBody({
   projectName?: string;
   quietState: boolean;
   showPinMarker: boolean;
+  hasMenu: boolean;
 }) {
   // Right click on the web and a long press on touch open the line's menu.
   const menu = useContextMenu();
   const { t } = useTranslation();
   const touch = useVortonTouch();
   const insideHoverCard = useInsideWorkspaceHoverCard();
-  const word = agentStateWord(row.state, t);
+  const word = threadRowStateWord(row, t);
   const title = resolveAgentLabel(row.title) ?? t("sidebar.threads.untitled");
   const wantsYou = threadWantsYou(row.state);
+  const isRun = row.run !== undefined;
   const outlined = lit !== null;
   const docked = useIsDockedChrome();
   const isSelected = outlined ? lit : selected && !docked;
@@ -667,7 +784,7 @@ function WorkspaceThreadLineBody({
   );
   const migratedBadge = t("sidebar.threads.migratedFromDevBadge");
   const migratedTooltip = t("sidebar.threads.migratedFromDevTooltip");
-  const { tooltipLabel, a11yLabel, description } = useThreadLineDescription({
+  const { tooltipLabel, a11yLabel, description, runStart } = useThreadLineDescription({
     serverId,
     row,
     title,
@@ -679,11 +796,12 @@ function WorkspaceThreadLineBody({
   const tooltipDetails = description ? `${tooltipLabel} · ${description}` : tooltipLabel;
   const handlePress = useCallback(() => {
     onBeforeNavigate?.();
-    navigateToAgent({ serverId, agentId: row.agentId });
-  }, [onBeforeNavigate, row.agentId, serverId]);
+    if (isRun) openGraphRun({ serverId, runId: row.agentId });
+    else navigateToAgent({ serverId, agentId: row.agentId });
+  }, [isRun, onBeforeNavigate, row.agentId, serverId]);
   const handleLongPress = useCallback(() => {
-    if (!isWeb) menu.setOpen(true);
-  }, [menu]);
+    if (!isWeb && hasMenu) menu.setOpen(true);
+  }, [hasMenu, menu]);
   const statusMark = (
     <StatusMark
       state={row.state}
@@ -701,6 +819,7 @@ function WorkspaceThreadLineBody({
           aria-expanded={disclosure.chevron === "collapse"}
           onPress={disclosure.onToggle}
           onLongPress={handleLongPress}
+          dataSet={disclosureSlotDataSet(docked)}
           style={styles.disclosureSlot}
           highlightStyle={styles.linePressed}
         >
@@ -720,6 +839,7 @@ function WorkspaceThreadLineBody({
         testID={`sidebar-workspace-thread-${row.agentId}`}
       >
         {disclosure ? null : <View style={styles.markSlot}>{statusMark}</View>}
+        <RunIcon row={row} />
         {outlined ? (
           <FadingSingleLineText
             containerStyle={styles.titleClip}
@@ -742,11 +862,9 @@ function WorkspaceThreadLineBody({
           </View>
         ) : null}
         {row.openQuestions > 0 ? (
-          <View style={styles.questionBadge}>
-            <ThemedQuestion size={12} uniProps={warningColor} />
-            <Text style={styles.questionText}>{row.openQuestions}</Text>
-          </View>
+          <OpenQuestionCountBadge slim count={row.openQuestions} since={row.questionsSince} />
         ) : null}
+        <RunStart row={row} time={runStart} />
         {showPinMarker ? (
           <ThemedPin
             size={12}
@@ -763,7 +881,11 @@ function WorkspaceThreadLineBody({
     </View>
   );
   return (
-    <ContextMenuTrigger contextOnly style={outlined ? styles.outlinedTrigger : undefined}>
+    <ContextMenuTrigger
+      contextOnly
+      enabled={hasMenu}
+      style={outlined ? styles.outlinedTrigger : undefined}
+    >
       {insideHoverCard ? (
         line
       ) : (
@@ -773,12 +895,14 @@ function WorkspaceThreadLineBody({
           <TooltipContent>
             <View style={styles.tip}>
               <StatusMark state={row.state} surface="popover" />
+              <RunIcon row={row} />
               {docked && outlined ? (
                 <TooltipText label={title} description={tooltipDetails} />
               ) : (
                 <TooltipText label={tooltipLabel} description={description} />
               )}
             </View>
+            <ThreadDetailLines serverId={serverId} agentId={row.agentId} state={row.state} />
           </TooltipContent>
         </Tooltip>
       )}
@@ -857,21 +981,11 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foreground,
   },
   outlinedTrigger: { flex: 1, minWidth: 0 },
+  // Takes the row's width beside the helper count, so a long title shortens and its state stays.
+  stockLine: { flex: 1, minWidth: 0 },
   titleClip: {
     flex: 1,
     minWidth: 0,
-  },
-  questionBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 2,
-    paddingHorizontal: theme.spacing[1],
-    borderRadius: theme.borderRadius.md,
-    backgroundColor: theme.colors.statusWarningTint,
-  },
-  questionText: {
-    color: theme.colors.statusWarning,
-    fontSize: theme.fontSize.sm,
   },
   migratedBadge: {
     paddingHorizontal: theme.spacing[1],

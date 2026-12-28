@@ -10,16 +10,26 @@ const MOBILE_VIEWPORT = { width: 390, height: 844 };
 test.use({ viewport: MOBILE_VIEWPORT, deviceScaleFactor: 2 });
 
 async function openTabSwitcher(page: Page) {
-  await page.getByRole("button", { name: /Switch tabs/ }).click();
-  const footer = page.getByRole("button", { name: "New terminal", exact: true });
-  await expect(footer).toBeVisible();
+  await page.getByTestId("workspace-header-menu-trigger").click();
+  const newTerminal = page.getByTestId("workspace-tab-switcher-new-terminal");
+  await expect(newTerminal).toBeVisible();
   // Visibility alone passes while the sheet is still travelling up from below the viewport.
   await expect
     .poll(async () => {
-      const bounds = await footer.boundingBox();
+      const bounds = await newTerminal.boundingBox();
       return bounds ? bounds.y + bounds.height : Number.POSITIVE_INFINITY;
     })
     .toBeLessThanOrEqual(MOBILE_VIEWPORT.height);
+}
+
+async function expectSwitcherTabCount(page: Page, count: number) {
+  await openTabSwitcher(page);
+  await expect(page.locator('[data-testid^="workspace-header-tab-item-"]')).toHaveCount(count);
+  await page
+    .getByRole("button", { name: "Bottom sheet backdrop" })
+    .first()
+    .click({ position: { x: 12, y: 12 } });
+  await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
 }
 
 async function captureScreen(page: Page, testInfo: TestInfo, name: string) {
@@ -28,13 +38,25 @@ async function captureScreen(page: Page, testInfo: TestInfo, name: string) {
 
 async function createTabFromSwitcher(page: Page, kind: "New thread" | "New terminal") {
   await openTabSwitcher(page);
-  await page.getByRole("button", { name: kind, exact: true }).click();
+  const testId =
+    kind === "New thread"
+      ? "workspace-tab-switcher-new-agent"
+      : "workspace-tab-switcher-new-terminal";
+  await page.getByTestId(testId).click();
   await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
 }
 
 async function fetchAgentTitle(client: SeedDaemonClient, agentId: string): Promise<string | null> {
   const result = await client.fetchAgents({ scope: "active" });
   return result.entries.find((entry) => entry.agent.id === agentId)?.agent.title ?? null;
+}
+
+/** A tab named in the open switcher; the phone's header above it names the open tab as well. */
+function switcherTab(page: Page, title: string) {
+  return page
+    .locator('[data-testid^="workspace-header-tab-item-"]')
+    .filter({ hasText: title })
+    .first();
 }
 
 /**
@@ -58,7 +80,7 @@ test.describe("Workspace session rename (compact tab switcher)", () => {
 
     try {
       await openAgentRoute(page, session);
-      await expect(page.getByTestId("workspace-tab-switcher-trigger")).toBeVisible({
+      await expect(page.getByTestId("workspace-header-menu-trigger")).toBeVisible({
         timeout: 30_000,
       });
 
@@ -93,13 +115,13 @@ test.describe("Workspace session rename (compact tab switcher)", () => {
       await renameModalSubmit(page, modalPrefix).click();
 
       await expect(input).toHaveCount(0, { timeout: 15_000 });
-      await expect(page.getByText(renamed, { exact: true })).toBeVisible({
+      await expect(switcherTab(page, renamed)).toBeVisible({
         timeout: 15_000,
       });
-      await expect(page.getByRole("button", { name: /Switch tabs/ })).toHaveText("1");
+      await expect(page.locator('[data-testid^="workspace-header-tab-item-"]')).toHaveCount(1);
       await expect.poll(() => fetchAgentTitle(session.client, session.agentId)).toBe(renamed);
       await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(1);
-      await expect(page.getByText("Rename thread", { exact: true })).toBeHidden();
+      await expect(page.getByTestId(modalPrefix)).toBeHidden();
       await captureScreen(page, testInfo, "renamed-tab-in-switcher");
     } finally {
       await session.cleanup();
@@ -116,29 +138,29 @@ test("switcher footer creates tabs and returns to the existing chat", async ({
   });
   try {
     await openAgentRoute(page, session);
-    await expect(page.getByRole("button", { name: /Switch tabs/ })).toHaveText("1");
+    await expectSwitcherTabCount(page, 1);
 
     await createTabFromSwitcher(page, "New terminal");
-    await expect(page.getByRole("button", { name: /Switch tabs/ })).toHaveText("2");
+    await expectSwitcherTabCount(page, 2);
     await expect(page.getByTestId("terminal-surface").filter({ visible: true })).toHaveCount(1);
     await captureScreen(page, testInfo, "compact-terminal-header");
 
     await createTabFromSwitcher(page, "New thread");
-    await expect(page.getByRole("button", { name: /Switch tabs/ })).toHaveText("3");
+    await expectSwitcherTabCount(page, 3);
     await expect(
       page.getByRole("textbox", { name: "Message agent..." }).filter({ visible: true }),
     ).toHaveCount(1);
     await captureScreen(page, testInfo, "compact-draft-header");
 
     await openTabSwitcher(page);
-    await expect(page.getByText("Existing chat", { exact: true })).toBeVisible();
+    await expect(switcherTab(page, "Existing chat")).toBeVisible();
     await captureScreen(page, testInfo, "switcher-three-tabs");
-    await page.getByText("Existing chat", { exact: true }).click();
+    await switcherTab(page, "Existing chat").click();
     await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: /Switch tabs/ })).toHaveText("3");
+    await expectSwitcherTabCount(page, 3);
 
     await openTabSwitcher(page);
-    await expect(page.getByText("Existing chat", { exact: true })).toBeVisible();
+    await expect(switcherTab(page, "Existing chat")).toBeVisible();
     await page
       .getByRole("button", { name: "Bottom sheet backdrop" })
       .click({ position: { x: 10, y: 10 } });

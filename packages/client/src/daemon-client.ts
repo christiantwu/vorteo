@@ -320,6 +320,7 @@ function compatibleBearerPassword(password: string | null): string | null {
 
 type HelloAuth =
   | { kind: "password"; password: string }
+  | { kind: "desktopCredential"; token: string }
   | { kind: "localCredential"; token: string }
   | { kind: "serviceCredential"; token: string }
   | undefined;
@@ -362,6 +363,7 @@ function authFailureFromLegacyClose(event: unknown): DaemonAuthFailureReason | n
 
 function chooseConnectionAuth(
   config: DaemonClientConfig,
+  desktopCredential: string | undefined,
   localCredential: string | undefined,
 ): { helloAuth: HelloAuth; headers: Record<string, string>; protocols?: string[] } {
   // A service credential travels only in hello. Header bearers admit as owner, so
@@ -373,14 +375,16 @@ function chooseConnectionAuth(
     };
   }
   const password = normalizePassword(config.password);
+  const directCredential = desktopCredential || localCredential;
   let helloAuth: HelloAuth;
-  if (localCredential) helloAuth = { kind: "localCredential", token: localCredential };
+  if (desktopCredential) helloAuth = { kind: "desktopCredential", token: desktopCredential };
+  else if (localCredential) helloAuth = { kind: "localCredential", token: localCredential };
   else if (password) helloAuth = { kind: "password", password };
   const headers: Record<string, string> = {};
-  const compatibleBearer = localCredential ? null : compatibleBearerPassword(password);
+  const compatibleBearer = directCredential ? null : compatibleBearerPassword(password);
   // COMPAT(headerAuth): added in v0.9.1, remove after 2027-03-24.
   if (compatibleBearer) headers.Authorization = `Bearer ${compatibleBearer}`;
-  else if (!localCredential && config.authHeader) headers.Authorization = config.authHeader;
+  else if (!directCredential && config.authHeader) headers.Authorization = config.authHeader;
   return {
     helloAuth,
     headers,
@@ -391,11 +395,14 @@ function chooseConnectionAuth(
 function resolveConnectionAuth(
   config: DaemonClientConfig,
 ): ReturnType<typeof chooseConnectionAuth> | Promise<ReturnType<typeof chooseConnectionAuth>> {
-  const resolution = config.localCredential?.();
-  if (resolution instanceof Promise) {
-    return resolution.then((credential) => chooseConnectionAuth(config, credential));
+  const desktopResolution = config.desktopCredential?.();
+  const localResolution = config.localCredential?.();
+  if (desktopResolution instanceof Promise || localResolution instanceof Promise) {
+    return Promise.all([desktopResolution, localResolution]).then(([desktop, local]) =>
+      chooseConnectionAuth(config, desktop, local),
+    );
   }
-  return chooseConnectionAuth(config, resolution);
+  return chooseConnectionAuth(config, desktopResolution, localResolution);
 }
 
 function extractCorrelatedResponseIdentity(input: unknown): CorrelatedResponseIdentity | null {
@@ -508,6 +515,18 @@ export type DaemonEvent =
       type: "schedule.changed";
       payload: Extract<SessionOutboundMessage, { type: "schedule.changed" }>["payload"];
     }
+  | {
+      type: "graph.run.changed";
+      payload: Extract<SessionOutboundMessage, { type: "graph.run.changed" }>["payload"];
+    }
+  | {
+      type: "graph.changed";
+      payload: Extract<SessionOutboundMessage, { type: "graph.changed" }>["payload"];
+    }
+  | {
+      type: "graph.practice.changed";
+      payload: Extract<SessionOutboundMessage, { type: "graph.practice.changed" }>["payload"];
+    }
   | { type: "error"; message: string };
 
 export type DaemonEventHandler = (event: DaemonEvent) => void;
@@ -545,6 +564,11 @@ export interface DaemonClientConfig {
   /** Pin installation connections across reconnects before any queued work is sent. */
   expectedServerId?: string;
   password?: string;
+  /**
+   * Memory-only owner credential handed by the Desktop main process to a daemon it spawned.
+   * Preferred over `localCredential` and `password` when available for the target.
+   */
+  desktopCredential?: () => string | undefined | Promise<string | undefined>;
   localCredential?: () => string | undefined | Promise<string | undefined>;
   /**
    * Service principal token issued by `paseo access service create`. When set, the
@@ -1065,6 +1089,10 @@ export type ImportLiftHoldResult = Extract<
   SessionOutboundMessage,
   { type: "agent.import.lift_hold.response" }
 >["payload"];
+export type DeleteCheckSetResult = Extract<
+  SessionOutboundMessage,
+  { type: "agent.delete_check.set.response" }
+>["payload"];
 type FetchWorkspacesPayload = Extract<
   SessionOutboundMessage,
   { type: "fetch_workspaces_response" }
@@ -1307,6 +1335,23 @@ export class DaemonConnectionError extends Error {
     this.serverId = metadata?.serverId;
     this.outcome = context === true ? "unknown" : metadata?.outcome;
     this.name = "DaemonConnectionError";
+  }
+}
+
+/** What a detach reported for a later undo. Fields are absent from older daemons. */
+export interface AgentDetachOutcome {
+  previousParentAgentId?: string | null;
+  removedParentSubscription?: boolean;
+}
+
+/** The daemon refused to put a thread back under a parent. `refusal` is an open string. */
+export class AgentAttachRefusedError extends Error {
+  constructor(
+    message: string,
+    readonly refusal?: string,
+  ) {
+    super(message);
+    this.name = "AgentAttachRefusedError";
   }
 }
 
@@ -1696,6 +1741,19 @@ function buildFetchAgentsRequest(
       ? { includeBackground: options.includeBackground }
       : {}),
   });
+}
+
+function graphEventOf(msg: SessionOutboundMessage): DaemonEvent | null {
+  switch (msg.type) {
+    case "graph.run.changed":
+      return { type: "graph.run.changed", payload: msg.payload };
+    case "graph.changed":
+      return { type: "graph.changed", payload: msg.payload };
+    case "graph.practice.changed":
+      return { type: "graph.practice.changed", payload: msg.payload };
+    default:
+      return null;
+  }
 }
 
 export class DaemonClient {
@@ -3091,6 +3149,7 @@ export class DaemonClient {
     lastActivityAt: string;
     appVisible: boolean;
     appVisibilityChangedAt?: string;
+    windowFocused?: boolean;
   }): void {
     this.sendSessionMessage({
       type: "client_heartbeat",
@@ -3100,6 +3159,7 @@ export class DaemonClient {
       lastActivityAt: params.lastActivityAt,
       appVisible: params.appVisible,
       appVisibilityChangedAt: params.appVisibilityChangedAt,
+      windowFocused: params.windowFocused,
     });
   }
 
@@ -3747,6 +3807,35 @@ export class DaemonClient {
     });
   }
 
+  supportsDeleteCheck(): boolean {
+    return this.lastServerInfoMessage?.features?.agentDeleteCheck === true;
+  }
+
+  /**
+   * The owner turns the delete check of Claude's Bypass mode off for one thread, having confirmed
+   * what that allows, or on again. Rejects when the host refuses.
+   */
+  async setAgentDeleteCheck(agentId: string, off: boolean): Promise<void> {
+    if (!this.supportsDeleteCheck()) throw new Error("Update the host to change this setting.");
+    const requestId = this.createRequestId();
+    const result = await this.sendRequest<DeleteCheckSetResult>({
+      requestId,
+      message: SessionInboundMessageSchema.parse({
+        type: "agent.delete_check.set.request",
+        requestId,
+        agentId,
+        off,
+        ...(off ? { acknowledged: true } : {}),
+      }),
+      options: { skipQueue: true },
+      select: (msg) =>
+        msg.type === "agent.delete_check.set.response" && msg.payload.requestId === requestId
+          ? msg.payload
+          : null,
+    });
+    if (!result.accepted) throw new Error(result.error ?? "The host refused this change.");
+  }
+
   /** Asks a running batch to stop before its next conversation. False if the host has no such run. */
   async cancelImportConversations(importRequestId: string): Promise<boolean> {
     if (!this.supportsConversationImportCancel()) {
@@ -4179,29 +4268,6 @@ export class DaemonClient {
     }
   }
 
-  /**
-   * Asks whether `callerAgentId` could start a worker on a profile or account, without starting
-   * one. Requires `features.launchCheck`. `start` also runs and archives a real worker.
-   */
-  async checkAgentLaunch(
-    input: { callerAgentId: string; profileId?: string; provider?: string; start?: boolean },
-    requestId?: string,
-  ): Promise<Extract<SessionOutboundMessage, { type: "agent.launch.check.response" }>["payload"]> {
-    return this.sendCorrelatedSessionRequest({
-      requestId,
-      message: {
-        type: "agent.launch.check.request",
-        callerAgentId: input.callerAgentId,
-        ...(input.profileId ? { profileId: input.profileId } : {}),
-        ...(input.provider ? { provider: input.provider } : {}),
-        ...(input.start ? { start: true } : {}),
-      },
-      responseType: "agent.launch.check.response",
-      // A real worker's first turn can take a while; the daemon gives up at two minutes.
-      ...(input.start ? { timeout: 180_000 } : {}),
-    });
-  }
-
   /** Stops a running owner command. The agent is not prompted with a stopped command. */
   async cancelOwnerCommand(
     agentId: string,
@@ -4616,6 +4682,15 @@ export class DaemonClient {
   }
 
   async detachAgent(agentId: string): Promise<void> {
+    await this.detachAgentForUndo(agentId);
+  }
+
+  /**
+   * Detaches a thread and reports what an undo needs: the parent it had and whether that
+   * parent's finish watch was removed. Both are absent from a daemon that predates
+   * `features.agentAttach`.
+   */
+  async detachAgentForUndo(agentId: string): Promise<AgentDetachOutcome> {
     const payload = await this.sendNamespacedCorrelatedSessionRequest<"agent.detach.response">({
       message: {
         type: "agent.detach.request",
@@ -4624,6 +4699,34 @@ export class DaemonClient {
     });
     if (!payload.accepted) {
       throw new Error(payload.error ?? "detachAgent rejected");
+    }
+    return {
+      previousParentAgentId: payload.previousParentAgentId,
+      removedParentSubscription: payload.removedParentSubscription,
+    };
+  }
+
+  /**
+   * Puts a detached thread back under the thread that created it, on the same daemon. Needs
+   * `features.agentAttach`. `subscribe` restores the parent's finish watch.
+   */
+  async attachAgent(
+    agentId: string,
+    parentAgentId: string,
+    options?: { subscribe?: boolean },
+  ): Promise<void> {
+    if (this.lastServerInfoMessage?.features?.agentAttach !== true)
+      throw new Error("Update the host to put a thread back under its parent.");
+    const payload = await this.sendNamespacedCorrelatedSessionRequest<"agent.attach.response">({
+      message: {
+        type: "agent.attach.request",
+        agentId,
+        parentAgentId,
+        ...(options?.subscribe === undefined ? {} : { subscribe: options.subscribe }),
+      },
+    });
+    if (!payload.accepted) {
+      throw new AgentAttachRefusedError(payload.error ?? "attachAgent rejected", payload.refusal);
     }
   }
 
@@ -5786,6 +5889,28 @@ export class DaemonClient {
       });
     if (result.error || !result.questions) throw new Error(result.error ?? "Delete unconfirmed");
     return result.questions;
+  }
+
+  /** Puts an open question off, or brings it back. The daemon tells every client of the thread. */
+  async setAgentQuestionPostponed(
+    agentId: string,
+    questionId: string,
+    postponed: boolean,
+  ): Promise<import("@getpaseo/protocol/agent-questions").QuestionSetPostponedResult> {
+    // COMPAT(agentQuestionPostpone): added 2026-12-24; older daemons do not know this RPC.
+    if (this.lastServerInfoMessage?.features?.agentQuestionPostpone !== true)
+      throw new Error("Update the daemon before postponing open questions.");
+    const result =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.questions.set_postponed.response">({
+        message: {
+          type: "agent.questions.set_postponed.request",
+          agentId,
+          questionId,
+          postponed,
+        },
+      });
+    if (!result.success) throw new Error(result.error ?? "Postpone unconfirmed");
+    return result;
   }
 
   private assertChecklistSupport(): void {
@@ -8443,6 +8568,17 @@ export class DaemonClient {
     ) {
       throw new Error("Update the host to observe artifact changes.");
     }
+    // COMPAT(providerUsageChangedEvents): added 2026-12-24; remove gate after 2027-06-24 once the
+    // supported daemon floor advertises providerUsageChangedEvents.
+    if (
+      events.includes("provider.usage.changed") &&
+      this.lastServerInfoMessage?.features?.providerUsageChangedEvents !== true
+    ) {
+      throw new Error("Update the host to observe usage changes.");
+    }
+    if (events.includes("graph.run.changed")) this.requireGraphRuns();
+    if (events.includes("graph.changed")) this.requireSavedGraphs();
+    if (events.includes("graph.practice.changed")) this.requireGraphPractice();
   }
 
   async changeSidebarState(change: SidebarStateChange) {
@@ -8451,6 +8587,31 @@ export class DaemonClient {
       message: { type: "sidebar.state.change.request", change },
       responseType: "sidebar.state.change.response",
     });
+  }
+
+  /** Copies the Host's saved sidebar beside itself; the copy's file name, or null if none is saved. */
+  async backUpSidebarState(): Promise<string | null> {
+    this.requireProjectMigration();
+    const { fileName } = await this.sendCorrelatedSessionRequest({
+      message: { type: "sidebar.state.back_up.request" },
+      responseType: "sidebar.state.back_up.response",
+    });
+    return fileName;
+  }
+
+  async listArchivedProjects() {
+    this.requireProjectMigration();
+    const { projects } = await this.sendCorrelatedSessionRequest({
+      message: { type: "project.list_archived.request" },
+      responseType: "project.list_archived.response",
+    });
+    return projects;
+  }
+
+  // COMPAT(projectMigration): added 2026-12-24, remove gate after 2027-06-24.
+  private requireProjectMigration(): void {
+    if (this.lastServerInfoMessage?.features?.projectMigration !== true)
+      throw new Error("Update the host to move projects into folders.");
   }
 
   private requireSidebarState(): void {
@@ -8716,6 +8877,169 @@ export class DaemonClient {
     }
     return this.sendNamespacedCorrelatedSessionRequest<"heavy_jobs.get_status.response">({
       message: { type: "heavy_jobs.get_status.request" },
+    });
+  }
+
+  private requireGraphRuns(): void {
+    // COMPAT(graphRuns): added 2026-12-24. Not only for older hosts: a host whose configuration
+    // leaves graph runs off does not advertise them either, so this gate stays.
+    if (this.lastServerInfoMessage?.features?.graphRuns !== true) {
+      throw new Error("Graph runs are not available on this host.");
+    }
+  }
+
+  /** Runs of saved graphs, newest first. Follow them with `observeEvents(["graph.run.changed"])`. */
+  async listGraphRuns(options?: { limit?: number }) {
+    this.requireGraphRuns();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.run.list.response">({
+      message: {
+        type: "graph.run.list.request",
+        ...(options?.limit === undefined ? {} : { limit: options.limit }),
+      },
+    });
+  }
+
+  /** One run with every step of its graph. */
+  async getGraphRun(runId: string) {
+    this.requireGraphRuns();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.run.get.response">({
+      message: { type: "graph.run.get.request", runId },
+    });
+  }
+
+  /** Stops a run and the steps it has at work. The host refuses any app but the owner's own. */
+  async stopGraphRun(runId: string) {
+    this.requireGraphRuns();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.run.stop.response">({
+      message: { type: "graph.run.stop.request", runId },
+    });
+  }
+
+  private requireSavedGraphs(): void {
+    // COMPAT(savedGraphs): added 2026-12-24. Stays for the same reason as the gate of graph runs.
+    if (this.lastServerInfoMessage?.features?.savedGraphs !== true) {
+      throw new Error("Saved graphs are not available on this host.");
+    }
+  }
+
+  /** The newest version of every saved graph. Follow them with `observeEvents(["graph.changed"])`. */
+  async listGraphs() {
+    this.requireSavedGraphs();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.list.response">({
+      message: { type: "graph.list.request" },
+    });
+  }
+
+  /** One version of a saved graph, or the newest. Read it with `graphSchema`. */
+  async getGraph(graphId: string, version?: number) {
+    this.requireSavedGraphs();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.get.response">({
+      message: {
+        type: "graph.get.request",
+        graphId,
+        ...(version === undefined ? {} : { version }),
+      },
+    });
+  }
+
+  /** What a save of the draft would refuse. Saves nothing. */
+  async checkGraph(draft: unknown) {
+    this.requireSavedGraphs();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.check.response">({
+      message: { type: "graph.check.request", draft },
+    });
+  }
+
+  /**
+   * Saves the draft as the next version, unless one newer than `basedOn` exists. Null is for a new
+   * graph. The host refuses any app but the owner's own.
+   */
+  async saveGraph(draft: unknown, basedOn: number | null) {
+    this.requireSavedGraphs();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.save.response">({
+      message: { type: "graph.save.request", draft, basedOn },
+    });
+  }
+
+  /** How the runs of a graph have gone, in every version. */
+  async getGraphStatistics(graphId: string) {
+    this.requireSavedGraphs();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.get_statistics.response">({
+      message: { type: "graph.get_statistics.request", graphId },
+    });
+  }
+
+  private requireGraphPractice(): void {
+    // COMPAT(graphPractice): added 2026-12-25. Stays for the same reason as the gate of graph runs.
+    if (this.lastServerInfoMessage?.features?.graphPractice !== true) {
+      throw new Error("Practice mode is not available on this host.");
+    }
+  }
+
+  /**
+   * Which Factory projects practice with the graph, and how that went. Follow changes with
+   * `observeEvents(["graph.practice.changed"])` and ask again.
+   */
+  async getGraphPractice(graphId: string) {
+    this.requireGraphPractice();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.practice.get.response">({
+      message: { type: "graph.practice.get.request", graphId },
+    });
+  }
+
+  /**
+   * Turns practice mode on with a version of the graph, or off. Only looking on is possible: the
+   * host refuses any other mode, and any app but the owner's own. Say in `expected` what the page
+   * showed as chosen, null for nothing: when that is no longer so, the host changes nothing and
+   * answers with the code "changed" and the project as it is.
+   */
+  async setGraphPractice(
+    projectId: string,
+    choice: (
+      | { mode: "practice"; graphId: string; version: number }
+      | { mode: "off"; graphId: string }
+    ) & { expected?: { graphId: string; version: number } | null },
+  ) {
+    this.requireGraphPractice();
+    return this.sendNamespacedCorrelatedSessionRequest<"graph.practice.set.response">({
+      message: { type: "graph.practice.set.request", projectId, ...choice },
+    });
+  }
+
+  private requireWorktreeStorage(): void {
+    // COMPAT(worktreeStorage): added 2026-12-27; gates manual storage report and removal requests.
+    if (this.lastServerInfoMessage?.features?.worktreeStorage !== true) {
+      throw new Error("Worktree storage cleanup is not available on this host.");
+    }
+  }
+
+  /** On-demand read-only storage report for worktrees and (when measured) saved files. */
+  async getWorktreeStorageReport(options?: { measure?: boolean; idleDays?: number }) {
+    this.requireWorktreeStorage();
+    return this.sendNamespacedCorrelatedSessionRequest<"worktree.storage.report.response">({
+      message: {
+        type: "worktree.storage.report.request",
+        ...(options?.measure !== undefined ? { measure: options.measure } : {}),
+        ...(options?.idleDays !== undefined ? { idleDays: options.idleDays } : {}),
+      },
+      timeout: options?.measure ? 120_000 : 45_000,
+    });
+  }
+
+  /**
+   * Explicitly removes only the owner-selected worktree paths that still pass every Host safety
+   * check. Never runs automatically and requires explicit owner confirmation.
+   */
+  async removeWorktreeStorage(options: { paths: string[]; idleDays?: number; acknowledged: true }) {
+    this.requireWorktreeStorage();
+    return this.sendNamespacedCorrelatedSessionRequest<"worktree.storage.remove.response">({
+      message: {
+        type: "worktree.storage.remove.request",
+        paths: options.paths,
+        ...(options.idleDays !== undefined ? { idleDays: options.idleDays } : {}),
+        acknowledged: options.acknowledged,
+      },
+      timeout: 300_000,
     });
   }
 
@@ -10762,7 +11086,7 @@ export class DaemonClient {
           payload: msg.payload,
         };
       default:
-        return null;
+        return graphEventOf(msg);
     }
   }
 

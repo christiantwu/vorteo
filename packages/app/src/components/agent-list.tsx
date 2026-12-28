@@ -22,6 +22,7 @@ import { Archive, ChevronRight } from "lucide-react-native";
 import { useProviderIcon } from "@/components/provider-icons";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { useArchiveAgent } from "@/hooks/use-archive-agent";
+import { confirmArchiveOverWaitingQuestions } from "@/open-questions/archive-questions";
 import { HighlightedText } from "@/components/ui/highlighted-text";
 import { StatusBadge, type StatusBadgeVariant } from "@/components/ui/status-badge";
 import { findHighlightRanges } from "@/components/ui/highlighted-text-segments";
@@ -131,6 +132,9 @@ function SessionRowBadges({
     <>
       {agent.archivedAt ? (
         <SessionBadge label={t("agentList.badges.archived")} icon={archivedIcon} />
+      ) : null}
+      {!agent.archivedAt && agent.finishedHelperSince ? (
+        <SessionBadge label={t("agentList.badges.finishedHelper")} />
       ) : null}
       {pendingPermissionCount > 0 ? (
         <SessionBadge
@@ -443,7 +447,10 @@ export function AgentList({
         setActionAgent(agent);
         return;
       }
-      void archiveAgent({ serverId: agent.serverId, agentId: agent.id }).catch(() => {});
+      void (async () => {
+        if (!(await confirmArchiveOverWaitingQuestions(agent.serverId, [agent.id]))) return;
+        await archiveAgent({ serverId: agent.serverId, agentId: agent.id });
+      })().catch(() => {});
     },
     [archiveAgent],
   );
@@ -456,9 +463,13 @@ export function AgentList({
     if (!actionAgent || !actionClient) {
       return;
     }
-    // Timeout errors are swallowed — the daemon will still process the archive
-    void archiveAgent({ serverId: actionAgent.serverId, agentId: actionAgent.id }).catch(() => {});
+    const { serverId, id: agentId } = actionAgent;
     setActionAgent(null);
+    // Timeout errors are swallowed — the daemon will still process the archive
+    void (async () => {
+      if (!(await confirmArchiveOverWaitingQuestions(serverId, [agentId]))) return;
+      await archiveAgent({ serverId, agentId });
+    })().catch(() => {});
   }, [actionAgent, actionClient, archiveAgent]);
 
   const flatItems = useMemo((): FlatListItem[] => {

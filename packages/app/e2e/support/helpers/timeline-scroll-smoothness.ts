@@ -4,6 +4,7 @@ import { expect, type Page, type TestInfo } from "@playwright/test";
 import { seedMockAgentWorkspace, openAgentRoute, type MockAgentWorkspace } from "./mock-agent";
 import { openAgentTimeline, expectTimelinePromptVisible } from "./timeline-pagination";
 import { holdAssistantStream } from "./agent-timeline-gate";
+import { assistantImage } from "./assistant-images";
 
 export const scrollCadences = [
   { name: "slow", delta: 160, intervalMs: 50, steps: 1000 },
@@ -105,6 +106,10 @@ export async function holdParagraphThroughCompletion(page: Page, agent: MockAgen
   if (!bounds) throw new Error("Reader viewport is missing");
   await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
   await page.mouse.wheel(0, -1600);
+  // A busy page receives the wheel late. Its scroll must land before the paragraph is placed.
+  await expect(
+    page.getByTestId("scroll-to-bottom-button").filter({ visible: true }).first(),
+  ).toBeVisible();
   await page.waitForTimeout(150);
   const paragraph = page.getByRole("heading", { name: "Long section 3", exact: true });
   await paragraph.waitFor({ state: "attached" });
@@ -152,9 +157,6 @@ export async function holdParagraphThroughCompletion(page: Page, agent: MockAgen
     requestAnimationFrame(frame);
     return result;
   });
-  await expect(
-    page.getByTestId("scroll-to-bottom-button").filter({ visible: true }).first(),
-  ).toBeVisible();
   stream.release();
   await page.waitForFunction((result) => result.done, recording);
   return { ...(await recording.jsonValue()), maxFollowGap };
@@ -633,7 +635,10 @@ export async function expectImageSpaceReserved(page: Page, testInfo: TestInfo): 
       await agent.client.waitForFinish(agent.agentId, 15_000);
       await openAgentTimeline(page, agent);
       await expectTimelinePromptVisible(page, "Show the delayed image");
-      const image = page.getByRole("button", { name: "Reserved image", exact: true }).first();
+      const image = assistantImage(page, {
+        alt: "Reserved image",
+        relativePath: "image.svg",
+      }).first();
       await expect(image).toBeVisible();
       const before = await image.boundingBox();
       await attachTimelineScreenshot(page, testInfo, "image-placeholder");
@@ -650,9 +655,11 @@ export async function expectImageSpaceReserved(page: Page, testInfo: TestInfo): 
         .toBe(240);
       await expect
         .poll(async () => {
-          return image.evaluate((element: HTMLImageElement) =>
-            Math.round((element.naturalWidth / element.naturalHeight) * 100),
-          );
+          return image
+            .locator("img")
+            .evaluate((element: HTMLImageElement) =>
+              Math.round((element.naturalWidth / element.naturalHeight) * 100),
+            );
         })
         .toBe(150);
       const after = await image.boundingBox();

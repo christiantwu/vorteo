@@ -20,6 +20,7 @@ import {
   collectAllPanes,
   collectAllTabs,
   convertDraftToAgentInLayout,
+  findOriginChatTabId,
   createTabInLayout,
   createDefaultLayout,
   DEFAULT_PANE_ID,
@@ -726,6 +727,29 @@ function attachParentTab(input: {
   });
 }
 
+/** Links an opened tab to the tab that asked for it, else a chat view to the chat it covers. */
+function linkOpenedTab(input: {
+  before: WorkspaceLayout;
+  layout: WorkspaceLayout;
+  tabId: string;
+  target: WorkspaceTabTarget;
+  intent: WorkspaceTabOpenIntent;
+  parentTabId: string | null;
+}): WorkspaceLayout {
+  const { before, layout, tabId, target } = input;
+  let parentTabId = input.parentTabId;
+  if (!parentTabId && input.intent !== "background") {
+    parentTabId = findOriginChatTabId({
+      before,
+      after: layout,
+      tabId,
+      target,
+      revealed: input.intent === "reveal",
+    });
+  }
+  return parentTabId ? attachParentTab({ layout, childTabId: tabId, parentTabId }) : layout;
+}
+
 const NO_SHEETS: readonly SheetTab[] = [];
 
 function getSheets(
@@ -789,6 +813,26 @@ function isTargetOpenAsTab(layout: WorkspaceLayout | undefined, target: Workspac
   if (!layout) return false;
   const resourceKey = panelResourceKey(target);
   return collectAllTabs(layout.root).some((tab) => panelResourceKey(tab.target) === resourceKey);
+}
+
+/** True too until the tabs of the last visit were read, since nobody can say yet. */
+export function isAgentOpenInTab(serverId: string, agentId: string): boolean {
+  if (!useWorkspaceLayoutStore.persist.hasHydrated()) return true;
+  const { layoutByWorkspace, sheetsByWorkspace } = useWorkspaceLayoutStore.getState();
+  const showsIt = (workspaceKey: string, { target }: WorkspaceTab) =>
+    target.kind === "agent" &&
+    target.agentId === agentId &&
+    (target.environment
+      ? target.environment.serverId === serverId
+      : workspaceKey.startsWith(`${serverId}:`));
+  return (
+    Object.entries(layoutByWorkspace).some(([key, layout]) =>
+      collectAllTabs(layout.root).some((tab) => showsIt(key, tab)),
+    ) ||
+    Object.entries(sheetsByWorkspace).some(([key, sheets]) =>
+      sheets?.some(({ tab }) => showsIt(key, tab)),
+    )
+  );
 }
 
 function resolveSheetPolicy(
@@ -1305,13 +1349,14 @@ export function createWorkspaceLayoutStore(
               : state.pinnedAgentIdsByWorkspace,
             layoutByWorkspace: {
               ...state.layoutByWorkspace,
-              [normalizedWorkspaceKey]: parentTabId
-                ? attachParentTab({
-                    layout: nextLayout,
-                    childTabId: result.tabId,
-                    parentTabId,
-                  })
-                : nextLayout,
+              [normalizedWorkspaceKey]: linkOpenedTab({
+                before: placement.layout,
+                layout: nextLayout,
+                tabId: result.tabId,
+                target: normalizedTarget,
+                intent: input.intent,
+                parentTabId,
+              }),
             },
           }));
           return result.tabId;

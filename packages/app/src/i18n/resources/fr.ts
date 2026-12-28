@@ -1,9 +1,15 @@
+import { flowBoard } from "./flow-board/fr";
+import { flowChat } from "./flow-chat/fr";
+import { graphFlows } from "./graph-flows/fr";
 import { previewStatus } from "./preview-status";
 import { en, type TranslationResources } from "./en";
 import { pluginSettings } from "./plugin-settings";
 
 export const fr: TranslationResources = {
   previewStatus: previewStatus.fr,
+  flowBoard,
+  flowChat,
+  graphFlows,
   projectFactory: {
     ...en.projectFactory,
     lean: {
@@ -37,6 +43,7 @@ export const fr: TranslationResources = {
   vorteoSetup: en.vorteoSetup,
   // Draft English until the wording is approved, then translated.
   automaticPrimary: en.automaticPrimary,
+  accountOrderFloor: en.accountOrderFloor,
   paneFind: {
     connectionFailure:
       "Impossible de rechercher dans cette conversation. Vérifiez la connexion à l’hôte et réessayez.",
@@ -103,7 +110,7 @@ export const fr: TranslationResources = {
       daemonClientUnavailable: "Client du daemon indisponible",
       daemonClientDisconnected: "Le client du daemon est déconnecté",
       noFileFound: "Aucun fichier trouvé pour {{token}}",
-      folderOutsideWorkspace: "{{path}} se trouve en dehors de cet espace de travail",
+      folderOutsideWorkspace: "{{path}} se trouve en dehors de ce fil",
       unexpectedDictationError: "Une erreur inattendue s’est produite pendant la dictée.",
       hostConnectionLost: "Connexion à l'hôte perdue. Réessayez une fois la connexion rétablie.",
       hostRequestTimeout: "L'hôte n'a pas répondu à temps. Vérifiez la connexion et réessayez.",
@@ -125,13 +132,13 @@ export const fr: TranslationResources = {
       close: "Fermer le menu",
     },
     commandCenter: {
-      placeholder: "Rechercher des commandes, fichiers, espaces de travail et agents…",
+      placeholder: "Rechercher des commandes, fichiers et fils…",
       filePlaceholder: "Rechercher des fichiers…",
       searchingFiles: "Recherche de fichiers…",
       noMatches: "Aucun résultat",
       actions: "Actions",
       files: "Fichiers",
-      workspaces: "Espaces de travail",
+      workspaces: "Fils de premier niveau",
       agents: "Fils",
       newAgent: "Nouveau fil",
       open: "Ouvrir {{name}}",
@@ -270,6 +277,7 @@ export const fr: TranslationResources = {
     },
   },
   agentControls: {
+    offline: "Reconnectez-vous à cet environnement pour sélectionner un profil",
     provider: {
       fallback: "Fournisseur",
       select: "Choisir le fournisseur d’agent",
@@ -294,6 +302,24 @@ export const fr: TranslationResources = {
       title: "Mode",
       searchPlaceholder: "Rechercher un mode…",
       selectWithValue: "Choisir le mode de l’agent ({{value}})",
+    },
+    deleteCheck: {
+      bypass:
+        "Exécute les commandes sans demander. S’arrête encore devant les suppressions qui semblent risquées.",
+      label: "Bypass, sans contrôle des suppressions",
+      description:
+        "Exécute toutes les commandes sans demander, même celles qui suppriment des dossiers entiers ou votre dossier personnel.",
+      disconnected: "Cet hôte n’est pas connecté. Réessayez quand il le sera.",
+      confirm: {
+        title: "Désactiver le contrôle des suppressions ?",
+        risk: "Ce fil exécutera toutes les commandes sans demander. Cela comprend celles qui suppriment des dossiers entiers, y compris votre dossier personnel. Ce qu’elles suppriment peut être perdu pour toujours.",
+        questions:
+          "Les questions, les approbations de plans et les commandes que vous avez réglées pour toujours demander vous parviennent encore.",
+        scope: "Seul ce fil change. Les agents qu’il lance utilisent le mode Bypass ordinaire.",
+        until:
+          "Le contrôle reste désactivé, même après un redémarrage, jusqu’à ce que vous changiez le mode, le profil ou le fournisseur de ce fil.",
+        action: "Désactiver le contrôle",
+      },
     },
     hints: {
       thinking: "Mode de réflexion",
@@ -394,6 +420,7 @@ export const fr: TranslationResources = {
     },
     badges: {
       archived: "Archivé",
+      finishedHelper: "Assistant terminé",
       pending: "{{count}} en attente",
       attention: "Attention",
       hosted: "Survit aux redémarrages",
@@ -423,9 +450,9 @@ export const fr: TranslationResources = {
       copyMessage: "Copier le message",
       forkMenu: "Forker le fil à partir d’ici",
       forkInNewTab: "Forker dans un nouvel onglet",
-      forkInNewWorkspace: "Forker dans un nouvel espace de travail",
+      forkInNewWorkspace: "Forker dans un nouveau fil",
       forkUnavailable: "Mettez à jour l’hôte pour utiliser cette fonction.",
-      forkMissingWorkspace: "Cet agent n’est dans aucun espace de travail.",
+      forkMissingWorkspace: "Ce fil ne peut pas être forké d’ici.",
       forkFailed: "Impossible de forker le fil",
       openFile: "Ouvrir le fichier",
       copied: "Copié",
@@ -994,7 +1021,7 @@ export const fr: TranslationResources = {
     searchPlaceholder: "Rechercher des sessions…",
     scope: {
       host: "Sessions sur {{host}}",
-      workspace: "Cet espace de travail",
+      workspace: "Ce fil",
     },
     filters: {
       all: "Tous",
@@ -1028,15 +1055,15 @@ export const fr: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "Chargement de l’espace de travail…",
+      loading: "Chargement du fil…",
       connecting: "Connexion…",
       hostOffline: "{{hostName}} est hors ligne",
       cannotReachHost: "Impossible de joindre {{hostName}}",
       hostStatus: "Statut de l’hôte : {{status}}",
-      needsHostUpgrade: "Mettez à jour votre hôte pour restaurer cet espace de travail",
+      needsHostUpgrade: "Mettez à jour votre hôte pour restaurer ce fil",
       manageHost: "Gérer l’hôte",
       recovery: {
-        archivedTitle: "Espace de travail archivé",
+        archivedTitle: "Fil archivé",
         restoreDescription:
           "Restaurez {{workspaceName}} pour retrouver ses agents. Son worktree utilisera la branche {{branch}}.",
         restoreWithoutBranchDescription:
@@ -1046,14 +1073,14 @@ export const fr: TranslationResources = {
         keptNamedFiles: "Ses fichiers ont été conservés : {{files}}",
         restoreAction: "Restaurer",
         unarchiveAction: "Désarchiver",
-        restoringTitle: "Restauration de l’espace de travail",
+        restoringTitle: "Restauration du fil",
         restoringAction: "Restauration…",
-        unavailableTitle: "Espace de travail indisponible",
-        checkFailedTitle: "Impossible de vérifier l’espace de travail",
+        unavailableTitle: "Fil indisponible",
+        checkFailedTitle: "Impossible de vérifier le fil",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "Scripts de l’espace de travail",
+      scriptsAccessibility: "Scripts du fil",
       copyPath: "Copier le chemin",
       copyBranchName: "Copier le nom de la branche",
       copied: "Copié",
@@ -1113,7 +1140,7 @@ export const fr: TranslationResources = {
         noVisibleFiles: "Aucun fichier visible",
       },
       states: {
-        unavailable: "L’espace de travail est indisponible",
+        unavailable: "Le fil est indisponible",
         loading: "Chargement des fichiers…",
       },
       errors: {
@@ -1130,13 +1157,12 @@ export const fr: TranslationResources = {
       },
     },
     setup: {
-      updateHost:
-        "Mettez à jour l’hôte pour afficher les détails de configuration de l’espace de travail",
+      updateHost: "Mettez à jour l’hôte pour afficher les détails de configuration du fil",
       descriptor: {
         label: "Configuration",
         completed: "Configuration terminée",
         failed: "Échec de la configuration",
-        workspace: "Configuration de l’espace de travail",
+        workspace: "Configuration du fil",
         blocked: "Configuration bloquée",
       },
       status: {
@@ -1146,20 +1172,20 @@ export const fr: TranslationResources = {
         waiting: "En attente de la sortie de la configuration",
         blocked: "Bloqué",
       },
-      waiting: "Configuration de l’espace de travail…",
+      waiting: "Configuration du fil…",
       blocked: {
         title: "La configuration n’a pas été lancée",
         description:
           "Cette PR provient de {{repository}}, un autre dépôt. Sa configuration et ses scripts pourraient exécuter du code que vous n’avez pas relu.",
         run: "Lancer la configuration",
-        runFailed: "Impossible de lancer la configuration de l’espace de travail",
+        runFailed: "Impossible de lancer la configuration du fil",
       },
       empty: {
-        noCommands: "Aucune commande de configuration n’a été exécutée pour cet espace de travail.",
+        noCommands: "Aucune commande de configuration n’a été exécutée pour ce fil.",
       },
       accessibility: {
-        noCommands: "Aucune commande de configuration n’a été exécutée pour cet espace de travail",
-        log: "Journal de configuration de l’espace de travail",
+        noCommands: "Aucune commande de configuration n’a été exécutée pour ce fil",
+        log: "Journal de configuration du fil",
       },
       log: {
         noOutput: "Aucune sortie",
@@ -1168,7 +1194,7 @@ export const fr: TranslationResources = {
     browser: {
       unavailable: {
         title: "Le navigateur est réservé à l’app de bureau",
-        subtitle: "Ouvrez cet espace de travail dans Electron pour utiliser le navigateur intégré.",
+        subtitle: "Ouvrez ce fil dans Electron pour utiliser le navigateur intégré.",
       },
       session: "Session de navigateur {{browserId}}",
       controls: {
@@ -1223,15 +1249,15 @@ export const fr: TranslationResources = {
       fallback: {
         newAgent: "Nouveau fil",
         setup: "Configuration",
-        workspaceSetup: "Configuration de l’espace de travail",
+        workspaceSetup: "Configuration du fil",
         terminal: "Terminal",
         browser: "Navigateur",
         agent: "Fil",
-        workspace: "Espace de travail",
+        workspace: "Fil",
       },
       switcher: {
         trigger: "Changer d’onglet ({{count}} ouverts)",
-        title: "Onglets de l’espace de travail",
+        title: "Onglets du fil",
         searchPlaceholder: "Rechercher des onglets",
       },
       menu: {
@@ -1258,7 +1284,7 @@ export const fr: TranslationResources = {
       actions: {
         exitFocusMode: "Quitter le mode concentration",
         newTab: "Nouvel onglet",
-        newAgent: "Nouveau fil",
+        newAgent: "Nouveau fil dans un onglet",
         newTerminal: "Nouveau terminal",
         preparingTerminal: "Préparation de l’onglet de terminal…",
         preparingTerminalTooltip: "Préparation du terminal…",
@@ -1329,27 +1355,24 @@ export const fr: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "Actions de l’espace de travail",
-        workspaceTools: "Outils de l’espace de travail",
-        workspaceActionsUnhealthy:
-          "Actions de l’espace de travail, un service est en mauvaise santé",
-        workspaceActionsRunning:
-          "Actions de l’espace de travail, un script est en cours d’exécution",
-        workspaceActionsChanged: "Actions de l’espace de travail, des fichiers ont été modifiés",
+        workspaceActions: "Actions du fil",
+        workspaceTools: "Outils du fil",
+        workspaceActionsUnhealthy: "Actions du fil, un service est en mauvaise santé",
+        workspaceActionsRunning: "Actions du fil, un script est en cours d’exécution",
+        workspaceActionsChanged: "Actions du fil, des fichiers ont été modifiés",
         newAgent: "Nouveau fil",
         newTerminal: "Nouveau terminal",
         newBrowser: "Nouvel onglet de navigateur",
         importSession: "Importer une session",
-        copyPath: "Copier le chemin de l’espace de travail",
+        copyPath: "Copier le chemin du fil",
         copyBranchName: "Copier le nom de la branche",
         showSetup: "Afficher la configuration",
       },
       toasts: {
-        workspacePathUnavailable: "Le chemin de l’espace de travail n’est pas encore disponible",
+        workspacePathUnavailable: "Le chemin du fil n’est pas encore disponible",
         branchNameUnavailable: "Nom de la branche indisponible",
-        terminalQueued:
-          "Préparation de l’espace de travail, le terminal s’ouvrira dès qu’il sera prêt…",
-        workspacePathCopiedLabel: "Chemin de l’espace de travail",
+        terminalQueued: "Préparation du fil, le terminal s’ouvrira dès qu’il sera prêt…",
+        workspacePathCopiedLabel: "Chemin du fil",
         branchNameCopiedLabel: "Nom de la branche",
       },
     },
@@ -1365,7 +1388,7 @@ export const fr: TranslationResources = {
         view: "Voir le terminal",
       },
       accessibility: {
-        trigger: "Scripts de l’espace de travail",
+        trigger: "Scripts du fil",
         openService: "Voir le service {{scriptName}}",
         viewTerminal: "Voir le terminal de {{scriptName}}",
         runScript: "Lancer le script {{scriptName}}",
@@ -1436,7 +1459,7 @@ export const fr: TranslationResources = {
           success: "Mis à jour",
         },
         archive: {
-          label: "Archiver l’espace de travail",
+          label: "Archiver le fil",
           pending: "Archivage…",
           success: "Archivé",
         },
@@ -1501,7 +1524,7 @@ export const fr: TranslationResources = {
           mergePrNoGithub:
             "Impossible de fusionner la PR pour l’instant : GitHub n’est pas connecté",
           archiveNotWorktree:
-            "Archivage indisponible : cet espace de travail n’a pas été créé comme worktree Vorteo",
+            "Archivage indisponible : ce fil n’a pas été créé comme worktree Vorteo",
           mergePrNoForge:
             "Impossible de fusionner la {{noun}} pour l’instant : {{brand}} n’est pas connecté",
           mergePrMissing: "Impossible de fusionner la PR : il n’y a pas encore de pull request",
@@ -1533,6 +1556,13 @@ export const fr: TranslationResources = {
           title: "Archiver « {{workspaceName}} » ?",
           confirm: "Archiver",
           cancel: "Annuler",
+          archivedThread: "{{count}} fil sera archivé",
+          archivedThreads: "{{count}} fils seront archivés",
+          threadElsewhere: "{{count}} se trouve ailleurs dans la barre latérale",
+          threadsElsewhere: "{{count}} se trouvent ailleurs dans la barre latérale",
+          runningThread: "{{count}} est en cours et sera arrêté",
+          runningThreads: "{{count}} sont en cours et seront arrêtés",
+          threadsLoading: "Ses fils sont encore en cours de chargement. Ils seront tous archivés",
           uncommittedChanges: "Modifications non commitées",
           uncommittedChangesWithDiff: "Modifications non commitées ({{diffStat}})",
           addedLine: "{{count}} ligne ajoutée",
@@ -1593,7 +1623,7 @@ export const fr: TranslationResources = {
         modifiedFile: "Modifié",
         commits: {
           title: "Commits",
-          countLabel: "{{count}} commits de l’espace de travail",
+          countLabel: "{{count}} commits dans ce fil",
           noneAhead: "Aucun commit en avance sur {{baseRef}} pour l’instant",
           fileDiffEmpty: "Aucune modification à afficher",
           fileDiffError: "Impossible de charger le diff du fichier",
@@ -1605,9 +1635,9 @@ export const fr: TranslationResources = {
       openInEditor: {
         open: "Ouvrir",
         chooseEditor: "Choisir l’éditeur",
-        openIn: "Ouvrir l’espace de travail dans {{target}}",
+        openIn: "Ouvrir le fil dans {{target}}",
         openFileIn: "Ouvrir {{fileName}} dans {{target}}",
-        failedOpen: "Impossible d’ouvrir l’espace de travail",
+        failedOpen: "Impossible d’ouvrir le fil",
       },
       pr: {
         actions: {
@@ -1766,8 +1796,8 @@ export const fr: TranslationResources = {
       save: "Enregistrer",
       delete: "Supprimer",
       deleteTitle: "Supprimer {{name}} ?",
-      deleteMessage_one: "Cela retire l’étiquette de {{count}} espace de travail sur cet hôte.",
-      deleteMessage_other: "Cela retire l’étiquette de {{count}} espaces de travail sur cet hôte.",
+      deleteMessage_one: "Cela retire l’étiquette de {{count}} fil sur cet hôte.",
+      deleteMessage_other: "Cela retire l’étiquette de {{count}} fils sur cet hôte.",
       offline: "Cet hôte est hors ligne.",
       updateHost: "Mettez à jour cet hôte pour gérer les étiquettes.",
     },
@@ -1782,12 +1812,79 @@ export const fr: TranslationResources = {
       description: "Vérifiez votre connexion et réessayez.",
     },
   },
+  graphRuns: {
+    kind: "Exécution de graphe",
+    untitled: "Exécution de graphe",
+    unavailable: "Cet hôte n’affiche pas les exécutions de graphes.",
+    missing: "Cette exécution n’est plus sur cet hôte.",
+    loadFailed: "Impossible de charger cette exécution",
+    startedAt: "Commencée {{time}}",
+    endedAt: "Terminée {{time}}",
+    limit: "Limite : {{tokens}} jetons. L’utilisation n’est pas encore comptée.",
+    damagedTitle: "L’enregistrement de cette exécution est endommagé",
+    damagedDescription:
+      "L’hôte ne peut pas poursuivre cette exécution. Ce qui reste lisible est ci-dessous.",
+    openQuestion: "Question ouverte",
+    state: {
+      working: "En cours",
+      needsInput: "Attend une réponse",
+      paused: "En pause",
+      stopping: "Arrêt en cours",
+      damaged: "Endommagée",
+      stopped: "Arrêté",
+      stoppedByYou: "Arrêtée par vous",
+      stoppedByThread: "Arrêtée par le fil qui l’a lancée",
+      ended: "Terminée",
+      endedWith: "Terminée : {{end}}",
+      failed: "Échec",
+    },
+    step: {
+      notStarted: "Pas commencé",
+      waitingForRoom: "Attend une place",
+      done: "Fait",
+      doneWith: "Fait : {{outcome}}",
+      failedWith: "Échec : {{outcome}}",
+      skipped: "Ignoré",
+    },
+    doer: {
+      you: "Vous",
+      thread: "Fil : {{name}}",
+      command: "Commande : {{name}}",
+      graph: "Graphe : {{name}}",
+    },
+    group: {
+      choose: "Choisir un chemin",
+      path: "Si {{outcome}}",
+      repeat: "Répéter",
+      repeatUpTo: "Répéter, jusqu’à {{limit}} essais",
+      repeatTry: "Répéter, essai {{number}} sur {{limit}}",
+      together: "Ensemble",
+      forEach: "Pour chacun : {{name}}",
+      eachOne: "Chacun",
+      end: "Fin : {{name}}",
+      taken: "Chemin suivi",
+      notTaken: "Non suivi",
+    },
+    stop: {
+      action: "Arrêter",
+      title: "Arrêter {{name}} ?",
+      message:
+        "Les fils qui travaillent sur ses étapes s’arrêtent aussi. Une exécution arrêtée ne peut pas reprendre.",
+      confirm: "Arrêter l’exécution",
+      keep: "Continuer",
+      failed: "Impossible d’arrêter cette exécution : {{reason}}",
+      noReason: "L’hôte n’a donné aucune raison.",
+    },
+  },
   sidebar: {
     factoryCard: en.sidebar.factoryCard,
+    questions: en.sidebar.questions,
     threadFamily: en.sidebar.threadFamily,
     statusGroupAccessibility: "Groupe {{label}}",
     statusBucket: {
       unfinished: "Inachevé",
+      stalled: "Sans activité",
+      failedSeen: "Échec, signalé",
       needsInput: "Attend une réponse",
       failed: "Échec",
       readyToReview: "À relire",
@@ -1805,8 +1902,7 @@ export const fr: TranslationResources = {
       show: "Afficher {{count}} fils",
       hide: "Masquer les fils",
       untitled: "Fil sans titre",
-      foldHint:
-        "{{count}} fils. Appuyez sur le nombre pour les déplier sous cet espace de travail.",
+      foldHint: "{{count}} fils. Appuyez sur le nombre pour les déplier sous ce fil.",
       openQuestions: "{{count}} questions ouvertes",
       migratedFromDevBadge: "Importée",
       migratedFromDevTooltip: "Conversation importée",
@@ -1831,7 +1927,7 @@ export const fr: TranslationResources = {
         created: "Création",
         manual: "Manuel",
         lastPrompt: "Dernier prompt",
-        updateHost: "Mettez les hôtes à jour pour trier les espaces de travail",
+        updateHost: "Mettez les hôtes à jour pour trier les fils",
       },
       grouping: {
         label: "Regroupement",
@@ -1872,13 +1968,19 @@ export const fr: TranslationResources = {
       },
     },
     filterEmpty: {
-      title: "Aucun espace de travail ne correspond",
-      description:
-        "Modifiez ou effacez les filtres de la barre latérale pour afficher les espaces de travail.",
+      title: "Aucun fil ne correspond",
+      description: "Modifiez ou effacez les filtres de la barre latérale pour afficher les fils.",
       clear: "Effacer les filtres",
     },
     pinned: {
       title: "Épinglés",
+    },
+    listHeader: {
+      folders: "Dossiers",
+      showPinned: "Afficher les épinglés",
+      hidePinned: "Masquer les épinglés",
+      showStatus: "Afficher par statut",
+      showFolders: "Afficher les dossiers",
     },
     host: {
       noHost: "Aucun hôte",
@@ -1887,7 +1989,7 @@ export const fr: TranslationResources = {
     },
     actions: {
       addProject: "Ajouter un projet",
-      newWorkspace: "Nouvel espace de travail",
+      newWorkspace: "Nouveau fil",
       hosts: "Hôtes",
       settings: "Paramètres",
       closeSidebar: "Fermer la barre latérale",
@@ -1922,7 +2024,7 @@ export const fr: TranslationResources = {
         collapse: "Replier {{name}}",
         expand: "Déplier {{name}}",
         newFolder: "Nouveau dossier",
-        newWorkspaceFolder: "Nouveau dossier d'espaces de travail",
+        newWorkspaceFolder: "Nouveau dossier de fils",
         newSubfolder: "Nouveau dossier à l'intérieur",
         rename: "Renommer le dossier",
         delete: "Supprimer le dossier",
@@ -1969,7 +2071,7 @@ export const fr: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "L’hôte n’est pas connecté",
-        removeFailed: "Impossible de retirer certains espaces de travail",
+        removeFailed: "Impossible de retirer certains fils",
         updateHostToRemove: "Mettez à jour l’hôte pour retirer des projets.",
       },
       empty: {
@@ -1992,46 +2094,46 @@ export const fr: TranslationResources = {
         pending: "En attente : {{count}}",
       },
       actions: {
-        menu: "Actions de l’espace de travail",
-        newWorkspace: "Nouvel espace de travail",
+        menu: "Actions du fil",
+        newWorkspace: "Nouveau fil",
         showMore: "Afficher plus",
         showLess: "Afficher moins",
-        createWorkspaceFor: "Créer un espace de travail pour {{projectName}}",
+        createWorkspaceFor: "Créer un fil pour {{projectName}}",
         copyPath: "Copier le chemin",
         copyBranchName: "Copier le nom de la branche",
-        rename: "Renommer l’espace de travail",
+        rename: "Renommer le fil",
         pin: "Épingler en haut",
         unpin: "Désépingler",
         archive: "Archiver",
-        archiveWorkspace: "Archiver l’espace de travail",
+        archiveWorkspace: "Archiver le fil",
         hideFromSidebar: "Masquer de la barre latérale",
         archiving: "Archivage…",
         hiding: "Masquage…",
       },
       confirmations: {
-        hideTitle: "Masquer l’espace de travail ?",
+        hideTitle: "Masquer le fil ?",
         hideMessage:
           "Masquer « {{workspaceName}} » de la barre latérale ?\n\nLes fichiers sur le disque ne seront pas modifiés.",
         hideConfirm: "Masquer",
         cancel: "Annuler",
       },
       rename: {
-        title: "Renommer l’espace de travail",
+        title: "Renommer le fil",
         submit: "Renommer",
         invalidBranchName: "Nom de branche invalide",
       },
       toasts: {
-        workspacePathUnavailable: "Chemin de l’espace de travail indisponible",
+        workspacePathUnavailable: "Chemin du fil indisponible",
         pathCopied: "Chemin copié",
         branchNameCopied: "Nom de branche copié",
         hostDisconnected: "L’hôte n’est pas connecté",
-        hideFailed: "Impossible de masquer l’espace de travail",
-        archiveFailed: "Impossible d’archiver l’espace de travail",
+        hideFailed: "Impossible de masquer le fil",
+        archiveFailed: "Impossible d’archiver le fil",
       },
     },
   },
   newWorkspace: {
-    title: "Nouvel espace de travail",
+    title: "Nouveau fil",
     create: "Créer",
     isolation: {
       local: "Local",
@@ -2296,7 +2398,7 @@ export const fr: TranslationResources = {
     openPath: "Ouvrir le chemin",
   },
   branchSwitcher: {
-    triggerTooltip: "Changer la branche de l’espace de travail",
+    triggerTooltip: "Changer la branche du fil",
     currentBranch: "Branche actuelle : {{branchName}}. Appuyez pour changer de branche.",
     placeholder: "Changer de branche…",
     searchPlaceholder: "Filtrer les branches…",
@@ -2316,7 +2418,7 @@ export const fr: TranslationResources = {
     stashRestored: "Modifications remisées restaurées",
   },
   agentAutocomplete: {
-    searchingWorkspace: "Recherche dans l’espace de travail…",
+    searchingWorkspace: "Recherche dans le fil…",
     loadingCommands: "Chargement des commandes…",
     noFiles: "Aucun fichier ou répertoire trouvé",
     noCommands: "Aucune commande trouvée",
@@ -2336,15 +2438,14 @@ export const fr: TranslationResources = {
     dialogFilterName: "Images",
   },
   workspaceSetup: {
-    title: "Créer un espace de travail",
+    title: "Créer un fil",
     errors: {
       failedCreateWorktree: "Impossible de créer le worktree",
       failedOpenProject: "Impossible d’ouvrir le projet",
       selectModel: "Sélectionnez un modèle",
       hostDisconnected: "L’hôte n’est pas connecté",
-      pendingRequired: "Aucune configuration d’espace de travail en attente",
-      composerStateRequired:
-        "L’état de la zone de saisie de configuration de l’espace de travail est requis",
+      pendingRequired: "Aucune configuration de fil en attente",
+      composerStateRequired: "L’état de la zone de saisie de configuration du fil est requis",
     },
   },
   onboarding: {
@@ -2385,8 +2486,7 @@ export const fr: TranslationResources = {
         orchestration: {
           label: "Orchestration",
           title: "Laissez les agents utiliser Vorteo",
-          description:
-            "Laissez vos agents créer des espaces de travail et parler à d'autres agents",
+          description: "Laissez vos agents créer des fils et parler à d'autres agents",
         },
         phone: {
           label: "Mobile",
@@ -2475,8 +2575,9 @@ export const fr: TranslationResources = {
       initialPromptRequired: "Un prompt initial est requis",
       noProviders: "Aucun fournisseur disponible sur l’hôte sélectionné",
       modelDefaultsLoading: "Les valeurs par défaut du modèle sont en cours de chargement",
+      waitingForModels: "Votre message sera envoyé une fois les modèles chargés.",
       noModelAvailable: "Aucun modèle disponible pour le fournisseur sélectionné",
-      workspaceDirectoryNotFound: "Répertoire de l’espace de travail introuvable",
+      workspaceDirectoryNotFound: "Répertoire du fil introuvable",
       hostDisconnected: "L’hôte n’est pas connecté",
     },
   },
@@ -2716,8 +2817,6 @@ export const fr: TranslationResources = {
       parentAgent: "Superviseur",
       openParent: "Ouvrir le parent",
     },
-    title: "Fils",
-    currentThread: "Actuel",
     pillLabelOne: "1 fil",
     pillLabelMany: "{{count}} fils",
     pillLabelWorking: "{{count}} en cours",
@@ -2727,10 +2826,6 @@ export const fr: TranslationResources = {
     pillLabelNeedsInputOne: "1 attend une réponse",
     pillLabelNeedsInputMany: "{{count}} attendent une réponse",
     pillLabelReadyToReview: "{{count}} à relire",
-    detachAction: "Détacher {{label}}",
-    detachTooltip: "Détacher le sous-agent",
-    archiveAction: "Archiver {{label}}",
-    archiveTooltip: "Archiver le sous-agent",
     archiveFinishedAction: "Archiver les sous-agents terminés",
   },
   backgroundWork: {
@@ -2788,7 +2883,7 @@ export const fr: TranslationResources = {
           source: "Source",
         },
       },
-      directoryMissing: "Répertoire de l’espace de travail introuvable.",
+      directoryMissing: "Répertoire du fil introuvable.",
       loading: "Chargement du fichier…",
       noPreview: "Aucun aperçu disponible",
       binaryPreviewUnavailable: "Aperçu indisponible pour un fichier binaire",
@@ -2822,15 +2917,15 @@ export const fr: TranslationResources = {
     },
     files: {
       label: "Fichiers",
-      subtitle: "Fichiers de l’espace de travail",
-      tooltip: "Parcourir les fichiers de l’espace de travail",
+      subtitle: "Fichiers du fil",
+      tooltip: "Parcourir les fichiers du fil",
       chooseFile: "Choisissez un fichier",
     },
     sharedFiles: {
       incomplete: "Impossible de lire l’historique de certaines conversations.",
       label: "Fichiers partagés",
-      subtitle: "Fichiers partagés dans cet espace de travail",
-      tooltip: "Parcourir les fichiers partagés dans les fils de cet espace de travail",
+      subtitle: "Fichiers partagés dans ce fil",
+      tooltip: "Parcourir les fichiers partagés dans ce fil",
       filterLabel: "Type",
       filterAll: "Tous",
       filterImages: "Images",
@@ -2867,7 +2962,7 @@ export const fr: TranslationResources = {
       commitSubtitle: "Diff du commit",
       uncommittedSubtitle: "Modifications non commitées",
       baseSubtitle: "Comparé à {{baseRef}}",
-      directoryMissing: "Répertoire de l’espace de travail introuvable.",
+      directoryMissing: "Répertoire du fil introuvable.",
       empty: "Aucune modification",
       loadError: "Impossible de charger le diff",
       capabilityMissing: "Mettez à jour l’hôte pour afficher le diff des commits.",
@@ -3009,8 +3104,7 @@ export const fr: TranslationResources = {
       sending: "Envoi des commentaires ({{count}})",
       chooseAgent: "Choisir un fil",
       sent: "Commentaires envoyés à {{recipient}}",
-      "no-agents":
-        "Ouvrez un onglet d’agent dans cet espace de travail pour envoyer les commentaires.",
+      "no-agents": "Ouvrez un onglet de fil ici pour envoyer les commentaires.",
       disconnected: "Connectez-vous à l’hôte pour envoyer les commentaires.",
       "no-context": "Les commentaires enregistrés ne correspondent plus à ce diff.",
       failed: "Échec de l’envoi des commentaires. Réessayez.",
@@ -3207,7 +3301,7 @@ export const fr: TranslationResources = {
       agents: "Agents",
       metadata: "Métadonnées",
       voice: "Voix",
-      workspaces: "Espaces de travail",
+      workspaces: "Fils",
       providers: "Fournisseurs",
       usage: "Utilisation",
       terminals: "Terminaux",
@@ -3218,12 +3312,12 @@ export const fr: TranslationResources = {
     metadataGeneration: {
       title: "Nommer les fils automatiquement",
       description:
-        "Choisissez le modèle utilisé par Vorteo pour les titres d’espaces de travail, les noms de branches, les messages de commit et les brouillons de pull request",
+        "Choisissez le modèle utilisé par Vorteo pour les titres de fils, les noms de branches, les messages de commit et les brouillons de pull request",
       selection: "Sélection du modèle",
       automatic: "Automatique",
       preferred: "Manuel",
       automaticHint:
-        "Haiku nomme les fils Claude avec leur propre compte. Les autres fils gardent leur première ligne. Le titre du nouvel espace de travail et le nom de branche utilisent le compte du premier fil.",
+        "Haiku nomme les fils Claude avec leur propre compte. Les autres fils gardent leur première ligne. Le titre et le nom de branche d’un nouveau fil utilisent le compte de ce fil.",
       preferredHint:
         "Les modèles configurés génèrent les noms et métadonnées des fils de tous les comptes. Le nommage automatique des fils utilise uniquement des modèles qui peuvent fonctionner sans outils.",
       model: "Modèle",
@@ -3583,7 +3677,7 @@ export const fr: TranslationResources = {
       },
       sections: {
         general: "Général",
-        workspaces: "Projets et espaces de travail",
+        workspaces: "Projets et fils",
         tabsPanes: "Onglets et panneaux",
         layout: "Disposition",
         agentInput: "Zone de saisie",
@@ -3591,15 +3685,15 @@ export const fr: TranslationResources = {
       help: {
         toggleFocusMode: "Activer/désactiver le mode focus",
         openProject: "Ouvrir un projet",
-        newWorkspace: "Nouvel espace de travail",
+        newWorkspace: "Nouveau fil",
         newWorktree: "Nouveau worktree",
-        archiveWorkspace: "Archiver l’espace de travail",
+        archiveWorkspace: "Archiver le fil",
         newTab: "Nouvel onglet",
         closeCurrentTab: "Fermer l’onglet actuel",
-        jumpToWorkspace: "Aller à l’espace de travail",
+        jumpToWorkspace: "Aller au fil",
         jumpToTab: "Aller à l’onglet",
-        previousWorkspace: "Espace de travail précédent",
-        nextWorkspace: "Espace de travail suivant",
+        previousWorkspace: "Fil précédent",
+        nextWorkspace: "Fil suivant",
         previousTab: "Onglet précédent",
         nextTab: "Onglet suivant",
         splitPaneRight: "Diviser le panneau vers la droite",
@@ -3708,7 +3802,7 @@ export const fr: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "my-workspace",
+          workspaceName: "my-thread",
         },
       },
       notFound: "Hôte introuvable",
@@ -3819,9 +3913,13 @@ export const fr: TranslationResources = {
           title: "Trouver les questions écrites dans une réponse",
           hint: "Désactivé par défaut. Quand un agent vous demande quelque chose seulement dans sa réponse, la question est ajoutée aux questions ouvertes. Cela prend au plus un court appel au modèle par tour.",
         },
+        bypassApprovals: {
+          title: "Approuver les commandes sans danger en mode Bypass",
+          hint: "Activé par défaut. Claude Code arrête parfois une commande qu'il ne peut pas lire entièrement. Si rien n'y supprime de données, elle s'exécute et la conversation le note. Les commandes qui peuvent supprimer demandent toujours votre accord.",
+        },
       },
       workspaces: {
-        unavailable: "Connectez-vous à cet hôte pour gérer les espaces de travail",
+        unavailable: "Connectez-vous à cet hôte pour gérer les fils",
       },
       terminalProfiles: {
         unavailable: "Connectez-vous à cet hôte pour gérer les profils de terminal",
@@ -4066,13 +4164,13 @@ export const fr: TranslationResources = {
           "Ce projet sert à faire évoluer cette installation de Vorteo. Il s'appuie sur le checkout à partir duquel l'installation a été construite et contient aussi les espaces de maintenance gérés par le daemon, comme l'Vorteo :: Mechanic. Le daemon le recrée et en dépend, il ne peut donc être ni retiré ni renommé.",
       },
       readFailures: {
-        invalidTitle: "Impossible d’analyser paseo.json",
+        invalidTitle: "Impossible d’analyser {{file}}",
         invalidDescription: "Corrigez le fichier sur le disque, puis rechargez.",
         missingTitle: "Ce projet n’existe pas sur cet hôte",
         missingSingleHost: "L’hôte sélectionné n’a aucune trace de ce projet.",
-        transportTitle: "Impossible de charger paseo.json",
+        transportTitle: "Impossible de charger {{file}}",
         transportFallback: "L’hôte n’a pas répondu.",
-        failedTitle: "Impossible de charger paseo.json",
+        failedTitle: "Impossible de charger {{file}}",
         failedDescription: "Rechargez pour réessayer.",
       },
       worktree: {
@@ -4083,7 +4181,7 @@ export const fr: TranslationResources = {
           "Consultez la documentation pour plus de détails et la liste des variables d’environnement disponibles pour ces commandes",
         setup: "Configuration",
         setupAccessibility: "Commandes de configuration du worktree",
-        uncommittedTitle: "Commitez les modifications de paseo.json",
+        uncommittedTitle: "Commitez les modifications de {{file}}",
         uncommittedDescription:
           "Les nouveaux worktrees utilisent le script de configuration de la branche de base sélectionnée.",
         teardown: "Démontage",
@@ -4130,8 +4228,8 @@ export const fr: TranslationResources = {
       writeFailures: {
         staleTitle: "Configuration modifiée sur le disque",
         staleDescription:
-          "Rechargez pour récupérer la dernière version de paseo.json avant d’enregistrer.",
-        failedTitle: "Impossible d’enregistrer paseo.json",
+          "Rechargez pour récupérer la dernière version de {{file}} avant d’enregistrer.",
+        failedTitle: "Impossible d’enregistrer {{file}}",
         failedDescription: "Réessayez ou rechargez la dernière version depuis le disque.",
       },
       actions: {

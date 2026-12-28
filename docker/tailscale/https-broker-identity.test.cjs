@@ -102,11 +102,13 @@ function fixture(managed = true) {
         if (name === "node:path") return path;
         if (name === "node:crypto") return require("node:crypto");
         assert.equal(name, "node:os");
-        return { homedir: () => home };
+        return { homedir: () => home, totalmem: () => 64 * 1024 ** 3 };
       },
       process: {
         env: { PASEO_HOME: home },
         getuid: () => 1000,
+        // A container's own limit, below the computer's memory.
+        constrainedMemory: () => 32 * 1024 ** 3,
         exit: () => {
           throw new Error("rejected");
         },
@@ -121,6 +123,11 @@ test("legacy child retains boot PID and start-time identity", () =>
   assert.equal(fixture(false).run(), "boot-fixture:101:1001"));
 test("managed exact selected worker works without process title", () =>
   assert.equal(fixture().run(), "boot-fixture:101:1001"));
+test("managed worker with the memory limit computed in its container works", () => {
+  const f = fixture();
+  f.files["/proc/101/cmdline"] = "/fixture/node\0--max-old-space-size=8192\0" + f.entry + "\0";
+  assert.equal(f.run(), "boot-fixture:101:1001");
+});
 function replacedExecutable(f, current) {
   // Both processes still run the old inode; a new file now sits at the same path.
   for (const pid of ["100", "101"]) {
@@ -157,6 +164,13 @@ for (const [name, change] of [
     (f) => (f.files["/proc/101/cmdline"] = "/fixture/node\0/other/daemon-worker.js\0"),
   ],
   ["extra worker argument", (f) => (f.files["/proc/101/cmdline"] += "--extra\0")],
+  // 12288 is what the computer's memory would give, not the container's.
+  ...["--max-old-space-size=12288", "--inspect", "--max-old-space-size=8192\0--inspect"].map(
+    (option) => [
+      `worker option ${option.replace("\0", " ")}`,
+      (f) => (f.files["/proc/101/cmdline"] = `/fixture/node\0${option}\0${f.entry}\0`),
+    ],
+  ),
   ["different node executable", (f) => (f.links["/proc/101/exe"] = "/other/node")],
   [
     "different node argv",

@@ -14,8 +14,18 @@ function dimensions() {
   probe.style.height = "100dvh";
   const dvh = getComputedStyle(probe).height;
   probe.remove();
+  const themeColor = Array.from(
+    document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
+  ).map((meta) => (meta.media ? `${meta.media}=${meta.content}` : meta.content));
   return JSON.stringify({
     standalone: matchMedia("(display-mode: standalone)").matches,
+    fullscreen: matchMedia("(display-mode: fullscreen)").matches,
+    wco: matchMedia("(display-mode: window-controls-overlay)").matches,
+    dpr: devicePixelRatio,
+    zoom: document.documentElement.dataset.interfaceZoom ?? null,
+    vortonAndroid: document.documentElement.dataset.vortonAndroid ?? null,
+    manifest: document.querySelector<HTMLLinkElement>('link[rel="manifest"]')?.getAttribute("href"),
+    themeColor,
     screen: [screen.width, screen.height],
     inner: [innerWidth, innerHeight],
     root: root ? [root.x, root.y, root.width, root.height] : null,

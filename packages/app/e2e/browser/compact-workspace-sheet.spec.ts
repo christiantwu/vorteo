@@ -2,29 +2,23 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "../support/fixtures";
 import { expectComposerVisible } from "../support/helpers/composer";
+import { expectCompactSidebarOpen } from "../support/helpers/usage-sidebar-item";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
+import { openMobileAgentSidebar } from "../support/helpers/sidebar";
+import { seedSubagent, showStartedThread, sidebarThreadRow } from "../support/helpers/subagents";
 import {
-  expectSubagentRowVisible,
-  openSubagentFromCompactTrack,
-  openSubagentsTrack,
-  seedSubagent,
-} from "../support/helpers/subagents";
-import {
-  dismissSheetToCard,
   closeSheet,
-  expectNoSheetOpen,
-  expectOneSheetOpen,
   expectOpenTabCount,
-  openSheetAsTab,
   expectDeclinedDiscardPrompt,
-  expectSheetAtSnap,
+  expectSheetCoversPage,
   replaceSheetFileText,
-  selectTabFromSwitcher,
   sheet,
   sheetHeader,
-  tapSheetBackdrop,
 } from "../support/helpers/sheet";
+
+// The folder sidebar lists the threads a thread started; test hosts turn it off by default.
+test.use({ e2eDaemonConfig: { version: 1, daemon: { threadFolders: true } } });
 
 const FILE_LINK = "linked.ts:3";
 
@@ -39,9 +33,7 @@ function promptMentioning(target: string): string {
   ].join("\n");
 }
 
-test("compact opens files and subagents in a sheet, leaving the tabs for agents", async ({
-  page,
-}) => {
+test("compact opens files in a sheet and started threads from the sidebar", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const workspace = await seedMockAgentWorkspace({
     repoPrefix: "compact-workspace-sheet-",
@@ -56,10 +48,6 @@ test("compact opens files and subagents in a sheet, leaving the tabs for agents"
       { client: workspace.client, repoPath: workspace.cwd, workspaceId: workspace.workspaceId },
       { parentId: workspace.agentId, title: "Sheet child" },
     );
-    const grandchild = await seedSubagent(
-      { client: workspace.client, repoPath: workspace.cwd, workspaceId: workspace.workspaceId },
-      { parentId: child.id, title: "Sheet grandchild" },
-    );
     await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: workspace.agentId });
     await expectOpenTabCount(page, 1);
 
@@ -71,116 +59,12 @@ test("compact opens files and subagents in a sheet, leaving the tabs for agents"
       const fileSheet = sheet(page, "linked.ts");
       await expect(fileSheet).toBeVisible();
       await expect(fileSheet.getByText("three")).toBeVisible();
-      await expectSheetAtSnap(page, "linked.ts");
+      await expectSheetCoversPage(page, "linked.ts");
       await expect(
         sheetHeader(page, "linked.ts").getByRole("button", { name: "Open as tab" }),
       ).toHaveCount(0);
-      await expectOpenTabCount(page, 1);
       await closeSheet(page, "linked.ts");
-    });
-
-    await test.step("the supporting card shows its subagent before opening a sheet", async () => {
-      await openSubagentsTrack(page);
-      await expectSubagentRowVisible(page, child.id);
-      await expectNoSheetOpen(page);
-    });
-
-    await test.step("a supporting-card row opens one standalone subagent sheet", async () => {
-      await openSubagentFromCompactTrack(page, child.id);
-
-      const childSheet = sheet(page, child.title);
-      await expect(childSheet).toBeVisible();
-      await expectSheetAtSnap(page, child.title);
-      await expectOneSheetOpen(page);
-      await expect(childSheet.getByRole("textbox", { name: "Message agent..." })).toHaveCount(0);
-      // The composer's model, thinking, and mode stand in for it, resolved the same way. An idle
-      // seeded agent has no context usage yet.
-      await expect(childSheet.getByTestId("agent-pane-subtitle")).toHaveText(
-        "Ten second stream · Low · Load test",
-      );
       await expectOpenTabCount(page, 1);
-    });
-
-    await test.step("dismissal returns to the supporting card without a Back header", async () => {
-      await dismissSheetToCard(page, child.title);
-      await expectSubagentRowVisible(page, child.id);
-      await expectNoSheetOpen(page);
-    });
-
-    await test.step("Close dismisses the sheet and leaves its supporting card available", async () => {
-      await openSubagentFromCompactTrack(page, child.id);
-      await closeSheet(page, child.title);
-      await expectSubagentRowVisible(page, child.id);
-      await expectNoSheetOpen(page);
-    });
-
-    await test.step("the parent box in a subagent's sheet closes it onto the parent", async () => {
-      await openSubagentFromCompactTrack(page, child.id);
-      const childSheet = sheet(page, child.title);
-      await expectSheetAtSnap(page, child.title);
-      await expect(childSheet.getByTestId("composer-parent-agent-pill")).toHaveCount(0);
-      await childSheet.getByTestId("parent-agent-callout-open").click();
-      await expect(childSheet).toHaveCount(0);
-      await expectNoSheetOpen(page);
-      await expectOpenTabCount(page, 1);
-    });
-
-    await test.step("a nested subagent's parent box lands on its parent's sheet", async () => {
-      await openSubagentFromCompactTrack(page, child.id);
-      const childSheet = sheet(page, child.title);
-      await openSubagentFromCompactTrack(page, grandchild.id, childSheet);
-      const grandchildSheet = sheet(page, grandchild.title);
-      await expectSheetAtSnap(page, grandchild.title);
-      await expect(grandchildSheet.getByTestId("parent-agent-callout")).toContainText(child.title);
-
-      await grandchildSheet.getByTestId("parent-agent-callout-open").click();
-      await expect(grandchildSheet).toHaveCount(0);
-      await expect(childSheet).toBeVisible();
-      await expectOneSheetOpen(page);
-
-      await childSheet.getByTestId("parent-agent-callout-open").click();
-      await expect(childSheet).toHaveCount(0);
-      await expectNoSheetOpen(page);
-      await expectOpenTabCount(page, 1);
-    });
-
-    await test.step("Open as tab promotes the subagent and closes its standalone sheet", async () => {
-      await openSubagentFromCompactTrack(page, child.id);
-      await expectSheetAtSnap(page, child.title);
-      await openSheetAsTab(page, child.title);
-      await expectNoSheetOpen(page);
-      await expectOpenTabCount(page, 2);
-      await expectComposerVisible(page);
-    });
-
-    await test.step("returning to the parent restores its supporting card without a stale sheet", async () => {
-      await selectTabFromSwitcher(page, "Sheet parent");
-      await openSubagentsTrack(page);
-      await expectSubagentRowVisible(page, child.id);
-      await expectNoSheetOpen(page);
-    });
-
-    await test.step("once its tab closes, the subagent reopens from the supporting card", async () => {
-      await page
-        .getByRole("button", { name: /Switch tabs/ })
-        .filter({ visible: true })
-        .click();
-      await expect(page.getByText("Thread tabs", { exact: true })).toBeVisible();
-      const menuBase = `workspace-tab-menu-agent_${child.id}`;
-      await page.getByTestId(`${menuBase}-trigger`).click();
-      await page.getByTestId(`${menuBase}-close`).click();
-      await expectOpenTabCount(page, 1);
-      // Closing a tab keeps the switcher open, with the parent as the tab left. Its backdrop is
-      // tapped once the row menu's own sheet has gone.
-      await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(1);
-      await tapSheetBackdrop(page);
-      await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(0);
-
-      await openSubagentFromCompactTrack(page, child.id);
-      await expectSheetAtSnap(page, child.title);
-      await dismissSheetToCard(page, child.title);
-      await expectSubagentRowVisible(page, child.id);
-      await expectNoSheetOpen(page);
     });
 
     await test.step("a sheet with unsaved edits closes only through the guarded close", async () => {
@@ -192,8 +76,6 @@ test("compact opens files and subagents in a sheet, leaving the tabs for agents"
       await replaceSheetFileText(page, "linked.ts", "edited in the sheet");
       await gate.waitForHeldClientRequest();
 
-      await expectDeclinedDiscardPrompt(page, () => tapSheetBackdrop(page));
-      await expect(fileSheet.locator(".cm-content")).toHaveText("edited in the sheet");
       await expectDeclinedDiscardPrompt(page, () =>
         sheetHeader(page, "linked.ts").getByRole("button", { name: "Close" }).click(),
       );
@@ -201,6 +83,18 @@ test("compact opens files and subagents in a sheet, leaving the tabs for agents"
 
       gate.releaseHeldClientRequest();
       await expect.poll(() => readFile(linkedPath, "utf8")).toBe("edited in the sheet");
+      await closeSheet(page, "linked.ts");
+    });
+
+    await test.step("started threads open from the sidebar", async () => {
+      await openMobileAgentSidebar(page);
+      await expectCompactSidebarOpen(page);
+      const row = sidebarThreadRow(page, child.id);
+      await showStartedThread(page, workspace.agentId, row);
+      await expect(row).toBeInViewport();
+      await row.click();
+      await expect(sheet(page, child.title)).toBeVisible();
+      await expectComposerVisible(page);
     });
   } finally {
     await workspace.cleanup();

@@ -16,7 +16,10 @@ import { loadPersistedConfig } from "./persisted-config.js";
 import { isRestartHoldError, RestartHoldError } from "./agent/restart-hold.js";
 import { createProseQuestionExtractor } from "./agent/questions/prose-extractor.js";
 import { readQuestionExtractionFile } from "./agent/questions/extraction-file.js";
+import { readBypassApprovalsFile } from "./agent/bypass-approvals.js";
+import { loadQuestionReminderSetting } from "./agent/questions/reminder.js";
 import { BlockedTaskReviewService } from "./agent/task-checklist/review-service.js";
+import { QuestionDefaultTimes } from "./agent/questions/default-time.js";
 import { ChecklistWakeService } from "./agent/task-checklist/wake-service.js";
 import { AccountQuotaGate } from "./agent/usage-limit/account-quota-gate.js";
 import { SignedOutAccounts, SignedOutAlerts } from "./agent/sign-in/signed-out-accounts.js";
@@ -49,11 +52,13 @@ import { mountInstallationAccountConsumers } from "./execution-installation/acco
 import { ScheduleStore } from "./schedule/store.js";
 import {
   assertSystemThreadArchiveAllowed,
+  assertThreadArchiveAllowed,
   assertWorkspaceArchiveAllowed,
 } from "./workspace-lifecycle/policy.js";
-import { assertWorkspaceUnprotected } from "./workspace-lifecycle/policy.js";
 import { createWorkspaceLifecycleLock } from "./workspace-lifecycle/lock.js";
 import { createRestartRecovery } from "./agent/restart-recovery/index.js";
+import { openFinishedHelpers, tellFinishedHelpers } from "./finished-helpers/open.js";
+import { NO_FINISHED_HELPERS, type FinishedHelpers } from "./finished-helpers/service.js";
 import { createIdleRuntimeCleanup } from "./agent/idle-runtime-cleanup/index.js";
 import {
   createFinishSubscriptions,
@@ -206,6 +211,7 @@ import { applyPendingDevRegistryImportOnHostStartup } from "./migrations/dev-reg
 import { reconcileQuotaReserveStartup } from "./agent/quota-reserve/reconcile-startup.js";
 import { QuotaReservePolling } from "./agent/quota-reserve/polling.js";
 import { ProviderUsageService } from "../services/quota-fetcher/service.js";
+import { ResetCreditStore } from "../services/quota-fetcher/reset-store.js";
 import { withProvidersOff } from "../services/quota-fetcher/manifest.js";
 import { attachAgentStoragePersistence } from "./persistence-hooks.js";
 import { createAgentMcpServer, serveStatelessAgentMcpRequest } from "./agent/mcp-server.js";
@@ -234,6 +240,7 @@ import { OwnerCommandLedger } from "./owner-command/owner-command-ledger.js";
 import { startAgentRun } from "./agent/agent-prompt.js";
 import { switchAgentProfileCommand } from "./agent/profile-switch/command.js";
 import { ProjectFactoryService } from "./factory/project/service.js";
+import { ProjectFactoryStateStore, projectFactoryStatePath } from "./factory/project/state.js";
 import { createFactoryHomeClient } from "./execution-installation/factory-home.js";
 import { daemonFactoryAccounts } from "./factory/project/account-choice.js";
 import {
@@ -243,7 +250,9 @@ import {
 } from "./factory/lean/runner-provenance.js";
 import { createFactoryOrphanRetention } from "./factory/lean/pause.js";
 import { createLeanBootstrap, type LeanBootstrapDependencies } from "./factory/lean/bootstrap.js";
+import { FACTORY_ACTIONS } from "./factory/lean/practice/one-issue.js";
 import { openGraphRuns } from "./runs/daemon/open.js";
+import { sameRepository } from "./runs/locks/work-item.js";
 import { startManagedLeanOwnerBridge } from "./factory/lean/owner-ingress.js";
 import { readProjectPreviews } from "./factory/lean/project-previews.js";
 import { createNativeDeliveryProvider } from "./factory/lean/delivery-native.js";
@@ -319,6 +328,7 @@ import {
   type ActiveWorkspaceRef,
 } from "./workspace-archive-service.js";
 import { setupAutoArchiveOnMerge } from "./auto-archive-on-merge/index.js";
+import { openMergedWorktrees } from "./worktree-storage/remove-merged.js";
 import { registerThreadArchivedListener } from "./thread-worktree-release/listener.js";
 import { releaseWorktreeIfUnused } from "./thread-worktree-release/release.js";
 import { wrapSessionMessage, type SessionOutboundMessage } from "./messages.js";
@@ -593,10 +603,14 @@ export interface PaseoDaemonConfig {
     maxProcessConcurrency: number;
   };
   autoArchiveAfterMerge?: boolean;
+  /** Idle days before a merged worktree is removed. Absent or null removes none. */
+  mergedWorktreeIdleDays?: number | null;
   /** `false` stops the Host advertising `threadFolders`. Absent means on. */
   threadFolders?: boolean;
   /** `true` lets the Host run saved graphs. Absent means off. */
   graphRuns?: boolean;
+  /** Quiet hours before a finished helper leaves the live list. Absent or null hides none. */
+  finishedHelperQuietHours?: number | null;
   enableTerminalAgentHooks?: boolean;
   appendSystemPrompt?: string;
   terminalProfiles?: TerminalProfile[];
@@ -892,6 +906,33 @@ async function loadFactoryMachineBootstrap(
   };
 }
 
+function createLeanOnReader(
+  paseoHome: string,
+  projectRegistry: FileBackedProjectRegistry,
+  factoryHome: ReturnType<typeof createFactoryHomeClient>,
+): (repository: string) => Promise<boolean> {
+  const reader = new ProjectFactoryStateStore(projectFactoryStatePath(paseoHome));
+  const environment = factoryHome?.environment;
+  return async (repository) => {
+    const file = await reader.read();
+    for (const [projectId, record] of Object.entries(file.projects)) {
+      if (record.mode !== "lean" || (!record.enabled && !record.cleanupPending)) continue;
+      if (!sameRepository(record.repository, repository)) continue;
+      if (environment && record.home && record.home.environment !== environment) continue;
+      if (record.cleanupPending) return true;
+      const project = await projectRegistry.get(projectId);
+      if (project?.kind === "git" && project.archivedAt === null) return true;
+    }
+    return false;
+  };
+}
+
+function leanGuardOf(
+  graphRuns: ReturnType<typeof openGraphRuns>,
+): NonNullable<ReturnType<typeof openGraphRuns>>["guardLeanTurnOn"] | undefined {
+  return graphRuns?.guardLeanTurnOn;
+}
+
 export async function createPaseoDaemon(
   config: PaseoDaemonConfig,
   rootLogger: Logger,
@@ -927,6 +968,18 @@ export async function createPaseoDaemon(
     questionExtraction: await readQuestionExtractionFile(config.paseoHome, (message) =>
       logger.warn(message),
     ),
+    // Kept outside config.json; see agent/bypass-approvals.ts.
+    bypassApprovals: await readBypassApprovalsFile(config.paseoHome, (message) =>
+      logger.warn(message),
+    ),
+    // Kept outside config.json; see questions/reminder.ts.
+    questionReminder: {
+      enabled: (
+        await loadQuestionReminderSetting(config.paseoHome, Date.now(), (message) =>
+          logger.warn(message),
+        )
+      ).enabled,
+    },
   };
   const speechService = createSpeechService({
     logger,
@@ -1105,6 +1158,7 @@ export async function createPaseoDaemon(
     appBaseUrl = typeof value === "string" ? value : "https://app.paseo.sh";
   });
   let wsServer: VoiceAssistantWebSocketServer | null = null;
+  let finishedHelpers: FinishedHelpers = NO_FINISHED_HELPERS;
   let serviceProxyListenTarget: ListenTarget | null = null;
   const emitScriptStatus = createScriptStatusEmitter({
     sessions: () =>
@@ -1222,11 +1276,13 @@ export async function createPaseoDaemon(
     },
     // Saved workspace membership is available while the thread is unloaded.
     describeStoredAgent: (agentId) => agentStorage.getLoadedRecord(agentId),
-    onChanged: (revision) =>
+    onChanged: (revision) => {
+      finishedHelpers.changed("previewing");
       wsServer?.broadcast({
         type: "session",
         message: { type: "previews.changed", payload: { revision } },
-      }),
+      });
+    },
     renderThumbnail,
     loopbackBaseUrl: () =>
       boundListenTarget?.type === "tcp" ? `http://127.0.0.1:${boundListenTarget.port}` : null,
@@ -1391,8 +1447,6 @@ export async function createPaseoDaemon(
   );
   const archiveScheduleStore = new ScheduleStore(path.join(config.paseoHome, "schedules"), logger);
   const assertArchiveAllowed = async (workspaceId: string): Promise<void> => {
-    const workspace = await archiveWorkspaceRegistry.get(workspaceId);
-    if (workspace) assertWorkspaceUnprotected(workspace);
     await assertWorkspaceArchiveAllowed(
       {
         workspaces: archiveWorkspaceRegistry,
@@ -1401,8 +1455,6 @@ export async function createPaseoDaemon(
       },
       workspaceId,
     );
-    const current = await archiveWorkspaceRegistry.get(workspaceId);
-    if (current) assertWorkspaceUnprotected(current);
   };
   const archiveWorkspaceRegistry = new FileBackedWorkspaceRegistry(
     path.join(config.paseoHome, "projects", "workspaces.json"),
@@ -1540,12 +1592,20 @@ export async function createPaseoDaemon(
     workspaceLock,
     assertThreadArchiveAllowed: async ({ workspaceId, agentId, running }) => {
       const workspace = await archiveWorkspaceRegistry.get(workspaceId);
-      // Only a Vorteo System workspace narrows to per-thread rules; every other
-      // workspace keeps refusing thread archive exactly as it refuses its own.
-      if (!workspace?.systemMembership) return assertArchiveAllowed(workspaceId);
-      await assertSystemThreadArchiveAllowed(
-        { schedules: archiveScheduleStore },
-        { workspace, agentId, running },
+      if (workspace?.systemMembership) {
+        await assertSystemThreadArchiveAllowed(
+          { schedules: archiveScheduleStore },
+          { workspace, agentId, running },
+        );
+        return;
+      }
+      await assertThreadArchiveAllowed(
+        {
+          workspaces: archiveWorkspaceRegistry,
+          schedules: archiveScheduleStore,
+        },
+        workspaceId,
+        agentId,
       );
     },
     pluginLifecycle: pluginRuntime,
@@ -1642,8 +1702,18 @@ export async function createPaseoDaemon(
   });
   const providerUsageService = new ProviderUsageService({
     logger,
-    onReadings: (readings) => signedOutAccounts.observeUsage(readings),
+    onReadings: (readings) => {
+      signedOutAccounts.observeUsage(readings);
+      void agentManager.recoverFromEarlyResets(readings).catch((error: unknown) => {
+        logger.warn({ err: error }, "Could not end usage stops after an early reset");
+      });
+    },
     overlay: (reading) => signedOutAccounts.overlay(reading),
+    onChanged: () =>
+      wsServer?.broadcast({
+        type: "session",
+        message: { type: "provider.usage.changed", payload: {} },
+      }),
     // A provider out of use gets no built-in reader, so its account is never read.
     getProviderConfigs: () =>
       withProvidersOff(
@@ -1651,13 +1721,20 @@ export async function createPaseoDaemon(
         providerSnapshotManager.providersOutOfUse(),
       ),
     historyFile: path.join(config.paseoHome, "provider-usage-history.json"),
+    lastGoodFile: path.join(config.paseoHome, "provider-usage-last-good.json"),
   });
   providerUsageService.startHistorySampling();
   let notifyScheduleQuotaRecovered: ((provider: string) => void) | null = null;
   // The owner's one account order: the Settings order and the shared "Move threads in this
   // order" setting.
   const accountOrderStore = createSharedAccountOrder(() => daemonConfigStore.get());
+  // Read before any thread is judged, so a restart right after a reset still counts it.
+  const resetCredits = new ResetCreditStore(
+    path.join(config.paseoHome, "provider-reset-operations"),
+  );
+  await resetCredits.load();
   const accountQuotaGate = new AccountQuotaGate({
+    knownResetAt: (provider) => resetCredits.knownResetAt(provider),
     readCachedUsage: async (options) => {
       if (options?.forceRefresh) {
         return providerUsageService.listUsage({ forceRefresh: true });
@@ -1694,7 +1771,7 @@ export async function createPaseoDaemon(
   agentManager.setSignedOutAccounts(signedOutAccounts);
   agentManager.setUsageLimitObserver((provider, stop, model) => {
     providerUsageService.recordUsageLimitStop(provider, stop);
-    providerUsageService.invalidate(provider);
+    providerUsageService.checkAgain(provider);
     accountQuotaGate.recordLiveStop(provider, stop, model);
   });
   const quotaReservePolling = new QuotaReservePolling({
@@ -1998,6 +2075,22 @@ export async function createPaseoDaemon(
     workspaceLock,
     threadFoldersEnabled,
   });
+  const mergedWorktrees = openMergedWorktrees({
+    idleDays: config.mergedWorktreeIdleDays,
+    paseoHome: config.paseoHome,
+    hostId: serverId,
+    projects: projectRegistry,
+    workspaces: archiveWorkspaceRegistry,
+    workspaceLock,
+    agentStorage,
+    agentManager,
+    terminals: terminalManager,
+    onRemoved: (removedPath) => {
+      workspaceGitService.invalidateWorktrees();
+      github.invalidate({ cwd: removedPath });
+    },
+    logger: logger.child({ module: "merged-worktrees" }),
+  });
   registerThreadArchivedListener(agentStorage, (record) => {
     if (!record.workspaceId) return;
     void releaseWorktreeIfUnused({
@@ -2137,6 +2230,7 @@ export async function createPaseoDaemon(
     readUsage: () => providerUsageService.peekCachedUsage(),
     readProviders: (cwd: string) => providerSnapshotManager.listProviders({ cwd, wait: false }),
     switchDependencies: { ...createAgentCommandDependencies, providerSnapshotManager },
+    knownResetAt: (provider) => resetCredits.knownResetAt(provider),
   };
   // New threads on a saved profile (session create requests, agents' helpers and scheduled runs)
   // start where the profile's model order and the owner's account order say; the facts are read
@@ -2217,7 +2311,7 @@ export async function createPaseoDaemon(
   // A queue held on its own account also wakes when the order has a move for its thread.
   accountQuotaGate.setAccountOrderMoveCheck((agentId) => agentManager.hasAccountOrderMove(agentId));
   agentManager.setAccountOrderReservationCheck(
-    (agent) => accountOrderReservationHold(accountOrderTurns, liveView(agent)),
+    (agent, starter) => accountOrderReservationHold(accountOrderTurns, liveView(agent), starter),
     (record) => accountOrderReservationHold(accountOrderTurns, storedView(record)),
   );
   accountQuotaGate.setAccountOrderAdmissionCheck((agentId) =>
@@ -2238,6 +2332,7 @@ export async function createPaseoDaemon(
     ),
   );
   agentManager.startLeadLaunchExpiry();
+  agentManager.startQuietTurnSweep();
   // The preset fence policy is read once and fixed for this process (#360); see fence-policy.ts.
   await loadStartupPresetFencePolicy(config.paseoHome, logger);
   const archiveWorkspaceByIdExternal = (workspaceId: string, requestId: string) =>
@@ -2451,6 +2546,10 @@ export async function createPaseoDaemon(
   notifyScheduleQuotaRecovered = (provider) => scheduleService.notifyQuotaRecovered(provider);
   let checklistMonitoring = false;
   const checklistReady = () => checklistMonitoring && !agentManager.isRestartDraining();
+  const captureFactoryAuthority = async () => {
+    if (!projectFactoryService) throw new Error("Factory pause authority is unavailable");
+    return projectFactoryService.captureWakeAuthority();
+  };
   const checklistWakes = new ChecklistWakeService({
     agentManager,
     agentStorage,
@@ -2473,14 +2572,18 @@ export async function createPaseoDaemon(
         };
       },
     },
-    captureFactoryAuthority: async () => {
-      if (!projectFactoryService) throw new Error("Factory pause authority is unavailable");
-      return projectFactoryService.captureWakeAuthority();
-    },
+    captureFactoryAuthority,
   });
   agentManager.setChecklistWakeConditionsReadiness(checklistReady);
   const monitorAvailable = checklistWakes.isMonitoring.bind(checklistWakes);
   agentManager.setChecklistWakeMonitorAvailability(monitorAvailable);
+  const questionDefaultTimes = new QuestionDefaultTimes({
+    agentManager,
+    agentStorage,
+    logger,
+    serverId,
+    captureFactoryAuthority,
+  });
   const blockedTaskReviews = new BlockedTaskReviewService({
     monitorAvailable,
     agentManager,
@@ -2532,11 +2635,12 @@ export async function createPaseoDaemon(
       if (recordsRecoveryCompletion(agentManager.resolveProviderType(provider))) {
         accountQuotaGate.clearLiveStop(provider, model, { recordCompletion: true });
       }
-      providerUsageService.invalidate(provider);
+      providerUsageService.checkAgain(provider);
       void accountQuotaGate.recheckWaitingAgents(provider);
       notifyScheduleQuotaRecovered?.(provider);
     },
     recheckWaitingQueues: () => accountQuotaGate.recheckWaitingAgents(),
+    knownResetAt: (provider) => resetCredits.knownResetAt(provider),
   });
   quotaReservePolling.start();
   // Hosted sessions still running a turn are attached and registered for adoption before any
@@ -2724,9 +2828,13 @@ export async function createPaseoDaemon(
     enabled: config.graphRuns,
     paseoHome: config.paseoHome,
     serverId,
+    actions: FACTORY_ACTIONS,
     create: createAgentCommandDependencies,
     adoptions: sessionHostRouting.adoptions,
     waitForResume: restartRecovery.waitForResume,
+    locks: {
+      isLeanOn: createLeanOnReader(config.paseoHome, projectRegistry, factoryHome),
+    },
   });
   const recoverGraphRuns = () => void graphRuns?.recover();
   const closeGraphRuns = async () => {
@@ -2736,6 +2844,7 @@ export async function createPaseoDaemon(
     });
   };
   leanFactory = openLeanFactory({
+    graphRuns,
     createGitHub: dependencies.createLeanGitHub,
     async hasFactoryWorkspaces() {
       return (await archiveWorkspaceRegistry.list()).some(
@@ -2828,6 +2937,7 @@ export async function createPaseoDaemon(
     get lean() {
       return leanFactory?.mode;
     },
+    guardLeanTurnOn: leanGuardOf(graphRuns),
     async canOpenLeanConversation(projectId, repository) {
       return (await leanFactory?.canOpenConversation(projectId, repository)) === true;
     },
@@ -2966,6 +3076,19 @@ export async function createPaseoDaemon(
     waitForRestartHoldRelease: (signal) => agentManager.waitForRestartHoldRelease(signal),
     // A creator that stops watching a child no longer counts as able to answer its approvals.
     onWatchesChanged: (childAgentId) => agentManager.refreshCreatorWatch(childAgentId),
+    captureStopNoticeToken: (starterAgentId) => agentManager.captureStopNoticeToken(starterAgentId),
+    onStopNoticeTaken: (childAgentId, starterAgentId, observedAt, capturedToken) => {
+      void agentManager
+        .noteStopNoticeTaken(
+          childAgentId,
+          starterAgentId,
+          observedAt,
+          capturedToken as Parameters<typeof agentManager.noteStopNoticeTaken>[3],
+        )
+        .catch((error) => {
+          logger.warn({ err: error, childAgentId }, "Failed to record that a starter saw a stop");
+        });
+    },
     messages: () => {
       if (!wsServer) throw new Error("Daemon is not accepting agent messages");
       return wsServer.agentMessages;
@@ -3016,6 +3139,22 @@ export async function createPaseoDaemon(
   agentManager.setCreatorWatchProbe((creatorAgentId, childAgentId) =>
     finishSubscriptions.isWatchedBy(creatorAgentId, childAgentId),
   );
+  agentManager.setParentWatches({
+    remove: (childAgentId) => finishSubscriptions.removeParentOwned(childAgentId),
+    // The record a create registers for its child, so it ends again if the thread is detached.
+    restore: async (callerAgentId, childAgentId) => {
+      // A watch the parent asked for itself, or one holding an outcome for it, is left as it is.
+      if (finishSubscriptions.holdsWatch(callerAgentId, childAgentId)) return;
+      await finishSubscriptions.register({
+        callerAgentId,
+        childAgentId,
+        requireParentOwnership: true,
+        // No notice is marked as sent: a detach removed the watch that would have reported a
+        // thread that finished meanwhile, so the parent hears once that it is at rest. The cost
+        // is an occasional repeat for a thread it was already told about.
+      });
+    },
+  });
 
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
@@ -3033,9 +3172,26 @@ export async function createPaseoDaemon(
     idleRuntimeCleanup,
   );
 
+  finishedHelpers = openFinishedHelpers({
+    quietHours: config.finishedHelperQuietHours,
+    paseoHome: config.paseoHome,
+    serverId,
+    agentManager,
+    agentStorage,
+    schedules: archiveScheduleStore,
+    workspaces: archiveWorkspaceRegistry,
+    previews,
+    finishSubscriptions,
+    server: () => wsServer,
+    announce: (agentIds) => wsServer?.resendThreads(agentIds),
+    logger: logger.child({ module: "finished-helpers" }),
+  });
+  tellFinishedHelpers(finishedHelpers, { schedules: scheduleService, runs: graphRuns });
+
   const createAgentToolHostDependencies = (
     runtime: PaseoToolRuntimeContext,
   ): PaseoToolHostDependencies => ({
+    onRemoteChild: (parentId) => finishedHelpers.noteRemoteChild(parentId),
     finishSubscriptions: () => finishSubscriptions,
     agentMessages: () => {
       if (!wsServer) throw new Error("Daemon is not accepting agent messages");
@@ -3359,6 +3515,7 @@ export async function createPaseoDaemon(
                 maintenanceRestart: config.maintenanceRestart,
                 threadFolders: config.threadFolders,
                 sharing: sharingConfig,
+                finishedHelpers,
                 getAllowedOrigins: () => allowedOrigins,
                 getHostnames: () => configuredHostnames,
                 daemonStatusRpc: dependencies.serverFeatureOverrides?.daemonStatusRpc,
@@ -3368,8 +3525,12 @@ export async function createPaseoDaemon(
                   readAccountOrderStatus(accountOrderTurns, model),
                 // The owner's app launches route through the session's own create path.
                 readProfileRouteFacts: createAgentCommandDependencies.readProfileRouteFacts,
+                graphRuns,
+                leanFactory,
+                worktreeStorage: mergedWorktrees,
                 onAccountConnected: (providerId) =>
                   signedOutAccounts.confirmSignedIn(providerId, "sign-in"),
+                resetCredits,
               },
               workspaceAutoName,
               workspaceRuntimeStore,
@@ -3441,6 +3602,25 @@ export async function createPaseoDaemon(
             await finishSubscriptions.start();
             agentManager.setQuestionEscalationNotifier((notification) => {
               if (!wsServer) return;
+              // The supervisor will not see it, so the question goes to the owner.
+              const promoteToOwner = () => {
+                void agentManager
+                  .handleSupervisorNotificationFailure(
+                    notification.sourceAgentId,
+                    notification.questionId,
+                    notification.recipientId,
+                  )
+                  .catch((escalationError) => {
+                    logger.warn(
+                      {
+                        err: escalationError,
+                        recipientId: notification.recipientId,
+                        questionId: notification.questionId,
+                      },
+                      "Auto-promotion after supervisor notification failure failed",
+                    );
+                  });
+              };
               const receipt = wsServer.agentMessages.enqueue({
                 recipientId: notification.recipientId,
                 messageId: notification.messageId,
@@ -3456,6 +3636,7 @@ export async function createPaseoDaemon(
                 activeTurnBehavior: "steer",
                 unarchive: false,
                 replayedAfterRestart: true,
+                onRemovedUnsent: promoteToOwner,
                 onDispatch: () => {
                   agentManager.markSupervisorQuestionDispatched(
                     notification.sourceAgentId,
@@ -3474,31 +3655,21 @@ export async function createPaseoDaemon(
                   "Supervisor question notification dispatch failed",
                 );
                 if (!isRestartHoldError(error)) {
-                  void agentManager
-                    .handleSupervisorNotificationFailure(
-                      notification.sourceAgentId,
-                      notification.questionId,
-                      notification.recipientId,
-                    )
-                    .catch((escalationError) => {
-                      logger.warn(
-                        {
-                          err: escalationError,
-                          recipientId: notification.recipientId,
-                          questionId: notification.questionId,
-                        },
-                        "Auto-promotion after supervisor notification failure failed",
-                      );
-                    });
+                  promoteToOwner();
                 }
               });
             });
             await agentManager.restoreQuestionEscalationTimers();
+            // Not awaited: it reads every thread record and must not delay startup.
+            void agentManager.deliverSavedAnswers().catch((error: unknown) => {
+              logger.warn({ err: error }, "Saved open question answers were not re-queued");
+            });
             startingLeanOwnerBridge = openLeanOwnerBridge();
             await startingLeanOwnerBridge;
             leanFactory?.activate();
             // Not awaited: a slow provider must not delay startup. It reports its own problems.
             recoverGraphRuns();
+            void finishedHelpers.start();
             checklistMonitoring = true;
             checklistWakes.start();
             await wsServer.reconcileSidebarState().catch((error: unknown) => {
@@ -3595,16 +3766,21 @@ export async function createPaseoDaemon(
       scriptHealthMonitor.start();
       if (!dashboardStopRequested) dashboard.start();
       blockedTaskReviews.start();
+      questionDefaultTimes.start();
       usageLimitResumes.start();
+      mergedWorktrees.start();
       // After listening, so the first system agents never delay startup.
       void systemSeeded.then(activateSystemAgents);
     } catch (error) {
       await dashboard.stop();
       checklistMonitoring = false;
       checklistWakes.stop();
+      await finishedHelpers.stop();
       await closeGraphRuns();
       blockedTaskReviews.stop();
+      questionDefaultTimes.stop();
       usageLimitResumes.stop();
+      await mergedWorktrees.stop();
       idleSessionRelease.stop();
       localCredential = null;
       await deleteLocalCredential(config.paseoHome);
@@ -3667,7 +3843,9 @@ export async function createPaseoDaemon(
     checklistWakes.stop();
     await closeGraphRuns();
     blockedTaskReviews.stop();
+    questionDefaultTimes.stop();
     usageLimitResumes.stop();
+    await mergedWorktrees.stop();
     quotaPreflight.stop();
     // Close ingress before waiting for metadata processes or other teardown.
     wsServer?.prepareForShutdown();
@@ -3771,6 +3949,8 @@ export async function createPaseoDaemon(
       );
       await agentStorage.flush().catch(() => undefined);
     }
+    // After the records are saved: what was seen of a thread belongs to its record as it is now.
+    await finishedHelpers.stop();
     // Closing the connection never waits on the host and leaves its sessions running.
     sessionHostConnector.close();
     step("plugins");

@@ -3,6 +3,7 @@ import path from "node:path";
 import { homedir } from "node:os";
 import { resolveManagedInstallationClient } from "./execution-installation/managed-client.js";
 import { createPaseoDaemon, formatListenTarget, parseListenString } from "./bootstrap.js";
+import { readDesktopCredentialFromStdin } from "./local-credential.js";
 import { reclaimListenAddress, systemListenReclaimPorts } from "./listen-reclaim.js";
 import { initializeEnvironmentProxy } from "./network/index.js";
 import { loadConfig } from "./config.js";
@@ -10,6 +11,7 @@ import { resolvePaseoHome } from "./paseo-home.js";
 import { createRootLogger } from "./logger.js";
 import type { DaemonLifecycleIntent } from "./bootstrap.js";
 import { getProcessDiagnostics } from "./process-diagnostics.js";
+import { startShellStartChecks } from "./nodes/shell-start.js";
 import { loadGovernedScheduleRuntimeFactory } from "./schedule/governed-runtime.js";
 import { createWorkerShutdown } from "./worker-shutdown.js";
 import { startWorkerWatchdog, type WorkerWatchdog } from "./worker-watchdog.js";
@@ -439,12 +441,18 @@ async function main() {
   installSupervisorLivenessGuard();
 
   try {
+    const desktopCredential = await readDesktopCredentialFromStdin({
+      desktopManaged: config.desktopManaged === true,
+    });
     const createGovernedScheduleRuntime = await loadGovernedScheduleRuntimeFactory(
       process.env.PASEO_GOVERNED_RUNTIME_MODULE,
     );
     daemon = await createPaseoDaemon(
       {
         ...config,
+        ...(desktopCredential
+          ? { auth: { ...config.auth, desktopCredential: () => desktopCredential } }
+          : {}),
         onLifecycleIntent: handleLifecycleIntent,
         maintenanceRestart,
       },
@@ -488,6 +496,11 @@ async function main() {
     logger.fatal({ err }, "Daemon failed to start listening");
     throw err;
   }
+
+  void startShellStartChecks().then((shellStart) => {
+    if (shellStart?.warning) logger.warn({ shellStart }, "This account's shell opens slowly");
+    return undefined;
+  });
 
   process.on("SIGTERM", () => beginShutdown("SIGTERM"));
   process.on("SIGINT", () => beginShutdown("SIGINT"));

@@ -1,4 +1,9 @@
+import { useIsDockedChrome } from "@/appearance/shape";
+import { activeFocusSpaceKey, useActiveFocusScope } from "./active-focus-scope";
+import { ActiveRowContent, useActiveRowFrame } from "./active-row-content";
 import { sidebarIndentStyle } from "./indent";
+import { useWorkspaceRowDepthLimit } from "./workspace-row-budget";
+import { useSidebarRowDensity } from "./use-sidebar-row-density";
 import { useSidebarDragPickup } from "@/components/sidebar/use-sidebar-drag-pickup";
 import { SidebarDisclosureBody } from "./disclosure-body";
 import { useScrollReporter } from "../use-scroll-divider";
@@ -22,6 +27,8 @@ import {
   Pressable,
   type GestureResponderEvent,
   type PressableStateCallbackType,
+  type StyleProp,
+  type ViewStyle,
 } from "react-native";
 import { SidebarListScroll } from "@/components/sidebar/list-host";
 import { NestableScrollContainer } from "react-native-draggable-flatlist";
@@ -35,7 +42,10 @@ import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspac
 import { type SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import type { StatusBucket } from "@/hooks/sidebar-status-view-model";
 import type { SidebarWorkspaceGroup } from "@/components/sidebar/sidebar-labels";
-import { SidebarFilterEmptyState } from "@/components/sidebar/empty-states";
+import {
+  SidebarActiveEmptyState,
+  SidebarFilterEmptyState,
+} from "@/components/sidebar/empty-states";
 import type { HostBadgeModel } from "@/hosts/appearance";
 import { isWeb as platformIsWeb, isNative as platformIsNative } from "@/constants/platform";
 import { useIsCompactFormFactor } from "@/constants/layout";
@@ -119,6 +129,8 @@ interface StatusWorkspaceListProps {
   listHeaderComponent?: ReactNode;
   /** Swaps the group list for the label filter's empty state. Never the header above it. */
   sidebarFilterEmpty?: boolean;
+  /** Shown on standard themes' Active tab when every thread is idle. */
+  activeEmpty?: boolean;
   parentGestureRef?: MutableRefObject<GestureType | undefined>;
   dragGestureHostActive?: boolean;
 }
@@ -138,6 +150,7 @@ export function SidebarStatusWorkspaceList({
   listTopComponent,
   listHeaderComponent,
   sidebarFilterEmpty = false,
+  activeEmpty = false,
   parentGestureRef,
   dragGestureHostActive,
 }: StatusWorkspaceListProps) {
@@ -214,11 +227,48 @@ export function SidebarStatusWorkspaceList({
       }),
     [renderPinnedWorkspaceRow],
   );
+  const activeFocus = useActiveFocusScope();
+  const isFocused = activeFocus.breadcrumb !== null || activeFocus.focusedSpaceKeys !== null;
+  const visibleGroups = useMemo(() => {
+    const allowed = activeFocus.focusedSpaceKeys;
+    if (allowed === null) return groups;
+    return groups
+      .map((group) => ({
+        ...group,
+        rows: group.rows.filter((row) =>
+          allowed.has(activeFocusSpaceKey(row.serverId, row.workspaceId)),
+        ),
+      }))
+      .filter((group) => group.rows.length > 0);
+  }, [activeFocus.focusedSpaceKeys, groups]);
+  const effectiveActiveEmpty =
+    activeEmpty ||
+    (!sidebarFilterEmpty && activeFocus.focusedSpaceKeys !== null && visibleGroups.length === 0);
+  let body: ReactNode;
+  if (sidebarFilterEmpty) {
+    body = <SidebarFilterEmptyState />;
+  } else if (effectiveActiveEmpty) {
+    body = <SidebarActiveEmptyState />;
+  } else {
+    body = (
+      <StatusGroupList
+        groups={visibleGroups}
+        collapsedWorkspaceGroupKeys={collapsedWorkspaceGroupKeys}
+        projectIconByProjectViewKey={projectIconByProjectViewKey}
+        shortcutIndex={statusShortcutIndex}
+        showShortcutBadges={showShortcutBadges}
+        onWorkspacePress={onWorkspacePress}
+        hostBadgeByServerId={hostBadgeByServerId}
+        supportsPinningByServerId={supportsPinningByServerId}
+        onToggleWorkspacePin={onToggleWorkspacePin}
+      />
+    );
+  }
   const content = (
     <>
       {listTopComponent}
-      <AllFactoriesSection onBeforeNavigate={onWorkspacePress} />
-      {pinnedWorkspaces.length > 0 ? (
+      <AllFactoriesSection focused={isFocused} onBeforeNavigate={onWorkspacePress} />
+      {!isFocused && pinnedWorkspaces.length > 0 ? (
         <View style={styles.pinnedSection} testID="sidebar-pinned-section">
           <PinnedSectionRow
             count={pinnedWorkspaces.length}
@@ -250,21 +300,8 @@ export function SidebarStatusWorkspaceList({
         </View>
       ) : null}
       {listHeaderComponent}
-      {sidebarFilterEmpty ? (
-        <SidebarFilterEmptyState />
-      ) : (
-        <StatusGroupList
-          groups={groups}
-          collapsedWorkspaceGroupKeys={collapsedWorkspaceGroupKeys}
-          projectIconByProjectViewKey={projectIconByProjectViewKey}
-          shortcutIndex={statusShortcutIndex}
-          showShortcutBadges={showShortcutBadges}
-          onWorkspacePress={onWorkspacePress}
-          hostBadgeByServerId={hostBadgeByServerId}
-          supportsPinningByServerId={supportsPinningByServerId}
-          onToggleWorkspacePin={onToggleWorkspacePin}
-        />
-      )}
+      {activeFocus.breadcrumb}
+      {body}
     </>
   );
 
@@ -368,6 +405,10 @@ function StatusGroupRows({
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
 }) {
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
+  const docked = useIsDockedChrome();
+  // The rows give up their step in a sidebar too narrow for it; Show more follows them.
+  const rowLevel = Math.min(1, useWorkspaceRowDepthLimit());
+  const expandedStyle = docked ? styles.statusGroupBlockExpanded : styles.activeGroupExpanded;
   // Only Idle hides its rows past the limit; every other group asks to be seen whole.
   const { bucket } = group.leading;
   const policy = useMemo(
@@ -406,7 +447,7 @@ function StatusGroupRows({
   }
 
   return (
-    <View style={collapsed ? undefined : styles.statusGroupBlockExpanded}>
+    <View style={collapsed ? undefined : expandedStyle}>
       <StatusGroupHeader group={group} collapsed={collapsed} />
       <SidebarDisclosureBody expanded={!collapsed}>
         <View
@@ -419,7 +460,8 @@ function StatusGroupRows({
             <SidebarGroupToggleRow
               expanded={workspacesExpanded}
               onPress={toggleWorkspacesExpanded}
-              indented
+              indented={docked}
+              level={rowLevel}
               testID={`sidebar-status-group-show-more-${group.key}`}
             />
           ) : null}
@@ -469,6 +511,18 @@ function StatusGroupHeader({
     toggleWorkspaceGroupCollapsed(group.key);
   }, [group.key, toggleWorkspaceGroupCollapsed]);
   const accessibilityState = useMemo(() => ({ expanded: !collapsed }), [collapsed]);
+  const docked = useIsDockedChrome();
+  const rowDensity = useSidebarRowDensity();
+  // On the standard themes the heading keeps the height and the mark column of the rows under it.
+  const rowStyle = useCallback(
+    ({ pressed }: PressableStateCallbackType) => [
+      docked ? styles.statusGroupRow : [styles.activeGroupRow, rowDensity, sidebarIndentStyle(0)],
+      // CSS hover outranks the base class, so the pressed fill wins by leaving the hover fill out.
+      !pressed && styles.statusGroupRowHoverable,
+      pressed && styles.statusGroupRowPressed,
+    ],
+    [docked, rowDensity],
+  );
 
   return (
     <View>
@@ -476,16 +530,19 @@ function StatusGroupHeader({
         accessibilityRole={platformIsWeb ? undefined : "button"}
         accessibilityLabel={t("sidebar.statusGroupAccessibility", { label: group.label })}
         accessibilityState={accessibilityState}
-        style={statusGroupRowStyle}
+        style={rowStyle}
         onPress={handlePress}
         testID={`sidebar-status-group-${group.key}`}
       >
         <View style={styles.statusGroupRowLeft}>
-          <View style={styles.statusGroupLeadingVisualSlot}>
+          <View style={docked ? styles.statusGroupLeadingVisualSlot : styles.activeGroupMark}>
             <StatusGroupLeadingVisual leading={group.leading} collapsed={collapsed} />
           </View>
           <View style={styles.statusGroupTitleGroup}>
-            <Text style={styles.statusGroupTitle} numberOfLines={1}>
+            <Text
+              style={[styles.statusGroupTitle, !docked && styles.activeGroupTitle]}
+              numberOfLines={1}
+            >
               {group.label}
             </Text>
           </View>
@@ -493,15 +550,6 @@ function StatusGroupHeader({
       </Pressable>
     </View>
   );
-}
-
-function statusGroupRowStyle({ pressed }: PressableStateCallbackType) {
-  // CSS hover outranks the base class, so the pressed fill wins by leaving the hover fill out.
-  return [
-    styles.statusGroupRow,
-    !pressed && styles.statusGroupRowHoverable,
-    pressed && styles.statusGroupRowPressed,
-  ];
 }
 
 /** Both glyphs stay mounted; CSS swaps the status icon for the disclosure arrow on hover. */
@@ -872,6 +920,8 @@ function StatusWorkspaceRowInnerContent({
   }, [endDragPress]);
 
   const showPinMarker = Boolean(isPinned) && inStatusGroup;
+  // Null in a docked frame, whose rows stay as they are.
+  const activeRowFrame = useActiveRowFrame();
 
   return (
     <SidebarWorkspaceRowFrame
@@ -879,7 +929,8 @@ function StatusWorkspaceRowInnerContent({
       loading={isArchiving}
       isDragging={isDragging}
       showPinMarker={showPinMarker}
-      indentLevel={1}
+      // One step in under its group's heading; a pinned copy has no heading and stays at the edge.
+      indentLevel={activeRowFrame && !inStatusGroup ? 0 : 1}
     >
       {({ contextMenuOpen, onContextMenuOpenChange, indentLevel, rowInset }) => {
         const showShortcut = showShortcutBadge && shortcutNumber !== null;
@@ -896,6 +947,7 @@ function StatusWorkspaceRowInnerContent({
           showShortcut,
         });
         const workspaceRowStyle = getStatusWorkspaceRowStyle({
+          frame: activeRowFrame ?? styles.workspaceRow,
           isPressed,
           selected,
           hoverable: !hoverUnavailable && !contextMenuOpen,
@@ -931,6 +983,7 @@ function StatusWorkspaceRowInnerContent({
               onTogglePin={onTogglePin}
               openInFileManagerPath={workspace.workspaceDirectory}
               disabled={isArchiving}
+              aria-selected={selected}
               accessibilityRole="button"
               accessibilityState={accessibilityState}
               style={[workspaceRowStyle, sidebarIndentStyle(indentLevel, rowInset)]}
@@ -941,43 +994,66 @@ function StatusWorkspaceRowInnerContent({
               onPress={handlePress}
               testID={`sidebar-workspace-row-${workspace.workspaceKey}`}
             >
-              <SidebarWorkspaceRowContent
-                workspace={workspace}
-                hostBadge={hostBadge}
-                leadingProjectName={projectName}
-                leadingProjectIconDataUri={projectIconDataUri}
-                serviceSummary={serviceSummary}
-                backdrop={backdrop}
-                selected={selected}
-                isLoading={isArchiving}
-                shortcutNumber={shortcutNumber}
-                showShortcutBadge={showShortcutBadge}
-                reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
-              >
-                {renderSlot ? (
-                  <StatusWorkspaceActionSlot
-                    backdrop={backdrop}
-                    workspace={workspace}
-                    trailing={trailing}
-                    trailingPresentation={trailingPresentation}
-                    showKebab={showKebabInSlot}
-                    reserveMenuSpace={reserveMenuSpace}
-                    showPinMarker={Boolean(isPinned) && inStatusGroup}
-                    isPinned={isPinned}
-                    onTogglePin={onTogglePin}
-                    onCopyPath={onCopyPath}
-                    onCopyBranchName={onCopyBranchName}
-                    onRename={onRename}
-                    onMarkAsRead={onMarkAsRead}
-                    onMarkAsUnread={onMarkAsUnread}
-                    onArchive={onArchive}
-                    archiveLabel={archiveLabel}
-                    archiveStatus={archiveStatus}
-                    archivePendingLabel={archivePendingLabel}
-                    archiveShortcutKeys={archiveShortcutKeys}
-                  />
-                ) : null}
-              </SidebarWorkspaceRowContent>
+              {activeRowFrame ? (
+                <ActiveRowContent
+                  workspace={workspace}
+                  selected={selected}
+                  loading={isArchiving}
+                  showPinMarker={showPinMarker}
+                  shortcutNumber={showShortcut ? shortcutNumber : null}
+                  backdrop={backdrop}
+                  isPinned={isPinned}
+                  onTogglePin={onTogglePin}
+                  onCopyPath={onCopyPath}
+                  onCopyBranchName={onCopyBranchName}
+                  onRename={onRename}
+                  onMarkAsRead={onMarkAsRead}
+                  onMarkAsUnread={onMarkAsUnread}
+                  onArchive={onArchive}
+                  archiveLabel={archiveLabel}
+                  archiveStatus={archiveStatus}
+                  archivePendingLabel={archivePendingLabel}
+                  archiveShortcutKeys={archiveShortcutKeys}
+                />
+              ) : (
+                <SidebarWorkspaceRowContent
+                  workspace={workspace}
+                  hostBadge={hostBadge}
+                  leadingProjectName={projectName}
+                  leadingProjectIconDataUri={projectIconDataUri}
+                  serviceSummary={serviceSummary}
+                  backdrop={backdrop}
+                  selected={selected}
+                  isLoading={isArchiving}
+                  shortcutNumber={shortcutNumber}
+                  showShortcutBadge={showShortcutBadge}
+                  reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
+                >
+                  {renderSlot ? (
+                    <StatusWorkspaceActionSlot
+                      backdrop={backdrop}
+                      workspace={workspace}
+                      trailing={trailing}
+                      trailingPresentation={trailingPresentation}
+                      showKebab={showKebabInSlot}
+                      reserveMenuSpace={reserveMenuSpace}
+                      showPinMarker={showPinMarker}
+                      isPinned={isPinned}
+                      onTogglePin={onTogglePin}
+                      onCopyPath={onCopyPath}
+                      onCopyBranchName={onCopyBranchName}
+                      onRename={onRename}
+                      onMarkAsRead={onMarkAsRead}
+                      onMarkAsUnread={onMarkAsUnread}
+                      onArchive={onArchive}
+                      archiveLabel={archiveLabel}
+                      archiveStatus={archiveStatus}
+                      archivePendingLabel={archivePendingLabel}
+                      archiveShortcutKeys={archiveShortcutKeys}
+                    />
+                  ) : null}
+                </SidebarWorkspaceRowContent>
+              )}
             </SidebarWorkspaceContextMenu>
           </View>
         );
@@ -1071,11 +1147,14 @@ function StatusWorkspaceActionSlot({
 }
 
 function getStatusWorkspaceRowStyle({
+  frame,
   isPressed,
   selected,
   hoverable,
   isDragging,
 }: {
+  /** The row's own geometry, under its fills. */
+  frame: StyleProp<ViewStyle>;
   isPressed: boolean;
   selected: boolean;
   hoverable: boolean;
@@ -1084,7 +1163,7 @@ function getStatusWorkspaceRowStyle({
   // CSS hover outranks the base class, so the selected, dragging and pressed fills win by
   // leaving the hover fill out.
   return [
-    styles.workspaceRow,
+    frame,
     hoverable && !selected && !isDragging && !isPressed && styles.workspaceRowHoverable,
     selected && styles.sidebarRowSelected,
     isDragging && styles.workspaceRowDragging,
@@ -1113,6 +1192,17 @@ const styles = StyleSheet.create((theme) => ({
     paddingBottom: theme.spacing[3],
   },
   statusWorkspaceListContainer: {},
+  // The standard themes' groups: headings and rows share one height, with the rows one step in.
+  activeGroupExpanded: { paddingBottom: theme.spacing[2] },
+  activeGroupRow: {
+    borderRadius: theme.borderRadius.lg,
+    flexDirection: "row",
+    alignItems: "center",
+    userSelect: "none",
+    ...hoverGroup(STATUS_GROUP_HOVER_GROUP),
+  },
+  activeGroupMark: { width: 16, flexShrink: 0, alignItems: "center", justifyContent: "center" },
+  activeGroupTitle: { color: theme.colors.foregroundExtraMuted },
   statusGroupRow: {
     minHeight: density.rowHeight,
     paddingVertical: theme.spacing[2],

@@ -28,6 +28,20 @@ test.describe("Sidebar project filter", () => {
     const filterTrigger = page.getByTestId("sidebar-display-project-filter");
 
     try {
+      // Standard themes hide Idle workspaces in Active, so put both in Attention before testing status grouping.
+      for (const seeded of [alpha, beta]) {
+        const agent = await seeded.client.createAgent({
+          provider: "mock",
+          model: "e2e-fast-stream",
+          modeId: "load-test",
+          cwd: seeded.repoPath,
+          workspaceId: seeded.workspaceId,
+          title: "Project filter attention worker",
+        });
+        await seeded.client.sendAgentMessage(agent.id, "mark active");
+        await seeded.client.waitForFinish(agent.id, 15_000);
+      }
+
       await gotoAppShell(page);
       await expect(alphaRow).toBeVisible({ timeout: 30_000 });
       await expect(betaRow).toBeVisible({ timeout: 30_000 });
@@ -35,8 +49,9 @@ test.describe("Sidebar project filter", () => {
       // View preferences are a group in the sidebar's main menu.
       await page.locator('[data-testid="sidebar-footer-overflow"]:visible').first().click();
       await expect(
-        page.getByRole("menuitem").filter({ hasText: /^(Grouping|Sort|Title|Show|Project)/ }),
-      ).toHaveText([/^Grouping/, /^Sort/, /^Title/, "Show", "Project", "Show background"]);
+        // Grouping is the sidebar's own Active and All heading.
+        page.getByRole("menuitem").filter({ hasText: /^(Sort|Title|Show|Project)/ }),
+      ).toHaveText([/^Sort/, /^Title/, "Show", "Project"]);
       await closeSidebarDisplayPreferences(page);
 
       await openSidebarProjectFilter(page);

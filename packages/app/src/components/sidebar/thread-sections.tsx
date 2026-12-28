@@ -1,52 +1,58 @@
-import { useMemo, type ReactNode } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { shallow } from "zustand/shallow";
 import { useStoreWithEqualityFn } from "zustand/traditional";
-import { TaskCardHeader } from "@/agent-stream/task-card";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { useIsDockedChrome } from "@/appearance/shape";
-import { CountBadge } from "@/components/ui/count-badge";
+import { FadingSingleLineText } from "@/components/ui/fading-single-line-text";
+import { SegmentedControl, type SegmentedControlOption } from "@/components/ui/segmented-control";
 import { selectPendingArchiveAgentIds, usePendingArchiveState } from "@/hooks/use-archive-agent";
 import { useSessionStore } from "@/stores/session-store";
 import {
   openThreadSection,
-  toggleThreadSection,
+  showThreadSection,
   useSidebarViewStore,
   type ThreadSection,
 } from "@/stores/sidebar-view-store";
-import { SidebarSurfaceContext } from "@/styles/surface-backdrop";
-import { buildWorkspaceThreadRows } from "@/utils/workspace-agent-activity";
-import { GlobalSectionHeader } from "./global-card-shell";
+import { threadRowBuilder } from "@/utils/workspace-agent-activity";
+import { useVortonTouch } from "@/vorton-touch";
+import { reportsFinishedTerminals } from "@/workspace-status";
+import { SIDEBAR_UNIFIED_LEADING_SLOT } from "./icon-metrics";
+import { SIDEBAR_ROW_INSET } from "./indent";
 import { useSidebarScrollTop } from "./list-reach";
 import { useSidebarModel } from "./sidebar-model";
+import { SIDEBAR_COUNTS_WIDTH, useSidebarWidth } from "./sidebar-width";
 
-export const THREAD_SECTION_HEADINGS_ID = "thread-section-headings";
+export const THREAD_SECTION_HEADING_ID = "thread-section-heading";
+const HEADING_ICON = <TaskCardIcon kind="messages" sidebar />;
+/** Icon slot (19px) + trailing gap (8px) needed to keep the Threads icon beside Active / All. */
+const HEADING_ICON_MIN_WIDTH = SIDEBAR_UNIFIED_LEADING_SLOT + 8;
 
+// Remember the latest measured heading widths so StickyThreadSectionHeading mounts cleanly
+// without flashing when the inline heading scrolls out of view.
+const lastHeadingMetrics = { rowWidth: 0, choiceWidth: 0 };
+
+/** The lists' full names, for where the choice stands without its heading. */
 export const THREAD_SECTION_TITLES: Record<ThreadSection, string> = {
   active: "Active threads",
   all: "All threads",
 };
 
-const HEADING_ICONS: Record<ThreadSection, ReactNode> = {
-  active: <TaskCardIcon kind="backgroundWork" size={14} calm />,
-  all: <TaskCardIcon kind="messages" size={14} calm />,
-};
-
 /**
- * Whether the two thread lists fold under their own headings. A docked frame keeps its one list
- * and the grouping choice in its menu.
+ * Whether one heading above the threads chooses between the two lists. A docked frame keeps its
+ * one list and the grouping choice in its menu.
  */
 export function useHasThreadSections(): boolean {
   return !useIsDockedChrome();
 }
 
-/** The open one of the two sections. The saved grouping is its only record, so one always is. */
+/** The chosen one of the two lists. The saved grouping is its only record, so one always is. */
 export function useOpenThreadSection(): ThreadSection {
   return useSidebarViewStore((state) => openThreadSection(state.groupMode));
 }
 
-/** How many threads each section speaks for: every thread listed, and those not simply idle. */
+/** How many threads each list speaks for: every thread listed, and those not simply idle. */
 function useThreadSectionCounts(): Record<ThreadSection, number> {
   const { projects, workspaceEntriesByKey } = useSidebarModel();
   const pending = usePendingArchiveState();
@@ -76,9 +82,10 @@ function useThreadSectionCounts(): Record<ThreadSection, number> {
     (state) => {
       const counts = { active: 0, all: 0 };
       for (const { serverId, workspaceId } of workspaces) {
-        const agents = state.sessions[serverId]?.agents;
-        if (!agents) continue;
-        const rows = buildWorkspaceThreadRows(agents, workspaceId, pendingByServer.get(serverId));
+        const session = state.sessions[serverId];
+        if (!session?.agents) continue;
+        const buildRows = threadRowBuilder(reportsFinishedTerminals(session));
+        const rows = buildRows(session.agents, workspaceId, pendingByServer.get(serverId));
         counts.all += rows.length;
         counts.active += rows.filter((row) => row.state !== "done").length;
       }
@@ -88,102 +95,152 @@ function useThreadSectionCounts(): Record<ThreadSection, number> {
   );
 }
 
-function countLabel(section: ThreadSection, count: number): string {
-  const threads = count === 1 ? "thread" : "threads";
-  return section === "all" ? `${count} ${threads}` : `${count} ${threads} not idle`;
+function useThreadSectionOptions(): SegmentedControlOption<ThreadSection>[] {
+  const { active, all } = useThreadSectionCounts();
+  const showCounts = useSidebarWidth() >= SIDEBAR_COUNTS_WIDTH;
+  return useMemo(
+    () => [
+      {
+        value: "active",
+        label: "Active",
+        count: showCounts ? active : undefined,
+        accessibilityLabel: `Active, ${active} not idle`,
+        testID: "thread-section-active",
+      },
+      {
+        value: "all",
+        label: "All",
+        count: showCounts ? all : undefined,
+        accessibilityLabel: `All, ${all}`,
+        testID: "thread-section-all",
+      },
+    ],
+    [active, all, showCounts],
+  );
 }
 
-/** One heading, drawn as the global sections above it draw theirs. A press always swaps the two. */
-function ThreadSectionHeading({
-  section,
-  expanded,
-  count,
-}: {
-  section: ThreadSection;
-  expanded: boolean;
-  count: number;
-}) {
-  const testID = `thread-section-${section}`;
-  const toggle = useMemo(() => () => toggleThreadSection(section), [section]);
-  const badge = useMemo(
-    () => (
-      <CountBadge
-        count={count}
-        label={String(count)}
-        accessibilityLabel={countLabel(section, count)}
-        testID={`${testID}-count`}
-      />
-    ),
-    [count, section, testID],
-  );
+/**
+ * The one heading above the threads: a choice between the active ones and all of them, whose list
+ * follows. As the sidebar narrows, the Threads icon stays on the left, Active / All stays
+ * right-aligned, and the "Threads" label fades smoothly instead of truncating with ellipses; only
+ * if even the icon + toggle cannot fit does the toggle center on its own.
+ */
+export function ThreadSectionHeading({ inline = true }: { inline?: boolean } = {}) {
+  const open = useOpenThreadSection();
+  const options = useThreadSectionOptions();
+  const touch = useVortonTouch();
+  const [rowWidth, setRowWidth] = useState(lastHeadingMetrics.rowWidth);
+  const [choiceWidth, setChoiceWidth] = useState(lastHeadingMetrics.choiceWidth);
+  const handleRowLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.floor(event.nativeEvent.layout.width);
+    if (next > 0) {
+      lastHeadingMetrics.rowWidth = next;
+      setRowWidth((current) => (current === next ? current : next));
+    }
+  }, []);
+  const handleChoiceLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.ceil(event.nativeEvent.layout.width);
+    if (next > 0) {
+      lastHeadingMetrics.choiceWidth = next;
+      setChoiceWidth((current) => (current === next ? current : next));
+    }
+  }, []);
+  const availableWidth = Math.max(0, rowWidth - SIDEBAR_ROW_INSET);
+  const showLeading =
+    rowWidth === 0 || choiceWidth === 0 || choiceWidth + HEADING_ICON_MIN_WIDTH <= availableWidth;
+  const cell = touch ? styles.cellTouch : styles.cell;
   return (
-    <SidebarSurfaceContext.Provider value>
-      <TaskCardHeader hoverless testID={testID}>
-        <GlobalSectionHeader
-          testID={testID}
-          icon={HEADING_ICONS[section]}
-          title={THREAD_SECTION_TITLES[section]}
-          expanded={expanded}
-          onPress={toggle}
-          count={badge}
+    <View
+      onLayout={handleRowLayout}
+      style={[
+        styles.heading,
+        !showLeading && styles.headingCentered,
+        inline && styles.headingSpaced,
+        touch ? styles.headingTouch : styles.headingDesktop,
+      ]}
+      testID={THREAD_SECTION_HEADING_ID}
+    >
+      {showLeading ? (
+        <View style={[cell, styles.name]} aria-hidden>
+          {HEADING_ICON}
+          <FadingSingleLineText containerStyle={styles.titleClip} style={styles.title}>
+            Threads
+          </FadingSingleLineText>
+        </View>
+      ) : null}
+      <View style={cell} onLayout={handleChoiceLayout}>
+        <SegmentedControl
+          options={options}
+          value={open}
+          onValueChange={showThreadSection}
+          size={touch ? "md" : "sm"}
+          accessibilityLabel="Threads"
+          testID="thread-section-choice"
         />
-      </TaskCardHeader>
-    </SidebarSurfaceContext.Provider>
-  );
-}
-
-/**
- * The headings that scroll with the sidebar, right above the open list: Active threads, then All
- * threads while its list is the open one.
- */
-export function ThreadSectionHeadings({
-  onLayout,
-}: {
-  onLayout?: (event: LayoutChangeEvent) => void;
-}) {
-  const open = useOpenThreadSection();
-  const counts = useThreadSectionCounts();
-  return (
-    <View onLayout={onLayout} testID={THREAD_SECTION_HEADINGS_ID}>
-      <ThreadSectionHeading section="active" expanded={open === "active"} count={counts.active} />
-      {open === "all" ? <ThreadSectionHeading section="all" expanded count={counts.all} /> : null}
+      </View>
     </View>
   );
 }
 
 /**
- * All threads while folded: it stands still under the list of active threads, so the way back is
- * in one place however long that list is or how far it is scrolled.
+ * The same heading over the top of the list once its own has scrolled out of view. The phone
+ * drawer uses it; on desktop, scrolled lists already show the chosen thread section.
  */
-export function FoldedAllThreadsHeading() {
-  const open = useOpenThreadSection();
-  const counts = useThreadSectionCounts();
-  if (open === "all") return null;
-  return (
-    <View style={styles.foldedBelow} testID="thread-section-folded-below">
-      <ThreadSectionHeading section="all" expanded={false} count={counts.all} />
-    </View>
-  );
-}
-
-/**
- * Active threads while folded and scrolled out of view, over the top of the list. The phone drawer
- * uses it; the desktop sidebar's pinned icon row holds an icon for each section instead.
- */
-export function StickyActiveThreadsHeading() {
+export function StickyThreadSectionHeading() {
   const pastTopBlock = useSidebarScrollTop((state) => state.pastTopBlock);
-  const open = useOpenThreadSection();
-  const counts = useThreadSectionCounts();
-  if (!pastTopBlock || open === "active") return null;
+  if (!pastTopBlock) return null;
   return (
     <View style={styles.sticky} testID="thread-section-sticky">
-      <ThreadSectionHeading section="active" expanded={false} count={counts.active} />
+      <ThreadSectionHeading inline={false} />
     </View>
   );
 }
 
 const styles = StyleSheet.create((theme) => ({
-  foldedBelow: { flexShrink: 0, paddingTop: theme.spacing[1] },
+  heading: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: theme.spacing[2],
+    overflow: "hidden",
+    paddingLeft: SIDEBAR_ROW_INSET,
+    paddingRight: 0,
+  },
+  headingCentered: {
+    flexDirection: "row",
+    flexWrap: "nowrap",
+    justifyContent: "center",
+    paddingLeft: theme.spacing[2],
+    paddingRight: theme.spacing[2],
+  },
+  // Matches the visual breathing room between the collapse-sidebar toolbar button and Dashboard.
+  headingSpaced: {
+    marginTop: theme.docked ? 0 : theme.spacing[2],
+    marginBottom: theme.docked ? 0 : theme.spacing[1.5],
+  },
+  headingDesktop: { height: 36 },
+  headingTouch: { height: 44 },
+  cell: { height: 36, justifyContent: "center", flexShrink: 0 },
+  cellTouch: { height: 44, justifyContent: "center", flexShrink: 0 },
+  // As the headings of the sections above it: the same icon column, gap and calm fading title.
+  name: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    flex: 1,
+    minWidth: 0,
+  },
+  titleClip: {
+    flex: 1,
+    minWidth: 0,
+  },
+  title: {
+    color: theme.colors.foregroundExtraMuted,
+    fontSize: theme.fontSize.base,
+    flexShrink: 1,
+    minWidth: 0,
+  },
   sticky: {
     position: "absolute",
     top: 0,

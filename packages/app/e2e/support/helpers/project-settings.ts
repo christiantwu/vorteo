@@ -3,12 +3,9 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { expect, type Page } from "@playwright/test";
 import type { WebSocketRoute } from "@playwright/test";
-import { gotoAppShell, openSettings } from "./app";
+import { gotoAppShell } from "./app";
 import { daemonWsRoutePattern } from "./daemon-port";
-import { getServerId } from "./server-id";
-import { buildProjectsSettingsRoute } from "@/utils/host-routes";
-import { escapeRegex } from "./regex";
-import { revealSettingsLocation } from "./settings";
+import { waitForSidebarHydration } from "./workspace-ui";
 
 type WebSocketMessage = string | Buffer;
 
@@ -33,20 +30,12 @@ function getSessionMessage(message: WebSocketMessage): Record<string, unknown> |
   return maybeEnvelope.message as Record<string, unknown>;
 }
 
-/** The projects list: the Workspaces settings section, its Projects address or the host one. */
-export function projectsListUrl(): RegExp {
-  const legacy = escapeRegex(buildProjectsSettingsRoute(getServerId()));
-  return new RegExp(`(/settings/(workspaces|projects)|${legacy})$`);
-}
-
 // --- Navigation ---
 
+/** Opens the app, whose sidebar lists the projects. */
 export async function openProjects(page: Page): Promise<void> {
   await gotoAppShell(page);
-  await openSettings(page);
-  // Projects is a pane in Workspaces & projects on the single settings page.
-  await revealSettingsLocation(page, "projects");
-  await expect(page).toHaveURL(projectsListUrl());
+  await waitForSidebarHydration(page);
 }
 
 export async function openProjectSettings(page: Page, projectName: string): Promise<void> {
@@ -56,17 +45,24 @@ export async function openProjectSettings(page: Page, projectName: string): Prom
   });
 }
 
+/** Opens a project's settings from its sidebar row's menu, the one place that offers them. */
 export async function navigateToProjectSettings(page: Page, projectName: string): Promise<void> {
-  const edit = page.getByRole("button", { name: `Edit ${projectName}`, exact: true });
-  const showAll = page.getByTestId("projects-list-summary-summary-open");
-  await expect(edit.or(showAll).first()).toBeVisible();
-  if (!(await edit.isVisible())) await showAll.click();
-  await edit.click();
+  const row = page
+    .locator('[data-testid^="sidebar-project-row-"]')
+    .filter({ hasText: projectName, visible: true })
+    .first();
+  await expect(row).toBeVisible({ timeout: 30_000 });
+  const viewKey = (await row.getAttribute("data-testid"))!.replace("sidebar-project-row-", "");
+  await row.hover();
+  await page.getByTestId(`sidebar-project-kebab-${viewKey}`).filter({ visible: true }).click();
+  await page.getByTestId(`sidebar-project-menu-open-settings-${viewKey}`).click();
 }
 
-export async function returnToProjectsList(page: Page): Promise<void> {
-  await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
-  await expect(page).toHaveURL(projectsListUrl());
+/** Closing a project's settings returns to where they were opened. */
+export async function closeProjectSettings(page: Page): Promise<void> {
+  const dialog = page.getByRole("dialog").last();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page).not.toHaveURL(/\/settings(\/|$)/u);
 }
 
 export async function expectProjectSettingsHistoryRoundTrip(
@@ -74,7 +70,7 @@ export async function expectProjectSettingsHistoryRoundTrip(
   projectName: string,
 ): Promise<void> {
   await page.goBack();
-  await expect(page).toHaveURL(projectsListUrl());
+  await expect(page).not.toHaveURL(/\/settings(\/|$)/u);
   await page.goForward();
   await expectProjectTitle(page, projectName);
 }

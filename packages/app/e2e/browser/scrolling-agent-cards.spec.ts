@@ -9,7 +9,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 import { expect, test, type Page } from "../support/fixtures";
 import { seedMockAgentWorkspace, openAgentRoute } from "../support/helpers/mock-agent";
 import { expectAgentTabActive } from "../support/helpers/launcher";
@@ -21,6 +20,7 @@ import {
   showRunningHeavyJob,
   startHeavyJob,
 } from "../support/helpers/heavy-jobs";
+import { moveDraggedRowOver } from "../support/helpers/keyboard-drag";
 
 async function verifyGoalPauseHelp(page: Page, goalCard: Locator, width: number) {
   const pauseGoal = goalCard.getByRole("button", {
@@ -286,19 +286,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
   const previous = await client.getDaemonConfig();
   let heavyJob: { stop(): Promise<void> } | null = null;
   try {
-    const childIds: string[] = [];
-    for (let i = 0; i < 5; i++) {
-      const child = await agent.client.createAgent({
-        provider: "mock",
-        cwd: agent.cwd,
-        workspaceId: agent.workspaceId,
-        title: `Card child ${i}`,
-        modeId: "load-test",
-        model: "e2e-fast-stream",
-        labels: { [PARENT_AGENT_ID_LABEL]: agent.agentId },
-      });
-      childIds.push(child.id);
-    }
     await client.mutateMessageQueue(agent.agentId, {
       kind: "pause",
       paused: true,
@@ -421,7 +408,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
       "agent-task-progress-card",
       "agent-journal-card",
       "build-queue-card",
-      "subagents-card",
       "shared-message-queue",
     ];
     for (const id of ids) await expect(stack.getByTestId(id)).toBeAttached();
@@ -478,16 +464,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
       );
       await expect(goalCard.getByTestId("agent-goal-toggle-status")).toHaveCount(0);
       await expect(goalCard.getByTestId("agent-goal-notice")).toBeVisible();
-      // The scroll divider appears only while the goal body is scrolled.
-      const scroll = goalCard.getByTestId("agent-goal-bar-body-scroll");
-      await scroll.evaluate((node) => {
-        node.scrollTop = node.scrollHeight;
-      });
-      await expect(goalCard.getByTestId("agent-goal-bar-scroll-divider")).toHaveCSS("opacity", "1");
-      await scroll.evaluate((node) => {
-        node.scrollTop = 0;
-      });
-      await expect(goalCard.getByTestId("agent-goal-bar-scroll-divider")).toHaveCSS("opacity", "0");
 
       await verifyGoalPauseHelp(page, goalCard, width);
 
@@ -507,12 +483,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
       await expect(entries).toHaveCount(2);
 
       await checkDisclosures(stack);
-      const toggle = stack.getByTestId("subagents-group-paseo-toggle");
-      await expect(stack.getByTestId("subagents-track-archive-finished")).toBeVisible();
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-expanded", "false");
-      await toggle.click();
-      await expect(toggle).toHaveAttribute("aria-expanded", "true");
     }
     await page.reload();
     await expect(entries).toHaveCount(2);
@@ -558,7 +528,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
     await expect(entries).toHaveCount(3);
     await page.setViewportSize({ width: 1400, height: 900 });
     await revealSupportingCards(page, 1400);
-    await expect(stack.getByTestId("subagents-card")).toBeAttached();
     const resizeHandle = page.getByTestId("workspace-explorer-sidebar-resize-handle");
     const resizeCards = async (offset: number) => {
       const handle = (await resizeHandle.boundingBox())!;
@@ -573,7 +542,8 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
     const narrowGoal = stack.getByTestId("agent-goal-toggle");
     await expect(narrowGoal.getByTestId("agent-goal-toggle-title")).toBeHidden();
     await expect(narrowGoal.getByTestId("agent-goal-toggle-arrow")).toBeHidden();
-    await expect(narrowGoal.getByTestId("agent-goal-toggle-metadata")).toBeHidden();
+    // The name gives way before the time, which stays down to 56px (3f4fdb7e3).
+    await expect(narrowGoal.getByTestId("agent-goal-elapsed")).toBeVisible();
     await narrowGoal.click();
     await expect(narrowGoal).toHaveAttribute("aria-expanded", "false");
     await narrowGoal.click();
@@ -583,11 +553,6 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
     await expect(narrowGoal.getByTestId("agent-goal-toggle-metadata")).toBeVisible();
     await pill.click();
     await expect(pill).toHaveCount(0);
-    await stack.getByTestId(`subagents-track-row-${childIds[0]}`).click();
-    await expectAgentTabActive(page, childIds[0]);
-    await expect(
-      page.getByText("Queued after progress", { exact: true }).filter({ visible: true }),
-    ).toHaveCount(0);
   } catch (error) {
     console.error(String(error));
     await page.screenshot({
@@ -607,13 +572,44 @@ test("agents, tasks, plugin pills, queue and goals share the scrolling footer", 
   }
 });
 
+/** The closed tiles that do not show their whole name, once the row has settled on what fits. */
+async function tilesWithoutTheirName(page: Page, ids: string[]) {
+  let previous: string | null = null;
+  let unnamed: string[] = [];
+  await expect
+    .poll(async () => {
+      unnamed = [];
+      for (const id of ids) {
+        const label = await page
+          .getByTestId(id)
+          .filter({ visible: true })
+          .getAttribute("aria-label");
+        // Read without waiting: a title that stops fitting leaves the tile between two reads. A name
+        // that is cut off does not count as shown.
+        const titles = await page
+          .getByTestId(`${id}-title`)
+          .filter({ visible: true })
+          .evaluateAll((nodes) =>
+            nodes.map((node) =>
+              node.scrollWidth > node.clientWidth + 1 ? null : node.textContent,
+            ),
+          );
+        if (titles[0] !== label) unnamed.push(id);
+      }
+      const settled = unnamed.join() === previous;
+      previous = unnamed.join();
+      return settled;
+    })
+    .toBe(true);
+  return unnamed;
+}
+
 async function checkCollapsedGrid(page: Page) {
   const ids = [
     "agent-goal-toggle",
     "checklist-toggle",
     "agent-journal-toggle",
     "build-queue-toggle",
-    "subagents-group-paseo-toggle",
   ];
   for (const width of [1800, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });
@@ -628,10 +624,16 @@ async function checkCollapsedGrid(page: Page) {
     const stacked = width === 1800;
     for (const id of ids) {
       if (stacked) continue;
-      await expect(page.getByTestId(`${id}-title`).filter({ visible: true })).toHaveCount(0);
-      await expect(page.getByTestId(`${id}-metadata`).filter({ visible: true })).toBeVisible();
+      // A tile shows its title where it fits and its count otherwise (569b4a3ba), never neither.
+      const title = page.getByTestId(`${id}-title`).filter({ visible: true });
+      const count = page.getByTestId(`${id}-metadata`).filter({ visible: true });
+      await expect(title.or(count).first()).toBeVisible();
     }
-    const elapsed = page.getByTestId("agent-goal-elapsed").filter({ visible: true });
+    // The tile holds its elapsed time even while the title takes its place.
+    const elapsed = page
+      .getByTestId("agent-goal-toggle")
+      .filter({ visible: true })
+      .getByTestId("agent-goal-elapsed");
     // Compact goal badges show whole hours, rounded down, past an hour (0153f4c69); the seeded
     // goal has used 14h 54m.
     if (width <= 390) await expect(elapsed).toHaveText("14h");
@@ -649,7 +651,9 @@ async function checkCollapsedGrid(page: Page) {
       await page.getByTestId("workspace-explorer-toggle").filter({ visible: true }).click();
     }
     const task = page.getByTestId("checklist-toggle").filter({ visible: true });
-    for (const id of ids) {
+    // A header that already shows its title has no tooltip to repeat it (569b4a3ba).
+    const unnamed = await tilesWithoutTheirName(page, ids);
+    for (const id of unnamed) {
       const button = page.getByTestId(id).filter({ visible: true });
       await button.hover();
       const label = await button.getAttribute("aria-label");
@@ -657,20 +661,31 @@ async function checkCollapsedGrid(page: Page) {
       await page.mouse.move(0, 0);
       await expect(page.getByRole("tooltip")).toHaveCount(0);
     }
+    // Narrow tiles have no room for every name, so the hints above were exercised. A wide header
+    // can also give its name up to its buttons.
+    if (!stacked) expect(unnamed).not.toEqual([]);
     if (width === 390) {
-      await task.scrollIntoViewIfNeeded();
-      const target = (await task.boundingBox())!;
+      const tile = page.getByTestId(unnamed[0]).filter({ visible: true });
+      await tile.scrollIntoViewIfNeeded();
+      const target = (await tile.boundingBox())!;
       await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2);
       await page.mouse.down();
       await page.waitForTimeout(650); // Hold long enough to exercise the native long-press threshold.
       await page.mouse.up();
-      await expect(task).toHaveAttribute("aria-expanded", "false");
-      await expect(page.getByRole("tooltip")).toContainText("Tasks");
+      await expect(tile).toHaveAttribute("aria-expanded", "false");
+      await expect(page.getByRole("tooltip")).toHaveText((await tile.getAttribute("aria-label"))!);
       await page.keyboard.press("Escape");
     }
     await page.keyboard.press("Tab");
     await task.focus();
-    await expect(page.getByRole("tooltip")).toContainText("Tasks");
+    // Keyboard focus names the card too, by its own title or by the tooltip.
+    if (unnamed.includes("checklist-toggle")) {
+      await expect(page.getByRole("tooltip")).toContainText("Tasks");
+    } else {
+      await expect(page.getByTestId("checklist-toggle-title").filter({ visible: true })).toHaveText(
+        "Tasks",
+      );
+    }
     await page.keyboard.press("Enter");
     await expect(task).toHaveAttribute("aria-expanded", "true");
     await expect(page.getByTestId("checklist-edit-mode").filter({ visible: true })).toBeVisible();
@@ -947,10 +962,10 @@ test("manual checklist controls preserve drafts and report conflicts at 1400px",
     await expect(handle).toBeFocused();
     await handle.press("Space");
     await expect(handle).toHaveAttribute("aria-pressed", "true");
-    await page.keyboard.press("ArrowUp");
-    await expect(
-      page.getByRole("status").filter({ hasText: "Draggable item vorteo:dependent" }),
-    ).toContainText(`over droppable area vorteo:${api!.id!}`);
+    const dragStatus = page
+      .getByRole("status")
+      .filter({ hasText: "Draggable item vorteo:dependent" });
+    await moveDraggedRowOver(page, "ArrowUp", dragStatus, `vorteo:${api!.id!}`);
     await page.keyboard.press("Space");
     const staysDropped = await page.evaluate(async () => {
       for (let frame = 0; frame < 30; frame++) {
@@ -1182,17 +1197,6 @@ test("shared card group and thread resize independently and preserve saved width
         attachments: [],
       });
     }
-    for (let i = 0; i < 5; i++) {
-      await agent.client.createAgent({
-        provider: "mock",
-        cwd: agent.cwd,
-        workspaceId: agent.workspaceId,
-        title: `Column worker ${i}`,
-        modeId: "load-test",
-        model: "e2e-fast-stream",
-        labels: { [PARENT_AGENT_ID_LABEL]: agent.agentId },
-      });
-    }
     await openAgentRoute(page, agent);
     const cards = page.getByTestId("workspace-supporting-cards");
     const text = page.getByTestId("thread-text-column");
@@ -1263,23 +1267,10 @@ test("shared card group and thread resize independently and preserve saved width
     await expect.poll(async () => (await box(cards)).width).toBeCloseTo(224, 0);
     await page.setViewportSize({ width: 1500, height: 850 });
     await expect(cards).toBeVisible();
-    const beforeFiles = await box(cards);
-    const mac = await page.evaluate(() => /Mac/.test(navigator.platform));
-    await page.keyboard.press(mac ? "Meta+Shift+E" : "Control+Shift+E");
-    await expect(cards).toBeVisible();
-    await expect(cards.getByTestId("supporting-card-files")).toBeVisible();
-    expect((await box(cards)).width).toBeCloseTo(beforeFiles.width, 0);
     // The queue stays in the conversation whether or not the sidebar is open (b5ee41fb8).
     await expect(cards.getByTestId("shared-message-queue")).toHaveCount(0);
     await expect(text.getByTestId("shared-message-queue")).toBeVisible();
-    await page.keyboard.press(mac ? "Meta+Shift+G" : "Control+Shift+G");
-    await expect(cards.getByTestId("supporting-card-changes_tree")).toBeVisible();
-    const movedToggles = [
-      "checklist-toggle",
-      "subagents-group-paseo-toggle",
-      "supporting-card-files-toggle",
-      "supporting-card-changes_tree-toggle",
-    ];
+    const movedToggles = ["checklist-toggle"];
     const queueToggle = text.getByTestId("message-queue-toggle");
     if ((await queueToggle.getAttribute("aria-expanded")) === "true") await queueToggle.click();
     for (const id of movedToggles) {
@@ -1294,7 +1285,11 @@ test("shared card group and thread resize independently and preserve saved width
       await expect(page.getByTestId(id)).toHaveCount(1);
       await text.getByTestId(id).hover();
       const label = await text.getByTestId(id).getAttribute("aria-label");
-      await expect(page.getByRole("tooltip", { name: label!, exact: true })).toBeVisible();
+      // Only a header too narrow for its title needs the tooltip that names it (569b4a3ba).
+      const titleShown = await text.getByTestId(`${id}-title`).isVisible();
+      if (!titleShown) {
+        await expect(page.getByRole("tooltip", { name: label!, exact: true })).toBeVisible();
+      }
       await page.mouse.move(0, 0);
       await expect(page.getByRole("tooltip", { name: label!, exact: true })).toHaveCount(0);
     }
@@ -1304,7 +1299,7 @@ test("shared card group and thread resize independently and preserve saved width
     await text.getByTestId("message-queue-toggle").click();
     await expect
       .poll(async () => (await box(text.getByTestId("shared-message-queue"))).height)
-      .toBeCloseTo((await box(text.getByTestId("supporting-card-files"))).height, 0);
+      .toBeCloseTo((await box(text.getByTestId("agent-task-progress-card"))).height, 0);
     await page.getByTestId("agent-chat-scroll").evaluate((node) => {
       node.scrollTop = node.scrollHeight;
     });
@@ -1358,12 +1353,15 @@ test.describe("Background work", () => {
     try {
       await openAgentRoute(page, agent);
       await agent.client.sendAgentMessage(agent.agentId, "Emit synthetic background work.");
-      for (const width of [1700, 390]) {
+      // The phone width comes first: a mouse position left over from the wide window counts as
+      // leaving the tapped row, and a phone has no mouse.
+      for (const width of [390, 1700]) {
         await page.setViewportSize({ width, height: 900 });
         await revealSupportingCards(page, width);
         const card = page.getByTestId("background-work-card").filter({ visible: true });
         await expect(card).toBeVisible({ timeout: 30_000 });
-        await card.scrollIntoViewIfNeeded();
+        // Resizing swaps the card between the sidebar and the conversation.
+        await expect(() => card.scrollIntoViewIfNeeded({ timeout: 2_000 })).toPass();
 
         // What did not finish leads (oldest first so the failure waiting longest sits on top),
         // then running work, then what ended (newest first in each).

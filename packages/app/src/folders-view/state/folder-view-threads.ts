@@ -13,8 +13,14 @@ import {
 import type { SidebarWorkspaceEntry } from "@/hooks/sidebar-workspaces-view-model";
 import type { Agent } from "@/stores/session-store";
 import {
+  buildOwnerWaitIndex,
+  ownerWaitTotal,
+  type ThreadOwnerWait,
+} from "@/open-questions/owner-wait";
+import {
   buildWorkspaceHelperRows,
   buildWorkspaceThreadRows,
+  rowForStarted,
   type WorkspaceThreadRow,
 } from "@/utils/workspace-agent-activity";
 
@@ -22,6 +28,12 @@ export interface FolderSidebarThread extends FolderViewThread {
   /** The workspace the thread runs in: its Space's, or one that Space's row also lists. */
   workspaceId: string;
   row: WorkspaceThreadRow;
+  /** What waits for the owner in this thread and in every thread under it. */
+  ownerWait?: number;
+  /** Since when the oldest question among them has waited; null when only approvals wait. */
+  ownerWaitSince?: string | null;
+  /** A system sub-agent works inside it now, by its Host's own count. */
+  systemHelpersWork?: boolean;
 }
 
 interface FolderSidebarThreadsInput {
@@ -30,6 +42,28 @@ interface FolderSidebarThreadsInput {
   managedWorkspaceIdsByKey?: ReadonlyMap<string, readonly string[]>;
   /** Each daemon's threads whose archive Undo is still pending; they are not drawn, as today. */
   pendingArchiveByServer?: ReadonlyMap<string, ReadonlySet<string>>;
+  /**
+   * A thread another thread started reads Done once it finished: its starter reads the result,
+   * not the owner. Off, it reads Ready to review as a thread of its own does.
+   */
+  startedThreadsReadDone?: boolean;
+}
+
+/** One host's index of what waits for the owner, kept while its threads and pending archives stay. */
+const ownerWaitsByAgents = new WeakMap<
+  ReadonlyMap<string, Agent>,
+  { pending: ReadonlySet<string> | undefined; waits: ReadonlyMap<string, ThreadOwnerWait> }
+>();
+
+function ownerWaitsOf(
+  agents: ReadonlyMap<string, Agent>,
+  pending: ReadonlySet<string> | undefined,
+): ReadonlyMap<string, ThreadOwnerWait> {
+  const kept = ownerWaitsByAgents.get(agents);
+  if (kept && kept.pending === pending) return kept.waits;
+  const waits = buildOwnerWaitIndex({ agents: agents.values(), pendingArchive: pending });
+  ownerWaitsByAgents.set(agents, { pending, waits });
+  return waits;
 }
 
 export function toFolderSidebarThreads({
@@ -37,6 +71,7 @@ export function toFolderSidebarThreads({
   workspaceEntries,
   managedWorkspaceIdsByKey,
   pendingArchiveByServer,
+  startedThreadsReadDone = false,
 }: FolderSidebarThreadsInput): FolderSidebarThread[] {
   const threads: FolderSidebarThread[] = [];
   for (const entry of workspaceEntries.values()) {
@@ -48,6 +83,7 @@ export function toFolderSidebarThreads({
       ...(managedWorkspaceIdsByKey?.get(entry.workspaceKey) ?? []),
     ];
     const pending = pendingArchiveByServer?.get(entry.serverId);
+    const waits = ownerWaitsOf(agents, pending);
     const rowsBy = (build: typeof buildWorkspaceThreadRows) =>
       workspaceIds.flatMap((workspaceId) =>
         build(agents, workspaceId, pending).map((row) => ({ workspaceId, row })),
@@ -72,7 +108,10 @@ export function toFolderSidebarThreads({
         helperOnly: helpers.has(item),
         archived: false,
         workspaceId,
-        row,
+        row: startedThreadsReadDone ? rowForStarted(row, agent, agents) : row,
+        ownerWait: ownerWaitTotal(waits.get(agent.id)?.withDescendants),
+        ownerWaitSince: waits.get(agent.id)?.withDescendants.oldestAskedAt ?? null,
+        systemHelpersWork: (agent.activeProviderSubagentCount ?? 0) > 0,
       });
     }
   }

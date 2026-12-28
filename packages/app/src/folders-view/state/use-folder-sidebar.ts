@@ -1,5 +1,5 @@
 import { getThreadFolderLabel } from "@getpaseo/protocol/agent-labels";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/shallow";
 import {
   createFolderSidebarActions,
@@ -8,6 +8,8 @@ import {
 import { markDirectories, type DirectoryMarks } from "@/folders-view/model/directory-mark";
 import { threadWantsYou } from "@/components/sidebar/thread-outline-model";
 import { rollUpFolders, type FolderRollup } from "@/folders-view/model/rollup";
+import { folderPlacesOf } from "@/folders-view/model/folder-places";
+import { filterFolderTree } from "@/folders-view/model/project-filter";
 import {
   buildFolderTree,
   finishedHelperFolds,
@@ -30,11 +32,16 @@ import { useSidebarFolderStore } from "@/sidebar-folders/store";
 import { commitSidebarPatch } from "@/sidebar-state/local";
 import { useSidebarSyncStatus } from "@/sidebar-state/use-sidebar-sync";
 import { usePinnedThreadOptimisticStore } from "@/hooks/use-sidebar-thread-pins";
+import { useSeenRunsStore } from "@/graph-runs/seen-runs";
+import { useGraphRunLists } from "@/graph-runs/use-graph-runs";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { STATUS_KEY_ORDER, type SidebarStatusKeyState } from "@/utils/sidebar-agent-state";
 import { folderCreations } from "./create-before-file";
-import { rollUpFolderStatus } from "./folder-status";
+import { useIsDockedChrome } from "@/appearance/shape";
+import { byThreadNeed, rollUpFolderStatus, threadNeedGroup } from "./folder-status";
+import { chosenFolders } from "./folder-projects";
 import { useFolderSummaries, type FolderSummaries } from "./folder-summaries";
+import { withGraphRuns } from "./folder-view-runs";
 import {
   folderPinnedThreads,
   sameFolderSidebarThread,
@@ -58,7 +65,12 @@ interface FolderSidebarPresentation {
 
 export interface FolderSidebar extends FolderSidebarPresentation {
   treeState: TreeState;
+  /** The folders as drawn: without those a project filter leaves out. */
   tree: FolderTree<FolderSidebarThread>;
+  /** Every folder, also while a filter is on: what edits, dialogs and folds work with. */
+  everyFolder: FolderTree<FolderSidebarThread>;
+  /** The folders a project filter leaves out of `tree`. */
+  hiddenFolderIds: ReadonlySet<string>;
   /** What each folded folder says for everything in it, by folder id. */
   summaries: FolderSummaries;
   actions: FolderSidebarActions;
@@ -67,6 +79,8 @@ export interface FolderSidebar extends FolderSidebarPresentation {
 export function presentFolderSidebar(
   tree: FolderTree<FolderSidebarThread>,
   preferredPlaceKey: (folderId: string) => string | null,
+  /** How many done threads under one starter it takes to fold them behind their line. */
+  finishedMinimum?: number,
 ): FolderSidebarPresentation {
   return {
     rows: flattenFolderTree(tree),
@@ -76,7 +90,11 @@ export function presentFolderSidebar(
       rollUp: rollUpFolderStatus,
     }),
     marks: markDirectories(tree, preferredPlaceKey),
-    finished: finishedHelperFolds(tree, (thread) => thread.row.state === "done"),
+    finished: finishedHelperFolds(
+      tree,
+      (thread) => thread.row.state === "done" && !thread.ownerWait,
+      finishedMinimum,
+    ),
   };
 }
 
@@ -111,13 +129,17 @@ function managedWorkspaceIds(
   return byKey;
 }
 
+const NO_TOP_PINS: ReadonlySet<string> = new Set();
+
 /**
  * The edits, which stay the same objects and read what is shown when they are used. A hook of its
  * own, because the React Compiler skips a hook that writes a ref while it renders.
  */
 function useFolderSidebarActions(shown: {
+  /** Every folder, so an edit under a project filter arranges a list as it does without one. */
   tree: FolderTree<FolderSidebarThread>;
   threads: readonly FolderSidebarThread[];
+  onFolderMade: (folderId: string) => void;
 }): FolderSidebarActions {
   const latest = useRef(shown);
   latest.current = shown;
@@ -125,7 +147,7 @@ function useFolderSidebarActions(shown: {
     const editable = createFolderSidebarActions({
       tree: () => readTreeState(useSidebarFolderStore.getState()),
       entries: (folderId) => folderTreeEntries(latest.current.tree, folderId),
-      pinned: () => latest.current.tree.pinned,
+      pinned: () => (latest.current.tree.pinsAtTop ? latest.current.tree.pinned : NO_TOP_PINS),
       keepsSpots: threadSpotsSupported,
       sorts: () => latest.current.tree.sorted,
       folderOfThread: (ref) =>
@@ -169,7 +191,10 @@ function useFolderSidebarActions(shown: {
       ...editable,
       newFolder(input) {
         const folderId = editable.newFolder(input);
-        if (folderId !== null) folderCreations.noteCreated(folderId);
+        if (folderId !== null) {
+          folderCreations.noteCreated(folderId);
+          latest.current.onFolderMade(folderId);
+        }
         return folderId;
       },
       setFolderCollapsed(input) {
@@ -181,10 +206,32 @@ function useFolderSidebarActions(shown: {
   }, []);
 }
 
+const NONE_MADE: readonly string[] = [];
+
+/**
+ * The folders made here while this filter is on. They stay in view under it, so a new folder never
+ * seems to vanish.
+ */
+function useFoldersMadeUnder(filterKey: string) {
+  const [made, setMade] = useState({ filterKey, ids: NONE_MADE });
+  const onFolderMade = useCallback(
+    (folderId: string) =>
+      setMade((current) => ({
+        filterKey,
+        ids: [...(current.filterKey === filterKey ? current.ids : NONE_MADE), folderId],
+      })),
+    [filterKey],
+  );
+  return { madeFolderIds: made.filterKey === filterKey ? made.ids : NONE_MADE, onFolderMade };
+}
+
 /** Works the folder sidebar out. `FolderSidebarProvider` calls it once for everything that draws it. */
 export function useBuiltFolderSidebar({
+  active,
   workspaceEntries,
 }: {
+  /** Off, no thread is read, so the project filter has nothing to go by and leaves every folder. */
+  active: boolean;
   workspaceEntries: ReadonlyMap<string, SidebarWorkspaceEntry>;
 }): FolderSidebar {
   const folderStore = useSidebarFolderStore(
@@ -197,6 +244,7 @@ export function useBuiltFolderSidebar({
       treeSpots: state.treeSpots,
       treeSetup: state.treeSetup,
       folderPlaces: state.folderPlaces,
+      folderPlacesByServer: state.folderPlacesByServer,
       startingPlaces: state.startingPlaces,
       folderForward: state.folderForward,
     })),
@@ -229,25 +277,41 @@ export function useBuiltFolderSidebar({
     () => new Map(serverIds.map((id) => [id, selectPendingArchiveAgentIds(pendingState, id)])),
     [pendingState, serverIds],
   );
-  const { allProjects } = useSidebarModel();
+  const { allProjects, allWorkspaceEntriesByKey, resolvedProjectFilters } = useSidebarModel();
   const managedWorkspaceIdsByKey = useMemo(() => managedWorkspaceIds(allProjects), [allProjects]);
+  const runsByServer = useGraphRunLists(serverIds);
+  const seenRunKeys = useSeenRunsStore((state) => state.seen);
+  const seenRuns = useMemo(() => new Set(seenRunKeys), [seenRunKeys]);
   const [keepUnchangedThreads] = useState(createThreadKeeper);
+  // Docked (Strata) themes keep pinned items locked to the top of each list and keep their own
+  // starter grouping. Standard themes have a dedicated Pinned section, so Threads orders and
+  // drags pinned rows freely alongside every other row (including slot 0) and groups by need.
+  const docked = useIsDockedChrome();
+  const groupsByNeed = !docked;
   // The agent map is replaced by every update of any thread; most change nothing drawn here.
   const threads = useMemo(
     () =>
       keepUnchangedThreads(
-        toFolderSidebarThreads({
-          agentsByServer,
-          workspaceEntries,
-          managedWorkspaceIdsByKey,
-          pendingArchiveByServer,
+        withGraphRuns({
+          threads: toFolderSidebarThreads({
+            agentsByServer,
+            workspaceEntries,
+            managedWorkspaceIdsByKey,
+            pendingArchiveByServer,
+            startedThreadsReadDone: groupsByNeed,
+          }),
+          runsByServer,
+          seen: seenRuns,
         }),
       ),
     [
       agentsByServer,
+      groupsByNeed,
       keepUnchangedThreads,
       managedWorkspaceIdsByKey,
       pendingArchiveByServer,
+      runsByServer,
+      seenRuns,
       workspaceEntries,
     ],
   );
@@ -256,21 +320,57 @@ export function useBuiltFolderSidebar({
     () => folderPinnedThreads(threads, pinOverrides),
     [pinOverrides, threads],
   );
-  const threadOrder = useThreadOrder(threads);
+  const sortedOrder = useThreadOrder(threads);
+  // A list the sidebar sorts goes by need as a starter's threads do, then by the chosen order: a
+  // thread with something waiting for the owner, at any depth under it, first. A list the owner
+  // arranged has no order here and stays as placed.
+  const threadOrder = useMemo(
+    () =>
+      groupsByNeed && sortedOrder
+        ? (left: FolderSidebarThread, right: FolderSidebarThread) =>
+            threadNeedGroup(left) - threadNeedGroup(right) || sortedOrder(left, right)
+        : sortedOrder,
+    [groupsByNeed, sortedOrder],
+  );
   // Until the Host says, a list is drawn as a current Host keeps it, so connecting moves nothing.
   const keepsSpots = useSidebarSyncStatus((state) => state.threadSpotSupport !== "unsupported");
   const drawnState = useDrawnTreeState(treeState);
-  const tree = useMemo(
+  const everyFolder = useMemo(
     () =>
       buildFolderTree({
         tree: drawnState,
         threads,
         pinnedThreads,
+        pinsAtTop: docked,
         threadOrder,
-        helperOrder: byNeedThenNewest,
+        helperOrder: groupsByNeed ? byThreadNeed : byNeedThenNewest,
         keepsSpots,
       }),
-    [drawnState, keepsSpots, pinnedThreads, threadOrder, threads],
+    [docked, drawnState, groupsByNeed, keepsSpots, pinnedThreads, threadOrder, threads],
+  );
+  const filterKey = JSON.stringify(resolvedProjectFilters);
+  const { madeFolderIds, onFolderMade } = useFoldersMadeUnder(filterKey);
+  const tree = useMemo(() => {
+    if (!active || resolvedProjectFilters.length === 0) return everyFolder;
+    const isChosen = chosenFolders({
+      projects: allProjects,
+      workspaceEntries: allWorkspaceEntriesByKey,
+      chosenProjectKeys: resolvedProjectFilters,
+      places: treeState,
+    });
+    return filterFolderTree(everyFolder, (id) => madeFolderIds.includes(id) || isChosen(id));
+  }, [
+    active,
+    allProjects,
+    allWorkspaceEntriesByKey,
+    everyFolder,
+    madeFolderIds,
+    resolvedProjectFilters,
+    treeState,
+  ]);
+  const hiddenFolderIds = useMemo(
+    () => new Set([...everyFolder.folders.keys()].filter((id) => !tree.folders.has(id))),
+    [everyFolder, tree],
   );
   const projectKeysByPlace = useMemo(() => {
     const byServer = new Map<string, Map<string, string>>();
@@ -290,12 +390,20 @@ export function useBuiltFolderSidebar({
   }, [workspaceEntries]);
   const presentation = useMemo(
     () =>
-      presentFolderSidebar(tree, (folderId) => {
-        const place = treeState.folderPlaces[folderId];
-        if (!place) return null;
-        return projectKeysByPlace.get(place.serverId)?.get(place.path) ?? null;
-      }),
-    [tree, treeState.folderPlaces, projectKeysByPlace],
+      presentFolderSidebar(
+        tree,
+        (folderId) => {
+          // The first machine whose directory is known here; one repository looks the same on each.
+          for (const place of folderPlacesOf(treeState, folderId)) {
+            const key = projectKeysByPlace.get(place.serverId)?.get(place.path);
+            if (key !== undefined) return key;
+          }
+          return null;
+        },
+        // Grouped by need, every done thread goes behind the line, however few.
+        groupsByNeed ? 1 : undefined,
+      ),
+    [groupsByNeed, tree, treeState, projectKeysByPlace],
   );
 
   const summaries = useFolderSummaries({
@@ -304,7 +412,7 @@ export function useBuiltFolderSidebar({
     pendingArchiveByServer,
     workspaceEntries,
   });
-  const actions = useFolderSidebarActions({ tree, threads });
+  const actions = useFolderSidebarActions({ tree: everyFolder, threads, onFolderMade });
 
-  return { treeState, tree, ...presentation, summaries, actions };
+  return { treeState, tree, everyFolder, hiddenFolderIds, ...presentation, summaries, actions };
 }

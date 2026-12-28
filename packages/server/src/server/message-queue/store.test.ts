@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -623,4 +623,311 @@ it("keeps a prioritized restart continuation behind a claimed or explicitly expe
     "restart-4",
     "later-1",
   ]);
+});
+
+async function reviewQueueFixture(count: number) {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-review-"));
+  roots.push(root);
+  const store = new MessageQueueStore(root);
+  for (let index = 1; index <= count; index += 1) {
+    await store.mutate(
+      "agent",
+      {
+        kind: "enqueue",
+        operationId: `add-${index}`,
+        messageId: `m${index}`,
+        text: `Message ${index}`,
+        attachments: [],
+      },
+      undefined,
+      { composed: true },
+    );
+  }
+  const gate = { provider: "codex", profileId: "work", turnId: "turn-1" };
+  const enable = async () =>
+    store.mutate(
+      "agent",
+      {
+        kind: "set_review",
+        operationId: `review-${Math.random()}`,
+        enabled: true,
+        expectedRevision: (await store.read("agent")).revision,
+      },
+      undefined,
+      { reviewScope: { provider: "codex", profileId: "work" } },
+    );
+  return { root, store, gate, enable };
+}
+
+it.each([36, 100])(
+  "queue review is off until enabled, shows bounded excerpts of %i messages and takes one without moving the rest",
+  async (count) => {
+    const { root, store, gate, enable } = await reviewQueueFixture(count);
+    expect(await store.reviewQueue("agent", gate)).toEqual({
+      available: false,
+      reason: "Queue review is off for this thread.",
+    });
+    await expect(
+      store.pickup("agent", { messageId: "m30", reason: "Relevant", gate }),
+    ).rejects.toMatchObject({ code: "delivery_conflict" });
+
+    await enable();
+    // Not shown yet: an agent cannot take a message it has not reviewed.
+    await expect(
+      store.pickup("agent", { messageId: "m30", reason: "Relevant", gate }),
+    ).rejects.toMatchObject({ code: "revision_conflict" });
+
+    const review = await store.reviewQueue("agent", gate);
+    if (!review.available) throw new Error(review.reason);
+    expect(review.messages).toHaveLength(20);
+    expect(review.more).toBe(count - 20);
+    expect(review.messages[0]).toMatchObject({ id: "m1", position: 1, excerpt: "Message 1" });
+    // Beyond the bound: never shown, so it cannot be taken either.
+    await expect(
+      store.pickup("agent", { messageId: "m30", reason: "Relevant", gate }),
+    ).rejects.toMatchObject({ code: "revision_conflict" });
+    await expect(
+      store.pickup("agent", { messageId: "m7", reason: "  ", gate }),
+    ).rejects.toMatchObject({ code: "missing" });
+
+    const taken = await store.pickup("agent", {
+      messageId: "m7",
+      reason: "It corrects the file I am editing now.",
+      gate,
+    });
+    expect(taken.item.text).toBe("Message 7");
+    const expectedOrder = Array.from({ length: count }, (_, index) => `m${index + 1}`).filter(
+      (id) => id !== "m7",
+    );
+    // The receipt and the order survive a restart, and the taken message is history, not queue.
+    const restarted = new MessageQueueStore(root);
+    const snapshot = await restarted.recover("agent");
+    expect(snapshot.items.map((item) => item.id)).toEqual(expectedOrder);
+    expect(snapshot.review?.pickups).toEqual([
+      expect.objectContaining({
+        messageId: "m7",
+        reason: "It corrects the file I am editing now.",
+        turnId: "turn-1",
+      }),
+    ]);
+    expect((await restarted.acceptedHistory("agent")).map((entry) => entry.item.id)).toEqual([
+      "m7",
+    ]);
+    // Taken once: neither a second pickup nor ordinary delivery can send it again.
+    await expect(
+      restarted.pickup("agent", { messageId: "m7", reason: "Again", gate }),
+    ).rejects.toMatchObject({ code: "missing" });
+    expect((await restarted.claim("agent"))?.id).toBe("m1");
+
+    // A restart leaves that delivery uncertain. It stays where it is for the owner to resolve,
+    // is not offered for review, and does not stop a later message from being taken.
+    const afterCrash = new MessageQueueStore(root);
+    expect((await afterCrash.recover("agent")).items[0]?.delivery.status).toBe("uncertain");
+    const again = await afterCrash.reviewQueue("agent", gate);
+    if (!again.available) throw new Error(again.reason);
+    expect(again.messages[0]).toMatchObject({ id: "m2", position: 2 });
+    await afterCrash.pickup("agent", { messageId: "m2", reason: "Relevant", gate });
+    expect((await afterCrash.read("agent")).items.map((item) => item.id)).toEqual(
+      expectedOrder.filter((id) => id !== "m2"),
+    );
+  },
+);
+
+it("a message the agent cannot act on as text, or whose turn Send now is ending, is not taken", async () => {
+  const { store, gate, enable } = await reviewQueueFixture(1);
+  const long = "é".repeat(4001);
+  for (const [id, text] of [
+    ["command", " /compact"],
+    ["long", long],
+  ])
+    await store.mutate(
+      "agent",
+      { kind: "enqueue", operationId: id!, messageId: id!, text: text!, attachments: [] },
+      undefined,
+      { composed: true },
+    );
+  await enable();
+  const review = await store.reviewQueue("agent", gate);
+  // A long message can be read ahead, with the reason it cannot be taken. A command is withheld.
+  expect(review).toMatchObject({
+    messages: [{ id: "m1" }, { id: "long", notTakeable: expect.stringMatching(/too long/i) }],
+    withheld: 1,
+  });
+  const take = (messageId: string) =>
+    store.pickup("agent", { messageId, reason: "Relevant", gate });
+  await expect(take("command")).rejects.toMatchObject({ code: "delivery_conflict" });
+  await expect(take("long")).rejects.toThrow(/too long/i);
+
+  await store.mutate("agent", {
+    kind: "send_now",
+    operationId: "now",
+    messageId: "long",
+    expectedRevision: 0,
+    expectedTurnId: "turn-1",
+  });
+  await expect(take("m1")).rejects.toMatchObject({ code: "delivery_conflict" });
+  expect((await store.reviewQueue("agent", gate)).available).toBe(false);
+  expect((await store.read("agent")).items.map((item) => item.id)).toEqual([
+    "long",
+    "m1",
+    "command",
+  ]);
+});
+
+it("queue review withholds private, edited, uncomposed and attached messages and stops on pause or a switch", async () => {
+  const { store, gate, enable } = await reviewQueueFixture(4);
+  await store.mutate("agent", {
+    kind: "enqueue",
+    operationId: "add-feedback",
+    messageId: "feedback",
+    text: "Preview feedback, not typed in the composer",
+    attachments: [],
+  });
+  await enable();
+  await store.mutate("agent", {
+    kind: "set_private",
+    operationId: "private-2",
+    messageId: "m2",
+    expectedRevision: 0,
+    private: true,
+  });
+  const shown = async () => {
+    const review = await store.reviewQueue("agent", gate);
+    return review.available ? review.messages.map((message) => message.id) : review.reason;
+  };
+  expect(await shown()).toEqual(["m1", "m3", "m4"]);
+
+  // An edit after review: the reviewed revision can no longer be taken.
+  await store.mutate(
+    "agent",
+    {
+      kind: "edit",
+      operationId: "edit-3",
+      messageId: "m3",
+      expectedRevision: 0,
+      text: "Message 3, changed",
+      attachments: [],
+    },
+    undefined,
+    { composed: true },
+  );
+  await expect(
+    store.pickup("agent", { messageId: "m3", reason: "Relevant", gate }),
+  ).rejects.toMatchObject({ code: "revision_conflict" });
+  // A private or uncomposed message stays out even when named directly.
+  for (const messageId of ["m2", "feedback"]) {
+    await expect(
+      store.pickup("agent", { messageId, reason: "Relevant", gate }),
+    ).rejects.toMatchObject({ code: "delivery_conflict" });
+  }
+  // A message being edited in the app is withheld until the editor lets go.
+  await store.mutate("agent", {
+    kind: "hold_edit",
+    operationId: "hold-4",
+    messageId: "m4",
+    expectedRevision: 0,
+    holderId: "editor",
+  });
+  expect(await shown()).toEqual(["m1", "m3"]);
+
+  // Another account, an idle thread, a pause and a waiting switch each close review entirely.
+  for (const other of [
+    { ...gate, profileId: "personal" },
+    { ...gate, provider: "claude" },
+    { ...gate, turnId: null },
+  ]) {
+    expect((await store.reviewQueue("agent", other)).available).toBe(false);
+    await expect(
+      store.pickup("agent", { messageId: "m1", reason: "Relevant", gate: other }),
+    ).rejects.toMatchObject({ code: "delivery_conflict" });
+  }
+  await store.setProfileSwitch("agent", { id: "switch", provider: "claude" });
+  expect(await shown()).toMatch(/profile switch/);
+  await store.setProfileSwitch("agent", undefined);
+  await store.pause("agent");
+  expect(await shown()).toMatch(/paused/);
+  await expect(
+    store.pickup("agent", { messageId: "m1", reason: "Relevant", gate }),
+  ).rejects.toMatchObject({ code: "delivery_conflict" });
+  // Nothing left the queue through any refusal.
+  expect((await store.read("agent")).items.map((item) => item.id)).toEqual([
+    "m1",
+    "m2",
+    "m3",
+    "m4",
+    "feedback",
+  ]);
+});
+
+it("reads only a proven plain delete as removed, and a late delete misses the replacement", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-removed-"));
+  roots.push(root);
+  const store = new MessageQueueStore(root);
+  const add = (messageId: string, operationId = messageId, fromQueue = false) =>
+    store.mutate(
+      "agent",
+      { kind: "enqueue", operationId, messageId, text: messageId, attachments: [] },
+      undefined,
+      fromQueue ? { revisionFromQueue: true } : undefined,
+    );
+  const revisionOf = async (messageId: string) =>
+    (await store.read("agent")).items.find((item) => item.id === messageId)!.revision;
+
+  // Discarded after an unconfirmed attempt: it may have arrived, so it is never "removed".
+  await add("discarded");
+  await store.claim("agent");
+  await store.recover("agent");
+  await store.mutate("agent", {
+    kind: "resolve",
+    operationId: "discard",
+    messageId: "discarded",
+    expectedRevision: await revisionOf("discarded"),
+    action: "discard",
+  });
+  expect(await store.removedMessage("agent", "discarded")).toBeNull();
+  // The same in a file from before discards were recorded, where only the receipt can tell.
+  const file = (await readdir(root)).find((name) => name.endsWith(".json"));
+  const { resolved, ...older } = JSON.parse(await readFile(join(root, file!), "utf8"));
+  expect(resolved).toEqual(["discarded"]);
+  await writeFile(join(root, file!), JSON.stringify(older));
+  expect(await new MessageQueueStore(root).removedMessage("agent", "discarded")).toBeNull();
+
+  // Deleted while plainly queued, in a file from before removals were recorded: the receipt
+  // proves it, and the time is saved so a second read reports the same removal.
+  await add("legacy");
+  await store.mutate("agent", {
+    kind: "delete",
+    operationId: "drop-legacy",
+    messageId: "legacy",
+    expectedRevision: 0,
+  });
+  const legacy = await store.removedMessage("agent", "legacy");
+  expect(legacy).not.toBeNull();
+  expect(await new MessageQueueStore(root).removedMessage("agent", "legacy")).toEqual(legacy);
+
+  // A recorded delete keeps the ID used until the sender clears it, so nothing can queue the
+  // deleted message again in between.
+  await add("answer", "answer", true);
+  const lateDelete = {
+    kind: "delete" as const,
+    operationId: "phone-delete",
+    messageId: "answer",
+    expectedRevision: await revisionOf("answer"),
+  };
+  await store.mutate("agent", { ...lateDelete, operationId: "desktop-delete" }, undefined, {
+    recordRemoval: true,
+  });
+  await expect(add("answer", "answer-again", true)).rejects.toMatchObject({
+    code: "message_conflict",
+  });
+  await store.clearRemovedMessage("agent", "answer");
+
+  // The replacement uses the same ID. A delete saved on a second device for the old message
+  // names a revision the replacement never had, so it cannot remove the new answer.
+  await add("answer", "answer", true);
+  await expect(
+    store.mutate("agent", lateDelete, undefined, { recordRemoval: true }),
+  ).rejects.toMatchObject({ code: "revision_conflict" });
+  expect((await store.read("agent")).items.map((item) => item.id)).toEqual(["answer"]);
+  expect(await store.removedMessage("agent", "answer")).toBeNull();
 });

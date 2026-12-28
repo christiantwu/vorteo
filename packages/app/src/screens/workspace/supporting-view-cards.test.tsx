@@ -150,7 +150,7 @@ describe("supporting view cards", () => {
     container.remove();
   });
 
-  it("keeps every card type independent between sidebar and inline layouts", () => {
+  it("shares every card type open/closed state across sidebar and inline layouts", () => {
     for (const kind of [
       "goal",
       "tasks",
@@ -163,14 +163,17 @@ describe("supporting view cards", () => {
     ] as const) {
       const set = usePanelStore.getState().setSupportingCardExpanded;
       set(kind, true, "sidebar");
-      set(kind, false, "inline");
       expect(usePanelStore.getState().supportingCardExpanded[kind]).toBe(true);
+      expect(usePanelStore.getState().inlineCardExpanded[kind]).toBe(true);
+      set(kind, false, "inline");
+      expect(usePanelStore.getState().supportingCardExpanded[kind]).toBe(false);
       expect(usePanelStore.getState().inlineCardExpanded[kind]).toBe(false);
       set(kind, (current) => !current, "sidebar");
-      expect(usePanelStore.getState().inlineCardExpanded[kind]).toBe(false);
+      expect(usePanelStore.getState().supportingCardExpanded[kind]).toBe(true);
+      expect(usePanelStore.getState().inlineCardExpanded[kind]).toBe(true);
       set(kind, (current) => !current, "inline");
       expect(usePanelStore.getState().supportingCardExpanded[kind]).toBe(false);
-      expect(usePanelStore.getState().inlineCardExpanded[kind]).toBe(true);
+      expect(usePanelStore.getState().inlineCardExpanded[kind]).toBe(false);
     }
   });
 

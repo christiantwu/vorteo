@@ -160,7 +160,7 @@ Only the [build role](#build-role) submits and follows restart, source-update an
 
 ## Installation account connections
 
-Provider accounts connect to the installation and synchronize to Host and Dev by default. Do not add per-environment sign-in flows or another environment selector. Only an explicit post-connection environment exclusion may disable an account in one environment. Report synchronization pending until every non-excluded environment verifies the same account. Follow [installation account connections](docs/providers.md#installation-account-connections) for authentication, refresh and migration requirements; this is the required contract, not a claim that every installation already implements it.
+Provider accounts connect to the installation and synchronize to Host and Dev by default. Do not add per-environment sign-in flows or another environment selector. Only an explicit post-connection environment exclusion may disable an account in one environment. Report synchronization pending until every non-excluded environment verifies the same account. A legacy Dev container that never had an account does not hold synchronization pending for it. Follow [installation account connections](docs/providers.md#installation-account-connections) for authentication, refresh and migration requirements; this is the required contract, not a claim that every installation already implements it.
 
 ## Testing budget
 
@@ -175,6 +175,7 @@ Every test costs CI time on every push and maintenance on every change. This bud
 
 ## Check your work
 
+- Do not use zsh parameter flags such as `${(f)files}` in shell commands. Claude Code cannot parse them and stops the command for approval, even in Bypass mode. Use a `while IFS= read -r` loop, `xargs` or a script file.
 - Run `npm run typecheck` and `npm run lint` after changes. Use npm scripts for linting and formatting; run `npm run format` before committing. For selected files, use `npm run format:files -- <paths>`.
 - Run only focused tests: `npx vitest run <file> --bail=1`. Never run the full suite locally or a workspace test suite without an explicit request. Use CI for broad coverage; redirect explicitly requested broad runs to a file.
 - Run builds, installs and full or heavy suites through the [heavy-job queue](docs/development.md#heavy-job-queue).

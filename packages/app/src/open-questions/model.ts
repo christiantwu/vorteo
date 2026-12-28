@@ -9,6 +9,7 @@ import type { Agent } from "@/stores/session-store";
 import type { TodoEntry } from "@/types/stream";
 import { onOneLine } from "@/utils/one-line";
 import { formatTimeAgo } from "@/utils/time";
+import type { PostponableQuestion } from "./postponed-store";
 
 export interface QuestionGroups {
   open: AgentQuestion[];
@@ -30,6 +31,16 @@ export interface EscalationReviewNote {
 /** True when a question is open and waiting for the owner (not under quiet supervisor review). */
 export function isOwnerOpenQuestion(question: Pick<AgentQuestion, "status" | "audience">): boolean {
   return question.status === "open" && question.audience !== "supervisor";
+}
+
+/** Put off by the owner: open and answerable, but listed under Postponed and counted nowhere. */
+export function isPostponed(question: AgentQuestion): boolean {
+  return Boolean((question as PostponableQuestion).postponedAt);
+}
+
+/** Open, the owner's, and not put off: what every count of waiting questions counts. */
+export function isWaitingQuestion(question: AgentQuestion): boolean {
+  return isOwnerOpenQuestion(question) && !isPostponed(question);
 }
 
 /** Parse an ISO timestamp into a valid Date, or null when missing/unparseable. */
@@ -68,9 +79,16 @@ export function compareOpenQuestionsFifo(
   return left.id.localeCompare(right.id);
 }
 
-/** Open questions keep strict FIFO ask order (oldest first); answered ones show latest first. Withdrawn and supervisor-stage open ones are excluded. */
+/** Ask order, with the ones the owner put off after everything that waits. */
+export function comparePostponedLast(left: AgentQuestion, right: AgentQuestion): number {
+  return (
+    Number(isPostponed(left)) - Number(isPostponed(right)) || compareOpenQuestionsFifo(left, right)
+  );
+}
+
+/** Open questions keep strict FIFO ask order (oldest first), postponed ones last; answered ones show latest first. Withdrawn and supervisor-stage open ones are excluded. */
 export function groupQuestions(questions: readonly AgentQuestion[]): QuestionGroups {
-  const open = questions.filter(isOwnerOpenQuestion).sort(compareOpenQuestionsFifo);
+  const open = questions.filter(isOwnerOpenQuestion).sort(comparePostponedLast);
   const answered = questions
     .filter((question) => question.status === "answered")
     .sort((left, right) => (right.answeredAt ?? "").localeCompare(left.answeredAt ?? ""));
@@ -101,7 +119,7 @@ export function answeredFrom(answeredBy: string | undefined): string | null {
 }
 
 export function openQuestionCount(questions: readonly AgentQuestion[] | undefined): number {
-  return questions?.filter(isOwnerOpenQuestion).length ?? 0;
+  return questions?.filter(isWaitingQuestion).length ?? 0;
 }
 
 /**
@@ -188,23 +206,54 @@ export function supervisorAnswerLabel(
 
 /** Footer metadata for an answered question, distinguishing supervisor answers from owner answers. */
 export function answeredMetaText(
-  question: Pick<
-    AgentQuestion,
-    "answeredBy" | "answeredByRole" | "answeredByTitle" | "answerDeliveredAt"
-  >,
+  question: Pick<AgentQuestion, "answeredBy" | "answeredByRole" | "answeredByTitle">,
   relativeTime: string,
 ): string {
   const when = `Answered ${relativeTime}`;
   const supervisor = supervisorAnswerLabel(question);
-  let answered: string;
-  if (supervisor) {
-    answered = `${when} by ${supervisor}`;
-  } else {
-    const source = answeredFrom(question.answeredBy);
-    answered = source ? `${when} from ${source}` : when;
-  }
+  if (supervisor) return `${when} by ${supervisor}`;
+  const source = answeredFrom(question.answeredBy);
+  return source ? `${when} from ${source}` : when;
+}
+
+type DeliveryFacts = Pick<AgentQuestion, "answerDeliveredAt" | "answerDelivery">;
+
+export interface AnswerWhereabouts {
+  text: string;
+  /** When the answer was given; set only while its thread is not running. */
+  heldSince?: string;
+}
+
+/** Open strings on the wire: a newer Host can name a hold this app does not know. */
+const HOLD_TEXT: ReadonlyMap<string, string> = new Map([
+  ["queue_paused", "Waiting: the thread’s queue is paused"],
+  ["delivery_failed", "Waiting: a message in the thread’s queue failed"],
+  ["delivery_unconfirmed", "Waiting: a message in the thread’s queue was not confirmed"],
+  ["usage_limit", "Waiting: the thread reached its usage limit"],
+  ["turn_failed", "Waiting: the thread’s last turn failed"],
+]);
+
+/** Where a saved answer is, as far as the Host says; null when it does not say. */
+export function answerWhereabouts(
+  question: DeliveryFacts,
+  /**
+   * True when the Host advertises agentQuestionDelivery, so it marks every answer still queued.
+   * Null while its details are not loaded: a question kept from an earlier visit proves nothing.
+   */
+  marksWaitingAnswers: boolean | null,
+): AnswerWhereabouts | null {
+  if (marksWaitingAnswers === null) return null;
+  const { answerDeliveredAt, answerDelivery } = question;
   // Delivery is recorded when the thread receives the answer, not when it is saved.
-  return question.answerDeliveredAt ? answered : `${answered}. Queued for the thread`;
+  if (answerDeliveredAt) return marksWaitingAnswers ? { text: "Delivered" } : null;
+  if (answerDelivery?.state === "not_running") {
+    const text = HOLD_TEXT.get(answerDelivery.reason ?? "") ?? "Waiting: the thread is not running";
+    return { text, heldSince: answerDelivery.since };
+  }
+  // Unmarked, the answer may have been discarded or delivered unseen, so nothing is claimed.
+  // COMPAT(agentQuestionDelivery): added December 2026; older Hosts mark only a delivered answer.
+  if (!answerDelivery && marksWaitingAnswers) return null;
+  return { text: "Saved, waiting for the thread" };
 }
 
 /** Single-line summary used by collapsed inline answered-question rows. */

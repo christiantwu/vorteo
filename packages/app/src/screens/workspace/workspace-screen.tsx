@@ -46,12 +46,15 @@ import { StyleSheet } from "react-native-unistyles";
 import invariant from "tiny-invariant";
 import { SidebarMenuToggle } from "@/components/headers/sidebar-menu-toggle";
 import { ScreenHeader } from "@/components/headers/screen-header";
+import { DroppedHeaderSpacer } from "@/components/headers/dropped-header-spacer";
 import { MenuHeader } from "@/components/headers/menu-header";
 import { FloatingHeaderLayout } from "@/components/floating-header";
 import { StreamTopOverlayProvider, supportsStreamTopOverlay } from "@/agent-stream/top-overlay";
 import { workspaceMenuMark } from "@/screens/workspace/workspace-menu-mark";
 import {
   CompactWorkspaceHeader,
+  MobileHeaderQuickActions,
+  MobileHeaderTabsMenuSection,
   MobileWorkspaceTabSwitcher,
 } from "@/screens/workspace/compact-workspace-header";
 import { PhoneToolsButton } from "@/screens/workspace/compact-workspace-header/phone-tools-button";
@@ -143,6 +146,11 @@ import {
 import { useWorkspace } from "@/stores/session-store-hooks";
 import type { CheckoutStatusPayload } from "@/git/use-status-query";
 import { confirmDialog } from "@/utils/confirm-dialog";
+import {
+  confirmArchiveOverWaitingQuestions,
+  waitingQuestionsUnderAddresses,
+  withWaitingQuestionsWarning,
+} from "@/open-questions/archive-questions";
 import { useArchiveAgent } from "@/hooks/use-archive-agent";
 import { useStableEvent } from "@/hooks/use-stable-event";
 import { removeResidentBrowserWebview } from "@/desktop/browser/resident-webviews";
@@ -1412,7 +1420,6 @@ function WorkspaceScreenContent({
     [workspaceLayout],
   );
   useOpenAgentTabLabels({
-    client,
     serverId: normalizedServerId,
     tabs: uiTabs,
     enabled: hasHydratedWorkspaceLayoutStore,
@@ -2123,6 +2130,14 @@ function WorkspaceScreenContent({
           }
         }
 
+        // Closing this tab archives the thread: ask first when questions wait on it or beneath it.
+        if (
+          closePolicy.kind !== "layout-only" &&
+          !(await confirmArchiveOverWaitingQuestions(executionServerId, [agentId]))
+        ) {
+          return;
+        }
+
         setHoveredCloseTabKey((current) => (current === tabId ? null : current));
         if (persistenceKey) {
           closeWorkspaceTabWithCleanup({
@@ -2367,16 +2382,27 @@ function WorkspaceScreenContent({
           }).modified,
       ).length;
       const bulkMessage = buildBulkCloseConfirmationMessage(groups, bulkCloseConfirmationLabels);
-      const confirmed = await confirmDialog({
-        title,
-        message:
-          modifiedCount > 0
-            ? `${bulkMessage}\n\n${t("workspace.tabs.confirmations.bulkUnsaved", { count: modifiedCount })}`
-            : bulkMessage,
-        confirmLabel: t("workspace.tabs.confirmations.close"),
-        cancelLabel: t("workspace.tabs.confirmations.cancel"),
-        destructive: true,
-      });
+      const waitingQuestions = waitingQuestionsUnderAddresses(
+        groups.archiveAgentTabs.map(({ agentId }) => ({
+          serverId: agentEnvironment(agentId),
+          agentId,
+        })),
+      );
+      const confirmed = await confirmDialog(
+        withWaitingQuestionsWarning(
+          {
+            title,
+            message:
+              modifiedCount > 0
+                ? `${bulkMessage}\n\n${t("workspace.tabs.confirmations.bulkUnsaved", { count: modifiedCount })}`
+                : bulkMessage,
+            confirmLabel: t("workspace.tabs.confirmations.close"),
+            cancelLabel: t("workspace.tabs.confirmations.cancel"),
+            destructive: true,
+          },
+          waitingQuestions,
+        ),
+      );
       if (!confirmed) {
         return false;
       }
@@ -3578,6 +3604,7 @@ function WorkspaceScreenContent({
     ],
   );
 
+  const showDockedPhoneTools = !commitInToolbar;
   const { activeTool: activePhoneTool, selectTool: handleSelectPhoneTool } = usePhoneTools({
     workspaceKey: persistenceKey,
     tabs: uiTabs,
@@ -3586,6 +3613,63 @@ function WorkspaceScreenContent({
     onCreateThread: handleCreateDraftTab,
     onCreateTerminal: handleCreateTerminal,
   });
+
+  const mobileTabMenuActions = useMemo(
+    () => ({
+      onCopyResumeCommand: handleCopyResumeCommand,
+      onCopyAgentId: handleCopyAgentId,
+      onCopyTerminalId: handleCopyTerminalId,
+      onCopyFilePath: handleCopyFilePath,
+      onReloadAgent: handleReloadAgent,
+      onRenameTab: handleRenameTab,
+      onCloseTab: handleCloseTabById,
+      onCloseTabsAbove: handleCloseTabsToLeft,
+      onCloseTabsBelow: handleCloseTabsToRight,
+      onCloseOtherTabs: handleCloseOtherTabs,
+    }),
+    [
+      handleCloseOtherTabs,
+      handleCloseTabById,
+      handleCloseTabsToLeft,
+      handleCloseTabsToRight,
+      handleCopyAgentId,
+      handleCopyFilePath,
+      handleCopyResumeCommand,
+      handleCopyTerminalId,
+      handleReloadAgent,
+      handleRenameTab,
+    ],
+  );
+
+  const mobileTabsSection = useMemo(
+    () =>
+      isMobile && !showDockedPhoneTools ? (
+        <MobileHeaderTabsMenuSection
+          tabs={tabs}
+          activeTabKey={activeTabKey}
+          serverId={normalizedServerId}
+          workspaceId={normalizedWorkspaceId}
+          createTerminalDisabled={createTerminalDisabled}
+          onCreateDraftTab={handleCreateDraftTab}
+          onCreateTerminal={handleCreateTerminal}
+          onSelectTab={handleSelectSwitcherTab}
+          actions={mobileTabMenuActions}
+        />
+      ) : undefined,
+    [
+      activeTabKey,
+      createTerminalDisabled,
+      handleCreateDraftTab,
+      handleCreateTerminal,
+      handleSelectSwitcherTab,
+      isMobile,
+      mobileTabMenuActions,
+      normalizedServerId,
+      normalizedWorkspaceId,
+      showDockedPhoneTools,
+      tabs,
+    ],
+  );
 
   const compactWorkspaceHeader = useMemo(
     () =>
@@ -3599,37 +3683,44 @@ function WorkspaceScreenContent({
           workspaceId={normalizedWorkspaceId}
           activeTab={activeTabDescriptor}
         >
-          <MobileWorkspaceTabSwitcher
-            tabs={tabs}
-            activeTabKey={activeTabKey}
-            normalizedServerId={normalizedServerId}
-            normalizedWorkspaceId={normalizedWorkspaceId}
-            onSelectSwitcherTab={handleSelectSwitcherTab}
-            createTerminalDisabled={createTerminalDisabled}
-            onCreateDraftTab={handleCreateDraftTab}
-            onCreateTerminal={handleCreateTerminal}
-            onCopyResumeCommand={handleCopyResumeCommand}
-            onCopyAgentId={handleCopyAgentId}
-            onCopyTerminalId={handleCopyTerminalId}
-            onCopyFilePath={handleCopyFilePath}
-            onReloadAgent={handleReloadAgent}
-            onRenameTab={handleRenameTab}
-            onCloseTab={handleCloseTabById}
-            onCloseTabsAbove={handleCloseTabsToLeft}
-            onCloseTabsBelow={handleCloseTabsToRight}
-            onCloseOtherTabs={handleCloseOtherTabs}
-          />
-          <PhoneToolsButton
-            serverId={normalizedServerId}
-            workspaceId={normalizedWorkspaceId}
-            activeTool={activePhoneTool}
-            showChanges={isGitCheckout}
-            createTerminalDisabled={createTerminalDisabled}
-            onSelectTool={handleSelectPhoneTool}
-          />
+          {showDockedPhoneTools ? (
+            <>
+              <MobileWorkspaceTabSwitcher
+                tabs={tabs}
+                activeTabKey={activeTabKey}
+                normalizedServerId={normalizedServerId}
+                normalizedWorkspaceId={normalizedWorkspaceId}
+                onSelectSwitcherTab={handleSelectSwitcherTab}
+                createTerminalDisabled={createTerminalDisabled}
+                onCreateDraftTab={handleCreateDraftTab}
+                onCreateTerminal={handleCreateTerminal}
+                onCopyResumeCommand={handleCopyResumeCommand}
+                onCopyAgentId={handleCopyAgentId}
+                onCopyTerminalId={handleCopyTerminalId}
+                onCopyFilePath={handleCopyFilePath}
+                onReloadAgent={handleReloadAgent}
+                onRenameTab={handleRenameTab}
+                onCloseTab={handleCloseTabById}
+                onCloseTabsAbove={handleCloseTabsToLeft}
+                onCloseTabsBelow={handleCloseTabsToRight}
+                onCloseOtherTabs={handleCloseOtherTabs}
+              />
+              <PhoneToolsButton
+                serverId={normalizedServerId}
+                workspaceId={normalizedWorkspaceId}
+                activeTool={activePhoneTool}
+                showChanges={isGitCheckout}
+                createTerminalDisabled={createTerminalDisabled}
+                onSelectTool={handleSelectPhoneTool}
+              />
+            </>
+          ) : (
+            <MobileHeaderQuickActions />
+          )}
           <WorkspaceHeaderMenuMobile
             normalizedServerId={normalizedServerId}
             normalizedWorkspaceId={normalizedWorkspaceId}
+            tabsSection={mobileTabsSection}
             showCreateBrowserTab={showCreateBrowserTab}
             createTerminalDisabled={createTerminalDisabled}
             onCreateTerminalWithProfile={handleCreateTerminalWithProfile}
@@ -3666,9 +3757,11 @@ function WorkspaceScreenContent({
       isMobile,
       isWorkspaceHeaderLoading,
       isWorkspaceHeaderSubtitleDistinct,
+      mobileTabsSection,
       normalizedServerId,
       normalizedWorkspaceId,
       showCreateBrowserTab,
+      showDockedPhoneTools,
       tabs,
       workspaceHeaderSubtitle,
       workspaceHeaderTitle,
@@ -4108,7 +4201,7 @@ const styles = StyleSheet.create((theme) => ({
     height: 16,
   },
   tabsContainer: {
-    borderBottomWidth: 1,
+    borderBottomWidth: theme.docked ? 1 : 0,
     borderBottomColor: theme.colors.border,
     backgroundColor: theme.colors.surface0,
     flexDirection: "row",
@@ -4223,6 +4316,6 @@ function resolveCompactHeaderLayout(input: {
   activeTab: WorkspaceTabDescriptor | null;
   composerFullscreen: boolean;
 }): { header: ReactNode; floating: boolean } {
-  if (input.composerFullscreen) return { header: null, floating: false };
+  if (input.composerFullscreen) return { header: <DroppedHeaderSpacer />, floating: false };
   return { header: input.header, floating: floatsHeaderOverContent(input.activeTab) };
 }

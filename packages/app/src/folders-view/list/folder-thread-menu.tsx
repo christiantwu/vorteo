@@ -5,6 +5,7 @@ import {
   ArrowDownUp,
   ChevronDown,
   ChevronRight,
+  ChevronsRight,
   FolderInput,
   Unlink,
   MoreVertical,
@@ -13,7 +14,9 @@ import {
 } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { WorkspaceMenuItems } from "@/components/sidebar/sidebar-workspace-menu";
+import { ClearSystemHelpersMenuItems } from "@/components/sidebar/system-helpers";
 import {
   sidebarTrailingActionStyles,
   useSidebarRowActionFill,
@@ -31,11 +34,12 @@ import {
 import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { isWeb } from "@/constants/platform";
 import { useOpenedOnce } from "@/folders-view/dialogs/use-opened-once";
+import { FOCUS_LABEL } from "@/folders-view/dialogs/words";
 import { useFolderThreadFoldStore } from "@/folders-view/state/thread-fold-store";
 import type { ThreadRef } from "@/folders-view/model/tree-wire";
 import type { SidebarWorkspaceEntry } from "@/hooks/sidebar-workspaces-view-model";
 import { useSidebarThreadPinController, useThreadPinState } from "@/hooks/use-sidebar-thread-pins";
-import { useSidebarFocus } from "@/sidebar-focus/context";
+import { useSidebarFocus, useSidebarFocusAction } from "@/sidebar-focus/context";
 import { useActiveWorkspaceSelection } from "@/stores/navigation-active-workspace-store";
 import type { Theme } from "@/styles/theme";
 import { useDetachSubagent } from "@/subagents/use-detach-subagent";
@@ -53,6 +57,7 @@ const ThemedFolderInput = withUnistyles(FolderInput);
 const ThemedArrowDownUp = withUnistyles(ArrowDownUp);
 const ThemedChevronDown = withUnistyles(ChevronDown);
 const ThemedChevronRight = withUnistyles(ChevronRight);
+const ThemedChevronsRight = withUnistyles(ChevronsRight);
 const ThemedPin = withUnistyles(Pin);
 const ThemedPinOff = withUnistyles(PinOff);
 const ThemedArchive = withUnistyles(Archive);
@@ -63,6 +68,7 @@ const moveLeadingIcon = <ThemedFolderInput size={14} uniProps={mutedColorMapping
 const sortLeadingIcon = <ThemedArrowDownUp size={14} uniProps={mutedColorMapping} />;
 const expandLeadingIcon = <ThemedChevronRight size={14} uniProps={mutedColorMapping} />;
 const collapseLeadingIcon = <ThemedChevronDown size={14} uniProps={mutedColorMapping} />;
+const focusLeadingIcon = <ThemedChevronsRight size={14} uniProps={mutedColorMapping} />;
 const pinLeadingIcon = <ThemedPin size={14} uniProps={mutedColorMapping} />;
 const unpinLeadingIcon = <ThemedPinOff size={14} uniProps={mutedColorMapping} />;
 const detachLeadingIcon = <ThemedUnlink size={14} uniProps={mutedColorMapping} />;
@@ -76,8 +82,12 @@ type MenuSurface = "context" | "dropdown";
 export interface FolderThreadFamily {
   /** The thread's tree entry, which its fold is kept by. */
   threadKey: string;
-  /** Threads are drawn under this one. */
-  holdsThreads?: boolean;
+  /** Something folds out under this one: threads it started, or its system sub-agents. */
+  foldsOut?: boolean;
+  /** It started no thread, so only its system sub-agents fold out. */
+  startedNone?: boolean;
+  /** True when the thread started sub-threads and can be focused to the top of the sidebar. */
+  canFocus?: boolean;
   /** The thread this one is drawn under, which it can be detached from. */
   starter?: { title: string };
 }
@@ -168,8 +178,54 @@ function useSortThreadItem(surface: MenuSurface, threadId: string, onSelect?: ()
   );
 }
 
+/** What a thread's menu offers for what is under it, and for its place under its starter. */
+function ThreadFamilyItems(props: {
+  serverId: string;
+  threadId: string;
+  family: FolderThreadFamily | undefined;
+  surface: MenuSurface;
+  testIDPrefix: string;
+}) {
+  const { serverId, threadId, surface, testIDPrefix } = props;
+  return (
+    <>
+      <ThreadFocusMenuItem {...props} />
+      <ThreadFoldItems {...props} />
+      <ClearSystemHelpersMenuItems
+        serverId={serverId}
+        agentId={threadId}
+        surface={surface}
+        testID={`${testIDPrefix}-clear-system-helpers`}
+      />
+    </>
+  );
+}
+
+/** Focuses a parent thread to the top of the sidebar; sits first so touch rows need only ⋮. */
+function ThreadFocusMenuItem({
+  family,
+  surface,
+  testIDPrefix,
+}: {
+  family: FolderThreadFamily | undefined;
+  surface: MenuSurface;
+  testIDPrefix: string;
+}) {
+  const docked = useIsDockedChrome();
+  const threadKey = family?.threadKey ?? "";
+  const focusTarget = useMemo(() => ({ kind: "thread" as const, threadKey }), [threadKey]);
+  const focusAction = useSidebarFocusAction(focusTarget);
+  if (docked || !family?.canFocus || !focusAction) return null;
+  const Item = surface === "context" ? ContextMenuItem : DropdownMenuItem;
+  return (
+    <Item leading={focusLeadingIcon} onSelect={focusAction} testID={`${testIDPrefix}-focus`}>
+      {FOCUS_LABEL}
+    </Item>
+  );
+}
+
 /** Folds or opens the threads a thread started, and detaches a thread from its starter. */
-function ThreadFamilyItems({
+function ThreadFoldItems({
   serverId,
   threadId,
   family,
@@ -200,15 +256,17 @@ function ThreadFamilyItems({
   if (!family) return null;
   const Item = surface === "context" ? ContextMenuItem : DropdownMenuItem;
   const starterTitle = family.starter?.title;
+  const show = family.startedNone ? "sidebar.threadFamily.showSystem" : "sidebar.threadFamily.show";
+  const hide = family.startedNone ? "sidebar.threadFamily.hideSystem" : "sidebar.threadFamily.hide";
   return (
     <>
-      {family.holdsThreads && !isFocusTop ? (
+      {family.foldsOut && !isFocusTop ? (
         <Item
           leading={expanded ? collapseLeadingIcon : expandLeadingIcon}
           onSelect={toggle}
           testID={`${testIDPrefix}-${expanded ? "collapse" : "expand"}`}
         >
-          {expanded ? t("sidebar.threadFamily.hide") : t("sidebar.threadFamily.show")}
+          {t(expanded ? hide : show)}
         </Item>
       ) : null}
       {family.starter ? (
@@ -497,7 +555,7 @@ function FallbackThreadMenuItems({
   );
 }
 
-function ThreadMenuShell({
+export function ThreadMenuShell({
   threadId,
   open,
   onOpenChange,
@@ -545,7 +603,7 @@ function ThreadMenuShell({
   );
 }
 
-function ThreadMenuContent({
+export function ThreadMenuContent({
   threadId,
   pages,
   width,

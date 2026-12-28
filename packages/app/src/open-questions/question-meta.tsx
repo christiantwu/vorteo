@@ -7,6 +7,7 @@ import { isNative, isWeb } from "@/constants/platform";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import type { Theme } from "@/styles/theme";
 import { formatMessageTimestamp } from "@/utils/time";
+import { openOwnerWaitSince, useIsLongWait } from "./long-wait";
 import { collectQuestionGallerySlides } from "./media-gallery";
 import { parseAskedDate } from "./model";
 
@@ -47,29 +48,54 @@ export function questionMediaCount(question: AgentQuestion): number {
 /**
  * Live-updating "Asked <relative>" timestamp leaf. Uses `useTimeAgo` so only this tiny text node
  * ticks as time advances, keeping the exact same freshness across sidebar, thread, and modal views.
+ * With `waitingSince` it stands out once the owner has kept the question waiting for 30 minutes.
  */
 export function QuestionAskedTime({
   askedAt,
+  waitingSince,
   compact = false,
   testID,
 }: {
   askedAt: string | undefined;
+  /** Since when the question waits for the owner; absent once it no longer does. */
+  waitingSince?: string | null;
   compact?: boolean;
   testID?: string;
 }) {
   const date = useMemo(() => parseAskedDate(askedAt), [askedAt]);
   const age = useTimeAgo(date);
+  const longWait = useIsLongWait(waitingSince);
   if (!age) return null;
   return (
     <Text
       selectable={compact ? undefined : isNative || undefined}
-      style={compact ? styles.askedCompactText : styles.askedText}
+      style={[
+        compact ? styles.askedCompactText : styles.askedText,
+        longWait && styles.askedLongAgo,
+      ]}
       numberOfLines={1}
       testID={testID}
     >
       {`Asked ${age}`}
     </Text>
   );
+}
+
+function timeOf(date: string | undefined): string | null {
+  const parsed = parseAskedDate(date);
+  return parsed ? formatMessageTimestamp(parsed) : null;
+}
+
+/** The thread decides whether to use its default, so this only says when it was free to. */
+function defaultTimeText(question: AgentQuestion): string | null {
+  const at = timeOf(question.defaultAppliesAfter);
+  if (!at) return null;
+  // COMPAT(agentQuestionDefaultWake): added December 2026; older Hosts never say it passed.
+  // `defaultPassedAt` is when the Host noticed, which is late if it was off at the time.
+  // It can tell the thread without having recorded that, so either stamp counts.
+  const told = timeOf(question.defaultNoticeDeliveredAt);
+  if (!question.defaultPassedAt && !told) return `Default after ${at}`;
+  return `Default time passed at ${at}${told ? `, thread told at ${told}` : ""}`;
 }
 
 /**
@@ -88,10 +114,7 @@ export function QuestionMetaStrip({
 }) {
   const kind = questionInputKind(question.input);
   const mediaCount = useMemo(() => questionMediaCount(question), [question]);
-  const defaultAt = useMemo(() => {
-    const parsed = parseAskedDate(question.defaultAppliesAfter);
-    return parsed ? formatMessageTimestamp(parsed) : null;
-  }, [question.defaultAppliesAfter]);
+  const defaultText = useMemo(() => defaultTimeText(question), [question]);
 
   return (
     <View style={styles.strip} testID={`${testIDPrefix}-meta-${question.id}`}>
@@ -107,7 +130,9 @@ export function QuestionMetaStrip({
       </View>
       {mediaCount > 0 ? (
         <View style={styles.metaChip}>
-          <ThemedImageIcon size={12} uniProps={accentIcon} />
+          <View style={styles.metaChipIcon}>
+            <ThemedImageIcon size={12} uniProps={accentIcon} />
+          </View>
           <Text style={styles.metaChipText}>
             {mediaCount === 1 ? "1 image" : `${mediaCount} images`}
           </Text>
@@ -115,12 +140,15 @@ export function QuestionMetaStrip({
       ) : null}
       <QuestionAskedTime
         askedAt={question.askedAt}
+        waitingSince={openOwnerWaitSince(question)}
         testID={`${testIDPrefix}-asked-${question.id}`}
       />
-      {defaultAt ? (
+      {defaultText ? (
         <View style={styles.metaChip} testID={`${testIDPrefix}-default-after-${question.id}`}>
-          <ThemedClockIcon size={12} uniProps={mutedIcon} />
-          <Text style={styles.metaChipText}>{`Default after ${defaultAt}`}</Text>
+          <View style={styles.metaChipIcon}>
+            <ThemedClockIcon size={12} uniProps={mutedIcon} />
+          </View>
+          <Text style={styles.metaChipText}>{defaultText}</Text>
         </View>
       ) : null}
     </View>
@@ -169,6 +197,8 @@ const styles = StyleSheet.create((theme) => ({
     fontWeight: theme.fontWeight.medium,
   },
   metaChip: {
+    // In a narrow card a long line wraps instead of running past the edge.
+    flexShrink: 1,
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
@@ -177,7 +207,10 @@ const styles = StyleSheet.create((theme) => ({
     borderRadius: theme.borderRadius.sm,
     backgroundColor: theme.colors.surface2,
   },
+  // An svg in a row shrinks with the text unless its box may not.
+  metaChipIcon: { flexShrink: 0 },
   metaChipText: {
+    flexShrink: 1,
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
@@ -191,4 +224,6 @@ const styles = StyleSheet.create((theme) => ({
     color: theme.colors.foregroundExtraMuted,
     fontSize: theme.fontSize.sm,
   },
+  // The docked themes keep the quiet age.
+  askedLongAgo: theme.docked ? {} : { color: theme.colors.statusWarning },
 }));

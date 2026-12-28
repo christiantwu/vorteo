@@ -7,7 +7,7 @@ const CSS = `
 }
 /* Standalone Android windows change size when folding and when the gesture bar moves.
    Anchor to the window edges, including at non-default interface zoom. */
-@media (display-mode: standalone) {
+@media (display-mode: standalone), (display-mode: fullscreen), (display-mode: window-controls-overlay) {
   html[data-vorton-android="true"]:not([data-vorton-keyboard="true"]) #root {
     position: fixed;
     inset: 0;
@@ -86,7 +86,7 @@ html :is(button, a, [role="button"], [role="link"], [role="tab"], [role="menuite
     pointer-events: auto;
   }
 }
-/* Labels and counts can give up space without adding to the fixed marks' intrinsic minimum. */
+/* Labels and activity marks can give up space without adding to the fixed marks' intrinsic minimum. */
 [data-workspace-flexible-marks] {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -113,11 +113,20 @@ html[data-vorton-touch="true"] [data-vorton-inline-pill]::after {
   height: 44px;
   transform: translate(-50%, -50%);
 }
+/* On a row's last line the area grows down to the row's edge, never up over the line above. */
+html[data-vorton-touch="true"] [data-vorton-inline-pill="last-line"]::after {
+  top: 0;
+  height: calc(100% + 8px);
+  transform: translateX(-50%);
+}
 `;
 export function applyVortonWeb(touch: boolean): () => void {
   const root = document.documentElement;
   root.dataset.vortonTouch = String(touch);
-  root.dataset.vortonAndroid = String(/Android/i.test(navigator.userAgent));
+  // The page's test also covers Chrome asking for the desktop site on a large Android screen.
+  root.dataset.vortonAndroid = String(
+    window.__vorteoCanInstallFullScreen?.() ?? /Android/i.test(navigator.userAgent),
+  );
   root.dataset.vortonIosStandalone = String(
     "standalone" in navigator &&
       navigator.standalone === true &&

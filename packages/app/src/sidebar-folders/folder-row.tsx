@@ -4,7 +4,14 @@ import { foldExplanation, hiddenItemsExplanation } from "@/components/sidebar/ex
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
-import { FolderInput, FolderPlus, MoreVertical, Pencil, Trash2 } from "lucide-react-native";
+import {
+  ChevronsRight,
+  FolderInput,
+  FolderPlus,
+  MoreVertical,
+  Pencil,
+  Trash2,
+} from "lucide-react-native";
 import type { SidebarFolder, SidebarFolderScope } from "@getpaseo/protocol/sidebar-state";
 import { sidebarFolderEntry } from "@getpaseo/protocol/sidebar-folders";
 import {
@@ -23,9 +30,14 @@ import type { DraggableListDragHandleProps } from "@/components/draggable-list.t
 import { SidebarCountBadge } from "@/components/sidebar/sidebar-count-badge";
 import { useSidebarRowDensity } from "@/components/sidebar/use-sidebar-row-density";
 import { useSidebarActionSize } from "@/components/sidebar/use-sidebar-action-size";
-import { sidebarTrailingActionStyles } from "@/components/sidebar/trailing-actions";
+import {
+  SidebarRowFullHeightActions,
+  sidebarTrailingActionStyles,
+  useSidebarRowActionFill,
+} from "@/components/sidebar/trailing-actions";
 import { useLongPressDragInteraction } from "@/components/sidebar/use-long-press-drag-interaction";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { isNative, isWeb } from "@/constants/platform";
 import { useVortonTouch } from "@/vorton-touch";
 import { sidebarIndentStyle } from "@/components/sidebar/indent";
@@ -45,17 +57,20 @@ import {
   useSidebarFolderDialog,
 } from "./actions";
 import { useRemoveSidebarFolder } from "./dialogs";
+import { FOCUS_LABEL } from "@/folders-view/dialogs/words";
 import { SidebarFocusButton } from "@/sidebar-focus/focus-button";
-import { useSidebarRowFocus } from "@/sidebar-focus/context";
+import { useSidebarFocusAction, useSidebarRowFocus } from "@/sidebar-focus/context";
 import type { SidebarFocusTarget } from "@/sidebar-focus/model";
 import type { SidebarFolderRow as SidebarFolderRowModel } from "./tree";
 
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 const ThemedMoreVertical = withUnistyles(MoreVertical);
+const ThemedChevronsRight = withUnistyles(ChevronsRight);
 const ThemedFolderPlus = withUnistyles(FolderPlus);
 const ThemedFolderInput = withUnistyles(FolderInput);
 const ThemedPencil = withUnistyles(Pencil);
 const ThemedTrash2 = withUnistyles(Trash2);
+const focusIcon = <ThemedChevronsRight size={14} uniProps={mutedColorMapping} />;
 const newFolderIcon = <ThemedFolderPlus size={14} uniProps={mutedColorMapping} />;
 const moveIcon = <ThemedFolderInput size={14} uniProps={mutedColorMapping} />;
 const renameIcon = <ThemedPencil size={14} uniProps={mutedColorMapping} />;
@@ -85,7 +100,13 @@ function FolderMenuItems({
   scope: SidebarFolderScope;
 }) {
   const { t } = useTranslation();
+  const docked = useIsDockedChrome();
   const Item = surface === "context" ? ContextMenuItem : DropdownMenuItem;
+  const focusTarget = useMemo<SidebarFocusTarget>(
+    () => ({ kind: "folder", folderId: folder.id }),
+    [folder.id],
+  );
+  const focusAction = useSidebarFocusAction(focusTarget);
   const createInside = useCreateSidebarFolderAction(scope, folder.id);
   const move = useMoveToSidebarFolderAction({
     scope,
@@ -100,6 +121,15 @@ function FolderMenuItems({
   const removeFolder = useCallback(() => remove(folder.id, folder.name), [remove, folder]);
   return (
     <>
+      {!docked && focusAction ? (
+        <Item
+          leading={focusIcon}
+          onSelect={focusAction}
+          testID={`sidebar-folder-menu-focus-${folder.id}`}
+        >
+          {FOCUS_LABEL}
+        </Item>
+      ) : null}
       {createInside ? (
         <Item
           leading={newFolderIcon}
@@ -148,7 +178,14 @@ function FolderKebabMenu({
   // The project rows' kebab contract: a fixed, centered box, 44px on touch, so the glyph sits on
   // the row's centerline instead of the top of a box the touch rule enlarged.
   const actionSize = useSidebarActionSize();
-  const style = useMemo(() => [sidebarTrailingActionStyles.kebab, actionSize], [actionSize]);
+  const fillRow = useSidebarRowActionFill();
+  const style = useMemo(
+    () =>
+      fillRow
+        ? sidebarTrailingActionStyles.kebabFullHeight
+        : [sidebarTrailingActionStyles.kebab, actionSize],
+    [actionSize, fillRow],
+  );
   return (
     <DropdownMenu compactMode="sheet" open={open} onOpenChange={onOpenChange}>
       <Tooltip delayDuration={300} enabledOnDesktop={!open}>
@@ -181,6 +218,73 @@ export function SidebarFolderMenuButton({ folder }: { folder: SidebarFolder }) {
   );
 }
 
+function FolderRowTrailing({
+  folder,
+  scope,
+  fillActions,
+  touch,
+  docked,
+  alwaysShowActions,
+  focusAction,
+  menuOpen,
+  onMenuOpenChange,
+  children,
+}: {
+  folder: SidebarFolder;
+  scope: SidebarFolderScope;
+  fillActions: boolean;
+  touch: boolean;
+  docked: boolean;
+  alwaysShowActions: boolean;
+  focusAction: (() => void) | null;
+  menuOpen: boolean;
+  onMenuOpenChange: (open: boolean) => void;
+  children?: ReactNode;
+}) {
+  const showInlineFocus = focusAction !== null && (docked || !touch);
+  const focusButton = showInlineFocus ? (
+    <SidebarFocusButton
+      name={folder.name}
+      onPress={focusAction}
+      testID={`sidebar-folder-focus-${folder.id}`}
+    />
+  ) : null;
+  const kebab = (
+    <View
+      style={[fillActions && styles.kebabSlotFullHeight, !alwaysShowActions && styles.kebabReveal]}
+    >
+      <FolderKebabMenu
+        folder={folder}
+        scope={scope}
+        open={menuOpen}
+        onOpenChange={onMenuOpenChange}
+      />
+    </View>
+  );
+  return (
+    <View
+      style={[
+        fillActions ? styles.railFullHeight : sidebarTrailingActionStyles.rail,
+        touch && sidebarTrailingActionStyles.railTouch,
+      ]}
+    >
+      {fillActions ? (
+        <SidebarRowFullHeightActions>
+          {focusButton}
+          {kebab}
+          {children}
+        </SidebarRowFullHeightActions>
+      ) : (
+        <>
+          {focusButton}
+          {kebab}
+          {children}
+        </>
+      )}
+    </View>
+  );
+}
+
 /**
  * A folder heading inside a sortable sidebar list. Pressing it folds the folder; dragging it
  * moves the folder with its contents; dropping a row onto it (web) moves the row inside.
@@ -205,6 +309,7 @@ export function SidebarFolderRow({
 }) {
   const density = useSidebarRowDensity();
   const touch = useVortonTouch();
+  const docked = useIsDockedChrome();
   const compact = useIsCompactFormFactor();
   const [isHovered, setIsHovered] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
@@ -234,6 +339,7 @@ export function SidebarFolderRow({
     if (!touch) setIsHovered(true);
   }, [touch]);
   const handlePointerLeave = useCallback(() => setIsHovered(false), []);
+  const fillActions = !touch && !docked;
   // The fill is CSS hover so it clears when the row moves out from under a resting cursor. The
   // dragging fill must win, and `:hover` outranks it, so the hover entry steps aside while dragging.
   const rowStyle = useMemo(
@@ -241,12 +347,13 @@ export function SidebarFolderRow({
       sidebarContainerRowStyles.row,
       styles.rowGroup,
       density,
+      fillActions && styles.rowFlushRight,
       sidebarIndentStyle(level),
       contextMenuOpen && sidebarContainerRowStyles.rowHovered,
       !isDragging && styles.rowHoverable,
       isDragging && styles.rowDragging,
     ],
-    [density, level, contextMenuOpen, isDragging],
+    [density, fillActions, level, contextMenuOpen, isDragging],
   );
   const accessibilityState = useMemo(() => ({ expanded: !collapsed }), [collapsed]);
   // The kebab stays mounted and reveals through CSS while the row is hovered or focused.
@@ -301,26 +408,19 @@ export function SidebarFolderRow({
             />
           ) : null}
         </ContextMenuTrigger>
-        <View
-          style={[sidebarTrailingActionStyles.rail, touch && sidebarTrailingActionStyles.railTouch]}
+        <FolderRowTrailing
+          folder={folder}
+          scope={scope}
+          fillActions={fillActions}
+          touch={touch}
+          docked={docked}
+          alwaysShowActions={alwaysShowActions}
+          focusAction={rowFocus.buttonAction}
+          menuOpen={menuOpen}
+          onMenuOpenChange={setMenuOpen}
         >
-          {rowFocus.buttonAction ? (
-            <SidebarFocusButton
-              name={folder.name}
-              onPress={rowFocus.buttonAction}
-              testID={`sidebar-folder-focus-${folder.id}`}
-            />
-          ) : null}
-          <View style={alwaysShowActions ? undefined : styles.kebabReveal}>
-            <FolderKebabMenu
-              folder={folder}
-              scope={scope}
-              open={menuOpen}
-              onOpenChange={setMenuOpen}
-            />
-          </View>
           {children}
-        </View>
+        </FolderRowTrailing>
       </View>
       <ContextMenuContent align="start" width={220} testID={`sidebar-folder-context-${folder.id}`}>
         <FolderMenuItems surface="context" folder={folder} scope={scope} />
@@ -338,6 +438,19 @@ const styles = StyleSheet.create((theme) => ({
     ...theme.shadow.md,
   },
   rowGroup: hoverGroup([FOLDER_ROW_HOVER_GROUP, SIDEBAR_LEADING_HOVER_GROUP]),
+  rowFlushRight: { paddingRight: 0 },
+  railFullHeight: {
+    flexDirection: "row",
+    alignSelf: "stretch",
+    alignItems: "center",
+    gap: 0,
+    flexShrink: 0,
+  },
+  kebabSlotFullHeight: {
+    alignSelf: "stretch",
+    flexDirection: "row",
+    alignItems: "stretch",
+  },
   // A calm title regains full strength while the row is hovered.
   rowHoverable: hoverStyle({ backgroundColor: theme.colors.surfaceSidebarHover }),
   kebabReveal: revealOnGroupHover(FOLDER_ROW_HOVER_GROUP),

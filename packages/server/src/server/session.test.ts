@@ -62,6 +62,8 @@ import { SharingState } from "./sharing/person-session-wiring.js";
 import { SharingRuntime } from "./sharing/sharing-runtime.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { StructuredAgentFallbackError } from "./agent/agent-response-loop.js";
+import { createGraphStore } from "./runs/graph/store.js";
+import { countRuns } from "./runs/view/graph-statistics.js";
 import { AgentStorage, type StoredAgentRecord } from "./agent/agent-storage.js";
 import {
   AgentManager,
@@ -941,6 +943,10 @@ vi.mock("./worktree-bootstrap.js", async (importOriginal) => {
 });
 
 interface SessionForTestOptions {
+  graphRuns?: SessionOptions["graphRuns"];
+  savedGraphs?: SessionOptions["savedGraphs"];
+  graphPractice?: SessionOptions["graphPractice"];
+  worktreeStorage?: SessionOptions["worktreeStorage"];
   maintenanceRestart?: SessionOptions["maintenanceRestart"];
   coordinatorBootstrap?: SessionOptions["coordinatorBootstrap"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
@@ -1051,6 +1057,10 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     messageReceipts: createMessageReceiptsStub(),
     agentMessages: createAgentMessageDeliveryStub(),
     ownerCommands: options.ownerCommands,
+    graphRuns: options.graphRuns,
+    savedGraphs: options.savedGraphs,
+    graphPractice: options.graphPractice,
+    worktreeStorage: options.worktreeStorage,
     creationService: createTestCreationService(),
     clientId: options.clientId ?? "test-client",
     ...(options.principalId !== undefined ? { principalId: options.principalId } : {}),
@@ -3099,6 +3109,7 @@ describe("agent detach RPC", () => {
       agentManager: {
         getAgent,
         detachAgent,
+        removeParentWatch: vi.fn().mockResolvedValue(true),
       },
       agentStorage: {
         list: vi.fn().mockResolvedValue([]),
@@ -3150,6 +3161,8 @@ describe("agent detach RPC", () => {
         agentId: "child-agent",
         accepted: true,
         error: null,
+        previousParentAgentId: "parent-agent",
+        removedParentSubscription: true,
       },
     });
   });
@@ -3204,6 +3217,7 @@ describe("project config RPC authorization", () => {
           requestId: "read-trailing-slash-1",
           repoRoot,
           ok: true,
+          configFileName: "paseo.json",
           config: { worktree: { setup: "npm ci" } },
           revision: expect.objectContaining({
             mtimeMs: expect.any(Number),
@@ -3244,6 +3258,7 @@ describe("project config RPC authorization", () => {
             requestId: "read-symlink-1",
             repoRoot,
             ok: true,
+            configFileName: "paseo.json",
             config: { worktree: { setup: "npm ci" } },
             revision: expect.objectContaining({
               mtimeMs: expect.any(Number),
@@ -3326,6 +3341,7 @@ describe("project config RPC authorization", () => {
           requestId: "read-1",
           repoRoot,
           ok: true,
+          configFileName: "paseo.json",
           config: { worktree: { setup: "npm install", teardown: ["npm run clean"] } },
           revision: expect.objectContaining({
             mtimeMs: expect.any(Number),
@@ -8125,6 +8141,7 @@ const SIDEBAR_SETUP = {
 const SITE_FOLDER = { id: "f1", name: "Site", parentId: null, createdAt: SIDEBAR_AT };
 const ORDINARY_OWNER_ONLY_WRITES = [
   ["folderPlaces", { folderPlaces: { f1: { serverId: "srv", path: "/work/site" } } }],
+  ["folderPlacesByServer", { folderPlacesByServer: { f1: { srv: { path: "/work/site" } } } }],
   ["startingPlaces", { startingPlaces: { srv: { path: "/work" } } }],
   ["treeArchived", { treeArchived: { f1: { at: SIDEBAR_AT, threads: [] } } }],
   ["treeSetup", { treeSetup: { srv: { at: SIDEBAR_AT } } }],
@@ -8174,6 +8191,26 @@ const NON_OWNER_SIDEBAR_WRITERS = [
   ["the command line", "cli", "owner"],
   ["a plugin session", "browser", null],
 ] as const;
+
+test.each(NON_OWNER_SIDEBAR_WRITERS)(
+  "F12: %s can neither copy the sidebar nor list archived projects",
+  async (_writer, clientType, principalId) => {
+    const backUpBeforeProjects = vi.fn(async () => "copy");
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      clientType,
+      principalId,
+      messages,
+      sidebarState: { backUpBeforeProjects },
+    });
+    for (const type of ["sidebar.state.back_up.request", "project.list_archived.request"])
+      await session.handleMessage({ type, requestId: type } as SessionInboundMessage);
+    expect(backUpBeforeProjects).not.toHaveBeenCalled();
+    // A refusal is also logged as activity; neither request gets its answer.
+    const answers = messages.filter((message) => message.type !== "activity_log");
+    expect(answers.map((message) => message.type)).toEqual(["rpc_error", "rpc_error"]);
+  },
+);
 
 test.each(SIDEBAR_KEY_CASES)(
   "F12: the owner's app sends %s in a %s and it is kept, without the Host-only keys (F15)",
@@ -8943,9 +8980,20 @@ test("owner-only requests on a resumed socket follow that socket's own client ty
   ]) {
     const read = vi.fn(async () => null);
     const change = vi.fn(async () => ({ revision: 1, state: null }));
+    // The answer is acknowledged once saved; queueing then fails.
+    const answerQuestion = vi.fn(
+      async (_agentId: string, _input: unknown, hooks?: { onSaved?: (saved: []) => void }) => {
+        hooks?.onSaved?.([]);
+        throw new Error("The queue is full.");
+      },
+    );
+    const setQuestionPostponed = vi.fn(async () => ({ id: questionId, status: "open" }));
+    const messages: SessionOutboundMessage[] = [];
     const session = createSessionForTest({
       principalId: "owner",
       clientType: order.opened,
+      messages,
+      agentManager: { answerQuestion, setQuestionPostponed },
       agentStorage: { get: read },
       sidebarState: { change },
     });
@@ -8960,23 +9008,71 @@ test("owner-only requests on a resumed socket follow that socket's own client ty
     }
     const appSocket = order.opened === "browser" ? first : second;
     const cliSocket = order.opened === "browser" ? second : first;
-    for (const request of [
-      { type: "agent.questions.answer.request" as const, answer: "Yes" },
-      { type: "agent.questions.withdraw.request" as const },
-    ]) {
-      // Refused before the thread is read: the command-line socket never reaches storage.
-      await session.handleMessage(
-        { ...request, agentId: "agent-1", requestId: "cli", questionId },
-        cliSocket,
-      );
-      expect(read, JSON.stringify(order)).not.toHaveBeenCalled();
-      await session.handleMessage(
-        { ...request, agentId: "agent-1", requestId: "app", questionId },
-        appSocket,
-      );
-      expect(read, JSON.stringify(order)).toHaveBeenCalled();
-      read.mockClear();
-    }
+    // An answer from the command-line socket is refused before anything is saved. The app's is
+    // saved without reading the thread, and a queueing failure after the save adds no second reply.
+    const answer = { type: "agent.questions.answer.request" as const, answer: "Yes" };
+    await session.handleMessage(
+      { ...answer, agentId: "agent-1", requestId: "cli", questionId },
+      cliSocket,
+    );
+    expect(answerQuestion, JSON.stringify(order)).not.toHaveBeenCalled();
+    await session.handleMessage(
+      { ...answer, agentId: "agent-1", requestId: "app", questionId },
+      appSocket,
+    );
+    expect(answerQuestion, JSON.stringify(order)).toHaveBeenCalledOnce();
+    expect(read, JSON.stringify(order)).not.toHaveBeenCalled();
+    expect(
+      messages.filter(
+        (message) =>
+          message.type === "agent.questions.answer.response" && message.payload.requestId === "app",
+      ),
+      JSON.stringify(order),
+    ).toEqual([
+      {
+        type: "agent.questions.answer.response",
+        payload: { agentId: "agent-1", requestId: "app", questions: [], error: null },
+      },
+    ]);
+    // Refused before the thread is read: the command-line socket never reaches storage.
+    const withdraw = { type: "agent.questions.withdraw.request" as const };
+    await session.handleMessage(
+      { ...withdraw, agentId: "agent-1", requestId: "cli", questionId },
+      cliSocket,
+    );
+    expect(read, JSON.stringify(order)).not.toHaveBeenCalled();
+    await session.handleMessage(
+      { ...withdraw, agentId: "agent-1", requestId: "app", questionId },
+      appSocket,
+    );
+    expect(read, JSON.stringify(order)).toHaveBeenCalled();
+    // Postponing takes the owner's app, however it signed in, as answering and deleting do.
+    const postpone = {
+      type: "agent.questions.set_postponed.request" as const,
+      agentId: "agent-1",
+      questionId,
+      postponed: true,
+    };
+    await session.handleMessage({ ...postpone, requestId: "postpone-cli" }, cliSocket);
+    expect(setQuestionPostponed, JSON.stringify(order)).not.toHaveBeenCalled();
+    session.setSourceCredential(appSocket, "local");
+    await session.handleMessage({ ...postpone, requestId: "postpone-local" }, appSocket);
+    session.setSourceCredential(appSocket, "password");
+    expect(setQuestionPostponed, JSON.stringify(order)).toHaveBeenCalledExactlyOnceWith("agent-1", {
+      questionId,
+      postponed: true,
+    });
+    expect(
+      messages.flatMap((message) =>
+        message.type === "agent.questions.set_postponed.response"
+          ? [[message.payload.requestId, message.payload.success]]
+          : [],
+      ),
+      JSON.stringify(order),
+    ).toEqual([
+      ["postpone-cli", false],
+      ["postpone-local", true],
+    ]);
     // A folder write (row F12): where new threads start is the owner's app's alone.
     const place = { startingPlaces: { srv: { path: "/work" } } };
     for (const [socket, patch] of [
@@ -9601,14 +9697,32 @@ function managedInstallation(environments: Array<{ kind: string }> | null): stri
   return paseoHome;
 }
 
-test("only the owner's own app may name a folder from outside Vorteo, bring it in, or lift a hold", async () => {
+test("only the owner's own app may name a folder from outside Vorteo, bring it in, lift a hold, or see, stop and answer for a graph run", async () => {
   const messages: SessionOutboundMessage[] = [];
   const paseoHome = managedInstallation([{ kind: "host" }]);
+  const stopRun = vi.fn(async () => ({ kind: "stopping" as const }));
+  const listRuns = vi.fn(async () => ({ runs: [], truncated: false }));
+  const answerQuestion = vi.fn(async () => []);
+  const runQuestion = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+  const heard: object[] = [];
   const session = createSessionForTest({
     messages,
+    sendToSource: (source, message) => {
+      messages.push(message);
+      if (message.type === "graph.run.changed") heard.push(source);
+    },
     principalId: "owner",
     clientType: "browser",
     paseoHome,
+    graphRuns: {
+      stopRun,
+      showRun: async () => null,
+      listRuns,
+    },
+    agentManager: {
+      answerQuestion,
+      readQuestions: async () => [{ id: runQuestion, askedBy: "daemon:run:run-1:step" }],
+    },
   });
   const ownerApp = {};
   const commandLine = {};
@@ -9642,6 +9756,15 @@ test("only the owner's own app may name a folder from outside Vorteo, bring it i
     agentId: "agent-1",
     acknowledged: true,
   } as const;
+  const stop = { type: "graph.run.stop.request", requestId: "stop", runId: "run-1" } as const;
+  const list = { type: "graph.run.list.request", requestId: "list" } as const;
+  const answer = {
+    type: "agent.questions.answer.request",
+    requestId: "answer",
+    agentId: "agent-1",
+    questionId: runQuestion,
+    answer: "Stop the run",
+  } as const;
 
   await send(commandLine, find);
   expect(codeOf("agent.import.host_source.find_conversations.response")).toBe("owner_only");
@@ -9649,12 +9772,40 @@ test("only the owner's own app may name a folder from outside Vorteo, bring it i
   expect(codeOf("agent.import.host_source.import_conversations.response")).toBe("owner_only");
   await send(commandLine, lift);
   expect(codeOf("agent.import.lift_hold.response")).toBe("owner_only");
+  await send(commandLine, stop);
+  expect(codeOf("graph.run.stop.response")).toBe("owner_only");
+  // An answer can stop a run too, so it takes the same connection, although both call themselves a
+  // browser. What a run did is not told to the other one either.
+  await send(commandLine, answer);
+  await send(commandLine, list);
+  expect([stopRun, answerQuestion, listRuns].flatMap(({ mock }) => mock.calls)).toEqual([]);
 
   // The owner's app gets past the check, to the folder's own rules and the listing's.
   await send(ownerApp, find);
   expect(codeOf("agent.import.host_source.find_conversations.response")).toBe("not_absolute");
   await send(ownerApp, bringIn);
   expect(codeOf("agent.import.host_source.import_conversations.response")).toBe("listing_expired");
+  await send(ownerApp, stop);
+  expect(codeOf("graph.run.stop.response")).toBeNull();
+  // The record says who stopped it.
+  expect(stopRun).toHaveBeenCalledExactlyOnceWith("run-1", { kind: "owner" });
+  await send(ownerApp, answer);
+  expect(answerQuestion).toHaveBeenCalledOnce();
+  await send(ownerApp, list);
+  expect(listRuns).toHaveBeenCalledOnce();
+  // Both ask to hear of changes; only the owner's app is told.
+  for (const source of [commandLine, ownerApp])
+    await send(source, {
+      type: "session.events.set_subscription.request",
+      requestId: "follow",
+      events: ["graph.run.changed"],
+    });
+  session.emitServerMessage({
+    type: "graph.run.changed",
+    payload: { run: { runId: "run-1", state: "working" } },
+  });
+  expect(heard).toHaveLength(1);
+  expect(heard[0]).toBe(ownerApp);
 
   // The command-line tool is not the owner's app, even holding the daemon password.
   const cliMessages: SessionOutboundMessage[] = [];
@@ -9680,6 +9831,336 @@ test("only the owner's own app may name a folder from outside Vorteo, bring it i
   session.setSourceRouted(routedApp, true);
   await send(routedApp, find);
   expect(codeOf("agent.import.host_source.find_conversations.response")).toBe("owner_only");
+  await send(routedApp, stop);
+  expect(codeOf("graph.run.stop.response")).toBe("owner_only");
+  expect(stopRun).toHaveBeenCalledOnce();
+
+  // Desktop-managed spawn credential and passwordless direct-local owner apps can view/stop
+  // graph runs and settle run questions, while still refusing disk local-credential, remote/proxied
+  // passwordless sockets, CLI/MCP, routed/host-linked sockets, and never loosening non-graph gates.
+  const desktopLocal = {};
+  const openLocal = {};
+  const openRemote = {};
+  const desktopRemote = {};
+  const localDiskDirect = {};
+  for (const source of [desktopLocal, openLocal, openRemote, desktopRemote, localDiskDirect]) {
+    session.updateClientCapabilities(null, source);
+  }
+  session.setSourceCredential(desktopLocal, "desktop");
+  session.setSourceDirectLocal(desktopLocal, true);
+  session.setSourceCredential(openLocal, "open");
+  session.setSourceDirectLocal(openLocal, true);
+  session.setSourceCredential(openRemote, "open");
+  session.setSourceDirectLocal(openRemote, false);
+  session.setSourceCredential(desktopRemote, "desktop");
+  session.setSourceDirectLocal(desktopRemote, false);
+  session.setSourceCredential(localDiskDirect, "local");
+  session.setSourceDirectLocal(localDiskDirect, true);
+
+  for (const allowed of [desktopLocal, openLocal]) {
+    expect(session.canUseGraphRuns(allowed)).toBe(true);
+    // Password-only non-graph owner gates remain strictly password-only.
+    expect(session.canMutateExecutionNodes(allowed)).toBe(false);
+    expect(session.canUseWorktreeStorage(allowed)).toBe(false);
+    await send(allowed, find);
+    expect(codeOf("agent.import.host_source.find_conversations.response")).toBe("owner_only");
+    await send(allowed, stop);
+    expect(codeOf("graph.run.stop.response")).toBeNull();
+    await send(allowed, answer);
+    await send(allowed, list);
+  }
+  expect(stopRun).toHaveBeenCalledTimes(3);
+  expect(answerQuestion).toHaveBeenCalledTimes(3);
+  expect(listRuns).toHaveBeenCalledTimes(3);
+
+  for (const refused of [openRemote, desktopRemote, localDiskDirect]) {
+    expect(session.canUseGraphRuns(refused)).toBe(false);
+    await send(refused, stop);
+    expect(codeOf("graph.run.stop.response")).toBe("owner_only");
+    await send(refused, list);
+    await send(refused, answer);
+  }
+  expect(stopRun).toHaveBeenCalledTimes(3);
+  expect(answerQuestion).toHaveBeenCalledTimes(3);
+  expect(listRuns).toHaveBeenCalledTimes(3);
+
+  // A CLI client on a passwordless direct-local socket is still refused.
+  const localCli = {};
+  cli.updateClientCapabilities(null, localCli);
+  cli.setSourceCredential(localCli, "open");
+  cli.setSourceDirectLocal(localCli, true);
+  expect(cli.canUseGraphRuns(localCli)).toBe(false);
+
+  // End-to-end admission -> session check: on a passwordless daemon, a client presenting an
+  // on-disk localCredential classifies as "local" and is refused graph runs even on direct local,
+  // whereas an unauthenticated browser classifies as "open" and is admitted on direct local.
+  const { resolveSessionAdmission } = await import("./session-admission-auth.js");
+  const diskAdmitted = await resolveSessionAdmission({
+    credential: { kind: "localCredential", token: "disk-token" },
+    passwordHash: undefined,
+    localCredential: "disk-token",
+    directLocal: true,
+  });
+  expect(diskAdmitted.admission?.credential).toBe("local");
+  const diskSource = {};
+  session.updateClientCapabilities(null, diskSource);
+  session.setSourceCredential(diskSource, diskAdmitted.admission?.credential);
+  session.setSourceDirectLocal(diskSource, true);
+  expect(session.canUseGraphRuns(diskSource)).toBe(false);
+
+  const openAdmitted = await resolveSessionAdmission({
+    credential: undefined,
+    passwordHash: undefined,
+    localCredential: "disk-token",
+    directLocal: true,
+  });
+  expect(openAdmitted.admission?.credential).toBe("open");
+  const openSource = {};
+  session.updateClientCapabilities(null, openSource);
+  session.setSourceCredential(openSource, openAdmitted.admission?.credential);
+  session.setSourceDirectLocal(openSource, true);
+  expect(session.canUseGraphRuns(openSource)).toBe(true);
+});
+
+test("only the owner's own app may use saved graphs and practice mode, or hear of a change", async () => {
+  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
+  const paseoHome = managedInstallation([{ kind: "host" }]);
+  const graphs = createGraphStore({ home: paseoHome, actions: new Set() });
+  const practicing = { projectId: "p", repository: "a/b", state: "practice" };
+  const setPractice = vi.fn(async ({ expected }: { expected?: object | null }) =>
+    expected === null
+      ? { kind: "changed" as const, reason: "Changed.", project: practicing }
+      : { kind: "refused" as const, reason: "No." },
+  );
+  const session = createSessionForTest({
+    targetedMessages,
+    principalId: "owner",
+    clientType: "browser",
+    paseoHome,
+    savedGraphs: { graphs, graphStatistics: async () => countRuns(null).total() },
+    graphPractice: {
+      show: async () => [{ projectId: "p", repository: "a/b", state: "off" }],
+      set: setPractice,
+    },
+  });
+  // Both call themselves a browser. Only the first signed in with the daemon password.
+  const ownerApp = {};
+  const localProgram = {};
+  for (const source of [ownerApp, localProgram]) session.updateClientCapabilities(null, source);
+  session.setSourceCredential(ownerApp, "password");
+  session.setSourceCredential(localProgram, "local");
+  const ask = async (source: object, msg: SessionInboundMessage) => {
+    targetedMessages.length = 0;
+    await session.handleMessage(msg, source);
+    expect(targetedMessages).toHaveLength(1);
+    expect(targetedMessages[0].source).toBe(source);
+    return (targetedMessages[0].message as { payload: unknown }).payload;
+  };
+
+  const graphId = "ship";
+  const step = { kind: "step", name: "Build", doer: { by: "you" } };
+  const draft = { format: 1, id: graphId, name: "Ship", spendingLimitTokens: null, items: [step] };
+  const save = { type: "graph.save.request", requestId: "save", draft, basedOn: null } as const;
+  const requests = [
+    save,
+    { type: "graph.list.request", requestId: "list" },
+    { type: "graph.get.request", requestId: "get", graphId },
+    { type: "graph.check.request", requestId: "check", draft },
+    { type: "graph.get_statistics.request", requestId: "statistics", graphId },
+    { type: "graph.practice.get.request", requestId: "practice", graphId },
+  ] as const;
+  const practice = {
+    type: "graph.practice.set.request",
+    requestId: "set",
+    projectId: "p",
+    graphId,
+    mode: "live",
+  } as const;
+  for (const request of [...requests, practice]) {
+    expect(await ask(localProgram, request)).toMatchObject({ code: "owner_only" });
+  }
+  expect(await graphs.ids()).toEqual([]);
+  expect(setPractice).not.toHaveBeenCalled();
+  expect(await ask(ownerApp, practice)).toMatchObject({ project: null, code: "refused" });
+  const sent = SessionInboundMessageSchema.parse({ ...practice, expected: null });
+  expect(await ask(ownerApp, sent)).toMatchObject({ project: practicing, code: "changed" });
+  for (const request of requests) {
+    expect(await ask(ownerApp, request)).toMatchObject({ code: null, error: null });
+  }
+
+  // Version 1 exists now, so the same draft was not started from the newest.
+  expect(await ask(ownerApp, save)).toMatchObject({ code: "newer_version", newestVersion: 1 });
+  expect(await ask(ownerApp, { ...save, basedOn: 7 })).toMatchObject({ code: "refused" });
+  const unfinished = { ...draft, items: [{ ...step, name: "" }] };
+  expect(await ask(ownerApp, { ...save, basedOn: 1, draft: unfinished })).toMatchObject({
+    code: "problems",
+    graph: null,
+    problems: [{ place: "0", field: "name", rule: "format" }],
+  });
+
+  const follow = {
+    type: "session.events.set_subscription.request",
+    requestId: "follow",
+    events: ["graph.changed", "graph.practice.changed"],
+  } as const;
+  await ask(localProgram, follow);
+  await ask(ownerApp, follow);
+  targetedMessages.length = 0;
+  session.emitServerMessage({ type: "graph.changed", payload: { graph: { graphId, version: 2 } } });
+  session.emitServerMessage({ type: "graph.practice.changed", payload: { projectId: "p" } });
+  expect(targetedMessages.map(({ source }) => source === ownerApp)).toEqual([true, true]);
+});
+
+test("only the owner's own app may inspect or manually delete worktree storage", async () => {
+  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
+  const report = vi.fn(async () => ({
+    madeAt: "2026-12-27T00:00:00.000Z",
+    idleDays: 7,
+    stoppedEarly: false,
+    worktrees: [],
+    notLookedAt: [],
+    unreadableRepositories: [],
+    damagedThreadRecords: 0,
+    sizes: null,
+    savedFiles: null,
+  }));
+  const removeSelected = vi.fn(async ({ paths }: { paths: readonly string[] }) => ({
+    kind: "done" as const,
+    results: paths.map((path) => ({ path, removed: true, keptBecause: null, reason: null })),
+  }));
+  const session = createSessionForTest({
+    targetedMessages,
+    principalId: "owner",
+    clientType: "browser",
+    worktreeStorage: { report, removeSelected },
+  });
+  const ownerApp = {};
+  const localProgram = {};
+  for (const source of [ownerApp, localProgram]) session.updateClientCapabilities(null, source);
+  session.setSourceCredential(ownerApp, "password");
+  session.setSourceCredential(localProgram, "local");
+  const ask = async (source: object, msg: SessionInboundMessage) => {
+    targetedMessages.length = 0;
+    await session.handleMessage(msg, source);
+    expect(targetedMessages).toHaveLength(1);
+    expect(targetedMessages[0].source).toBe(source);
+    return (targetedMessages[0].message as { payload: unknown }).payload;
+  };
+
+  const reportReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.report.request",
+    requestId: "r-1",
+    measure: false,
+    idleDays: 7,
+  });
+  const removeReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.remove.request",
+    requestId: "r-2",
+    paths: ["/tmp/wt-a"],
+    idleDays: 7,
+    acknowledged: true,
+  });
+  const unconfirmedRemoveReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.remove.request",
+    requestId: "r-3",
+    paths: ["/tmp/wt-a"],
+    idleDays: 7,
+    acknowledged: false,
+  });
+
+  expect(await ask(localProgram, reportReq)).toMatchObject({ code: "owner_only", report: null });
+  expect(await ask(localProgram, removeReq)).toMatchObject({ code: "owner_only", results: [] });
+  expect(await ask(localProgram, unconfirmedRemoveReq)).toMatchObject({
+    code: "owner_only",
+    results: [],
+  });
+  expect(report).not.toHaveBeenCalled();
+  expect(removeSelected).not.toHaveBeenCalled();
+
+  expect(await ask(ownerApp, reportReq)).toMatchObject({ code: null, error: null });
+  expect(await ask(ownerApp, unconfirmedRemoveReq)).toMatchObject({
+    code: "refused",
+    results: [],
+  });
+  expect(removeSelected).not.toHaveBeenCalled();
+
+  expect(await ask(ownerApp, removeReq)).toMatchObject({
+    code: null,
+    error: null,
+    results: [{ path: "/tmp/wt-a", removed: true, keptBecause: null, reason: null }],
+  });
+  expect(report).toHaveBeenCalledOnce();
+  expect(removeSelected).toHaveBeenCalledOnce();
+});
+
+test("only the owner's own app may turn a thread's delete check off", async () => {
+  const request = {
+    type: "agent.delete_check.set.request",
+    requestId: "delete-check",
+    agentId: "agent-1",
+    off: true,
+    acknowledged: true,
+  } as const;
+  const send = async (
+    connection: {
+      clientType?: "browser" | "mobile" | "cli";
+      principalId?: string;
+      credential?: "password" | "local";
+      routed?: boolean;
+    },
+    msg: SessionInboundMessage = request,
+  ) => {
+    const messages: SessionOutboundMessage[] = [];
+    const setDeleteCheck = vi.fn(async () => {});
+    const session = createSessionForTest({
+      messages,
+      principalId: connection.principalId ?? "owner",
+      clientType: connection.clientType ?? "browser",
+      agentManager: {
+        setDeleteCheck,
+        getAgent: () => ({ id: "agent-1" }),
+        needsTimelineHydration: () => false,
+        waitForAgentClose: async () => {},
+      },
+      agentStorage: { get: async () => null },
+    });
+    const source = {};
+    session.updateClientCapabilities(null, source);
+    if (connection.credential) session.setSourceCredential(source, connection.credential);
+    if (connection.routed) session.setSourceRouted(source, true);
+    await session.handleMessage(msg, source);
+    const reply = messages.find(({ type }) => type === "agent.delete_check.set.response");
+    return {
+      code: reply && "payload" in reply ? (reply.payload as { code?: unknown }).code : undefined,
+      set: setDeleteCheck.mock.calls,
+    };
+  };
+
+  // Every way an agent, a script or another computer reaches the daemon.
+  for (const connection of [
+    { credential: "local" },
+    { clientType: "cli", credential: "local" },
+    { clientType: "cli", credential: "password" },
+    { credential: "password", routed: true },
+    { credential: "password", principalId: "service:worker" },
+    {},
+  ] as const) {
+    for (const off of [true, false]) {
+      const refused = await send(connection, { ...request, off });
+      expect(refused.set, JSON.stringify(connection)).toEqual([]);
+      expect(refused.code, JSON.stringify(connection)).not.toBeNull();
+    }
+  }
+
+  const { acknowledged: _, ...unconfirmed } = request;
+  expect(await send({ credential: "password" }, unconfirmed)).toEqual({
+    code: "needs_acknowledgement",
+    set: [],
+  });
+  expect(await send({ credential: "password" })).toEqual({
+    code: null,
+    set: [["agent-1", { off: true }]],
+  });
 });
 
 test("folder import refuses an installation it cannot read, or one with a Dev container", async () => {
@@ -10038,6 +10519,205 @@ test.each(["hold_edit", "failed edit", "delete", "successful edit", "send now"] 
     }
   },
 );
+
+test("only the owner's app can open the queue to agent review, and only its messages are reviewable", async () => {
+  const home = mkdtempSync(join(tmpdir(), "queue-review-owner-"));
+  const logger = pino({ level: "silent" });
+  const storage = new AgentStorage(join(home, "agents"), logger);
+  const manager = new AgentManager({
+    clients: createTestAgentClients(),
+    registry: storage,
+    logger,
+  });
+  const messageQueue = new MessageQueueService(
+    new MessageQueueStore(join(home, "queue")),
+    new QueueAttachmentStore(home),
+  );
+  const messages: SessionOutboundMessage[] = [];
+  const session = createSessionForTest({
+    paseoHome: home,
+    messages,
+    principalId: "owner",
+    clientType: "browser",
+    agentManager: {
+      getAgent: manager.getAgent.bind(manager),
+      runAsOwnerApp: manager.runAsOwnerApp.bind(manager),
+      noteOwnerQueuedMessage: manager.noteOwnerQueuedMessage.bind(manager),
+      forgetOwnerQueuedMessage: manager.forgetOwnerQueuedMessage.bind(manager),
+      queueReviewScope: manager.queueReviewScope.bind(manager),
+    },
+    agentStorage: { get: storage.get.bind(storage), list: storage.list.bind(storage) },
+    messageQueue,
+  });
+  const ownerApp = {};
+  const commandLine = {};
+  for (const source of [ownerApp, commandLine]) session.updateClientCapabilities(null, source);
+  session.setSourceCredential(ownerApp, "password");
+  session.setSourceCredential(commandLine, "local");
+  try {
+    const agent = await manager.createAgent(
+      { provider: "claude", cwd: home, modeId: "default" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const mutate = async (operation: QueueOperation, source: object) => {
+      await session.handleMessage(
+        {
+          type: "agent.queue.mutate.request",
+          requestId: operation.operationId,
+          agentId: agent.id,
+          operation,
+        },
+        source,
+      );
+      const response = messages.find(
+        (message) =>
+          message.type === "agent.queue.mutate.response" &&
+          message.payload.requestId === operation.operationId,
+      );
+      if (!response) throw new Error("Expected a queue mutation response");
+      return (response.payload as { error: { code: string } | null }).error?.code ?? null;
+    };
+    const enqueue = (id: string) => ({
+      kind: "enqueue" as const,
+      operationId: `add-${id}`,
+      messageId: id,
+      text: `From ${id}`,
+      attachments: [],
+    });
+    expect(await mutate(enqueue("owner"), ownerApp)).toBeNull();
+    expect(await mutate(enqueue("cli"), commandLine)).toBeNull();
+    const revision = async () => (await messageQueue.read(agent.id)).revision;
+
+    // Neither review nor a message's privacy can be changed from outside the owner's app.
+    expect(
+      await mutate(
+        {
+          kind: "set_review",
+          operationId: "cli-review",
+          enabled: true,
+          expectedRevision: await revision(),
+        },
+        commandLine,
+      ),
+    ).toBe("delivery_conflict");
+    expect((await messageQueue.read(agent.id)).review).toBeUndefined();
+    expect(
+      await mutate(
+        {
+          kind: "set_review",
+          operationId: "owner-review",
+          enabled: true,
+          expectedRevision: await revision(),
+        },
+        ownerApp,
+      ),
+    ).toBeNull();
+    const setPrivate = (operationId: string, hidden: boolean, expectedRevision = 0) => ({
+      kind: "set_private" as const,
+      operationId,
+      messageId: "owner",
+      expectedRevision,
+      private: hidden,
+    });
+    expect(await mutate(setPrivate("cli-private", true), commandLine)).toBe("delivery_conflict");
+
+    // Review is tied to the thread's account, and shows only what the owner's app queued.
+    const snapshot = await messageQueue.read(agent.id);
+    expect(snapshot.review).toMatchObject({ enabled: true, provider: "claude" });
+    expect(snapshot.items.map((item) => [item.id, item.review?.composed === true])).toEqual([
+      ["owner", true],
+      ["cli", false],
+    ]);
+    const gate = { provider: "claude", turnId: "turn" };
+    const review = await messageQueue.reviewQueue(agent.id, gate);
+    expect(review.available && review.messages.map((message) => message.id)).toEqual(["owner"]);
+
+    // Words another client puts in the owner's message are not the owner's: neither shown nor
+    // taken. The owner's own edit keeps a message open to review.
+    const edit = async (id: string, operationId: string) => ({
+      kind: "edit" as const,
+      operationId,
+      messageId: id,
+      expectedRevision:
+        (await messageQueue.read(agent.id)).items.find((item) => item.id === id)?.revision ?? 0,
+      text: `Changed by ${operationId}`,
+      attachments: [],
+    });
+    const reviewed = async () => {
+      const result = await messageQueue.reviewQueue(agent.id, gate);
+      return result.available && result.messages.map((message) => message.excerpt);
+    };
+    expect(await mutate(await edit("owner", "owner-edit"), ownerApp)).toBeNull();
+    expect(await reviewed()).toEqual(["Changed by owner-edit"]);
+    expect(await mutate(enqueue("rewritten"), ownerApp)).toBeNull();
+    expect(await reviewed()).toEqual(["Changed by owner-edit", "From rewritten"]);
+    expect(await mutate(await edit("rewritten", "cli-edit"), commandLine)).toBeNull();
+    expect(await reviewed()).toEqual(["Changed by owner-edit"]);
+    await expect(
+      messageQueue.pickup(agent.id, { messageId: "rewritten", reason: "Relevant", gate }),
+    ).rejects.toMatchObject({ code: "delivery_conflict" });
+    // An owner's later edit does not vouch for a message another client has rewritten.
+    expect(await mutate(await edit("rewritten", "owner-later"), ownerApp)).toBeNull();
+    expect(await reviewed()).toEqual(["Changed by owner-edit"]);
+    expect(await mutate(setPrivate("owner-private", true, 1), ownerApp)).toBeNull();
+    const after = await messageQueue.reviewQueue(agent.id, gate);
+    expect(after.available && after.messages).toEqual([]);
+  } finally {
+    messageQueue.close();
+    await session.cleanup();
+    await manager.flush();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// Deleting a queued answer clears the owner's saved answer, so it needs what answering needs.
+test("only the owner's app can delete a queued answer", async () => {
+  const home = mkdtempSync(join(tmpdir(), "queued-answer-delete-"));
+  const messageQueue = new MessageQueueService(
+    new MessageQueueStore(join(home, "queue")),
+    new QueueAttachmentStore(home),
+  );
+  const questionId = "3f0c1c52-8a55-4a55-9b7e-6a0c0c6f2d11";
+  try {
+    await messageQueue.queueQuestionAnswer("asker", questionId, "Answer: Ship tomorrow");
+    const [answer] = (await messageQueue.read("asker")).items;
+    const attempt = async (clientType: "browser" | "cli") => {
+      const messages: SessionOutboundMessage[] = [];
+      const session = createSessionForTest({
+        paseoHome: home,
+        messages,
+        principalId: "owner",
+        clientType,
+        agentManager: { forgetOwnerQueuedMessage: () => {} },
+        agentStorage: { get: async () => ({ id: "asker" }) as never },
+        messageQueue,
+      });
+      await session.handleMessage({
+        type: "agent.queue.mutate.request",
+        requestId: "delete",
+        agentId: "asker",
+        operation: {
+          kind: "delete",
+          operationId: `delete-${clientType}`,
+          messageId: answer!.id,
+          expectedRevision: answer!.revision,
+        },
+      });
+      await session.cleanup();
+      const response = findByType(messages, "agent.queue.mutate.response");
+      return {
+        refused: response?.payload.error?.code ?? null,
+        left: (await messageQueue.read("asker")).items.length,
+      };
+    };
+    expect(await attempt("cli")).toEqual({ refused: "delivery_conflict", left: 1 });
+    expect(await attempt("browser")).toEqual({ refused: null, left: 0 });
+  } finally {
+    messageQueue.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 // Refuse by default: every request that can name a thread is classified
 // for the hold, so a request added later without a decision fails here instead of reaching a held

@@ -18,11 +18,7 @@ import {
 import { getServerId } from "../support/helpers/server-id";
 import { selectSidebarStatusGrouping } from "../support/helpers/sidebar";
 import { seedWorkspace, type SeededWorkspace } from "../support/helpers/seed-client";
-import {
-  expectSubagentRowVisible,
-  openSubagentsTrack,
-  seedParentWithCrossWorkspaceSubagent,
-} from "../support/helpers/subagents";
+import { seedParentWithCrossWorkspaceSubagent } from "../support/helpers/subagents";
 import { expectWorkspaceHeader, waitForSidebarHydration } from "../support/helpers/workspace-ui";
 import { getVisibleWorkspaceAgentTabIds } from "../support/helpers/workspace-tabs";
 
@@ -84,7 +80,7 @@ async function fetchAgentStatus(seeded: SeededWorkspace, agentId: string): Promi
 
 async function switchSidebarToStatusGrouping(page: import("@playwright/test").Page) {
   await selectSidebarStatusGrouping(page);
-  await expect(page.locator('[data-testid^="sidebar-status-group-"]').first()).toBeVisible({
+  await expect(page.getByTestId("sidebar-status-list-scroll")).toBeVisible({
     timeout: 30_000,
   });
 }
@@ -406,14 +402,9 @@ test.describe("Workspace model regressions", () => {
         rowTestId: firstRowTestId,
         bucket: "running",
       });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: secondRowTestId,
-        bucket: "done",
-      });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: createdRowTestId,
-        bucket: "done",
-      });
+      await expect(page.getByTestId("sidebar-status-group-done")).toHaveCount(0);
+      await expect(page.getByTestId(secondRowTestId)).toHaveCount(0);
+      await expect(page.getByTestId(createdRowTestId)).toHaveCount(0);
       await expectWorkspaceRowNotInStatusBuckets(page, {
         rowTestId: secondRowTestId,
         buckets: ["running", "needs_input", "attention"],
@@ -518,14 +509,9 @@ test.describe("Workspace model regressions", () => {
         rowTestId: firstRowTestId,
         bucket: "needs_input",
       });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: secondRowTestId,
-        bucket: "done",
-      });
-      await expectWorkspaceRowInStatusBucket(page, {
-        rowTestId: createdRowTestId,
-        bucket: "done",
-      });
+      await expect(page.getByTestId("sidebar-status-group-done")).toHaveCount(0);
+      await expect(page.getByTestId(secondRowTestId)).toHaveCount(0);
+      await expect(page.getByTestId(createdRowTestId)).toHaveCount(0);
       await expectWorkspaceRowNotInStatusBuckets(page, {
         rowTestId: secondRowTestId,
         buckets: ["running", "needs_input", "attention"],
@@ -561,16 +547,12 @@ test.describe("Workspace model regressions", () => {
         rowTestId: childRowTestId,
         indicator: "running",
       });
-      // Delegated agents stay under their originating task since 471d7f22a, so the parent's
-      // workspace shows its running child.
+      // A directory workspace owns its threads (cd92c5952), so its running thread is not counted in
+      // the workspace of the thread that started it.
       await expectWorkspaceRowHasOnlyIndicator(page, {
         rowTestId: parentRowTestId,
-        indicator: "running",
+        indicator: "done",
       });
-
-      await gotoWorkspace(page, agents.parent.workspaceId);
-      await openSubagentsTrack(page);
-      await expectSubagentRowVisible(page, agents.child.id);
     } finally {
       await seeded.cleanup();
     }

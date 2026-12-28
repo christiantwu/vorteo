@@ -72,6 +72,7 @@ import {
   useLiveAgentModeControl,
   type AgentModeControlValue,
 } from "@/composer/agent-controls/mode-control";
+import { useDeleteCheckEntry } from "@/composer/agent-controls/delete-check";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
@@ -117,6 +118,7 @@ import {
   type AgentProfileApplyTarget,
   type AgentProfileEditorControls,
   type AgentProfilePicker,
+  type AgentProfilePickerRow,
   type AgentProfileSeed,
   type DraftAgentProfileControls,
 } from "@/agent-profiles";
@@ -179,6 +181,9 @@ export interface DraftAgentControlsProps {
   selectedProfileId?: string;
   /** The owner chose this draft's account (a press in the menu); start effects stand aside. */
   accountChosenByOwner?: boolean;
+  settingsChanged?: boolean;
+  readyProviders?: readonly string[];
+  loadingProviders?: readonly string[];
   providerDefinitions: AgentProviderDefinition[];
   selectedProvider: AgentProvider | null;
   modeOptions: AgentMode[];
@@ -204,6 +209,7 @@ export interface DraftAgentControlsProps {
   isRetryingModelProvider?: boolean;
   disabled?: boolean;
   modelSelectorServerId?: string | null;
+  workingDir?: string;
   isCompactLayout?: boolean;
 }
 
@@ -1674,7 +1680,11 @@ export const AgentControls = memo(function AgentControls({
   );
   const client = useSessionStore((state) => state.sessions[serverId]?.client ?? null);
   const toast = useToast();
-  const modeControl = useLiveAgentModeControl(serverId, agentId);
+  const { control: modeControl, sheet: deleteCheckSheet } = useDeleteCheckEntry(
+    serverId,
+    agentId,
+    useLiveAgentModeControl(serverId, agentId),
+  );
   const commandCenterModes = undefined;
   const modeProviderDefinitions = getModeProviderDefinitions(modeControl);
 
@@ -2045,6 +2055,7 @@ export const AgentControls = memo(function AgentControls({
     <>
       {commandCenterRegistration}
       <AgentProfileOverlays editor={profileEditor} picker={agentProfiles} />
+      {deleteCheckSheet}
       {controls}
     </>
   );
@@ -2053,6 +2064,9 @@ export const AgentControls = memo(function AgentControls({
 export function DraftAgentControls({
   selectedProfileId,
   accountChosenByOwner,
+  settingsChanged = false,
+  readyProviders,
+  loadingProviders,
   providerDefinitions,
   selectedProvider,
   modeOptions,
@@ -2079,6 +2093,7 @@ export function DraftAgentControls({
   isRetryingModelProvider = false,
   disabled = false,
   modelSelectorServerId = null,
+  workingDir,
   isCompactLayout,
 }: DraftAgentControlsProps) {
   const useUnifiedSelector = useHostFeature(modelSelectorServerId, "agentProfileSwitchRoute");
@@ -2126,6 +2141,8 @@ export function DraftAgentControls({
     serverId: modelSelectorServerId,
     availableProviders: profileProviders,
     target: profileTarget,
+    draftWorkingDir: workingDir,
+    readyProviders,
   });
   const handleEditAgentProfiles = useEditAgentProfilesNavigation(
     modelSelectorServerId,
@@ -2190,6 +2207,14 @@ export function DraftAgentControls({
       ),
     [presetPicker, profileConfig],
   );
+  /** The remembered pay-per-use account, when this profile can run there. */
+  const pinnedAccountFor = useCallback(
+    (profileId: string) => {
+      const choice = currentStanding();
+      return choice?.pinned && fitsAccount(profileId, choice.provider) ? choice : undefined;
+    },
+    [currentStanding, fitsAccount],
+  );
   const noteStanding = useCallback(
     (choice: StandingAccount) =>
       setStanding({
@@ -2228,12 +2253,48 @@ export function DraftAgentControls({
   );
   const showDraftFallback = useCallback(() => {
     if (rememberedStart.fallbackId) {
-      setProfileFallback({
-        serverId: modelSelectorServerId,
-        profileId: rememberedStart.fallbackId,
-      });
+      const next = { serverId: modelSelectorServerId, profileId: rememberedStart.fallbackId };
+      setProfileFallback((current) =>
+        current?.serverId === next.serverId && current.profileId === next.profileId
+          ? current
+          : next,
+      );
     }
   }, [modelSelectorServerId, rememberedStart.fallbackId]);
+  // The server where a start is waiting for its account to be ready.
+  const waitingStartRef = useRef<string | null>(null);
+  /**
+   * Whether to apply the start profile now. It waits while no account can take it, and gives way
+   * to settings the owner changed meanwhile, which can happen outside this menu.
+   */
+  const claimStart = useCallback(
+    (key: string, profileId: string, account: string | undefined) => {
+      if (!profileCanStart(presetPicker?.rows ?? [], profileId, account)) {
+        waitingStartRef.current = modelSelectorServerId;
+        return false;
+      }
+      appliedDefaultRef.current = key;
+      const waited = waitingStartRef.current === modelSelectorServerId;
+      waitingStartRef.current = null;
+      return !(waited && settingsChanged);
+    },
+    [presetPicker, modelSelectorServerId, settingsChanged],
+  );
+  // The first account in the owner's order keeps its place while it is still being checked.
+  const claimFirstAccount = useCallback(
+    (key: string, provider: string) => {
+      if (loadingProviders?.includes(provider)) {
+        waitingStartRef.current = modelSelectorServerId;
+        return false;
+      }
+      waitingStartRef.current = null;
+      appliedDefaultRef.current = key;
+      showDraftFallback();
+      firstAccountStartRef.current = `${modelSelectorServerId}:${provider}`;
+      return true;
+    },
+    [loadingProviders, modelSelectorServerId, showDraftFallback],
+  );
   // Nothing used yet on this device: the first account in the owner's order, on its defaults.
   useEffect(() => {
     if (keepManualSetting()) return;
@@ -2242,27 +2303,24 @@ export function DraftAgentControls({
     const start = newThreadStartFor(accountOrder, {
       lastUsedProfileId: rememberedStart.id,
       availableProfileIds: rememberedStart.availableIds,
-      availableProviders: profileProviders,
+      availableProviders: startableAccounts({ profileProviders, readyProviders, loadingProviders }),
     });
     if (start.kind !== "profile" && start.kind !== "first-account") return;
     const key = `${modelSelectorServerId}:${start.kind}:${start.kind === "profile" ? start.profileId : start.provider}`;
     if (appliedDefaultRef.current === key) return;
-    appliedDefaultRef.current = key;
-    showDraftFallback();
-    if (start.kind === "profile") {
-      // The remembered pay-per-use account, when the remembered profile can run there.
-      const choice = currentStanding();
-      const pin =
-        choice?.pinned && fitsAccount(start.profileId, choice.provider) ? choice : undefined;
-      presetPicker.applyProfile(
-        start.profileId,
-        pin ? { provider: pin.provider, chosenByOwner: true } : {},
-      );
-      if (pin) noteStanding(pin);
-    } else {
-      firstAccountStartRef.current = `${modelSelectorServerId}:${start.provider}`;
+    if (start.kind === "first-account") {
+      if (!claimFirstAccount(key, start.provider)) return;
       presetPicker.applyAccountDefaults(start.provider);
+      return;
     }
+    const pin = pinnedAccountFor(start.profileId);
+    showDraftFallback();
+    if (!claimStart(key, start.profileId, pin?.provider)) return;
+    presetPicker.applyProfile(
+      start.profileId,
+      pin ? { provider: pin.provider, chosenByOwner: true } : {},
+    );
+    if (pin) noteStanding(pin);
   }, [
     accountOrder,
     isModelLoading,
@@ -2274,12 +2332,15 @@ export function DraftAgentControls({
     presetPicker,
     profileConfig,
     profileProviders,
+    readyProviders,
+    loadingProviders,
     selectedProfileId,
     selectedProvider,
     settings,
     settingsLoading,
-    currentStanding,
-    fitsAccount,
+    pinnedAccountFor,
+    claimFirstAccount,
+    claimStart,
     noteStanding,
     rememberedStart,
     keepManualSetting,
@@ -2321,8 +2382,8 @@ export function DraftAgentControls({
     if (!start) return;
     const key = `${modelSelectorServerId}:${start.target.id}`;
     if (appliedDefaultRef.current === key) return;
-    appliedDefaultRef.current = key;
     showDraftFallback();
+    if (!claimStart(key, start.target.id, start.target.provider)) return;
     presetPicker.applyProfile(start.target.id, {
       provider: start.target.provider,
       ...(start.pin ? { chosenByOwner: true } : {}),
@@ -2345,6 +2406,7 @@ export function DraftAgentControls({
     accountChosenByOwner,
     currentStanding,
     fitsAccount,
+    claimStart,
     noteStanding,
     libraryStart,
     libraryLoading,
@@ -2662,6 +2724,36 @@ function draftStartProfile(input: {
   const id =
     rememberedId ?? (canonicalId && availableIds.includes(canonicalId) ? canonicalId : undefined);
   return { id, availableIds, fallbackId: !id && !input.libraryLoading ? profileId : undefined };
+}
+
+/**
+ * The accounts a first thread may start on. The draft ignores an account that is not ready, so
+ * one that failed its check is passed over. One still being checked stays, to keep the order.
+ */
+function startableAccounts(input: {
+  profileProviders: readonly string[];
+  readyProviders: readonly string[] | undefined;
+  loadingProviders: readonly string[] | undefined;
+}): readonly string[] {
+  const { readyProviders, loadingProviders = [] } = input;
+  if (!readyProviders) return input.profileProviders;
+  return input.profileProviders.filter(
+    (provider) => readyProviders.includes(provider) || loadingProviders.includes(provider),
+  );
+}
+
+/**
+ * Whether the draft would keep this profile now. The start effects wait until it would, so a
+ * profile whose account is still connecting is applied when the account is ready.
+ */
+function profileCanStart(
+  rows: readonly Pick<AgentProfilePickerRow, "id" | "readyAccounts">[],
+  profileId: string,
+  account: string | undefined,
+): boolean {
+  const ready = rows.find((row) => row.id === profileId)?.readyAccounts;
+  if (!ready) return true;
+  return account ? ready.includes(account) : ready.length > 0;
 }
 
 function rememberedProfileId(

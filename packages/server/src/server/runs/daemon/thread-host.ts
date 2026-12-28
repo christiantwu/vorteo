@@ -3,7 +3,7 @@ import { PARENT_AGENT_ID_LABEL, PARENT_SERVER_ID_LABEL } from "@getpaseo/protoco
 import { ensureUnarchivedAgentLoaded } from "../../agent/agent-loading.js";
 import type { AgentManagerEvent, ManagedAgent } from "../../agent/agent-manager.js";
 import { prepareAgentMessage, projectAgentMessages } from "../../agent/agent-messages/index.js";
-import { startAgentRun, waitForAgentRunStartWithTimeout } from "../../agent/agent-prompt.js";
+import { startAgentRun } from "../../agent/agent-prompt.js";
 import type { StoredAgentRecord } from "../../agent/agent-storage.js";
 import {
   createAgentCommand,
@@ -46,13 +46,31 @@ async function sayingNoRoom<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Stops waiting once the signal aborts. A provider may never finish opening a session, and a Stop
+ * must not wait for that. The work itself goes on, so it has to heed the signal too.
+ */
+async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await Promise.race([work(), aborted]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 function hasLabels(record: StoredAgentRecord, labels: Record<string, string>): boolean {
   return Object.entries(labels).every(([name, value]) => record.labels[name] === value);
 }
 
 function holdOf(config: ManagedAgent["config"] | StoredAgentRecord["config"]): string | null {
+  if (config?.importHold) return "import hold";
   if (config?.usageLimitHold && !config.usageLimitHold.releasedAt) return "usage limit";
-  // The only manual stop the daemon writes down, and only for a thread under a quota reserve.
   if (config?.quotaReserve?.state.kind === "stopped") return "stopped";
   return config?.quotaPausedAt ? "quota pause" : null;
 }
@@ -100,11 +118,10 @@ export function createThreadHost({
     signal.throwIfAborted();
     const { disposition } = await startAgentRun(agentManager, agentId, prompt, logger, {
       deferWhenBusy: true,
-      runOptions: { origin: "agent", clientMessageId: messageId },
+      waitForStart: true,
+      runOptions: { origin: "agent", clientMessageId: messageId, startSignal: signal },
     });
-    if (disposition !== "turn_started") return "busy";
-    await waitForAgentRunStartWithTimeout(agentManager, agentId, signal);
-    return "sent";
+    return disposition === "turn_started" ? "sent" : "busy";
   }
 
   /** Also true when the provider cannot tell right now, as while it is still settling. */
@@ -124,6 +141,8 @@ export function createThreadHost({
     if (live?.lifecycle === "running" || live?.lifecycle === "initializing") {
       return { kind: "busy" };
     }
+    // Somebody stopped it. The daemon keeps that until the thread gets its next message.
+    if (agentManager.isManuallyStopped(record)) return { kind: "held", why: "stopped" };
     const hold = holdOf(live?.config ?? record.config);
     if (hold) return { kind: "held", why: hold };
     if (live?.pendingPermissions.size) return { kind: "held", why: "permission" };
@@ -138,6 +157,8 @@ export function createThreadHost({
   function turnEndOf(event: AgentManagerEvent): TurnEnd | null {
     if (event.type === "agent_removed") return "ended";
     if (event.type === "agent_state") {
+      // A thread that is not loaded reads as closed each time something else about it changes.
+      if (event.factsOnly) return null;
       const isClosed = event.agent.lifecycle === "closed";
       return isClosed && !agentManager.isReleasingRuntime(event.agent.id) ? "ended" : null;
     }
@@ -162,15 +183,16 @@ export function createThreadHost({
 
     createThread({ parentAgentId, profileId, title, directory, labels, avoidProvider }) {
       return sayingNoRoom(async () => {
-        const parent = await load(parentAgentId);
+        const parent = parentAgentId === null ? null : await load(parentAgentId);
         const input: StepThreadInput = {
           kind: "mcp",
-          callerAgentId: parentAgentId,
+          ...(parentAgentId === null ? {} : { callerAgentId: parentAgentId }),
           profileId,
           title,
           cwd: directory,
-          workspaceId: parent.workspaceId,
-          labels: { ...labels, [PARENT_SERVER_ID_LABEL]: serverId },
+          ...(parent ? { workspaceId: parent.workspaceId } : {}),
+          labels:
+            parentAgentId === null ? labels : { ...labels, [PARENT_SERVER_ID_LABEL]: serverId },
           notifyOnFinish: false,
           ...(avoidProvider === null ? {} : { avoidProvider }),
         };
@@ -179,7 +201,10 @@ export function createThreadHost({
       });
     },
 
-    deliver: (message, signal) => sayingNoRoom(() => send(message, signal)),
+    // What is left of a delivery that was called off starts no turn: the reservation checks the
+    // same signal.
+    deliver: (message, signal) =>
+      sayingNoRoom(() => untilAborted(signal, () => send(message, signal))),
 
     async stopTurn(agentId) {
       const record = await agentStorage.get(agentId);
@@ -194,13 +219,20 @@ export function createThreadHost({
     look,
 
     watch(agentId, onTurnEnd) {
-      return agentManager.subscribe(
+      const unsubEvents = agentManager.subscribe(
         (event) => {
           const end = turnEndOf(event);
           if (end) onTurnEnd(end);
         },
         { agentId, replayState: false },
       );
+      const unsubManualStop = agentManager.onManualStop((stoppedAgentId) => {
+        if (stoppedAgentId === agentId) onTurnEnd("stopped");
+      });
+      return () => {
+        unsubEvents();
+        unsubManualStop();
+      };
     },
   };
 }

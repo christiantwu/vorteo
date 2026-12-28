@@ -50,7 +50,9 @@ import { useToast } from "@/contexts/toast-context";
 import { toErrorMessage } from "@/utils/error-messages";
 import { showProviderNoticeToast } from "@/utils/provider-notice-toast";
 import {
+  defaultProfileAccount,
   materializeAgentProfile,
+  profileCanRun,
   profilePickerAccounts,
   reconcileMaterializedProfileMode,
   toAgentConfigApply,
@@ -81,6 +83,8 @@ export interface AgentProfilePickerRow {
   /** Empty when the profile names no model. */
   modelId: string;
   unavailable?: boolean;
+  /** On a draft, the accounts the profile can start on now; empty while none is ready. */
+  readyAccounts?: readonly string[];
   /** Icon registry key and identity colour; either may be empty for the default glyph. */
   icon: string;
   color: string;
@@ -108,15 +112,18 @@ export interface AgentProfilePicker {
   requestAccountSwitch?: (provider: string, model?: string, thinkingOptionId?: string) => void;
 }
 
-/** Overrides for one apply; `chosenByOwner` marks the owner's own account press. */
+/**
+ * Overrides for one apply; `chosenByOwner` marks the owner's own account press. `recreate` starts
+ * the thread again even on the profile it already runs, so changed permissions take effect.
+ */
 export type ProfileApplyChoices = Partial<
   Pick<AgentProfile, "provider" | "model" | "thinkingOptionId">
-> & { chosenByOwner?: boolean };
+> & { chosenByOwner?: boolean; recreate?: boolean };
 
-/** Separates the owner's-press mark from the profile overrides it travels with. */
-function splitOwnerChoice(choices: ProfileApplyChoices | undefined) {
-  const { chosenByOwner, ...overrides } = choices ?? {};
-  return { chosenByOwner: chosenByOwner === true, overrides };
+/** Separates the marks about the press from the profile overrides they travel with. */
+function splitApplyChoices(choices: ProfileApplyChoices | undefined) {
+  const { chosenByOwner, recreate, ...overrides } = choices ?? {};
+  return { chosenByOwner: chosenByOwner === true, recreate: recreate === true, overrides };
 }
 
 function withOwnerChoice(
@@ -144,6 +151,7 @@ function pickerProfileChoice(
   config: ReturnType<typeof useDaemonConfig>["config"],
   choices?: ProfileApplyChoices,
   useAccountOrder?: boolean,
+  draftReadyProviders?: readonly string[],
 ) {
   const compatibleAccounts = profilePickerAccounts({
     profile: saved,
@@ -151,13 +159,15 @@ function pickerProfileChoice(
     providers: config?.providers ?? {},
     useAccountOrder,
   });
-  const preferred = config?.sharedProviderPreferences?.defaultProvider;
-  const defaultAccount =
-    compatibleAccounts.find((candidate) => candidate === preferred) ?? compatibleAccounts[0];
-  const { chosenByOwner, overrides } = splitOwnerChoice(choices);
+  const defaultAccount = defaultProfileAccount({
+    accounts: compatibleAccounts,
+    preferred: config?.sharedProviderPreferences?.defaultProvider,
+    ready: draftReadyProviders,
+  });
+  const { chosenByOwner, recreate, overrides } = splitApplyChoices(choices);
   const provider = overrides.provider ?? defaultAccount;
   if (!provider || !compatibleAccounts.includes(provider)) return null;
-  return { profile: { ...saved, ...overrides, provider }, chosenByOwner };
+  return { profile: { ...saved, ...overrides, provider }, chosenByOwner, recreate };
 }
 
 function sameAccountFamily(
@@ -182,6 +192,26 @@ export interface UseAgentProfilePickerInput {
    */
   availableProviders: readonly string[];
   target: AgentProfileApplyTarget;
+  /**
+   * The accounts a draft accepts now, from the draft itself. Its own copy of the statuses can lag
+   * behind this hook's, and it drops a profile on an account it does not know is ready.
+   */
+  readyProviders?: readonly string[];
+  /** The folder a draft's thread will start in. A live thread uses its own. */
+  draftWorkingDir?: string;
+}
+
+/** The Host routes a launch with the thread's folder, whose own config can add models. */
+function useThreadFolder({ serverId, target, draftWorkingDir }: UseAgentProfilePickerInput) {
+  const agentCwd = useSessionStore((state) =>
+    target.kind === "agent"
+      ? (state.sessions[serverId ?? ""]?.agents.get(target.agentId)?.cwd ?? null)
+      : null,
+  );
+  const { entries: folderEntries } = useProvidersSnapshot(serverId, {
+    cwd: target.kind === "agent" ? agentCwd : draftWorkingDir,
+  });
+  return { agentCwd, folderEntries };
 }
 
 /**
@@ -227,11 +257,7 @@ export function useAgentProfilePicker(
   const supportsAfterTurn = useHostFeature(serverId, "agentProfileSwitchAfterTurn");
   const hostFullerRecord = useHostFeature(serverId, "agentProfileSwitchFullerRecord");
   const client = useSessionStore((state) => state.sessions[serverId ?? ""]?.client ?? null);
-  const agentCwd = useSessionStore((state) =>
-    target.kind === "agent"
-      ? (state.sessions[serverId ?? ""]?.agents.get(target.agentId)?.cwd ?? null)
-      : null,
-  );
+  const { agentCwd, folderEntries } = useThreadFolder(input);
   const projectPath =
     target.kind === "draft" ? target.controls.project?.iconWorkingDir || null : agentCwd;
   const toast = useToast();
@@ -513,13 +539,22 @@ export function useAgentProfilePicker(
     () =>
       applicableProfiles.map((profile) => ({
         id: profile.id,
-        unavailable:
-          profilePickerAccounts({
-            profile,
-            available: availableProviders,
-            providers: daemonConfig?.providers ?? {},
-            useAccountOrder: canRouteExistingProfile,
-          }).length === 0,
+        unavailable: !profileCanRun({
+          profile,
+          available: availableProviders,
+          providers: daemonConfig?.providers ?? {},
+          entries: folderEntries,
+          useAccountOrder: canRouteExistingProfile,
+        }),
+        ...(input.readyProviders
+          ? {
+              readyAccounts: profilePickerAccounts({
+                profile,
+                available: availableProviders,
+                providers: daemonConfig?.providers ?? {},
+              }).filter((account) => input.readyProviders?.includes(account)),
+            }
+          : {}),
         provider: profile.provider,
         modelId: profile.model?.trim() ?? "",
         icon: profile.icon ?? "",
@@ -538,9 +573,11 @@ export function useAgentProfilePicker(
       applicableProfiles,
       availableProviders,
       entries,
+      folderEntries,
       formatFeatureCount,
       daemonConfig,
       canRouteExistingProfile,
+      input.readyProviders,
     ],
   );
 
@@ -564,9 +601,9 @@ export function useAgentProfilePicker(
     [updatePreferences],
   );
 
-  const applyCurrentModel = useCallback(
+  const alreadyRuns = useCallback(
     (profile: AgentProfile) => {
-      if (target.kind !== "agent") return false;
+      if (target.kind !== "agent" || !client) return false;
       const thread = useSessionStore
         .getState()
         .sessions[serverId ?? ""]?.agents.get(target.agentId);
@@ -576,27 +613,29 @@ export function useAgentProfilePicker(
         reference && preferences
           ? canonicalProfileId(reference, preferences, daemonConfig.providers)
           : reference;
-      if (client && thread?.provider === profile.provider && activeId === profile.id) {
-        // Refresh only the two choices shown in the chooser. Keep the native session and grants.
-        if (applyingRef.current) return true;
-        applyingRef.current = true;
-        setIsApplying(true);
-        void client
-          .applyAgentConfig(target.agentId, {
-            modelId: profile.model || null,
-            thinkingOptionId: profile.thinkingOptionId || null,
-          })
-          .then((notice) => showProviderNoticeToast(toast, notice))
-          .catch((error) => toast.error(toErrorMessage(error)))
-          .finally(() => {
-            applyingRef.current = false;
-            setIsApplying(false);
-          });
-        return true;
-      }
-      return false;
+      return thread?.provider === profile.provider && activeId === profile.id;
     },
-    [target, client, daemonConfig, serverId, toast],
+    [target, client, daemonConfig, serverId],
+  );
+  const applyCurrentModel = useCallback(
+    (profile: AgentProfile) => {
+      if (target.kind !== "agent" || !client || applyingRef.current) return;
+      // Refresh only the two choices shown in the chooser. Keep the native session and grants.
+      applyingRef.current = true;
+      setIsApplying(true);
+      void client
+        .applyAgentConfig(target.agentId, {
+          modelId: profile.model || null,
+          thinkingOptionId: profile.thinkingOptionId || null,
+        })
+        .then((notice) => showProviderNoticeToast(toast, notice))
+        .catch((error) => toast.error(toErrorMessage(error)))
+        .finally(() => {
+          applyingRef.current = false;
+          setIsApplying(false);
+        });
+    },
+    [target, client, toast],
   );
 
   const findProfile = useCallback(
@@ -624,12 +663,13 @@ export function useAgentProfilePicker(
         daemonConfig,
         choices,
         routeProfile,
+        input.readyProviders,
       );
       if (!selected) {
         toast.error("The selected account is unavailable. Choose another account.");
         return;
       }
-      const { profile, chosenByOwner } = selected;
+      const { profile, chosenByOwner, recreate } = selected;
       if (target.kind === "draft") {
         let resolved: MaterializedAgentProfile;
         try {
@@ -642,12 +682,17 @@ export function useAgentProfilePicker(
         return;
       }
 
-      if (!useRoutedSwitch && applyCurrentModel(profile)) return;
       const action = agentProfileApplyAction({
         target: target.kind,
         supportsLaunch,
         supportsSwitch,
+        alreadyRunning: !useRoutedSwitch && alreadyRuns(profile),
+        recreate,
       });
+      if (action === "model") {
+        applyCurrentModel(profile);
+        return;
+      }
       if (action === "switch") {
         setPendingSwitch({
           profile,
@@ -682,6 +727,8 @@ export function useAgentProfilePicker(
     },
     [
       findProfile,
+      input.readyProviders,
+      alreadyRuns,
       applyCurrentModel,
       daemonConfig,
       availableProviders,

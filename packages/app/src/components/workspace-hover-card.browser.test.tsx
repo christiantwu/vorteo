@@ -99,6 +99,7 @@ vi.mock("@/workspace/lifecycle/system-membership", () => ({
 }));
 vi.mock("@/open-questions/workspace-count", () => ({
   useWorkspaceOpenQuestionCount: () => state.openQuestions,
+  useWorkspaceOldestQuestion: () => null,
 }));
 vi.mock("@/message-queue/workspace-queue-count", () => ({
   useWorkspaceQueueCount: () => state.queuedMessages,
@@ -106,9 +107,14 @@ vi.mock("@/message-queue/workspace-queue-count", () => ({
 vi.mock("@/subagents/workspace-count", () => ({
   useWorkspaceSubagentCount: () => state.activeSubagents,
 }));
+vi.mock("@/subagents/system-helpers", () => ({
+  useWorkingSystemHelpers: () => 0,
+}));
+vi.mock("@/subagents/thread-details", () => ({
+  useThreadDetails: () => ({ runsOn: null, usage: [], waitReason: null }),
+}));
 vi.mock("@/components/sidebar/workspace-thread-rows", () => ({
-  MIN_FOLDABLE_THREADS: 2,
-  useWorkspaceThreadCount: () => state.threadCount,
+  useFoldableThreadCount: () => (state.threadCount < 2 ? 0 : state.threadCount),
   // The hover card's status reads the thread rows too; these cases have none.
   useWorkspaceThreadRows: () => [],
 }));

@@ -11,9 +11,9 @@ import { create } from "zustand";
 import { useShallow } from "zustand/shallow";
 import { useToast } from "@/contexts/toast-context";
 import type { ToastApi } from "@/components/toast-host";
-import { useIsDockedChrome } from "@/appearance/shape";
+import { readThemeChrome, useIsDockedChrome } from "@/appearance/shape";
 import { useSidebarModel } from "@/components/sidebar/sidebar-model";
-import { FolderMenu } from "@/folders-view/dialogs/folder-menu";
+import { FolderMenu, type FolderMenuState } from "@/folders-view/dialogs/folder-menu";
 import { spacesByFolderId } from "@/folders-view/dialogs/folder-menu-model";
 import { NewButton } from "@/folders-view/dialogs/new-button";
 import { tidyBlockedReason } from "@/folders-view/dialogs/tidy-dialog-model";
@@ -26,6 +26,8 @@ import {
   type FolderSidebarActions,
 } from "@/folders-view/model/actions";
 import { threadsWithHelpers, type FolderTree } from "@/folders-view/model/rows";
+import { folderPlacesOf } from "@/folders-view/model/folder-places";
+import { canStopRun } from "@/graph-runs/model";
 import { findTidyCandidates, type TidyPlan } from "@/folders-view/model/tidy";
 import {
   readTreeState,
@@ -89,6 +91,7 @@ import {
   type FolderThreadFamily,
 } from "./folder-thread-menu";
 import type { FolderThreadMenuState } from "./folder-thread-line";
+import { GraphRunContextMenuBody, GraphRunMenu } from "./graph-run-menu";
 import { MoveThreadButton } from "./move-thread-button";
 import { archiveAwareToasts, liveArchiveToasts, showHeld } from "./toast-wait";
 import { undoLastTidy as runUndoLastTidy, type UndoLastTidyPorts } from "./undo-last-tidy";
@@ -201,7 +204,7 @@ function useTidyBlock(setupInFlight: boolean): TidyBlock | null {
 }
 
 /** The sidebar's New > Thread: the start sheet as the existing New control opens it, in a folder. */
-function useStartThreadInFolder(onBeforeNavigate?: () => void) {
+export function useStartThreadInFolder(onBeforeNavigate?: () => void) {
   const selection = useActiveWorkspaceSelection();
   const serverId = selection?.serverId ?? null;
   const workspace = useWorkspace(serverId, selection?.workspaceId ?? null);
@@ -259,9 +262,14 @@ function currentTitle(thread: ThreadRef): string | null {
   return agent?.title ?? null;
 }
 
+function pinsAtTopNow(): boolean {
+  return readThemeChrome() === "docked";
+}
+
 function takesPlace({ serverId, threadId }: ThreadRef): boolean {
   const agent = useSessionStore.getState().sessions[serverId]?.agents.get(threadId);
   if (!agent || agent.archivedAt) return false;
+  if (!pinsAtTopNow()) return true;
   const pinnedAt = resolveEffectiveThreadPinnedAt({
     serverId,
     agentId: threadId,
@@ -290,6 +298,7 @@ const liveUndoPorts: UndoLastTidyPorts = {
   isStored: isStoredFolder,
   currentTitle,
   takesPlace,
+  pinsAtTop: pinsAtTopNow,
   readState: () => readTreeState(useSidebarFolderStore.getState()),
   newEditId,
   whenSetupSettled: whenFolderSetupSettled,
@@ -316,6 +325,7 @@ function tidyRunPorts(toast: ToastApi, actions: FolderSidebarActions): TidyRunPo
     isStored: liveUndoPorts.isStored,
     currentTitle: liveUndoPorts.currentTitle,
     takesPlace: liveUndoPorts.takesPlace,
+    pinsAtTop: liveUndoPorts.pinsAtTop,
     readState: liveUndoPorts.readState,
     newEditId: liveUndoPorts.newEditId,
     whenSetupSettled: liveUndoPorts.whenSetupSettled,
@@ -410,12 +420,7 @@ export interface FolderRowControls {
   isPlacedByHand: (thread: FolderSidebarThread) => boolean;
   /** The title of the thread a row is drawn under, or null for a row of its own. */
   starterTitleOf: (threadKey: string) => string | null;
-  renderFolderMenu: (
-    row: FolderMenuRow,
-    state?: { open: boolean; onOpenChange: (open: boolean) => void },
-    /** What Unpin does where something other than the folder is pinned. */
-    onUnpin?: () => void,
-  ) => ReactNode;
+  renderFolderMenu: (row: FolderMenuRow, state?: FolderMenuState) => ReactNode;
   renderNewButton: (parentId: string | null) => ReactNode;
   renderThreadMenu: (row: DrawnThreadRow, title: string, state: FolderThreadMenuState) => ReactNode;
   renderThreadContextMenu: (
@@ -439,11 +444,18 @@ function starterTitles(tree: FolderTree<FolderSidebarThread>): ReadonlyMap<strin
 }
 
 /** A thread's place among the threads drawn with it: what it holds and what it is under. */
-function threadFamily({ key, fold, starterTitle }: DrawnThreadRow): FolderThreadFamily | undefined {
+function threadFamily({
+  key,
+  fold,
+  count,
+  starterTitle,
+}: DrawnThreadRow): FolderThreadFamily | undefined {
   if (fold === null && starterTitle === null) return undefined;
   return {
     threadKey: key,
-    holdsThreads: fold !== null,
+    foldsOut: fold !== null,
+    startedNone: count === 0,
+    canFocus: count > 0,
     starter: starterTitle === null ? undefined : { title: starterTitle },
   };
 }
@@ -576,20 +588,18 @@ export function useFolderRowControls({
     () => spacesByFolderId(allWorkspaceEntriesByKey.values()),
     [allWorkspaceEntriesByKey],
   );
-  const { folderPlaces } = treeState;
   const folderMenuFacts = useCallback(
     (folderId: string): FolderMenuFacts => ({
-      hasPlace: folderPlaces[folderId] !== undefined,
+      hasPlace: folderPlacesOf(treeState, folderId).length > 0,
       project: projectOfFolder.get(folderId),
       space: spaceFolders.get(folderId),
     }),
-    [folderPlaces, projectOfFolder, spaceFolders],
+    [projectOfFolder, spaceFolders, treeState],
   );
   const renderFolderMenu = useCallback(
     (
       { project, space, hasPlace, folder, pinned, hasChildren, collapsed }: FolderMenuRow,
-      state?: { open: boolean; onOpenChange: (open: boolean) => void },
-      onUnpin?: () => void,
+      state?: FolderMenuState,
     ) => (
       <FolderMenu
         folder={folder}
@@ -599,12 +609,11 @@ export function useFolderRowControls({
         collapsed={collapsed}
         actions={menuActions}
         onRequest={handlers.onMenuRequest}
+        onNew={handlers.onNew}
         onFailed={onFailed}
-        onUnpin={onUnpin}
         project={project}
         space={space}
-        open={state?.open}
-        onOpenChange={state?.onOpenChange}
+        state={state}
       />
     ),
     [handlers, menuActions, onFailed],
@@ -617,8 +626,9 @@ export function useFolderRowControls({
   const isPlacedByHand = useCallback(
     ({ serverId, id }: FolderSidebarThread) => {
       const entry = treeThreadEntry(serverId, id);
-      // A pinned thread stands first whatever its spot; the spot waits until it is unpinned.
-      if (tree.pinned.has(entry)) return false;
+      // When pins stay at the top (docked themes), a pinned thread stands first whatever its spot;
+      // the spot waits until it is unpinned. On standard themes, pinned threads use spots normally.
+      if (tree.pinsAtTop && tree.pinned.has(entry)) return false;
       const container = treeContainerKey(tree.folderOfThread.get(entry) ?? null);
       return treeSpots[entry]?.container === container;
     },
@@ -640,6 +650,12 @@ export function useFolderRowControls({
     (row: DrawnThreadRow, title: string, state: FolderThreadMenuState) => {
       const { thread } = row;
       if (thread.archived) return null;
+      if (thread.isRun) {
+        const { serverId, id: runId } = thread;
+        // A docked frame shows no ⋮ on a row; its right click and long press offer the same.
+        if (docked || !canStopRun(thread.row.run?.state ?? "")) return null;
+        return <GraphRunMenu serverId={serverId} runId={runId} title={title} {...state} />;
+      }
       if (docked) {
         return threadFoldersSupported ? (
           <MoveThreadButton
@@ -673,6 +689,11 @@ export function useFolderRowControls({
   const renderThreadContextMenu = useCallback(
     (row: DrawnThreadRow, title: string) => {
       const { thread, workspace } = row;
+      if (thread.isRun) {
+        const { serverId, id: runId } = thread;
+        const body = <GraphRunContextMenuBody serverId={serverId} runId={runId} title={title} />;
+        return { width: 200, content: canStopRun(thread.row.run?.state ?? "") ? body : null };
+      }
       const family = threadFamily(row);
       return {
         width: workspace ? 260 : 220,

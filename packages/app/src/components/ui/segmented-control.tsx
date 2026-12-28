@@ -17,6 +17,10 @@ type SegmentedControlIconRenderer = (props: { color: string; size: number }) => 
 export interface SegmentedControlOption<T extends string> {
   value: T;
   label: string;
+  /** A quiet number after the label. `accessibilityLabel` should say what it counts. */
+  count?: number;
+  /** Replaces the label for assistive technology; start it with the label. */
+  accessibilityLabel?: string;
   icon?: SegmentedControlIconRenderer;
   disabled?: boolean;
   testID?: string;
@@ -73,9 +77,10 @@ export function SegmentedControl<T extends string>({
   const labelSizeStyle = sizeStyles.label;
   const iconSize = controlIconSize[size];
 
+  const outerStyle = useMemo(() => (style ? [styles.outer, style] : styles.outer), [style]);
   const containerStyle = useMemo(
-    () => [styles.container, containerSizeStyle, style],
-    [containerSizeStyle, style],
+    () => [styles.container, containerSizeStyle],
+    [containerSizeStyle],
   );
 
   const containerRef = useRef<View>(null);
@@ -86,32 +91,34 @@ export function SegmentedControl<T extends string>({
     options.find((option) => !option.disabled)?.value;
 
   return (
-    <View
-      ref={containerRef}
-      style={containerStyle}
-      testID={testID}
-      role="radiogroup"
-      accessibilityLabel={accessibilityLabel}
-      aria-describedby={describedBy}
-    >
-      {options.map((option) => {
-        const isSelected = option.value === value;
+    <View style={outerStyle}>
+      <View
+        ref={containerRef}
+        style={containerStyle}
+        testID={testID}
+        role="radiogroup"
+        accessibilityLabel={accessibilityLabel}
+        aria-describedby={describedBy}
+      >
+        {options.map((option) => {
+          const isSelected = option.value === value;
 
-        return (
-          <SegmentItem
-            key={option.value}
-            option={option}
-            isSelected={isSelected}
-            isTabStop={option.value === tabStop}
-            iconSize={iconSize}
-            hideLabels={hideLabels}
-            segmentSizeStyle={segmentSizeStyle}
-            labelSizeStyle={labelSizeStyle}
-            currentValue={value}
-            onValueChange={onValueChange}
-          />
-        );
-      })}
+          return (
+            <SegmentItem
+              key={option.value}
+              option={option}
+              isSelected={isSelected}
+              isTabStop={option.value === tabStop}
+              iconSize={iconSize}
+              hideLabels={hideLabels}
+              segmentSizeStyle={segmentSizeStyle}
+              labelSizeStyle={labelSizeStyle}
+              currentValue={value}
+              onValueChange={onValueChange}
+            />
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -238,7 +245,7 @@ function SegmentItem<T extends string>({
       aria-checked={isSelected}
       aria-disabled={option.disabled}
       // Named even when the label is hidden behind an icon.
-      accessibilityLabel={option.label}
+      accessibilityLabel={option.accessibilityLabel ?? option.label}
       tabIndex={isTabStop ? 0 : -1}
       disabled={option.disabled}
       testID={option.testID}
@@ -257,6 +264,14 @@ function SegmentItem<T extends string>({
           {option.label}
         </Text>
       )}
+      {option.count === undefined ? null : (
+        <Text
+          style={[styles.label, labelSizeStyle, styles.count, isSelected && styles.labelSelected]}
+          numberOfLines={1}
+        >
+          {option.count}
+        </Text>
+      )}
     </Pressable>
   );
 }
@@ -265,11 +280,21 @@ const styles = StyleSheet.create((theme) => {
   const geometry = createControlGeometry(theme);
 
   return {
+    // Transparent row wrapper keeps the visible outer pill track sized to its segments even inside
+    // column parents (which default to stretch), without overriding vertical centering in row parents.
+    outer: {
+      flexDirection: "row",
+      alignItems: "center",
+    },
+    // Standard themes wrap the full selector in a subtle outer highlight capsule so adjacent
+    // radio options clearly read as one grouped control; docked (Strata) themes keep their own
+    // hairline-framed layout untouched.
     container: {
       flexDirection: "row",
       alignItems: "center",
-      backgroundColor: "transparent",
-      gap: theme.spacing[1],
+      backgroundColor: theme.docked ? "transparent" : theme.colors.interactionHighlight,
+      borderRadius: theme.docked ? 0 : theme.borderRadius.full,
+      gap: theme.docked ? theme.spacing[1] : theme.spacing[0.5],
     },
     containerSm: {
       ...geometry.segmentedContainerSm,
@@ -292,11 +317,13 @@ const styles = StyleSheet.create((theme) => {
     segmentMd: {
       ...geometry.segmentedSegmentMd,
     },
-    // The fill alone is about 1.1 to 1.3:1 against a card, so the selected segment also carries
-    // an outline that clears 3:1 in every theme; the others reserve the same border.
+    // The standard themes mark the selected segment with a bolder inner highlight over the outer
+    // track and a medium-weight label, never an outline. Themes that frame their controls keep the
+    // outline over the quieter fill. Every segment reserves the same border thickness.
     segmentSelected: {
-      backgroundColor: theme.colors.surface3,
-      borderColor: theme.colors.foregroundMuted,
+      backgroundColor:
+        theme.affordance === "hairline" ? theme.colors.surface3 : theme.colors.surface4,
+      borderColor: theme.affordance === "hairline" ? theme.colors.foregroundMuted : "transparent",
     },
     segmentHoverable: hoverStyle({ backgroundColor: theme.colors.hoverFill }),
     segmentPressed: {
@@ -321,6 +348,10 @@ const styles = StyleSheet.create((theme) => {
     },
     labelSelected: {
       color: theme.colors.foreground,
+      fontWeight: theme.docked ? theme.fontWeight.normal : theme.fontWeight.medium,
+    },
+    count: {
+      fontVariant: ["tabular-nums"],
     },
   };
 });

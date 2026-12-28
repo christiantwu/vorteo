@@ -66,6 +66,7 @@ import {
   type AgentScreenReadySyncState,
 } from "@/hooks/use-agent-screen-state-machine";
 import { useArchiveAgent } from "@/hooks/use-archive-agent";
+import { confirmArchiveOverWaitingQuestions } from "@/open-questions/archive-questions";
 import { useContainerWidthBelow } from "@/hooks/use-container-width";
 import { reconcileMissingAgentStateWithPresentAgent } from "@/panels/agent-panel-load-state";
 import { TimelineSyncStatus } from "@/timeline/sync-status";
@@ -1706,6 +1707,10 @@ function ActiveAgentComposer({
       if (!agent) {
         throw new Error(t("agentPanel.states.notFound"));
       }
+      // The command archives this thread: ask first when questions wait on it or beneath it.
+      if (!(await confirmArchiveOverWaitingQuestions(serverId, [agentId]))) {
+        return;
+      }
 
       const workspaceKey = buildWorkspaceTabPersistenceKey({ serverId, workspaceId });
       if (workspaceKey) {
@@ -1772,7 +1777,7 @@ function ActiveAgentComposer({
         onComposerHeightChange={onComposerHeightChange}
         onMessageSent={onMessageSent}
         onClientSlashCommand={handleClientSlashCommand}
-        isCompactLayout={isCompactComposerLayout}
+        isCompactLayout={isCompactFormFactor || isCompactComposerLayout}
       />
     </View>
   );

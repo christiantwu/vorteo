@@ -1,3 +1,4 @@
+import { isIPv4 } from "node:net";
 import { SidebarStateStore, type SidebarStateChangedSnapshot } from "./sidebar-state/store.js";
 import {
   AgentArchivedError,
@@ -30,6 +31,7 @@ import {
   type AgentMessageDelivery,
 } from "./agent/agent-messages/index.js";
 import {
+  type PromptDispatchDisposition,
   sendPreparedPromptToAgent,
   waitForAgentRunStartWithTimeout,
 } from "./agent/agent-prompt.js";
@@ -63,6 +65,11 @@ import type {
 import { isQuotaAdmissionRefusal } from "./agent/agent-manager.js";
 import { HELD_MESSAGE_REFUSAL, ImportHoldError } from "./agent/import-hold.js";
 import { assertQuestionReviewDelivered } from "./agent/questions/escalation.js";
+import {
+  loadQuestionReminderSetting,
+  reminderThreadsLine,
+  remindWaitingQuestions,
+} from "./agent/questions/reminder.js";
 import { TranscriptTextIndex } from "./agent/transcript-search/transcript-text-index.js";
 import { createTranscriptFileResolver } from "./agent/transcript-search/transcript-file-resolver.js";
 import { isRestartHoldError } from "./agent/restart-hold.js";
@@ -78,9 +85,18 @@ import type {
 import { treeFolderIdForSpace } from "@getpaseo/protocol/sidebar-tree";
 import type { ProjectUpdate } from "./workspace-reconciliation-service.js";
 import type { ScheduleService } from "./schedule/service.js";
+import type { GraphRunSummary } from "@getpaseo/protocol/graph-runs";
+import type { GraphSummary } from "@getpaseo/protocol/graphs";
+import type { PracticeControl } from "./factory/lean/practice/control.js";
+import type { SessionWorktreeStorage } from "./session/worktree-storage-session.js";
+import type { RunService } from "./runs/service.js";
+import { openRunFeed } from "./runs/view/run-feed.js";
 import type { ScheduleChangeEvent } from "./schedule/store.js";
+import type { FinishedHelpers } from "./finished-helpers/service.js";
 import type { CheckoutDiffManager, CheckoutDiffMetrics } from "./checkout-diff-manager.js";
 import type { DaemonConfigStore, MutableDaemonConfig } from "./daemon-config-store.js";
+import { isAccountOrderHoldError } from "./agent/account-order/hold-error.js";
+import { automaticQueueItemId } from "./message-queue/automatic-items.js";
 import { accountLabel } from "./agent/account-order/owner-send.js";
 import {
   type ServerInfoStatusPayload,
@@ -119,7 +135,7 @@ import type { HubRelationshipManagement } from "./hub/relationship-controller.js
 import { WorkspaceSetupObservation } from "./workspace-setup-observation.js";
 import { WorkspaceSetupRuntime } from "./workspace-setup-runtime.js";
 import type { HubExecutionAgents } from "./hub/daemon-executions.js";
-import type { AgentProvider } from "./agent/agent-sdk-types.js";
+import type { AgentPromptInput, AgentProvider } from "./agent/agent-sdk-types.js";
 import { ProviderSnapshotManager } from "./agent/provider-snapshot-manager.js";
 import {
   createStoredAgentAvailability,
@@ -258,6 +274,8 @@ interface WebSocketConnectionIdentity {
   connectionId: string;
   transport: "direct" | "relay" | "hub";
   peer: "loopback" | "local_ipc" | "external";
+  /** True only for a real direct loopback/IPC HTTP upgrade with no proxy forwarding headers. */
+  directLocal: boolean;
   browserOrigin: boolean;
   host?: string;
   origin?: string;
@@ -271,8 +289,19 @@ interface WebSocketConnectionIdentity {
   appVersion?: string;
 }
 
+/** The daemon's own store when it has one, so its quota checks and this service agree. */
+function resetCreditsFor(wsConfig: WebSocketServerConfig, paseoHome: string): ResetCreditStore {
+  return (
+    wsConfig.resetCredits ?? new ResetCreditStore(join(paseoHome, "provider-reset-operations"))
+  );
+}
+
 function ownerCommandLedgerFor(config: WebSocketServerConfig, paseoHome: string) {
   return config.ownerCommandLedger ?? new OwnerCommandLedger(paseoHome);
+}
+
+interface FactoryWithPractice {
+  practice: PracticeControl | null;
 }
 
 interface WebSocketServerConfig {
@@ -284,6 +313,8 @@ interface WebSocketServerConfig {
   maintenanceRestart?: SessionOptions["maintenanceRestart"];
   /** The Host's `daemon.threadFolders` line. `false` withholds the capability; absent means on. */
   threadFolders?: boolean;
+  /** Which threads are finished helpers, unless the Host turned that off. */
+  finishedHelpers?: Pick<FinishedHelpers, "enabled" | "hiddenSince" | "stirred">;
   coordinatorBootstrap?: SessionOptions["coordinatorBootstrap"];
   allowedOrigins?: Set<string>;
   hostnames?: HostnamesConfig;
@@ -294,8 +325,16 @@ interface WebSocketServerConfig {
   startPaused?: boolean;
   readAccountOrderStatus?: (model?: string) => Promise<AccountOrderStatus>;
   readProfileRouteFacts?: SessionOptions["readProfileRouteFacts"];
+  /** Runs of saved graphs. Null while the Host's `daemon.graphRuns` line leaves them off. */
+  graphRuns?: RunService | null;
+  /** Null when Lean Factory could not open. Its practice mode is null while graph runs are off. */
+  leanFactory?: FactoryWithPractice | null;
+  /** Manual worktree storage inspection and owner-selected cleanup. */
+  worktreeStorage?: SessionWorktreeStorage | null;
   /** A sign-in started from this daemon finished on the account. */
   onAccountConnected?: (providerId: string) => void;
+  /** Loaded by the daemon, whose quota checks read the same resets. */
+  resetCredits?: ResetCreditStore;
 }
 
 type WebSocketRuntimeMetrics = SessionRuntimeMetrics & CheckoutDiffMetrics;
@@ -684,6 +723,8 @@ const WS_CLOSE_SERVER_SHUTDOWN = 1001;
 export const WS_SHUTDOWN_CLOSE_TIMEOUT_MS = 1_000;
 const WS_PROTOCOL_VERSION = 1;
 const WS_RUNTIME_METRICS_FLUSH_MS = 30_000;
+/** How often stored questions are checked for the 30-minute reminder. */
+const QUESTION_REMINDER_CHECK_MS = 60_000;
 const OWNER_SESSION_ADMISSION: SessionAdmission = {
   principalId: "owner",
   permissions: OWNER_PERMISSIONS,
@@ -709,6 +750,73 @@ function closeForShutdown(ws: WebSocketLike): Promise<void> {
     }, WS_SHUTDOWN_CLOSE_TIMEOUT_MS);
   });
   return Promise.race([closed, expired]).finally(() => clearTimeout(timer));
+}
+
+/** Only owner sends follow the account order, so only they are ever held into the queue. */
+function agentMessageDisposition(
+  disposition: PromptDispatchDisposition | "queued" | "deferred",
+): PromptDispatchDisposition | "deferred" {
+  if (disposition === "queued") throw new Error("An agent message was held unexpectedly.");
+  return disposition;
+}
+
+/**
+ * A message whose recipient's connection is at its owner's floor reached no provider. A floor can
+ * last days, so its text goes to the recipient's saved queue, which survives a restart and sends
+ * it once the order moves the thread on or the limit resets. What the queue cannot carry waits in
+ * memory and is tried again. Any other failure stays a failure.
+ */
+function keptAtFloor(
+  messageQueue: Pick<MessageQueueService, "queueFollowedMessage">,
+  batch: {
+    recipientId: string;
+    prompt: AgentPromptInput;
+    lastAttempt: boolean;
+    onDispatch?: (disposition: PromptDispatchDisposition, acceptanceToken?: unknown) => void;
+  },
+  logger: Pick<pino.Logger, "warn">,
+) {
+  return async (
+    error: unknown,
+  ): Promise<
+    | { disposition: "deferred"; skipped?: true }
+    | { savedInQueue: Promise<boolean>; takeAcceptanceToken?: () => unknown }
+  > => {
+    if (!isAccountOrderHoldError(error) || error.billingCause !== "floor") throw error;
+    if (typeof batch.prompt === "string") {
+      try {
+        let initialToken: unknown;
+        const { savedInQueue } = await messageQueue.queueFollowedMessage(
+          batch.recipientId,
+          automaticQueueItemId(),
+          batch.prompt,
+          batch.onDispatch
+            ? {
+                onAccepted: (token) => {
+                  initialToken = token;
+                },
+                onRetryAccepted: (token) => batch.onDispatch?.("turn_started", token),
+              }
+            : undefined,
+        );
+        return {
+          savedInQueue,
+          takeAcceptanceToken: () => {
+            const token = initialToken;
+            initialToken = undefined;
+            return token;
+          },
+        };
+      } catch (saveError) {
+        logger.warn(
+          { err: saveError, agentId: batch.recipientId },
+          "A message held at an account floor could not be saved in the queue",
+        );
+      }
+    }
+    if (batch.lastAttempt) throw error;
+    return { disposition: "deferred" };
+  };
 }
 
 export class MissingDaemonVersionError extends Error {
@@ -845,6 +953,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly coordinatorBootstrap: SessionOptions["coordinatorBootstrap"];
   private readonly maintenanceRestart: SessionOptions["maintenanceRestart"];
   private readonly threadFoldersConfigured: boolean;
+  private readonly finishedHelpers: WebSocketServerConfig["finishedHelpers"];
   private readonly readAccountOrderStatus:
     | ((model?: string) => Promise<AccountOrderStatus>)
     | undefined;
@@ -853,6 +962,9 @@ export class VoiceAssistantWebSocketServer {
   private lastRuntimeMetricsSnapshot: WebSocketRuntimeDiagnosticPayload | null = null;
   private runtimeMetricsInterval: ReturnType<typeof setInterval> | null = null;
   private applicationSocketLeaseInterval: ReturnType<typeof setInterval> | null = null;
+  private questionReminderInterval: ReturnType<typeof setInterval> | null = null;
+  private questionReminderPass: Promise<void> | null = null;
+  private questionReminderUnreadable = false;
   private readonly applicationSocketLease = new ApplicationSocketLease<WebSocketLike>();
   private eventLoopDelayMonitor: ReturnType<typeof monitorEventLoopDelay> | null = null;
   private unsubscribeSpeechReadiness: (() => void) | null = null;
@@ -864,6 +976,10 @@ export class VoiceAssistantWebSocketServer {
   private readonly providerResetService: ProviderResetService;
   private unsubscribeTerminalActivity: (() => void) | null = null;
   private unsubscribeScheduleChanges: (() => void) | null = null;
+  private readonly graphRuns: RunService | null | undefined;
+  private readonly leanFactory: FactoryWithPractice | null | undefined;
+  private readonly worktreeStorage: SessionWorktreeStorage | null | undefined;
+  private readonly closeRunFeed: (() => void) | undefined;
   private readonly browserToolsBroker: BrowserToolsBroker | null;
   private readonly hubRelationships: HubRelationshipManagement | null;
   private connectionLifecycle: "starting" | "accepting" | "stopping" = "accepting";
@@ -951,8 +1067,13 @@ export class VoiceAssistantWebSocketServer {
     this.coordinatorBootstrap = wsConfig.coordinatorBootstrap;
     this.maintenanceRestart = wsConfig.maintenanceRestart;
     this.threadFoldersConfigured = wsConfig.threadFolders !== false;
+    this.finishedHelpers = wsConfig.finishedHelpers;
     this.readAccountOrderStatus = wsConfig.readAccountOrderStatus;
     this.readProfileRouteFacts = wsConfig.readProfileRouteFacts;
+    this.graphRuns = wsConfig.graphRuns;
+    this.leanFactory = wsConfig.leanFactory;
+    this.worktreeStorage = wsConfig.worktreeStorage;
+    this.closeRunFeed = this.followGraphRuns();
     this.advertiseDaemonStatusRpc = wsConfig.daemonStatusRpc !== false;
     this.advertiseRelayConfig = wsConfig.relayConfig !== false;
     this.connectionLifecycle = wsConfig.startPaused === true ? "starting" : "accepting";
@@ -983,6 +1104,7 @@ export class VoiceAssistantWebSocketServer {
       new MessageQueueStore(join(paseoHome, "message-queues")),
       this.queueAttachments,
     );
+    this.messageQueue.onQueuedCountChanged((agentId) => this.finishedHelpers?.stirred(agentId));
     this.agentStorage = agentStorage;
     const ownerCommandLedger = ownerCommandLedgerFor(wsConfig, paseoHome);
     agentManager.setOwnerCommandRecords(ownerCommandLedger);
@@ -1006,7 +1128,7 @@ export class VoiceAssistantWebSocketServer {
           (await this.messageQueue.hasPendingItems(batch.recipientId))
         )
           return "yield_to_owner";
-        const { disposition, skipped } = await sendPreparedPromptToAgent({
+        const sent = await sendPreparedPromptToAgent({
           agentManager,
           agentStorage,
           agentId: batch.recipientId,
@@ -1031,10 +1153,12 @@ export class VoiceAssistantWebSocketServer {
               : {}),
           },
           onDispatch: batch.onDispatch,
+          onSteerTaken: batch.onSteerTaken,
           logger: this.logger,
-        });
-        // Only owner sends follow the account order, so only they are ever held into the queue.
-        if (disposition === "queued") throw new Error("An agent message was held unexpectedly.");
+        }).catch(keptAtFloor(this.messageQueue, batch, this.logger));
+        if ("savedInQueue" in sent) return sent;
+        const { skipped } = sent;
+        const disposition = agentMessageDisposition(sent.disposition);
         if (skipped && batch.hasAgentMessages) {
           const storedTarget = await agentStorage.get(batch.recipientId);
           if (storedTarget?.archivedAt) {
@@ -1315,24 +1439,23 @@ export class VoiceAssistantWebSocketServer {
     });
     this.providerResetService = new ProviderResetService({
       logger: this.logger,
-      store: new ResetCreditStore(join(paseoHome, "provider-reset-operations")),
+      store: resetCreditsFor(wsConfig, paseoHome),
       getClient: (providerId) => {
         const state = this.providerSnapshotManager.getAgentManagerProviderState();
         if (state.providerDefinitions[providerId]?.enabled !== true) return null;
         return state.clients[providerId] ?? null;
       },
-      onResetApplied: (providerId, resetAt) =>
-        this.agentManager.recoverQuotaAfterReset(providerId, resetAt),
-      refreshUsage: async () => {
-        this.providerUsageService.invalidate();
-        await this.providerUsageService.listUsage();
-      },
+      onResetApplied: (providerId, resetAt, clears) =>
+        this.agentManager.recoverQuotaAfterReset(providerId, resetAt, clears),
+      refreshUsage: (providerId, clears) =>
+        this.providerUsageService.refreshAfterReset(providerId, clears),
     });
 
     this.wss = this.createWebSocketServer(server, wsConfig, auth);
     this.subscribeCapabilityAvailability();
     this.startRuntimeMetricsInterval();
     this.startApplicationSocketLeaseInterval();
+    this.startQuestionReminderInterval();
 
     this.logger.info("WebSocket server initialized on /ws");
     this.openSharingLink();
@@ -1582,6 +1705,19 @@ export class VoiceAssistantWebSocketServer {
     return failed;
   }
 
+  private hidesFinishedHelpers(): boolean {
+    return this.finishedHelpers?.enabled === true;
+  }
+
+  /** Sends these threads again to every client, from what is true of them now. */
+  public resendThreads(agentIds: readonly string[]): void {
+    for (const session of this.listSessions()) session.resendThreads(agentIds);
+  }
+
+  public queuedMessageCount(agentId: string): number {
+    return this.messageQueue.queuedCountSync(agentId);
+  }
+
   public listSessions(): Session[] {
     return Array.from(
       new Set(
@@ -1624,6 +1760,61 @@ export class VoiceAssistantWebSocketServer {
     };
     for (const session of this.listSessions()) {
       session.emitServerMessage(message);
+    }
+  }
+
+  /** Tells every session about each change to a run or a saved graph. Returns what ends that. */
+  private followGraphRuns(): (() => void) | undefined {
+    if (!this.graphRuns) return undefined;
+    const stopGraphs = this.graphRuns.onGraphSaved((graph) => this.publishGraphChanged(graph));
+    const stopRuns = openRunFeed({
+      runs: this.graphRuns,
+      publish: (run) => this.publishGraphRunChanged(run),
+      onProblem: (runId, error) =>
+        this.logger.warn({ err: error, runId }, "A change to a graph run could not be told"),
+    });
+    const stopPractice = this.graphPractice?.onChange((projectId) =>
+      this.publishPracticeChanged(projectId),
+    );
+    return () => {
+      stopGraphs();
+      stopRuns();
+      stopPractice?.();
+    };
+  }
+
+  /** Only while the Host's configuration has graph runs on, to a connection that may use them. */
+  private offersGraphRuns(session: Session, socket: WebSocketLike): boolean {
+    return Boolean(this.graphRuns) && session.canUseGraphRuns(socket);
+  }
+
+  private get graphPractice(): PracticeControl | null | undefined {
+    return this.leanFactory?.practice;
+  }
+
+  private offersGraphPractice(session: Session, socket: WebSocketLike): boolean {
+    return Boolean(this.graphPractice) && this.offersGraphRuns(session, socket);
+  }
+
+  private offersWorktreeStorage(session: Session, socket: WebSocketLike): boolean {
+    return Boolean(this.worktreeStorage) && session.canUseWorktreeStorage(socket);
+  }
+
+  private publishGraphRunChanged(run: GraphRunSummary): void {
+    for (const session of this.listSessions()) {
+      session.emitServerMessage({ type: "graph.run.changed", payload: { run } });
+    }
+  }
+
+  private publishGraphChanged(graph: GraphSummary): void {
+    for (const session of this.listSessions()) {
+      session.emitServerMessage({ type: "graph.changed", payload: { graph } });
+    }
+  }
+
+  private publishPracticeChanged(projectId: string): void {
+    for (const session of this.listSessions()) {
+      session.emitServerMessage({ type: "graph.practice.changed", payload: { projectId } });
     }
   }
 
@@ -1858,6 +2049,7 @@ export class VoiceAssistantWebSocketServer {
     this.unsubscribeTerminalActivity = null;
     this.unsubscribeScheduleChanges?.();
     this.unsubscribeScheduleChanges = null;
+    this.closeRunFeed?.();
     if (this.runtimeMetricsInterval) {
       clearInterval(this.runtimeMetricsInterval);
       this.runtimeMetricsInterval = null;
@@ -1865,6 +2057,10 @@ export class VoiceAssistantWebSocketServer {
     if (this.applicationSocketLeaseInterval) {
       clearInterval(this.applicationSocketLeaseInterval);
       this.applicationSocketLeaseInterval = null;
+    }
+    if (this.questionReminderInterval) {
+      clearInterval(this.questionReminderInterval);
+      this.questionReminderInterval = null;
     }
     this.applicationSocketLease.clear();
     this.flushRuntimeMetrics({ final: true });
@@ -2393,6 +2589,7 @@ export class VoiceAssistantWebSocketServer {
     lifecycle: { kind: "reconnectable" } | { kind: "ephemeral-plugin"; pluginId: string };
     admission: SessionAdmission;
     clientType: WSHelloMessage["clientType"];
+    directLocal: boolean;
   }): SessionConnection {
     const { ws, clientId, appVersion, clientCapabilities, connectionLogger, lifecycle, admission } =
       params;
@@ -2468,6 +2665,7 @@ export class VoiceAssistantWebSocketServer {
       principalLabel: admission.principalLabel,
     });
     session.setSourceCredential(ws, admission.credential ?? null);
+    session.setSourceDirectLocal(ws, params.directLocal);
     session.setSourceClientType(ws, params.clientType);
 
     const base: SessionConnectionBase = {
@@ -2648,6 +2846,7 @@ export class VoiceAssistantWebSocketServer {
     return new Session({
       sidebarState: this.supportsSidebarState() ? this.sidebarState : undefined,
       workspaceLock: this.workspaceLock,
+      finishedHelpers: this.finishedHelpers,
       coordinatorBootstrap: this.coordinatorBootstrap,
       maintenanceRestart: this.maintenanceRestart,
       connectedHosts: this.connectedHosts,
@@ -2731,6 +2930,10 @@ export class VoiceAssistantWebSocketServer {
       providerLoginService: this.providerLoginService,
       readAccountOrderStatus: this.readAccountOrderStatus,
       readProfileRouteFacts: this.readProfileRouteFacts,
+      graphRuns: this.graphRuns,
+      savedGraphs: this.graphRuns,
+      graphPractice: this.graphPractice,
+      worktreeStorage: this.worktreeStorage,
       hubExecutionAgents: options.hubExecutionAgents,
       hubRelationships: options.hubRelationships,
       servicePrincipals: options.servicePrincipals,
@@ -2908,6 +3111,7 @@ export class VoiceAssistantWebSocketServer {
       lifecycle: pluginId ? { kind: "ephemeral-plugin", pluginId } : { kind: "reconnectable" },
       admission: admitted,
       clientType: message.clientType,
+      directLocal: pending.identity.directLocal,
     });
     connection.permissionCeiling = message.sessionPermissions;
     connection.session.setRouted(message.routed === true);
@@ -2981,6 +3185,8 @@ export class VoiceAssistantWebSocketServer {
         credential: message.auth,
         passwordHash: this.passwordHash,
         localCredential: this.credentialSource?.localCredential?.() ?? null,
+        desktopCredential: this.credentialSource?.desktopCredential?.() ?? null,
+        directLocal: pending.identity.directLocal,
         servicePrincipals: this.servicePrincipals,
       });
       if (this.pendingConnections.get(ws) !== pending) return false;
@@ -3066,6 +3272,7 @@ export class VoiceAssistantWebSocketServer {
     existing.session.setAgentGrants(pending.admission!.agentGrants);
     // Per socket: sockets already on the session keep the kind their own hello proved.
     existing.session.setSourceCredential(ws, pending.admission!.credential ?? null);
+    existing.session.setSourceDirectLocal(ws, pending.identity.directLocal);
     // The resuming socket's own declared type, not the type of the socket that opened the session.
     existing.session.setSourceClientType(ws, message.clientType);
     existing.session.setSourceRouted(ws, message.routed === true);
@@ -3227,8 +3434,6 @@ export class VoiceAssistantWebSocketServer {
         workspaceTitleSuggestions: true,
         // COMPAT(agentTitleSuggestions): added 2026-12-19, remove gate after 2027-06-19.
         agentTitleSuggestions: true,
-        // COMPAT(launchCheck): added in Vorteo 2026-12, remove gate after 2027-06-24.
-        launchCheck: true,
         ...(leanAvailable ? { factoryLean: true } : {}),
         ...(this.pluginRuntime?.supportsLeanFactorySetup?.() ? { factoryLeanSetup: true } : {}),
         // COMPAT(workspaceMatchSuggestions): added in v26.11, remove gate after 2027-06-30.
@@ -3445,6 +3650,8 @@ export class VoiceAssistantWebSocketServer {
         providerResetCreditSelection: true,
         // COMPAT(accountOrderStatus): added 2026-12-09, remove gate after 2027-06-09.
         accountOrderStatus: this.readAccountOrderStatus !== undefined,
+        // COMPAT(accountOrderFloor): added 2026-12-24, remove gate after 2027-06-24.
+        accountOrderFloor: true,
         codexAccountCreation: true,
         claudeAccountCreation: true,
         gatewayAccountCreation: true,
@@ -3483,11 +3690,21 @@ export class VoiceAssistantWebSocketServer {
         bulkWorkerArchive: true,
         // COMPAT(agentMove): added 2026-12-08; gate moving a thread to another workspace.
         agentMove: true,
+        // COMPAT(agentAttach): added 2026-12-23, remove the gate after 2027-06-23.
+        agentAttach: true,
         agentGoals: true,
         agentContextBreakdown: true,
         heavyJobStatus: session.getPermissions().includes("daemon.read"),
+        // COMPAT(graphRuns): added 2026-12-24; retain gate through 2027-06-24.
+        graphRuns: this.offersGraphRuns(session, socket),
         usageLimitResume: true,
         signedOutAccountHold: true,
+        // COMPAT(savedGraphs): added 2026-12-24; retain gate through 2027-06-24.
+        savedGraphs: this.offersGraphRuns(session, socket),
+        // COMPAT(graphPractice): added 2026-12-25; retain gate through 2027-06-25.
+        graphPractice: this.offersGraphPractice(session, socket),
+        // COMPAT(worktreeStorage): added 2026-12-27; retain gate through 2027-06-27.
+        worktreeStorage: this.offersWorktreeStorage(session, socket),
         // COMPAT(providerUsageForecast): added 2026-12-06, remove gate after 2027-06-06.
         providerUsageForecast: true,
         // COMPAT(providerUsageRecentHistory): added 2026-12-23, remove gate after 2027-06-23.
@@ -3496,6 +3713,8 @@ export class VoiceAssistantWebSocketServer {
         durableMessageQueue: true,
         // COMPAT(messageQueueEditHold): added 2026-11-27, remove gate after 2027-05-27.
         messageQueueEditHold: true,
+        // COMPAT(messageQueueReview): added 2026-12-23, remove gate after 2027-06-23.
+        messageQueueReview: true,
         // COMPAT(agentThinkingUpdate): added in v0.2.4, remove gate after 2027-01-28.
         agentThinkingUpdate: true,
         // COMPAT(daemonDiagnostics): added in v0.1.100, remove gate after 2026-12-25 once daemon floor >= v0.1.100.
@@ -3517,6 +3736,16 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(agentSnapshotBadgeCounts): added 2026-12-15; agent snapshots carry
         // queuedMessageCount and activeProviderSubagentCount.
         agentSnapshotBadgeCounts: true,
+        // COMPAT(agentStopSeen): added 2026-12-24; agent snapshots carry stopSeenByParentAt and
+        // stopHandledByParentAt.
+        agentStopSeen: true,
+        // COMPAT(agentResultSummary): added 2026-12-24; agent snapshots carry resultSummary.
+        agentResultSummary: true,
+        // COMPAT(agentQuietSince): added 2026-12-24; agent snapshots carry quietSince.
+        agentQuietSince: true,
+        // COMPAT(workspaceTerminalFinished): added 2026-12-24; workspace descriptors carry
+        // terminalFinished.
+        workspaceTerminalFinished: true,
         agentChecklistMutations: true,
         checklistBlockedStatus: true,
         sidebarState: this.supportsSidebarState(),
@@ -3529,8 +3758,14 @@ export class VoiceAssistantWebSocketServer {
         sidebarPlacement: this.supportsSidebarState(),
         // COMPAT(threadFolders): added 2026-12-19; retain until the client floor includes it.
         threadFolders: this.filesThreadsInFolders(),
+        // COMPAT(finishedHelpers): added 2026-12-24, remove gate after 2027-06-24.
+        finishedHelpers: this.hidesFinishedHelpers(),
         // COMPAT(threadSpots): added 2026-12-22; retain until the client floor includes it.
         threadSpots: this.filesThreadsInFolders(),
+        // COMPAT(folderPlacesPerMachine): added 2026-12-23; retain until the client floor includes it; drop after 2027-06-23.
+        folderPlacesPerMachine: this.filesThreadsInFolders(),
+        // COMPAT(projectMigration): added 2026-12-24; retain until the client floor includes it; drop after 2027-06-24.
+        projectMigration: this.filesThreadsInFolders(),
         // COMPAT(archiveLossCheck): added 2026-12-22; retain until the client floor includes it.
         archiveLossCheck: true,
         // COMPAT(scheduleEvents): added 2026-11-30; retain until the client floor includes it.
@@ -3545,6 +3780,8 @@ export class VoiceAssistantWebSocketServer {
         agentDefaultModel: true,
         // COMPAT(agentImportHold): added 2026-12-19; retain until the client floor includes it, after 2027-06-19.
         agentImportHold: true,
+        // COMPAT(agentDeleteCheck): added 2026-12-24; retain until the client floor includes it, after 2027-06-24.
+        agentDeleteCheck: true,
         // COMPAT(hostConversationSources): added 2026-12-19; retain until the client floor includes it, after 2027-06-19.
         hostConversationSources: true,
         // COMPAT(heldRefusalNotice): added 2026-12-19; retain until the client floor includes it, after 2027-06-19.
@@ -3555,12 +3792,20 @@ export class VoiceAssistantWebSocketServer {
         agentQuestionInputs: true,
         // COMPAT(agentQuestionMedia): added December 2026; retain until the client floor includes it.
         agentQuestionMedia: true,
+        // COMPAT(agentQuestionReopen): added December 2026; retain until the client floor includes it.
+        agentQuestionReopen: true,
         // COMPAT(agentQuestionAnswerMedia): added December 2026; retain until the client floor includes it.
         agentQuestionAnswerMedia: this.agentManager.previews !== null,
         // COMPAT(agentQuestionDismiss): added December 2026; retain until the client floor includes it.
         agentQuestionDismiss: true,
+        // COMPAT(agentQuestionPostpone): added 2026-12-24; retain until the client floor includes it, after 2027-06-24.
+        agentQuestionPostpone: true,
         // COMPAT(agentQuestionEscalation): added December 2026; retain until the client floor includes it.
         agentQuestionEscalation: true,
+        // COMPAT(agentQuestionDefaultWake): added 2026-12-24; retain until the client floor includes it, after 2027-06-24.
+        agentQuestionDefaultWake: true,
+        // COMPAT(agentQuestionDelivery): added December 2026; retain until the client floor includes it.
+        agentQuestionDelivery: true,
         // COMPAT(agentCreatedBy): added November 2026; retain until the client floor includes it.
         agentCreatedBy: true,
         // COMPAT(previews): added November 2026; retain until the client floor includes it.
@@ -3569,6 +3814,8 @@ export class VoiceAssistantWebSocketServer {
         artifactsV2: this.agentManager.previews !== null,
         // COMPAT(previewsChangedEvents): added December 2026; retain until the client floor includes it.
         previewsChangedEvents: this.agentManager.previews !== null,
+        // COMPAT(providerUsageChangedEvents): added 2026-12-24; retain until the client floor includes it.
+        providerUsageChangedEvents: true,
         // COMPAT(previewsGlobalDelete): added December 2026; requires password-authenticated owner authority.
         previewsGlobalDelete: this.agentManager.previews !== null && Boolean(this.passwordHash),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain advertisement.
@@ -4422,7 +4669,7 @@ export class VoiceAssistantWebSocketServer {
       sends.push(
         this.webPush.send(
           { title, body, tag, data, requireInteraction: true },
-          { skipClientIds: new Set(), topic: pushTopicFor(tag) },
+          { topic: pushTopicFor(tag) },
         ),
       );
     }
@@ -4437,26 +4684,38 @@ export class VoiceAssistantWebSocketServer {
   }
 
   /**
-   * Announces a new question to the owner's subscribed browsers. A device with the app on screen
-   * is skipped: its Open questions card already shows the question.
+   * Whether the owner has this thread on screen on any connected device: the app is visible and
+   * has focus, the thread is the focused one, and the device was used within the presence window.
+   * The Host times that window itself, so a wrong device clock cannot move or stretch it.
+   */
+  private isThreadOnOwnerScreen(agentId: string): boolean {
+    const nowMs = Date.now();
+    for (const [ws, connection] of this.sessions) {
+      // Presence is the client's own claim, so only a socket that could subscribe to question
+      // notifications may silence them.
+      if (!connection.session.canManageWebPush(ws)) continue;
+      const activity = connection.session.getClientActivity(ws);
+      if (
+        activity?.appVisible &&
+        activity.windowFocused &&
+        activity.focusedAgentId === agentId &&
+        activity.usedAtMs !== null &&
+        // Absolute, so setting the Host's clock back cannot stretch the window either.
+        Math.abs(nowMs - activity.usedAtMs) <= PRESENCE_THRESHOLD_MS
+      )
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Announces a new question to every browser the owner subscribed, also one showing another
+   * thread. Nobody is told while the asking thread itself is on the owner's screen somewhere.
    */
   private async pushQuestionToBrowsers(
     params: Parameters<QuestionAskedCallback>[0],
   ): Promise<void> {
-    if (!this.webPush) return;
-    const nowMs = Date.now();
-    const watchingClientIds = new Set<string>();
-    for (const [ws, connection] of this.sessions) {
-      // Presence and the client ID are the client's own claims, so only a socket that could
-      // have made the subscription may silence it.
-      if (!connection.session.canManageWebPush(ws)) continue;
-      const state = this.getClientActivityState(connection.session, ws);
-      const isWatching =
-        state.appVisible &&
-        state.lastActivityAtMs !== null &&
-        nowMs - state.lastActivityAtMs <= PRESENCE_THRESHOLD_MS;
-      if (isWatching) watchingClientIds.add(connection.session.getClientId());
-    }
+    if (!this.webPush || this.isThreadOnOwnerScreen(params.agentId)) return;
     await this.webPush.send(
       {
         title: clipNotificationText(params.threadTitle ?? "Vorteo question", 120),
@@ -4468,8 +4727,81 @@ export class VoiceAssistantWebSocketServer {
           questionId: params.question.id,
         },
       },
-      { skipClientIds: watchingClientIds, topic: params.question.id.replaceAll("-", "") },
+      { topic: params.question.id.replaceAll("-", "") },
     );
+  }
+
+  private startQuestionReminderInterval(): void {
+    // Without browser push there is nowhere to send a reminder, and nothing is marked reminded.
+    if (!this.webPush) return;
+    const interval = setInterval(() => {
+      // One pass at a time: a slow pass is not joined by the next tick.
+      this.questionReminderPass ??= this.remindOwnerOfWaitingQuestions()
+        .catch((err) => {
+          this.logger.warn({ err }, "Failed to check for questions that need a reminder");
+        })
+        .finally(() => {
+          this.questionReminderPass = null;
+        });
+    }, QUESTION_REMINDER_CHECK_MS);
+    this.questionReminderInterval = interval;
+    (interval as unknown as { unref?: () => void }).unref?.();
+  }
+
+  /** Sends the owner the one reminder for each stored question that has waited long enough. */
+  private remindOwnerOfWaitingQuestions(): Promise<void> {
+    return remindWaitingQuestions({
+      setting: () =>
+        loadQuestionReminderSetting(this.paseoHome, Date.now(), (message) => {
+          if (!this.questionReminderUnreadable) this.logger.warn(message);
+          this.questionReminderUnreadable = true;
+        }),
+      records: () => this.agentStorage.list(),
+      threadOnScreen: (agentId) => this.isThreadOnOwnerScreen(agentId),
+      claim: (agentId, questionId, now, since) =>
+        this.agentStorage.claimQuestionReminder(agentId, questionId, now, since),
+      send: async ({ agentId, threadTitle, question }) => {
+        await this.webPush?.send(
+          {
+            title: clipNotificationText(threadTitle ?? "Vorteo question", 120),
+            body: clipNotificationText(question.question, 300),
+            // Its own tag, so a device still showing the first notice alerts again; the app
+            // closes every notice whose tag starts with "question:" once the question is seen.
+            tag: `question:${question.id}:reminder`,
+            data: { serverId: this.serverId, agentId, questionId: question.id },
+          },
+          // The first notice's topic: a device that never received it gets the reminder only.
+          { topic: question.id.replaceAll("-", "") },
+        );
+      },
+      sendTogether: async (reminders) => {
+        const longestWaiting = reminders[0]!;
+        // Its own tag and topic, like a single reminder's: a device still showing an earlier
+        // combined notice alerts again, and one that was offline gets both. The app clears it,
+        // because the tag starts with "question:".
+        const tag = `question:reminders:${longestWaiting.question.id}`;
+        await this.webPush?.send(
+          {
+            title: `${reminders.length} questions are waiting`,
+            body: clipNotificationText(reminderThreadsLine(reminders), 300),
+            tag,
+            // A tap opens All open questions on the one that has waited longest.
+            data: {
+              serverId: this.serverId,
+              agentId: longestWaiting.agentId,
+              questionId: longestWaiting.question.id,
+            },
+          },
+          { topic: pushTopicFor(tag) },
+        );
+      },
+      now: () => Date.now(),
+      warn: (err, agentId) => {
+        this.logger.warn({ err, agentId }, "Failed to remind the owner of a waiting question");
+      },
+      // Closing clears the timer; a pass still running then stops before its next question.
+      stopped: () => this.questionReminderInterval === null,
+    });
   }
 
   private async broadcastAgentAttention(params: {
@@ -4663,11 +4995,62 @@ export class VoiceAssistantWebSocketServer {
   }
 }
 
-interface SocketRequestMetadata {
+export interface SocketRequestMetadata {
   host?: string;
   origin?: string;
   userAgent?: string;
   remoteAddress?: string;
+  isLocalIpc?: boolean;
+  hasRequest?: boolean;
+  hasProxyHeaders?: boolean;
+}
+
+const PROXY_FORWARDING_HEADERS = new Set([
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-real-ip",
+  "forwarded",
+  "cf-connecting-ip",
+  "tailscale-user-login",
+]);
+
+function isLoopbackHostHeader(host: string): boolean {
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]");
+    if (close === -1) return false;
+    const inside = trimmed.slice(1, close);
+    const rest = trimmed.slice(close + 1);
+    return (rest === "" || /^:\d+$/.test(rest)) && isLoopbackAddress(inside);
+  }
+  const hostname = trimmed.replace(/:\d+$/, "");
+  return (
+    hostname === "localhost" ||
+    /^[a-z0-9-]+(\.[a-z0-9-]+)*\.localhost$/.test(hostname) ||
+    isLoopbackIPv4(hostname)
+  );
+}
+
+/**
+ * True only when the connection arrived on a real direct local socket (Unix socket, Windows
+ * named pipe, or TCP loopback with a loopback Host header) and carries neither relay/external
+ * metadata nor reverse-proxy forwarding headers.
+ */
+export function isDirectLocalPeer(
+  requestMetadata: SocketRequestMetadata,
+  metadata: ExternalSocketMetadata | undefined,
+): boolean {
+  if (metadata !== undefined || !requestMetadata.hasRequest || requestMetadata.hasProxyHeaders) {
+    return false;
+  }
+  if (requestMetadata.isLocalIpc === true && !requestMetadata.remoteAddress) {
+    return !requestMetadata.host || isLoopbackHostHeader(requestMetadata.host);
+  }
+  if (!requestMetadata.remoteAddress || !isLoopbackAddress(requestMetadata.remoteAddress)) {
+    return false;
+  }
+  return Boolean(requestMetadata.host) && isLoopbackHostHeader(requestMetadata.host!);
 }
 
 function createWebSocketConnectionIdentity(
@@ -4678,6 +5061,7 @@ function createWebSocketConnectionIdentity(
     connectionId: `conn_${randomUUID().replaceAll("-", "")}`,
     transport: metadata?.transport ?? "direct",
     peer: resolveConnectionPeer(requestMetadata, metadata),
+    directLocal: isDirectLocalPeer(requestMetadata, metadata),
     browserOrigin: requestMetadata.origin !== undefined,
     ...(requestMetadata.host ? { host: requestMetadata.host } : {}),
     ...(requestMetadata.origin ? { origin: requestMetadata.origin } : {}),
@@ -4751,38 +5135,65 @@ function resolveConnectionPeer(
   return isLoopbackAddress(requestMetadata.remoteAddress) ? "loopback" : "external";
 }
 
+function isLoopbackIPv4(address: string): boolean {
+  return isIPv4(address) && address.startsWith("127.");
+}
+
 function isLoopbackAddress(address: string): boolean {
   const normalized = address.toLowerCase();
   if (normalized === "::1" || normalized === "0:0:0:0:0:0:0:1") return true;
-  const ipv4 = normalized.startsWith("::ffff:") ? normalized.slice("::ffff:".length) : normalized;
-  return ipv4.startsWith("127.");
+  if (normalized.startsWith("::ffff:")) {
+    return isLoopbackIPv4(normalized.slice("::ffff:".length));
+  }
+  return isLoopbackIPv4(normalized);
 }
 
-function extractSocketRequestMetadata(request: unknown): SocketRequestMetadata {
+function hasLocalIpcServerAddress(
+  socket: { server?: { address?: () => unknown } } | undefined,
+): boolean {
+  if (typeof socket?.server?.address !== "function") return false;
+  try {
+    const address = socket.server.address();
+    return typeof address === "string" && address.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function extractSocketRequestMetadata(request: unknown): SocketRequestMetadata {
   if (!request || typeof request !== "object") {
     return {};
   }
 
   const record = request as {
-    headers?: {
-      host?: unknown;
-      origin?: unknown;
-      "user-agent"?: unknown;
-    };
+    headers?: Record<string, unknown>;
     url?: unknown;
     socket?: {
       remoteAddress?: unknown;
+      server?: {
+        address?: () => unknown;
+      };
     };
   };
 
-  const host = typeof record.headers?.host === "string" ? record.headers.host : undefined;
-  const origin = typeof record.headers?.origin === "string" ? record.headers.origin : undefined;
-  const userAgent =
-    typeof record.headers?.["user-agent"] === "string" ? record.headers["user-agent"] : undefined;
+  const headers = record.headers;
+  const host = typeof headers?.host === "string" ? headers.host : undefined;
+  const origin = typeof headers?.origin === "string" ? headers.origin : undefined;
+  const userAgent = typeof headers?.["user-agent"] === "string" ? headers["user-agent"] : undefined;
+  const hasProxyHeaders =
+    headers !== undefined &&
+    typeof headers === "object" &&
+    Object.entries(headers).some(
+      ([key, value]) => value !== undefined && PROXY_FORWARDING_HEADERS.has(key.toLowerCase()),
+    );
   const remoteAddress =
     typeof record.socket?.remoteAddress === "string" ? record.socket.remoteAddress : undefined;
+  const isLocalIpc = hasLocalIpcServerAddress(record.socket);
 
   return {
+    hasRequest: true,
+    ...(hasProxyHeaders ? { hasProxyHeaders: true } : {}),
+    ...(isLocalIpc ? { isLocalIpc: true } : {}),
     ...(host ? { host } : {}),
     ...(origin ? { origin } : {}),
     ...(userAgent ? { userAgent } : {}),

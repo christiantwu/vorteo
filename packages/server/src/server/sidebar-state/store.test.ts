@@ -645,6 +645,7 @@ const SIDEBAR_KEYS_BEFORE_FOLDER_TREE = new Set([
 ]);
 const FOLDER_TREE_KEYS = [
   "folderPlaces",
+  "folderPlacesByServer",
   "startingPlaces",
   "folderForward",
   "treeFolders",
@@ -677,6 +678,7 @@ test("the startup clean-up keeps every folder-tree key as stored", async () => {
       "p:app": { serverId, path: "/projects/app" },
       fld_gone: { serverId, path: "/projects/gone" },
     },
+    folderPlacesByServer: { "p:app": { srv_other: { path: "/work/app" } } },
     startingPlaces: { [serverId]: { path: "/projects" }, srv_other: { path: "/work" } },
     folderForward: { fld_old: "p:app", fld_older: null },
     treeFolders: {
@@ -802,6 +804,10 @@ test("the first set-up of the folder sidebar keeps a dated copy of the file", as
     patch: { editId: "set-up-dev", createIfAbsent: { dev: setup("p:b") } },
   });
   expect(await copies()).toHaveLength(1);
+  // Moving projects into folders starts from a copy of the file as it is now.
+  const now = await readFile(file, "utf8");
+  const backup = await store.backUpBeforeProjects();
+  expect(await readFile(path.join(directory, backup!), "utf8")).toBe(now);
   const saved = await store.read();
   expect(Object.keys(saved.state?.treeFolders ?? {}).sort()).toEqual(["p:a", "p:b"]);
   expect(Object.keys(saved.state?.treeSetup ?? {}).sort()).toEqual(["dev", "host"]);

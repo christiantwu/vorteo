@@ -45,6 +45,10 @@ const patchedPackages = [
   // Web stylesheet batching (#609): the web/css/state and web/listener hunks rebuild the
   // stylesheet once per emitted change instead of once per restyled component. Drop them
   // at >= 3.8.0, which syncs changed classes instead of rebuilding the whole sheet.
+  // Text size changes on web: the utils hunks keep the update subscription of an element that
+  // combines two themed styles; 3.9.1 still drops it. The web/registry and web/shadowRegistry
+  // `source` hunks name a themed class by its style, so styles that only happen to hold equal
+  // values under one theme do not share a class. Keep them until upstream does the same.
   {
     nodeModulesPath: "node_modules/react-native-unistyles",
     patchPrefix: "react-native-unistyles+",
@@ -71,6 +75,8 @@ const patchedPackages = [
   // enableDismissOnClose=false that unmounts while presented still leaves the portal.
   // On web it also clips the sheet's container with `clip`, which focus cannot scroll, so a control
   // focused while the sheet slides in leaves the sheet at the bottom of the screen.
+  // A modal whose owner unmounts before its opening animation starts also leaves the portal. The
+  // library kept it, so it opened with nothing left to close it.
   // Also on web, a list the sheet holds keeps its place when a finger lifts, as it does on native.
   // The library sent it to its top, and the tap opened the row that landed under the finger.
   // Dimensions subscription cleanup: https://github.com/gorhom/react-native-bottom-sheet/issues/2734

@@ -16,27 +16,72 @@ export interface SidebarScrollableTarget {
 interface SidebarScrollTopState {
   scrolled: boolean;
   scrollToTop: (() => void) | null;
-  /** Brings the headings of the two thread sections to the top; null where nothing offers it. */
-  scrollToThreads: (() => void) | null;
-  /** True once the list has scrolled past its top block of page rows and global sections. */
+  /** True once the list has scrolled to the top of the Threads heading (past page rows and global sections). */
   pastTopBlock: boolean;
+  /**
+   * True once scrolling reaches the Active / All heading area (accounting for the sticky bar's own
+   * height so the sticky second-row shortcuts appear right above Active / All without waiting to
+   * scroll all the way past it).
+   */
+  stickyShortcutsVisible: boolean;
   setScrolled: (scrolled: boolean) => void;
   setScrollToTop: (fn: (() => void) | null) => void;
 }
 
+const DEFAULT_STICKY_SHORTCUTS_LEAD_PX = 40;
+
 // Kept outside the store so a scroll event only notifies subscribers when the answer changes.
-const topBlock = { end: 0, offset: 0 };
+const topBlock = { end: 0, offset: 0, shortcutsLead: DEFAULT_STICKY_SHORTCUTS_LEAD_PX };
 
 function syncPastTopBlock(): void {
   const pastTopBlock = topBlock.end > 0 && topBlock.offset >= topBlock.end;
-  if (useSidebarScrollTop.getState().pastTopBlock !== pastTopBlock) {
-    useSidebarScrollTop.setState({ pastTopBlock });
+  const shortcutsThreshold =
+    topBlock.end > 0
+      ? Math.max(
+          Math.min(topBlock.end, SCROLL_TOP_THRESHOLD_PX),
+          topBlock.end - topBlock.shortcutsLead,
+        )
+      : 0;
+  const stickyShortcutsVisible = topBlock.end > 0 && topBlock.offset >= shortcutsThreshold;
+  const current = useSidebarScrollTop.getState();
+  if (
+    current.pastTopBlock !== pastTopBlock ||
+    current.stickyShortcutsVisible !== stickyShortcutsVisible
+  ) {
+    useSidebarScrollTop.setState({ pastTopBlock, stickyShortcutsVisible });
   }
+}
+
+/** Reports the sticky shortcut bar's height so it appears as soon as scroll reaches Active / All. */
+export function reportSidebarStickyShortcutsLead(lead: number): void {
+  const next = Math.max(0, Math.round(lead));
+  if (topBlock.shortcutsLead === next) return;
+  topBlock.shortcutsLead = next;
+  syncPastTopBlock();
 }
 
 /** Reports where the scrolling top block ends, in the list's content coordinates; 0 clears it. */
 export function reportSidebarTopBlockEnd(end: number): void {
   topBlock.end = Math.max(0, end);
+  syncPastTopBlock();
+}
+
+/** Reads the top block's live layout boundary from a cached DOM node (used on mount and resize). */
+export function syncSidebarTopBlockFromElement(panel: HTMLElement | null): void {
+  if (!panel || !panel.isConnected) return;
+  topBlock.end = Math.max(0, panel.offsetTop + panel.offsetHeight);
+  syncPastTopBlock();
+}
+
+/** Fast scroll-offset update without any DOM measurement; falls back to measuring only if end was 0. */
+export function reportSidebarScrollOffsetFromNode(
+  scroller: HTMLElement,
+  panel: HTMLElement | null,
+): void {
+  if (topBlock.end === 0 && panel?.isConnected) {
+    topBlock.end = Math.max(0, panel.offsetTop + panel.offsetHeight);
+  }
+  topBlock.offset = scroller.scrollTop;
   syncPastTopBlock();
 }
 
@@ -52,8 +97,8 @@ function reportSidebarScrollOffset(offset: number): void {
 export const useSidebarScrollTop = create<SidebarScrollTopState>((set) => ({
   scrolled: false,
   scrollToTop: null,
-  scrollToThreads: null,
   pastTopBlock: false,
+  stickyShortcutsVisible: false,
   setScrolled: (scrolled) => set((state) => (state.scrolled === scrolled ? state : { scrolled })),
   setScrollToTop: (scrollToTop) =>
     set((state) => (state.scrollToTop === scrollToTop ? state : { scrollToTop })),

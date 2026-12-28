@@ -5,7 +5,6 @@ import { seedWorkspace, type SeedDaemonClient } from "../support/helpers/seed-cl
 import { getServerId } from "../support/helpers/server-id";
 import { observeTimelineSubscriptions } from "../support/helpers/timeline-delivery";
 import { waitForWorkspaceTabsVisible } from "../support/helpers/workspace-tabs";
-import { selectWorkspaceInSidebar } from "../support/helpers/sidebar";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { runWorkspaceActionFromCommandCenter } from "../support/helpers/command-center-workspace-actions";
 import {
@@ -14,9 +13,13 @@ import {
   expectTurnCopyButton,
 } from "../support/helpers/agent-stream";
 import {
+  connectionToast,
   expectReconnectingToastGone,
   expectReconnectingToastVisible,
 } from "../support/helpers/workspace-ui";
+
+// The folder sidebar lists every chat; test hosts turn it off by default.
+test.use({ e2eDaemonConfig: { version: 1, daemon: { threadFolders: true } } });
 
 interface ViewedTimelineScenario {
   client: SeedDaemonClient;
@@ -117,8 +120,42 @@ async function openAgent(
   await waitForWorkspaceTabsVisible(page);
 }
 
+// Sidebar rows carry the same title, so address the chat by its tab.
+function agentTab(page: Page, title: string) {
+  return page
+    .getByTestId("workspace-tabs-row")
+    .getByRole("button", { name: title, exact: true })
+    .filter({ visible: true });
+}
+
+/** Opens a chat from its tab or, without one on screen, from the sidebar. */
 async function selectAgent(page: Page, title: string) {
-  await page.getByRole("button", { name: title, exact: true }).click();
+  const inSidebar = page
+    .getByTestId("floating-sidebar")
+    .getByText(title, { exact: true })
+    .filter({ visible: true });
+  await expect(agentTab(page, title).or(inSidebar).first()).toBeVisible();
+  const tab = agentTab(page, title);
+  await ((await tab.count()) ? tab : inSidebar.first()).click();
+  await expect(tab).toHaveAttribute("aria-selected", "true");
+}
+
+/** Opens chats as tabs of one layout, as their links do; the sidebar gives each a view of its own. */
+async function openAsTabs(
+  page: Page,
+  chats: readonly { workspaceId: string; agentId: string; title: string }[],
+) {
+  for (const chat of chats) {
+    await openAgent(page, chat, chat.agentId);
+    await expect(agentTab(page, chat.title)).toHaveAttribute("aria-selected", "true");
+  }
+}
+
+function viewedChats({ workspaceId, firstAgentId, secondAgentId }: ViewedTimelineScenario) {
+  return [
+    { workspaceId, agentId: firstAgentId, title: "First viewed chat" },
+    { workspaceId, agentId: secondAgentId, title: "Second viewed chat" },
+  ];
 }
 
 // Since 471d7f22a every client shows transport failures as the connection toast, so a fork
@@ -133,35 +170,37 @@ async function expectForkFailureWithoutOverlappingStatus(page: Page) {
   await expect(page.getByRole("alert").filter({ hasText: "Transport not connected" })).toHaveCount(
     0,
   );
-  await expect(page.getByRole("alert")).toHaveCount(1);
+  // The message queue reports a request the lost connection cut off inside its own card.
+  const alertOutsideQueue = page
+    .getByRole("alert")
+    .and(page.locator(':not([data-testid="shared-message-queue"] *)'));
+  await expect(alertOutsideQueue).toHaveCount(0);
+  await expect(connectionToast(page, "Reconnecting host")).toHaveCount(1);
   await expectReconnectingToastVisible(page);
   await expectContinuousToast();
 }
 
 async function observeToastReplacement(page: Page) {
-  const observation = await page
-    .getByRole("alert")
-    .filter({ hasText: "Reconnecting host" })
-    .evaluateHandle((toast) => {
-      const frames: Array<{ connected: boolean; opacity: number; transform: string }> = [];
-      let frame = 0;
-      const sample = () => {
-        const style = getComputedStyle(toast);
-        frames.push({
-          connected: toast.isConnected,
-          opacity: Number(style.opacity),
-          transform: style.transform,
-        });
-        frame = requestAnimationFrame(sample);
-      };
-      sample();
-      return {
-        stop() {
-          cancelAnimationFrame(frame);
-          return frames;
-        },
-      };
-    });
+  const observation = await connectionToast(page, "Reconnecting host").evaluateHandle((toast) => {
+    const frames: Array<{ connected: boolean; opacity: number; transform: string }> = [];
+    let frame = 0;
+    const sample = () => {
+      const style = getComputedStyle(toast);
+      frames.push({
+        connected: toast.isConnected,
+        opacity: Number(style.opacity),
+        transform: style.transform,
+      });
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    return {
+      stop() {
+        cancelAnimationFrame(frame);
+        return frames;
+      },
+    };
+  });
   return async () => {
     const frames = await observation.evaluate((recorder) => recorder.stop());
     await observation.dispose();
@@ -209,7 +248,7 @@ async function startVisibleTurn(
 }
 
 async function expectAgentConsistentlyIdle(page: Page, title: string): Promise<void> {
-  const tab = page.getByRole("button", { name: title, exact: true });
+  const tab = agentTab(page, title);
   await expect(tab.locator('[data-status-bucket="running"]')).toHaveCount(0);
   await expectAgentIdle(page);
   await expect(page.getByTestId("turn-working-indicator")).toHaveCount(0);
@@ -242,11 +281,17 @@ async function openSevenChats(page: Page, scenario: ViewedTimelineScenario) {
       }),
     );
   }
-  await openAgent(page, scenario, scenario.firstAgentId);
-  await selectAgent(page, "Second viewed chat");
-  for (let index = 0; index < additional.length; index += 1) {
-    await selectAgent(page, `Additional chat ${index + 1}`);
-  }
+  const chats = [
+    ...viewedChats(scenario),
+    ...additional.map((agent, index) => ({
+      workspaceId: scenario.workspaceId,
+      agentId: agent.id,
+      title: `Additional chat ${index + 1}`,
+    })),
+  ];
+  await openAsTabs(page, chats);
+  // Each link loads the page again, so visit every tab to open all seven in one session.
+  for (const chat of chats) await selectAgent(page, chat.title);
   await subscriptions.waitForSubscribedAgents([
     scenario.firstAgentId,
     scenario.secondAgentId,
@@ -256,7 +301,7 @@ async function openSevenChats(page: Page, scenario: ViewedTimelineScenario) {
 
 async function expectCurrentChatWithoutCatchUp(page: Page, message: string) {
   await expect(page.getByText(message, { exact: true })).toBeVisible();
-  await expect(page.getByRole("alert").filter({ hasText: "Updating messages" })).toHaveCount(0);
+  await expect(connectionToast(page, "Updating messages")).toHaveCount(0);
 }
 
 test.describe("Viewed agent timelines", () => {
@@ -265,15 +310,7 @@ test.describe("Viewed agent timelines", () => {
     const subscriptions = observeTimelineSubscriptions(page);
     const scenario = await seedRestoredLayoutScenario();
     try {
-      // One document load, then sidebar and tab clicks — the way a user reaches these chats.
-      // A `page.goto` per chat would restart the app and empty the session's set each time.
-      const [first, second, third, fourth] = scenario.chats;
-      await openAgent(page, first!, first!.agentId);
-      await selectAgent(page, second!.title);
-      await selectWorkspaceInSidebar(page, third!.workspaceId);
-      await selectAgent(page, third!.title);
-      await selectAgent(page, fourth!.title);
-      await subscriptions.waitForSubscribedAgents(scenario.chats.map((chat) => chat.agentId));
+      await openAsTabs(page, scenario.chats);
 
       // Relaunch. Layout comes back from disk carrying a tab for every chat above; only the
       // one on screen may be subscribed, because subscribing resumes the agent on the daemon.
@@ -282,11 +319,8 @@ test.describe("Viewed agent timelines", () => {
       subscriptions.reset();
       await page.reload();
       await waitForWorkspaceTabsVisible(page);
-      await expect(page.getByRole("button", { name: restored.title, exact: true })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
-      await expect(page.getByRole("button", { name: sibling.title, exact: true })).toBeVisible();
+      await expect(agentTab(page, restored.title)).toHaveAttribute("aria-selected", "true");
+      await expect(agentTab(page, sibling.title)).toBeVisible();
       await subscriptions.waitForSubscribedAgents([restored.agentId]);
 
       // Opening the restored sibling is what adds it, and it adds only itself.
@@ -298,6 +332,8 @@ test.describe("Viewed agent timelines", () => {
   });
 
   test("open chats stay current after switching beyond five agents", async ({ page }) => {
+    // Seven page loads, one for each chat's link.
+    test.setTimeout(240_000);
     await withViewedTimelineScenario(async (scenario) => {
       await openSevenChats(page, scenario);
       await commitMessage(scenario, scenario.firstAgentId, "Current after seven open chats.");
@@ -365,22 +401,16 @@ test.describe("Viewed agent timelines", () => {
     const scenario = await seedViewedTimelineScenario();
     try {
       await enableMoveTabShortcut(page);
-      await openAgent(page, scenario, scenario.firstAgentId);
+      await openAsTabs(page, viewedChats(scenario));
       await runWorkspaceActionFromCommandCenter(page, "Split pane right");
       await selectAgent(page, "Second viewed chat");
       await moveActiveTabRight(page);
-      await expect(
-        page.getByRole("button", { name: "First viewed chat", exact: true }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", { name: "Second viewed chat", exact: true }),
-      ).toBeVisible();
+      await expect(agentTab(page, "First viewed chat")).toBeVisible();
+      await expect(agentTab(page, "Second viewed chat")).toBeVisible();
       await expect(page.getByRole("textbox", { name: "Message agent..." })).toHaveCount(2);
       await commitMessage(scenario, scenario.firstAgentId, "First visible pane update.");
       await expect(page.getByText("First visible pane update.", { exact: true })).toBeVisible();
-      await expect(
-        page.getByRole("button", { name: "Second viewed chat", exact: true }),
-      ).toBeVisible();
+      await expect(agentTab(page, "Second viewed chat")).toBeVisible();
     } finally {
       await scenario.cleanup();
     }
@@ -398,10 +428,7 @@ test.describe("Viewed agent timelines", () => {
         exact: true,
       });
       await expect(previousMessage).toBeVisible();
-      await expect(page.getByRole("button", { name: "First viewed chat" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      await expect(agentTab(page, "First viewed chat")).toHaveAttribute("aria-selected", "true");
       await gate.drop();
       await gate.waitForBlockedConnection();
       await expectReconnectingToastVisible(page);
@@ -418,7 +445,7 @@ test.describe("Viewed agent timelines", () => {
       gate.restore();
       await gate.waitForHeldTimelineResponse();
       await expectReconnectingToastGone(page);
-      await expect(page.getByRole("alert").filter({ hasText: "Updating messages" })).toBeVisible();
+      await expect(connectionToast(page, "Updating messages")).toBeVisible();
       await expect(
         page.getByTestId("app-toast-message").filter({ hasText: "Updating messages" }),
       ).toBeVisible();
@@ -427,7 +454,7 @@ test.describe("Viewed agent timelines", () => {
       await expectContinuousToast();
       await page.screenshot({ path: testInfo.outputPath("updating-chat.png") });
       gate.releaseHeldTimelineResponses();
-      await expect(page.getByRole("alert").filter({ hasText: "Updating messages" })).toHaveCount(0);
+      await expect(connectionToast(page, "Updating messages")).toHaveCount(0);
       const recoveredMessage = page.getByText("Committed while the chat reconnects.", {
         exact: true,
       });
@@ -443,16 +470,21 @@ test.describe("Viewed agent timelines", () => {
     const gate = await installDaemonWebSocketGate(page);
     const scenario = await seedViewedTimelineScenario();
     try {
-      await openAgent(page, scenario, scenario.firstAgentId);
-      await selectAgent(page, "Second viewed chat");
+      await openAsTabs(page, viewedChats(scenario));
       await expect(page.getByRole("textbox", { name: "Message agent..." })).toBeVisible();
       await selectAgent(page, "First viewed chat");
       await gate.drop();
       await gate.waitForBlockedConnection();
       await expectReconnectingToastVisible(page);
 
+      // The first switch after the drop draws the notice again, some frames after the page.
       await selectAgent(page, "Second viewed chat");
-      await expectReconnectingToastVisible(page, { timeout: 500 });
+      await expectReconnectingToastVisible(page, { timeout: 2_000 });
+      // From then on it stays through every switch.
+      for (const title of ["First viewed chat", "Second viewed chat"]) {
+        await selectAgent(page, title);
+        await expectReconnectingToastVisible(page, { timeout: 500 });
+      }
     } finally {
       gate.restore();
       await scenario.cleanup();

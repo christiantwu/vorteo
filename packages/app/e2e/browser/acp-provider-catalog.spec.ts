@@ -167,13 +167,13 @@ test("unsupported host asks for an update without writing Hoplite config", async
     const viewport = page.viewportSize();
     if (!viewport) throw new Error("Expected a fixed browser viewport");
     // Match the app compact form-factor boundary; exercise each layout through its real entry.
-    if (viewport.width < 500) {
+    if (viewport.width < 640) {
       await openCompactSettings(page, buildOpenProjectRoute());
     } else {
       await openSettings(page);
     }
     await openSettingsHost(page, outdatedDaemon.serverId);
-    if (viewport.width < 500) {
+    if (viewport.width < 640) {
       await goBackInSettings(page);
       await expect(page.getByTestId("settings-sidebar")).toBeVisible();
     }

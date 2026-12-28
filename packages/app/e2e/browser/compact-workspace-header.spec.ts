@@ -18,10 +18,11 @@ import {
 
 const labels = {
   long: {
+    thread: "header-thread-with-a-very-long-release-and-investigation-name",
     title: "workspace-with-a-very-long-release-and-investigation-name",
     project: "project-with-a-very-long-customer-integration-name",
   },
-  short: { title: "main", project: "Paseo" },
+  short: { thread: "Header check", title: "main", project: "Paseo" },
 };
 
 async function openNamedWorkspace(page: Page, names: typeof labels.long) {
@@ -32,17 +33,18 @@ async function openNamedWorkspace(page: Page, names: typeof labels.long) {
       provider: "mock",
       cwd: workspace.repoPath,
       workspaceId: workspace.workspaceId,
-      title: "Header layout check",
+      title: names.thread,
       modeId: "load-test",
       model: "e2e-fast-stream",
     });
     await openAgentRoute(page, { workspaceId: workspace.workspaceId, agentId: agent.id });
-    await expect(page.getByTestId("workspace-header-open-tab")).toHaveText("Header layout check");
-    await expect(page.getByTestId("workspace-header-title")).toHaveText(names.title);
-    await expect(page.getByTestId("workspace-header-subtitle")).toHaveText(names.project);
+    // Standard themes use a single-row mobile header showing only the open thread name and no tools button.
+    await expect(page.getByTestId("workspace-header-open-tab")).toHaveText(names.thread);
+    await expect(page.getByTestId("workspace-header-subtitle")).toHaveCount(0);
+    await expect(page.getByTestId("phone-tools-button")).toHaveCount(0);
     await expect(
       page.getByTestId(`host-badge-${getServerId()}`).filter({ visible: true }),
-    ).toHaveCount(1);
+    ).toHaveCount(0);
     return workspace;
   } catch (error) {
     await workspace.cleanup();
@@ -52,50 +54,32 @@ async function openNamedWorkspace(page: Page, names: typeof labels.long) {
 
 async function expectHeaderContentsFit(page: Page, info: TestInfo, long: boolean) {
   const menu = page.getByTestId("menu-button").filter({ visible: true });
-  const thread = page.getByTestId("workspace-header-open-tab-clip");
-  const title = page.getByTestId("workspace-header-title");
-  const project = page.getByTestId("workspace-header-subtitle");
-  const badge = page.getByTestId(`host-badge-${getServerId()}`).filter({ visible: true });
-  const trigger = page.getByRole("button", { name: /Switch tabs/ });
+  const threadClip = page.getByTestId("workspace-header-open-tab-clip");
+  const thread = page.getByTestId("workspace-header-open-tab");
+  const trigger = page
+    .getByTestId("workspace-header-menu-trigger")
+    .filter({ visible: true })
+    .first();
   const measure = async () => ({
     menu: await menu.boundingBox(),
+    threadClip: await threadClip.boundingBox(),
     thread: await thread.boundingBox(),
-    title: await title.boundingBox(),
-    project: await project.boundingBox(),
-    badge: await badge.boundingBox(),
-    icon: await badge.locator("svg").boundingBox(),
     trigger: await trigger.boundingBox(),
-    titleTruncated: await title.evaluate((el) => el.scrollWidth > el.clientWidth),
-    projectTruncated: await project.evaluate((el) => el.scrollWidth > el.clientWidth),
+    threadTruncated: await thread.evaluate(
+      (el) => el.scrollWidth > (el.parentElement?.clientWidth ?? el.clientWidth),
+    ),
   });
   await page.screenshot({ path: info.outputPath("header.png") });
   await expect(async () => {
     const bounds = await measure();
     expect(bounds.menu).not.toBeNull();
+    expect(bounds.threadClip).not.toBeNull();
     expect(bounds.thread).not.toBeNull();
-    expect(bounds.title).not.toBeNull();
-    expect(bounds.project).not.toBeNull();
-    expect(bounds.badge).not.toBeNull();
-    expect(bounds.icon).not.toBeNull();
     expect(bounds.trigger).not.toBeNull();
-    // The labels sit between the menu button and the actions without overlapping either.
-    expect(bounds.title!.x).toBeGreaterThan(bounds.menu!.x + bounds.menu!.width);
-    expect(bounds.project!.x).toBeGreaterThan(bounds.title!.x + bounds.title!.width);
-    for (const box of [
-      bounds.thread!,
-      bounds.title!,
-      bounds.project!,
-      bounds.badge!,
-      bounds.icon!,
-    ]) {
-      expect(box.x + box.width).toBeLessThan(bounds.trigger!.x);
-    }
-    expect(bounds.project!.width).toBeGreaterThan(20);
-    // Long labels truncate instead of squeezing the host icon.
-    expect(bounds.icon!.width).toBe(bounds.icon!.height);
-    expect(bounds.badge!.x).toBeGreaterThan(bounds.project!.x + bounds.project!.width);
-    expect(bounds.titleTruncated).toBe(long);
-    expect(bounds.projectTruncated).toBe(long);
+    // The single-row thread title sits between the menu button and the actions without overlapping either.
+    expect(bounds.threadClip!.x).toBeGreaterThan(bounds.menu!.x + bounds.menu!.width);
+    expect(bounds.threadClip!.x + bounds.threadClip!.width).toBeLessThan(bounds.trigger!.x);
+    expect(bounds.threadTruncated).toBe(long);
   }).toPass({ timeout: 5_000 });
   await info.attach("header-bounds", {
     body: JSON.stringify(await measure(), null, 2),
@@ -138,7 +122,7 @@ async function openWorkspaceWithScripts(page: Page) {
       provider: "mock",
       cwd: workspace.repoPath,
       workspaceId: workspace.workspaceId,
-      title: "Scripts menu check",
+      title: "Menu check",
       modeId: "load-test",
       model: "e2e-fast-stream",
     });

@@ -9,6 +9,7 @@ import {
   clickReloadProjectSettings,
   clickRetryProjectSettingsSave,
   clickSaveProjectSettings,
+  closeProjectSettings,
   commitPaseoConfig,
   corruptPaseoConfig,
   editWorktreeSetup,
@@ -38,22 +39,21 @@ import {
   openProjectEditSheet,
   openProjectSettings,
   openProjects,
-  projectsListUrl,
   removeProjectScript,
   restorePaseoConfig,
-  returnToProjectsList,
   saveProjectEdits,
   unblockPaseoConfigWrites,
 } from "../support/helpers/project-settings";
 import { gotoAppShell } from "../support/helpers/app";
-import { openCompactSettings, revealSettingsLocation } from "../support/helpers/settings";
+import { expectAppRoute } from "../support/helpers/route-assertions";
+import { openMobileAgentSidebar } from "../support/helpers/sidebar";
 import {
   addProjectFlowInput,
   chooseAddProjectMethod,
   openAddProjectFlow,
 } from "../support/helpers/add-project-flow";
 import { createTempGitRepo } from "../support/helpers/workspace";
-import { buildOpenProjectRoute, buildSettingsRoute } from "@/utils/host-routes";
+import { buildOpenProjectRoute } from "@/utils/host-routes";
 
 const updatedSetup = ["npm install", "npm run build"];
 
@@ -167,6 +167,11 @@ async function addProjectFromSidebar(page: Page, projectPath: string): Promise<s
 
   const input = addProjectFlowInput(page);
   await input.fill(projectPath);
+  // Enter does nothing until the browser has read the typed folder.
+  await expect(
+    page.getByTestId("add-project-flow-results").getByRole("button", { name: /^Open / }),
+  ).toContainText(path.basename(projectPath));
+  await expect(page.getByTestId("add-project-flow-loading")).toHaveCount(0);
   await page.keyboard.press("Enter");
 
   const projectRow = page
@@ -239,13 +244,13 @@ test.describe("Projects settings", () => {
     await expectUncommittedSetupWarning(page);
 
     commitPaseoConfig(editableProject.path);
-    await returnToProjectsList(page);
+    await closeProjectSettings(page);
     await openProjectSettings(page, editableProject.name);
     await expectNoUncommittedSetupWarning(page);
 
     await test.step("navigation stays inside the selected host", async () => {
       await expectProjectHostContextHidden(page);
-      await returnToProjectsList(page);
+      await closeProjectSettings(page);
       await openProjectSettings(page, editableProject.name);
       await expectProjectSettingsHistoryRoundTrip(page, editableProject.name);
     });
@@ -333,21 +338,16 @@ test.describe("Projects settings", () => {
 test.describe("Projects settings — compact navigation", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
-  test("project Back returns through Projects and Settings without reopening the project", async ({
+  test("closing a project's settings returns to where they were opened", async ({
     page,
     editableProject,
   }) => {
     await gotoAppShell(page);
-    await openCompactSettings(page, buildOpenProjectRoute());
-    await revealSettingsLocation(page, "projects");
-    await expect(page).toHaveURL(projectsListUrl());
-
+    await expectAppRoute(page, buildOpenProjectRoute(), { timeout: 15_000 });
+    await openMobileAgentSidebar(page);
     await openProjectSettings(page, editableProject.name);
-    await returnToProjectsList(page);
-
-    await page.getByRole("button", { name: "Back", exact: true }).click();
-    await expect(page).toHaveURL(buildSettingsRoute());
-    await expect(page.getByTestId("settings-sidebar")).toBeVisible();
+    await closeProjectSettings(page);
+    await expectAppRoute(page, buildOpenProjectRoute());
   });
 });
 

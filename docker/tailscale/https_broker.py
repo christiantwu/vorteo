@@ -106,11 +106,21 @@ def safe_read(path, limit=65536):
         os.close(fd)
 
 
+def read_first(path, names):
+    """The first of these files that exists. The daemon uses vorteo.json whole, else paseo.json."""
+    for name in names[:-1]:
+        try:
+            return safe_read(path / name)
+        except FileNotFoundError:
+            pass
+    return safe_read(path / names[-1])
+
+
 def project_config(path):
-    """paseo.json with paseo.local.json script entries merged over it, as the daemon runs it."""
-    cfg = safe_read(path / 'paseo.json')
+    """The project file with the local file's script entries merged over it, as the daemon runs it."""
+    cfg = read_first(path, ('vorteo.json', 'paseo.json'))
     try:
-        local = safe_read(path / 'paseo.local.json')
+        local = read_first(path, ('vorteo.local.json', 'paseo.local.json'))
     except FileNotFoundError:
         return cfg
     overrides = local.get('scripts') if isinstance(local, dict) else None
@@ -461,6 +471,8 @@ if(fs.existsSync(markerFile)){
   if(fs.realpathSync(entry)!==entry)process.exit(1);
   node=exe(owner);
 }
+// The supervisor starts its worker bare, or with the one memory limit it computes in this container.
+const heapLimit='--max-old-space-size='+Math.min(12288,Math.floor(Math.min(require('node:os').totalmem(),process.constrainedMemory?.()||Infinity)/4/1048576));
 for(const pid of fs.readdirSync('/proc').filter(p=>/^\d+$/.test(p))){
   try{
     const ticks=start(pid);
@@ -471,6 +483,7 @@ for(const pid of fs.readdirSync('/proc').filter(p=>/^\d+$/.test(p))){
     if(marker){
       if(parent!==owner)continue;
       const argv=fs.readFileSync(`/proc/${pid}/cmdline`,'utf8').split('\0');
+      if(argv.length===4&&argv[1]===heapLimit)argv.splice(1,1);
       if(argv.pop()!==''||argv.length!==2||argv[1]!==entry||fs.realpathSync(argv[0])!==node||exe(pid)!==node)continue;
     }else if(!/^Name:\s+Paseo Daemon$/m.test(status)||(Number(pid)!==owner&&parent!==owner))continue;
     found.push({pid,ticks,value:`${boot}:${pid}:${ticks}`});

@@ -8,7 +8,11 @@ import { WorkspaceStatusLine } from "./factory-status";
 import { useTranslation } from "react-i18next";
 import { useProjectFactory } from "./factory-instructions";
 import { isSystemFactoryRole } from "@/workspace/lifecycle/system-workspace";
-import { SIDEBAR_OPTIONAL_MARKS_WIDTH, useSidebarWidth } from "./sidebar-width";
+import {
+  SIDEBAR_OPTIONAL_MARKS_WIDTH,
+  useShowSidebarTasksFlower,
+  useSidebarWidth,
+} from "./sidebar-width";
 import { WorkspaceLifecycleIndicators } from "@/workspace/lifecycle/indicators";
 import {
   ExecutionEnvironmentIcon,
@@ -20,14 +24,17 @@ import {
   useWorkspaceChecklistProgress,
 } from "@/task-checklist/workspace-progress";
 import { ReviewWaitIndicator } from "@/task-checklist/review-wait-indicator";
-import { useWorkspaceStatusState } from "@/workspace-status/use-workspace-status-state";
+import {
+  useWorkspaceNamedState,
+  useWorkspaceStatusState,
+} from "@/workspace-status/use-workspace-status-state";
 import type { SidebarStatusKeyState } from "@/utils/sidebar-agent-state";
 import { WorkspaceQueueCount } from "@/message-queue/workspace-queue-count";
 import { WorkspaceOpenQuestionCount } from "@/open-questions/workspace-count";
 import { WorkspaceSubagentCount } from "@/subagents/workspace-count";
 
 import { memo, useContext, useMemo, useState, type ReactElement, type ReactNode } from "react";
-import { Text, View } from "react-native";
+import { Text, View, type ViewStyle } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { Pin } from "lucide-react-native";
 import { sidebarIndent } from "@/components/sidebar/indent";
@@ -48,6 +55,8 @@ import {
 } from "@/components/sidebar/workspace-trailing";
 import { useAppSettings } from "@/hooks/use-settings";
 import { densityIconBox } from "@/styles/density";
+import { isWeb } from "@/constants/platform";
+import { LIST_ROW_ICON_TEXT_GAP } from "@/styles/list-row-metrics";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { ICON_SIZE, type Theme } from "@/styles/theme";
 import { shouldRenderSyncedStatusLoader } from "@/utils/status-loader";
@@ -77,10 +86,7 @@ import {
   useSidebarWorkspaceBudget,
   useWorkspaceRowMode,
 } from "./workspace-row-budget";
-import {
-  SidebarWorkspaceFlexibleDetail,
-  SidebarWorkspaceTrailingMarks,
-} from "./workspace-menu-reveal";
+import { SidebarWorkspaceTrailingMarks } from "./workspace-menu-reveal";
 
 export { SIDEBAR_WORKSPACE_HOVER_GROUP, SIDEBAR_CALM_OPACITY } from "./row-tone";
 export {
@@ -89,7 +95,12 @@ export {
 } from "./workspace-menu-reveal";
 
 /** Rows stay at full strength only when they want the owner's eye. */
-const ATTENTION_BUCKETS = new Set<SidebarStatusKeyState>(["needs_input", "attention", "failed"]);
+const ATTENTION_BUCKETS = new Set<SidebarStatusKeyState>([
+  "needs_input",
+  "attention",
+  "failed",
+  "stalled",
+]);
 
 /**
  * The sidebar's calm look: a row that is not open, not hovered and not asking for anything
@@ -159,12 +170,14 @@ export function SidebarWorkspaceRowFrame({
   } = useAppSettings();
   const service = selectWorkspaceServiceSummary(workspace.scripts);
   const optional = width >= SIDEBAR_OPTIONAL_MARKS_WIDTH;
+  const showFlower = useShowSidebarTasksFlower();
   const checklist = useWorkspaceChecklistProgress(
     workspace.serverId,
     workspace.workspaceId,
     sidebarRowItems.activityBadges,
   );
-  const checklistShown = sidebarRowItems.activityBadges && checklist && checklist.total > 0;
+  const checklistShown =
+    sidebarRowItems.activityBadges && showFlower && checklist && checklist.total > 0;
   const optionalWidth = optional ? [service, checklistShown].filter(Boolean).length * 24 : 0;
   const depth = rootDepth.logical + indentLevel;
   const layout = useMemo(
@@ -295,10 +308,21 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
   const installedEnvironment = useHasExecutionEnvironment(workspace.serverId);
   const width = useSidebarWidth();
   // Bright text and icons mean something to review, so hover never brightens a row.
-  const calm = isSidebarRowCalm({ selected, hovered: false, bucket: workspace.statusBucket });
+  const namedState = useWorkspaceNamedState(workspace);
+  const calm = isSidebarRowCalm({ selected, hovered: false, bucket: namedState });
   const layout = useSidebarWorkspaceBudget()?.layout;
   const titleWidth = layout?.titleWidth ?? 48;
   const titleGap = layout && inlineUnistylesStyle({ gap: layout.titleGap });
+  const reservedTitleWidth = titleWidth + (layout?.titleGap ?? LIST_ROW_ICON_TEXT_GAP);
+  const rowRightStyle = useMemo(
+    () => [
+      sidebarWorkspaceRowStyles.rowRight,
+      styles.alignedActions,
+      // Beside a long title the counts keep their width until the title is down to its minimum.
+      isWeb && inlineUnistylesStyle({ maxWidth: webCalc(`100% - ${reservedTitleWidth}px`) }),
+    ],
+    [reservedTitleWidth],
+  );
   // Thread rows as marks also fade a long Space name at its edge instead of an ellipsis.
   const fadeTitle = useLayoutSetting("sidebarRows") === "mark";
   const workspaceBranchTitleClipStyle = useMemo(
@@ -360,9 +384,7 @@ export const SidebarWorkspaceRowContent = memo(function SidebarWorkspaceRowConte
                   {workspaceLabel}
                 </Text>
               )}
-              <View style={[sidebarWorkspaceRowStyles.rowRight, styles.alignedActions]}>
-                {children}
-              </View>
+              <View style={rowRightStyle}>{children}</View>
             </View>
             <WorkspaceStatusLine workspace={workspace} enabled={workspaceStatusLine === "always"} />
             <WorkspaceMetaRow
@@ -742,6 +764,7 @@ export function SidebarWorkspaceTrailingDetails({
     settings: { sidebarRowItems },
   } = useAppSettings();
   const width = useSidebarWidth();
+  const showFlower = useShowSidebarTasksFlower();
   const budget = useSidebarWorkspaceBudget();
   const layout = budget?.layout;
   const pin = layout?.info.pin ?? showPinMarker;
@@ -785,7 +808,7 @@ export function SidebarWorkspaceTrailingDetails({
     return (
       <>
         {service ? <ServiceItem summary={service} iconOnly /> : null}
-        {activityBadges && checklist ? (
+        {activityBadges && showFlower && checklist ? (
           <WorkspaceChecklistProgress
             serverId={serverId}
             workspaceId={workspaceId}
@@ -794,7 +817,7 @@ export function SidebarWorkspaceTrailingDetails({
         ) : null}
       </>
     );
-  }, [activityBadges, checklist, scripts, serverId, showOptionalMarks, workspaceId]);
+  }, [activityBadges, checklist, scripts, serverId, showFlower, showOptionalMarks, workspaceId]);
 
   return (
     <SidebarWorkspaceTrailingMarks
@@ -833,11 +856,15 @@ export function SidebarWorkspaceTrailingActionBase({
   const lit = useSidebarRowTone() === "lit";
   if (presentation === "absent") return null;
   return (
-    <SidebarWorkspaceFlexibleDetail
-      style={[lit && styles.litIcon, presentation === "hidden" && sidebarWorkspaceRowStyles.hidden]}
+    <View
+      style={[
+        styles.trailingContent,
+        lit && styles.litIcon,
+        presentation === "hidden" && sidebarWorkspaceRowStyles.hidden,
+      ]}
     >
       {children}
-    </SidebarWorkspaceFlexibleDetail>
+    </View>
   );
 }
 
@@ -865,12 +892,20 @@ function FactoryReviewBadge() {
   );
 }
 
+/** Browsers accept `calc()` for a width, which React Native's types leave out. */
+function webCalc(expression: string) {
+  return `calc(${expression})` as unknown as ViewStyle["maxWidth"];
+}
+
 // The status dot centres on the title's first line, so both share its line height.
 const TITLE_LINE_HEIGHT = 20;
 
 const styles = StyleSheet.create((theme) => ({
   alignedRow: { alignItems: "center" },
   alignedActions: { alignItems: "center", gap: 4 },
+  // Counts and last activity. On web the labels and then the title give up space first; these clip
+  // last, before a control is pushed out.
+  trailingContent: { flexShrink: isWeb ? 1 : 1000, minWidth: 0, overflow: "hidden" },
   fixedMark: { width: SIDEBAR_TRAILING_ICON_SLOT, flexShrink: 0, alignItems: "center" },
   serviceSlot: {
     alignItems: "center",

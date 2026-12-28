@@ -192,20 +192,22 @@ function BackButton({ onBack }: { onBack?: () => void }) {
 }
 
 const styles = StyleSheet.create((theme) => ({
+  // Standard themes keep tight horizontal margins matching the 3px top/bottom inset so the
+  // Vorteo logo and ⋮ sit close to the edges; Strata keeps its wider inset.
   root: {
-    paddingHorizontal: theme.spacing[3],
+    paddingHorizontal: theme.docked ? theme.spacing[3] : theme.spacing[1],
   },
   // The same surface and divider as the open sidebar's toolbar.
   surface: {
     backgroundColor: theme.colors.surfaceWorkspace,
-    borderBottomWidth: 1,
+    borderBottomWidth: theme.docked ? 1 : 0,
     borderBottomColor: theme.colors.divider,
   },
   row: {
     height: HEADER_INNER_HEIGHT_MOBILE,
     flexDirection: "row",
     alignItems: "center",
-    gap: theme.spacing[2],
+    gap: theme.docked ? theme.spacing[2] : theme.spacing[1],
   },
   titleGroup: {
     flex: 1,

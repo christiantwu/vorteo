@@ -28,27 +28,39 @@ import { isConnectionError, toErrorMessage } from "@/utils/error-messages";
 import { useReportActionError } from "@/hooks/use-action-error";
 import { openSharedSkillForm } from "./shared-form-model";
 
-function useSharedSkillForm(skill?: InstallationSkill) {
-  const { save } = useInstallationSettings();
+type SharedSkillFormModel = ReturnType<typeof openSharedSkillForm>;
+interface OpenSkillForm {
+  skill?: InstallationSkill;
+  model: SharedSkillFormModel;
+}
+
+/**
+ * The open form belongs to the catalog, not to its dialog. Locking hides the dialog, with the
+ * package under review; the draft must be there again when owner access returns. Saving sends the
+ * ordinary settings request, which the server authorizes.
+ */
+function useSharedSkillForm(save: (update: InstallationSettingsUpdate) => Promise<unknown>) {
+  const [form, setForm] = useState<OpenSkillForm | null>(null);
   const reportActionError = useReportActionError();
-  const [model] = useState(() =>
-    openSharedSkillForm(
-      {
+  const open = useCallback(
+    (skill?: InstallationSkill) => {
+      const ports = {
         prepare: prepareInstallationSkill,
         read: readInstallationSkillPackage,
         save,
         reportConnectionLost: reportActionError,
-      },
-      skill,
-    ),
+      };
+      setForm({ skill, model: openSharedSkillForm(ports, skill) });
+    },
+    [save, reportActionError],
   );
-  useEffect(() => () => model.close(), [model]);
-  const state = useSyncExternalStore(model.subscribe, model.getState, model.getState);
-  return { model, state };
+  const close = useCallback(() => setForm(null), []);
+  useEffect(() => () => form?.model.close(), [form]);
+  return { form, open, close };
 }
-function SharedSkillForm({ skill, onClose }: { skill?: InstallationSkill; onClose(): void }) {
+function SharedSkillForm({ skill, model, onClose }: OpenSkillForm & { onClose(): void }) {
   const { data } = useInstallationSettings();
-  const { model, state } = useSharedSkillForm(skill);
+  const state = useSyncExternalStore(model.subscribe, model.getState, model.getState);
   const compact = useIsCompactFormFactor();
   const size = compact ? "md" : "sm";
   const busy = state.phase === "preparing" || state.phase === "saving";
@@ -92,6 +104,7 @@ function SharedSkillForm({ skill, onClose }: { skill?: InstallationSkill; onClos
   );
   return (
     <AdaptiveModalSheet
+      compactFullScreen
       visible
       header={header}
       onClose={onClose}
@@ -220,7 +233,7 @@ function SkillDetails({ skill, onClose }: { skill: InstallationSkill; onClose():
     void query.refetch();
   }, [query]);
   return (
-    <AdaptiveModalSheet visible header={header} onClose={onClose}>
+    <AdaptiveModalSheet compactFullScreen visible header={header} onClose={onClose}>
       <View style={styles.content}>
         {query.isPending ? <Text style={settingsStyles.rowHint}>Loading package...</Text> : null}
         {query.error ? (
@@ -303,7 +316,7 @@ function SharedSkillRow({
 export function SharedSkillCatalog() {
   const { data, error, save, installation } = useInstallationSettings();
   const owner = useOwnerAccess();
-  const [form, setForm] = useState<{ skill?: InstallationSkill } | null>(null);
+  const { form, open, close } = useSharedSkillForm(save);
   const [details, setDetails] = useState<InstallationSkill | null>(null);
   const reportActionError = useReportActionError();
   const mutation = useMutation({
@@ -313,9 +326,7 @@ export function SharedSkillCatalog() {
     },
   });
   const isRejected = mutation.error !== null && !isConnectionError(mutation.error);
-  const add = useCallback(() => setForm({}), []);
-  const edit = useCallback((skill: InstallationSkill) => setForm({ skill }), []);
-  const close = useCallback(() => setForm(null), []);
+  const add = useCallback(() => open(), [open]);
   const closeDetails = useCallback(() => setDetails(null), []);
   const remove = useCallback(
     async (skill: InstallationSkill) => {
@@ -384,7 +395,7 @@ export function SharedSkillCatalog() {
                   key={skill.identity}
                   skill={skill}
                   pending={mutation.isPending}
-                  onEdit={edit}
+                  onEdit={open}
                   onDetails={setDetails}
                   onRemove={remove}
                 />
@@ -403,7 +414,12 @@ export function SharedSkillCatalog() {
         ))}
       </SettingsSection>
       {form ? (
-        <SharedSkillForm key={form.skill?.identity ?? "new"} skill={form.skill} onClose={close} />
+        <SharedSkillForm
+          key={form.skill?.identity ?? "new"}
+          skill={form.skill}
+          model={form.model}
+          onClose={close}
+        />
       ) : null}
       {details ? (
         <SkillDetails key={details.identity} skill={details} onClose={closeDetails} />
