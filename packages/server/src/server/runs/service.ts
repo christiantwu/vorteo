@@ -566,6 +566,16 @@ export function createRunService(options: RunServiceOptions): RunService {
   const begunBefore = new Map<string, Promise<boolean>>();
   const clock = createRunClock({ schedule });
   let closed = false;
+  const activeStorage = new Set<Promise<unknown>>();
+
+  async function trackStorage<T>(work: Promise<T>): Promise<T> {
+    activeStorage.add(work);
+    try {
+      return await work;
+    } finally {
+      activeStorage.delete(work);
+    }
+  }
 
   // The ports report to the driver, and the driver is built from the ports.
   let driver: RunDriver | null = null;
@@ -741,8 +751,11 @@ export function createRunService(options: RunServiceOptions): RunService {
    * by `failed` first, and then the count is left alone.
    */
   async function tryAgain(runId: string, tried: number): Promise<void> {
+    if (closed) return;
     await recoverRun(runId);
+    if (closed) return;
     await runs.settled(runId);
+    if (closed) return;
     if (tries.get(runId) === tried && !waiting.has(runId)) tries.delete(runId);
   }
 
@@ -873,18 +886,24 @@ export function createRunService(options: RunServiceOptions): RunService {
   async function recoverRunsList(runIds: readonly string[]): Promise<void> {
     await Promise.all(
       runIds.map(async (runId) => {
+        if (closed) return;
         try {
           await recoverRun(runId);
         } catch (error) {
-          failed(runId, error);
+          if (!closed) failed(runId, error);
         }
       }),
     );
   }
 
   async function recoverRun(runId: string): Promise<void> {
-    const record = await records.read(runId);
-    const graph = await graphs.load(record.start.graph.id, record.start.graph.version);
+    if (closed) return;
+    const record = await trackStorage(records.read(runId));
+    if (closed) return;
+    const graph = await trackStorage(
+      graphs.load(record.start.graph.id, record.start.graph.version),
+    );
+    if (closed) return;
     const { ended } = decide(graph, record.moves);
     if (ended !== null) {
       const endedAt = record.moves.findLast((move) => move.move === "ended")?.at;
@@ -894,8 +913,12 @@ export function createRunService(options: RunServiceOptions): RunService {
     } else {
       const claim = claimOf(record.start);
       const lost = record.moves.some((move) => move.move === "claim-lost");
-      if (claim && !lost) await confirmClaim(claim);
+      if (claim && !lost) {
+        await confirmClaim(claim);
+        if (closed) return;
+      }
     }
+    if (closed) return;
     await runs.recover(runId);
   }
 
@@ -1315,13 +1338,17 @@ export function createRunService(options: RunServiceOptions): RunService {
     heldWorkItems: hostClaims.heldWorkItems,
 
     async recover() {
+      if (closed) return;
       try {
-        const { runs: runIds, damaged } = await records.list();
-        for (const { runId, problem } of damaged)
+        const { runs: runIds, damaged } = await trackStorage(records.list());
+        if (closed) return;
+        for (const { runId, problem } of damaged) {
+          if (closed) return;
           onProblem({ kind: "run-damaged", runId, problem });
+        }
         await recoverRunsList(runIds);
       } catch (error) {
-        onProblem({ kind: "run-failed", runId: "", error });
+        if (!closed) onProblem({ kind: "run-failed", runId: "", error });
       }
     },
 
@@ -1332,8 +1359,12 @@ export function createRunService(options: RunServiceOptions): RunService {
       waiting.clear();
       unsure.clear();
       await outside.close();
-      // Stop further background advance rounds and drain in-flight store reads/turns before
-      // shutdown completes without waiting on hung external ports.
+      // Stop further background advance rounds and drain in-flight store/graph reads and turns
+      // without waiting on hung external ports.
+      await runs.close();
+      for (let pending = [...activeStorage]; pending.length > 0; pending = [...activeStorage]) {
+        await Promise.allSettled(pending);
+      }
       await runs.close();
       // Stops renewing and gives nothing back, so the next daemon finds the locks still held.
       // It waits for calls under way, and a remote that never answers must not hold up a shutdown.

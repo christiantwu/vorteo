@@ -1115,3 +1115,77 @@ it("drains in-flight driver turns on close() so immediate teardown produces zero
     expect(problems).toEqual([]);
   }
 });
+
+it("drains in-flight service.recover() storage reads on close() without emitting run-failed errors", async () => {
+  for (let i = 0; i < 15; i += 1) {
+    const runHome = await mkdtemp(path.join(os.tmpdir(), `paseo-recover-close-${i}-`));
+    const problems: RunProblem[] = [];
+    const makeService = () =>
+      createRunService({
+        home: runHome,
+        now: () => new Date("2026-12-28T16:00:00.000Z"),
+        actions: new Set(),
+        onProblem: (problem) => problems.push(problem),
+        outside: () => ({
+          doers: {
+            agent: {
+              start: async () => ({ kind: "thread", agentId: "t1" }),
+              stop: async () => {},
+              check: async () => {},
+            },
+            borrowed: {
+              start: async () => ({ kind: "queue", agentId: "w1" }),
+              stop: async () => {},
+              check: async () => {},
+            },
+            check: {
+              start: async () => ({ kind: "command" }),
+              stop: async () => {},
+              check: async () => {},
+            },
+            wait: {
+              start: async () => ({ kind: "command" }),
+              stop: async () => {},
+              check: async () => {},
+            },
+            you: {
+              start: async () => ({ kind: "question", questionId: "q1" }),
+              stop: async () => {},
+              check: async () => {},
+            },
+          },
+          questions: { askYou: async () => {}, runEnded: async () => {} },
+          hasBegun: async () => false,
+          noticeBriefs: async () => {},
+          close: async () => {},
+        }),
+      });
+
+    const first = makeService();
+    const saved = await first.saveGraph(DRAFT);
+    if (saved.kind !== "saved") throw new Error("expected saved");
+    const startedRun = await first.startRun({
+      graphId: saved.graph.id,
+      graphVersion: saved.graph.version,
+      request: "Recover race",
+      runKey: `rec-${i}`,
+      callerAgentId: "coord-1",
+      directory: runHome,
+      callerDirectory: runHome,
+      callerRunsCommandsFreely: true,
+      callerMaySendMessages: true,
+    });
+    expect(startedRun.kind).toBe("started");
+    await first.close();
+
+    const second = makeService();
+    // Kick off recover() and immediately close() + delete runHome; close() must drain storage reads
+    // and prevent recover() from reentering the driver or reporting run-failed after teardown.
+    const recovering = second.recover();
+    await second.close();
+    await rm(runHome, { recursive: true, force: true });
+    await recovering;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(problems).toEqual([]);
+  }
+});
