@@ -233,7 +233,7 @@ export function buildReleaseGraph(options: ReleaseGraphOptions): SavedGraph {
       items: [
         step(RELEASE_STEP_NAMES.prepareBeta, prep, {
           brief:
-            "Prepare beta release notes and verify the target commit and version. Finish with outcome 'ready' and values version, commit (40-char SHA), and notes_digest, or 'blocked' with empty values.",
+            "Prepare beta release notes and verify the target commit and version. Finish with outcome 'ready' and values version, commit (40-char SHA), and notes_digest, or 'blocked' supplying empty strings for version, commit, and notes_digest.",
           outcomes: ["ready", "blocked"],
           gives: ["version", "commit", "notes_digest"],
         }),
@@ -257,7 +257,7 @@ export function buildReleaseGraph(options: ReleaseGraphOptions): SavedGraph {
       items: [
         step(RELEASE_STEP_NAMES.preparePromote, prep, {
           brief:
-            "Prepare stable promotion notes from the selected beta release. Finish with outcome 'ready' and values version, commit (40-char SHA), beta_release_id, and notes_digest, or 'blocked' with empty values.",
+            "Prepare stable promotion notes from the selected beta release. Finish with outcome 'ready' and values version, commit (40-char SHA), beta_release_id, and notes_digest, or 'blocked' supplying empty strings for version, commit, beta_release_id, and notes_digest.",
           outcomes: ["ready", "blocked"],
           gives: ["version", "commit", "beta_release_id", "notes_digest"],
         }),
@@ -290,7 +290,7 @@ export function buildReleaseGraph(options: ReleaseGraphOptions): SavedGraph {
     items: [
       step(RELEASE_STEP_NAMES.prepareRollback, prep, {
         brief:
-          "Identify the previous known-good release to restore and prepare rollback notes. Finish with outcome 'ready' and values target_version, commit (40-char SHA), target_release_id, and notes_digest, or 'blocked' with empty values.",
+          "Identify the previous known-good release to restore and prepare rollback notes. Finish with outcome 'ready' and values target_version, commit (40-char SHA), target_release_id, and notes_digest, or 'blocked' supplying empty strings for target_version, commit, target_release_id, and notes_digest.",
         outcomes: ["ready", "blocked"],
         gives: ["target_version", "commit", "target_release_id", "notes_digest"],
       }),

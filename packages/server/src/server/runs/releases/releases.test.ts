@@ -16,7 +16,12 @@ import {
   RELEASE_STEP_NAMES,
   type ReleaseGraphKind,
 } from "./graphs.js";
-import { readReleaseReceipt, releaseReceiptPath, writeReleaseReceipt } from "./receipt-fence.js";
+import {
+  claimStartedReleaseReceipt,
+  readReleaseReceipt,
+  releaseReceiptPath,
+  writeReleaseReceipt,
+} from "./receipt-fence.js";
 
 const tempDirs: string[] = [];
 
@@ -357,7 +362,7 @@ describe("Milestone 8 Slice 8A release graphs and receipt-fenced actions", () =>
           action: RELEASE_PUBLISH_TAG_ACTION,
           idempotencyKey: stepKey(runId, tagTicket),
         }),
-      (r) => r?.status === "started",
+      (r) => r?.status === "started" && publishBeforeCrash === 1,
     );
     expect(startedReceipt?.status).toBe("started");
     expect(publishBeforeCrash).toBe(1);
@@ -468,5 +473,323 @@ describe("Milestone 8 Slice 8A release graphs and receipt-fenced actions", () =>
         idempotencyKey: "k",
       }),
     ).rejects.toThrow(/symlinked/i);
+  });
+
+  it("retains ticket ownership through delayed finish and trouble settlement", async () => {
+    const home = await mkdtemp(join(tmpdir(), "vorteo-m8-settle-"));
+    tempDirs.push(home);
+    const store = createRunRecordStore({ home });
+    const betaGraph = buildReleaseGraph({ kind: "beta", preparer: PREPARER });
+    const checkStep = betaGraph.items[2]!;
+    if (checkStep.kind !== "step") throw new Error("expected check main step");
+    const runStart = {
+      format: 1 as const,
+      runId: "run-settle",
+      startedAt: "2026-12-27T18:50:00.000Z",
+      request: "Test settlement ownership",
+      directory: home,
+      fromCommit: null,
+      startedBy: { agentId: "c1" },
+      inner: null,
+      graph: { id: betaGraph.id, version: betaGraph.version },
+      spendingLimitTokens: null,
+    };
+    const ticket = { place: "2", try: 1, attempt: 1 };
+
+    // 1) Delayed finish settlement
+    let finishCheckCalls = 0;
+    let enteredFinish = () => {};
+    const finishEntered = new Promise<void>((r) => {
+      enteredFinish = r;
+    });
+    let releaseFinish = () => {};
+    const finishGate = new Promise<void>((r) => {
+      releaseFinish = r;
+    });
+    const finishActions = createReleaseActions({
+      ports: {
+        checkMainUnmoved: async () => {
+          finishCheckCalls += 1;
+          return { kind: "unmoved" };
+        },
+        deployAndVerify: async () => ({ kind: "verified", artifactDigest: "sha256:ok" }),
+        publishTag: async () => ({ kind: "published", tagName: "v1", tagObject: SHA_TAG }),
+        writeRecords: async () => ({ kind: "recorded", recordsCommit: SHA_RECORDS }),
+      },
+      stepDirectory: store.stepDirectory,
+      report: {
+        finish: async () => {
+          enteredFinish();
+          await finishGate;
+          return { kind: "accepted", body: {} as never };
+        },
+        trouble: async () => {},
+      },
+      onProblem: () => {},
+    });
+    const startInput = {
+      run: runStart,
+      ticket,
+      step: checkStep,
+      given: { values: { commit: SHA_TARGET }, lastResults: [] },
+    };
+    finishActions.start(startInput);
+    await finishEntered;
+    await finishActions.check({ ...startInput, link: { kind: "command" } });
+    releaseFinish();
+    await finishActions.close();
+    expect(finishCheckCalls).toBe(1);
+
+    // 2) Delayed trouble settlement
+    let troubleCheckCalls = 0;
+    let enteredTrouble = () => {};
+    const troubleEntered = new Promise<void>((r) => {
+      enteredTrouble = r;
+    });
+    let releaseTrouble = () => {};
+    const troubleGate = new Promise<void>((r) => {
+      releaseTrouble = r;
+    });
+    const troubleActions = createReleaseActions({
+      ports: {
+        checkMainUnmoved: async () => {
+          troubleCheckCalls += 1;
+          return { kind: "failed", reason: "git error" };
+        },
+        deployAndVerify: async () => ({ kind: "verified", artifactDigest: "sha256:ok" }),
+        publishTag: async () => ({ kind: "published", tagName: "v1", tagObject: SHA_TAG }),
+        writeRecords: async () => ({ kind: "recorded", recordsCommit: SHA_RECORDS }),
+      },
+      stepDirectory: store.stepDirectory,
+      report: {
+        finish: async () => ({ kind: "accepted", body: {} as never }),
+        trouble: async () => {
+          enteredTrouble();
+          await troubleGate;
+        },
+      },
+      onProblem: () => {},
+    });
+    troubleActions.start(startInput);
+    await troubleEntered;
+    await troubleActions.check({ ...startInput, link: { kind: "command" } });
+    releaseTrouble();
+    await troubleActions.close();
+    expect(troubleCheckCalls).toBe(1);
+  });
+
+  it("enforces exclusive receipt claim across concurrent doers, rejects ancestor symlinks, and stops pending launches", async () => {
+    const home = await mkdtemp(join(tmpdir(), "vorteo-m8-r2-"));
+    tempDirs.push(home);
+    const store = createRunRecordStore({ home });
+    const betaGraph = buildReleaseGraph({ kind: "beta", preparer: PREPARER });
+    const tagStep = betaGraph.items[6]!;
+    if (tagStep.kind !== "step") throw new Error("expected publish tag step");
+    const runStart = {
+      format: 1 as const,
+      runId: "run-concurrent",
+      startedAt: "2026-12-27T18:55:00.000Z",
+      request: "Test concurrent exclusive claim",
+      directory: home,
+      fromCommit: null,
+      startedBy: { agentId: "c1" },
+      inner: null,
+      graph: { id: betaGraph.id, version: betaGraph.version },
+      spendingLimitTokens: null,
+    };
+    const ticket = { place: "6", try: 1, attempt: 1 };
+
+    // 1) Two concurrent doers racing on the exact same ticket invoke publishTag at most once.
+    let publishCalls = 0;
+    const outcomes: string[] = [];
+    const makeConcurrentDoer = () =>
+      createReleaseActions({
+        ports: {
+          checkMainUnmoved: async () => ({ kind: "unmoved" }),
+          deployAndVerify: async () => ({ kind: "verified", artifactDigest: "sha256:ok" }),
+          publishTag: async () => {
+            publishCalls += 1;
+            await new Promise((r) => setTimeout(r, 40));
+            return { kind: "published", tagName: "v26.12.2701-beta", tagObject: SHA_TAG };
+          },
+          writeRecords: async () => ({ kind: "recorded", recordsCommit: SHA_RECORDS }),
+        },
+        stepDirectory: store.stepDirectory,
+        report: {
+          finish: async (_runId, call) => {
+            outcomes.push(call.outcome);
+            return { kind: "accepted", body: {} as never };
+          },
+          trouble: async () => {},
+        },
+        onProblem: () => {},
+      });
+    const doerA = makeConcurrentDoer();
+    const doerB = makeConcurrentDoer();
+    const startInput = {
+      run: runStart,
+      ticket,
+      step: tagStep,
+      given: {
+        values: { commit: SHA_TARGET, version: "26.12.2701-beta", artifact_digest: "sha256:ok" },
+        lastResults: [],
+      },
+    };
+    doerA.start(startInput);
+    doerB.start(startInput);
+    await waitFor(
+      () => outcomes.length,
+      (n) => n === 2,
+    );
+    await Promise.all([doerA.close(), doerB.close()]);
+    expect(publishCalls).toBe(1);
+    expect(outcomes.sort()).toEqual(["published", "unknown"]);
+
+    // 2) Ancestor symlink under runs/<runId>/steps/<place> fails closed before any side effect.
+    const outside = join(home, "outside-dir");
+    await mkdir(outside, { recursive: true });
+    const symRunDir = join(home, "runs", "run-sym-anc");
+    await mkdir(join(symRunDir, "steps"), { recursive: true });
+    await symlink(outside, join(symRunDir, "steps", "6"));
+    const symStepDir = store.stepDirectory("run-sym-anc", ticket);
+    await expect(
+      claimStartedReleaseReceipt(symStepDir, {
+        status: "started",
+        action: RELEASE_PUBLISH_TAG_ACTION,
+        idempotencyKey: stepKey("run-sym-anc", ticket),
+        startedAt: "2026-12-27T18:55:00.000Z",
+      }),
+    ).rejects.toThrow(/symlinked/i);
+
+    // 3) Stopping immediately prevents pending external launch without calling publishTag.
+    let stoppedPublishCalls = 0;
+    const stopActions = createReleaseActions({
+      ports: {
+        checkMainUnmoved: async () => ({ kind: "unmoved" }),
+        deployAndVerify: async () => ({ kind: "verified", artifactDigest: "sha256:ok" }),
+        publishTag: async () => {
+          stoppedPublishCalls += 1;
+          return { kind: "published", tagName: "v1", tagObject: SHA_TAG };
+        },
+        writeRecords: async () => ({ kind: "recorded", recordsCommit: SHA_RECORDS }),
+      },
+      stepDirectory: store.stepDirectory,
+      report: {
+        finish: async () => ({ kind: "accepted", body: {} as never }),
+        trouble: async () => {},
+      },
+      onProblem: () => {},
+    });
+    const stopRunStart = { ...runStart, runId: "run-stop-before-launch" };
+    stopActions.start({ ...startInput, run: stopRunStart });
+    await stopActions.stop({
+      run: stopRunStart,
+      ticket,
+      step: tagStep,
+      link: { kind: "command" },
+      why: "stop",
+    });
+    await stopActions.close();
+    expect(stoppedPublishCalls).toBe(0);
+  });
+
+  it("completes cleanly at Blocked across Beta, Promote, and Roll back when preparation returns empty-string gives", async () => {
+    const home = await mkdtemp(join(tmpdir(), "vorteo-m8-blocked-"));
+    tempDirs.push(home);
+    const cases: Array<{ kind: ReleaseGraphKind; emptyGives: Record<string, string> }> = [
+      { kind: "beta", emptyGives: { version: "", commit: "", notes_digest: "" } },
+      {
+        kind: "promote",
+        emptyGives: { version: "", commit: "", beta_release_id: "", notes_digest: "" },
+      },
+      {
+        kind: "rollback",
+        emptyGives: { target_version: "", commit: "", target_release_id: "", notes_digest: "" },
+      },
+    ];
+
+    for (const { kind, emptyGives } of cases) {
+      let actionCalls = 0;
+      const graph = buildReleaseGraph({ kind, preparer: PREPARER });
+      const store = createRunRecordStore({ home, now: () => new Date() });
+      let driver!: ReturnType<typeof createRunDriver>;
+      const ports = createRunPorts({
+        loadGraph: async () => graph,
+        doers: {
+          agent: {
+            start: async () => ({ kind: "thread", agentId: "u" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          check: {
+            start: async () => ({ kind: "command" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          wait: {
+            start: async () => ({ kind: "command" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          you: {
+            start: async () => ({ kind: "question", questionId: "u" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          borrowed: {
+            start: async (start: StepToStart) => {
+              queueMicrotask(() => {
+                void driver.finish(start.run.runId, {
+                  ticket: start.ticket,
+                  outcome: "blocked",
+                  result: {
+                    values: emptyGives,
+                    summary: "Prep blocked",
+                    attachments: [],
+                    commit: null,
+                  },
+                });
+              });
+              return { kind: "queue", agentId: PREPARER.thread };
+            },
+            stop: async () => {},
+            check: async () => {},
+          },
+        },
+        questions: { askYou: async () => {}, runEnded: async () => {} },
+      });
+      driver = createRunDriver({
+        store,
+        ports: {
+          ...ports,
+          startStep: (start) => {
+            if (start.step.doer.by === "command" && start.step.doer.command.kind === "action") {
+              actionCalls += 1;
+            }
+            return ports.startStep(start);
+          },
+        },
+        onError: (_runId, error) => {
+          throw error instanceof Error ? error : new Error(String(error));
+        },
+      });
+      const runId = `run-blocked-${kind}`;
+      await driver.start({
+        format: 1,
+        runId,
+        startedAt: "2026-12-27T18:56:00.000Z",
+        request: `Blocked ${kind}`,
+        directory: home,
+        fromCommit: null,
+        startedBy: { agentId: "c1" },
+        inner: null,
+        graph: { id: graph.id, version: graph.version },
+        spendingLimitTokens: null,
+      });
+      const rec = await waitFor(() => store.read(runId), hasEnded);
+      await driver.settled(runId);
+      expect(endOf(rec)).toBe("Blocked");
+      expect(actionCalls).toBe(0);
+    }
   });
 });

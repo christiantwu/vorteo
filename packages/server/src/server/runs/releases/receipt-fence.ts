@@ -1,5 +1,5 @@
-import { lstat, mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 
 import { writeJsonFileAtomic } from "../../atomic-file.js";
@@ -9,11 +9,13 @@ import { RELEASE_ACTIONS, type ReleaseAction } from "./graphs.js";
  * Durable per-ticket receipt fence for release side effects.
  *
  * Mirrors the release executor's core safety rule (`factory/lean/delivery/executor.ts`):
- * - Write a `started` receipt atomically BEFORE launching any side-effect operation.
- * - If recovery or a repeated start sees a `started` receipt without a terminal outcome, NEVER
- *   re-run the side effect; report `unknown` so the owner resolves it explicitly.
+ * - Claim an exclusive `started` receipt (`O_CREAT | O_EXCL`) BEFORE launching any side effect so
+ *   concurrent doers can never launch the same side effect twice.
+ * - If recovery or a concurrent doer sees an existing `started` receipt without a terminal
+ *   outcome, NEVER re-run the side effect; report `unknown` so the owner resolves it explicitly.
  * - If a terminal `completed` or `failed` receipt already exists, replay it idempotently.
- * - Refuse symlinks or damaged receipt JSON fail-closed.
+ * - Validate every ancestor directory beneath the trusted run root against symlinks and fail
+ *   closed on damaged JSON or mismatched identities.
  */
 
 export const RECEIPT_FILE_NAME = "release-receipt.json";
@@ -64,6 +66,10 @@ export const ReleaseStepReceiptSchema = z.discriminatedUnion("status", [
 ]);
 export type ReleaseStepReceipt = z.infer<typeof ReleaseStepReceiptSchema>;
 
+export type ReceiptClaimResult =
+  | { kind: "claimed" }
+  | { kind: "existing"; receipt: ReleaseStepReceipt };
+
 async function assertNoSymlink(targetPath: string): Promise<void> {
   try {
     const info = await lstat(targetPath);
@@ -76,6 +82,39 @@ async function assertNoSymlink(targetPath: string): Promise<void> {
   }
 }
 
+/**
+ * Infers the trusted run directory (`<runs>/<runId>`) for a `record/store.ts` step directory
+ * (`<runs>/<runId>/steps/<place>/<attempt>`) when no explicit trusted root is provided.
+ */
+function resolveTrustedRoot(stepDir: string, trustedRoot?: string): string {
+  if (trustedRoot) return resolve(trustedRoot);
+  const resolved = resolve(stepDir);
+  const placeDir = dirname(resolved);
+  const stepsDir = dirname(placeDir);
+  if (stepsDir !== placeDir && dirname(stepsDir) !== stepsDir && basename(stepsDir) === "steps") {
+    return dirname(stepsDir);
+  }
+  return dirname(resolved);
+}
+
+/** Validates every directory component from `trustedRoot` down to `stepDir` and the receipt file. */
+async function assertSafeReceiptHierarchy(stepDir: string, trustedRoot?: string): Promise<void> {
+  const root = resolveTrustedRoot(stepDir, trustedRoot);
+  const targetDir = resolve(stepDir);
+  const rel = relative(root, targetDir);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error(`Release receipt directory ${targetDir} escapes trusted root ${root}.`);
+  }
+  await assertNoSymlink(root);
+  let cursor = root;
+  const parts = rel ? rel.split(/[\\/]+/).filter(Boolean) : [];
+  for (const segment of parts) {
+    cursor = join(cursor, segment);
+    await assertNoSymlink(cursor);
+  }
+  await assertNoSymlink(releaseReceiptPath(targetDir));
+}
+
 export function releaseReceiptPath(stepDir: string): string {
   return join(stepDir, RECEIPT_FILE_NAME);
 }
@@ -84,10 +123,10 @@ export function releaseReceiptPath(stepDir: string): string {
 export async function readReleaseReceipt(
   stepDir: string,
   expected: { action: ReleaseAction; idempotencyKey: string },
+  trustedRoot?: string,
 ): Promise<ReleaseStepReceipt | null> {
-  await assertNoSymlink(stepDir);
+  await assertSafeReceiptHierarchy(stepDir, trustedRoot);
   const filePath = releaseReceiptPath(stepDir);
-  await assertNoSymlink(filePath);
   let raw: string;
   try {
     raw = await readFile(filePath, "utf8");
@@ -116,15 +155,55 @@ export async function readReleaseReceipt(
   return validated.data;
 }
 
+/**
+ * Atomically claims exclusive first-writer launch ownership (`O_CREAT | O_EXCL`) by writing a
+ * `started` receipt. If a receipt already exists (`EEXIST`), reads and returns it instead of
+ * claiming launch ownership.
+ */
+export async function claimStartedReleaseReceipt(
+  stepDir: string,
+  started: Extract<ReleaseStepReceipt, { status: "started" }>,
+  trustedRoot?: string,
+): Promise<ReceiptClaimResult> {
+  const validated = StartedReceiptSchema.parse(started);
+  await assertSafeReceiptHierarchy(stepDir, trustedRoot);
+  await mkdir(stepDir, { recursive: true, mode: 0o700 });
+  await assertSafeReceiptHierarchy(stepDir, trustedRoot);
+  const filePath = releaseReceiptPath(stepDir);
+  const payload = `${JSON.stringify(validated, null, 2)}\n`;
+  try {
+    const handle = await open(filePath, "wx", 0o600);
+    try {
+      await handle.writeFile(payload, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    return { kind: "claimed" };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+    const existing = await readReleaseReceipt(
+      stepDir,
+      { action: validated.action, idempotencyKey: validated.idempotencyKey },
+      trustedRoot,
+    );
+    if (!existing) {
+      throw new Error(`Release receipt disappeared after EEXIST at ${filePath}`, { cause: error });
+    }
+    return { kind: "existing", receipt: existing };
+  }
+}
+
 /** Atomically writes a validated release step receipt, refusing symlinked directories or files. */
 export async function writeReleaseReceipt(
   stepDir: string,
   receipt: ReleaseStepReceipt,
+  trustedRoot?: string,
 ): Promise<void> {
   const validated = ReleaseStepReceiptSchema.parse(receipt);
+  await assertSafeReceiptHierarchy(stepDir, trustedRoot);
+  await mkdir(stepDir, { recursive: true, mode: 0o700 });
+  await assertSafeReceiptHierarchy(stepDir, trustedRoot);
   const filePath = releaseReceiptPath(stepDir);
-  await mkdir(dirname(filePath), { recursive: true });
-  await assertNoSymlink(stepDir);
-  await assertNoSymlink(filePath);
   await writeJsonFileAtomic(filePath, validated);
 }

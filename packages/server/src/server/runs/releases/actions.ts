@@ -12,7 +12,7 @@ import {
   type ReleaseAction,
 } from "./graphs.js";
 import {
-  readReleaseReceipt,
+  claimStartedReleaseReceipt,
   writeReleaseReceipt,
   type ReleaseStepReceipt,
 } from "./receipt-fence.js";
@@ -152,8 +152,10 @@ export function createReleaseActions(options: ReleaseActionsOptions): ReleaseAct
     values: Record<string, string>,
     summary = "",
   ): Promise<void> {
-    if (work.stopped || closed) return;
-    drop(work);
+    if (work.stopped || closed) {
+      drop(work);
+      return;
+    }
     try {
       const verdict = await report.finish(work.input.run.runId, {
         ticket: work.input.ticket,
@@ -168,16 +170,24 @@ export function createReleaseActions(options: ReleaseActionsOptions): ReleaseAct
       }
     } catch (error) {
       onProblem(work.input.run.runId, error);
+    } finally {
+      // Keep ticket ownership in `active` until finish settlement completes.
+      drop(work);
     }
   }
 
   async function reportTrouble(work: ActiveReleaseWork, reason: string): Promise<void> {
-    if (work.stopped || closed) return;
-    drop(work);
+    if (work.stopped || closed) {
+      drop(work);
+      return;
+    }
     try {
       await report.trouble(work.input.run.runId, work.input.ticket, "failed", reason);
     } catch (error) {
       onProblem(work.input.run.runId, error);
+    } finally {
+      // Keep ticket ownership in `active` until trouble settlement completes.
+      drop(work);
     }
   }
 
@@ -211,21 +221,41 @@ export function createReleaseActions(options: ReleaseActionsOptions): ReleaseAct
       | { kind: "failed"; reason: string }
     >,
   ): Promise<void> {
-    const stepDir = stepDirectory(work.input.run.runId, work.input.ticket);
-    const identity = { action: work.action, idempotencyKey: work.key };
-    const existing = await readReleaseReceipt(stepDir, identity);
-    if (existing) {
-      await replayReceipt(work, existing);
+    if (work.stopped || closed) {
+      drop(work);
       return;
     }
-
+    const stepDir = stepDirectory(work.input.run.runId, work.input.ticket);
     const startedAt = now().toISOString();
-    await writeReleaseReceipt(stepDir, {
+    const claim = await claimStartedReleaseReceipt(stepDir, {
       status: "started",
       action: work.action,
       idempotencyKey: work.key,
       startedAt,
     });
+    if (claim.kind === "existing") {
+      await replayReceipt(work, claim.receipt);
+      return;
+    }
+
+    // Recheck cancellation after acquiring the claim and BEFORE launching any external operation.
+    if (work.stopped || closed) {
+      try {
+        await writeReleaseReceipt(stepDir, {
+          status: "failed",
+          action: work.action,
+          idempotencyKey: work.key,
+          startedAt,
+          finishedAt: now().toISOString(),
+          reason: "Cancelled before release side effect was launched.",
+        });
+      } catch (error) {
+        onProblem(work.input.run.runId, error);
+      } finally {
+        drop(work);
+      }
+      return;
+    }
 
     let outcome:
       | { kind: "completed"; outcome: string; values: Record<string, string>; summary: string }
