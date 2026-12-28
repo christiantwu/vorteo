@@ -8,6 +8,8 @@ export const DAEMON_PASSWORD_BCRYPT_COST = 12;
 export interface DaemonAuthConfig {
   password?: string;
   localCredential?: () => string | null;
+  /** Memory-only credential piped by Desktop main when launching a desktop-managed daemon. */
+  desktopCredential?: () => string | null;
 }
 
 export interface BearerAuthRejectContext {

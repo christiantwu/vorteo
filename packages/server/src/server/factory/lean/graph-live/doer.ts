@@ -225,7 +225,7 @@ export function createFactoryActions({
 
   /** Factory's questions, each of them given up once the look is. What changes something is not. */
   function questionsOf(work: Work): FactoryActionPorts {
-    const { mergeGate } = ports;
+    const { mergeGate, commitClearToBuildGo } = ports;
     return {
       here: ports.here,
       now: () => ports.now(),
@@ -243,6 +243,9 @@ export function createFactoryActions({
         recoverMerged: (...merge) => mergeGate.recoverMerged(...merge),
       },
       recordMerge: (...merge) => ports.recordMerge(...merge),
+      ...(commitClearToBuildGo
+        ? { commitClearToBuildGo: (input) => handOver(work, () => commitClearToBuildGo(input)) }
+        : {}),
     };
   }
 

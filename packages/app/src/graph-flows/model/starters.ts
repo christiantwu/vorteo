@@ -106,7 +106,10 @@ export const FACTORY_ONE_ISSUE: SavedGraph = {
           outcomes: ["passed", "out of date"],
           again: ["failed", "out of date"],
         }),
-        action("Sensitive files", "factory-sensitive-files", { outcomes: ["none", "some"] }),
+        action("Sensitive files", "factory-sensitive-files", {
+          outcomes: ["none", "some", "out of date"],
+          again: ["out of date"],
+        }),
         {
           kind: "choose",
           paths: [
@@ -122,7 +125,10 @@ export const FACTORY_ONE_ISSUE: SavedGraph = {
             },
           ],
         },
-        action("Existing tests", "factory-existing-tests", { outcomes: ["unchanged", "changed"] }),
+        action("Existing tests", "factory-existing-tests", {
+          outcomes: ["unchanged", "changed", "out of date"],
+          again: ["out of date"],
+        }),
         {
           kind: "choose",
           paths: [

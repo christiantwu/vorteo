@@ -95,6 +95,10 @@ export async function clearToBuild(
   // A go on record is for this very plan, and other builds already keep off its files.
   const behind = go ? null : behindAnother(ports, issue, now, plan);
   if (behind) return behind;
+  if (ports.commitClearToBuildGo) {
+    const blocked = await ports.commitClearToBuildGo({ issue, plan, labels });
+    if (blocked) return blocked;
+  }
   const summary = `The plan may be built. It changes ${named(plan.files)}.`;
   return { kind: "done", outcome: "clear", summary, values: {}, commit: null };
 }

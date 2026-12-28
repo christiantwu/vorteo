@@ -4,7 +4,7 @@ import type { IssueJudgmentLedger } from "../issue-judgment.js";
 import type { IssueLedger } from "../issue-state.js";
 import type { RecoverableMergeGate } from "../merge-gate.js";
 import type { VerifiedHostedChecks } from "../pull-checks.js";
-import type { Installation } from "../types.js";
+import type { AdmissionFacts, Installation } from "../types.js";
 
 /**
  * What Factory's graph actions ask of Factory. Each is something one of its passes already does
@@ -44,6 +44,15 @@ export interface FactoryActionPorts {
   mergeGate: RecoverableMergeGate;
   /** Writes the merge into Factory's record. Safe to call again for the same merge. */
   recordMerge(issue: number, head: string, mergeSha: string): Promise<void>;
+  /**
+   * Atomically rechecks overlap and records Factory's `runtimeGo` for an approved plan during
+   * "Clear to build". Omitted by standalone read-only tests without a live state store.
+   */
+  commitClearToBuildGo?: (input: {
+    issue: number;
+    plan: NonNullable<AdmissionFacts["plan"]>;
+    labels: readonly string[];
+  }) => Promise<Waiting | Failed | null>;
 }
 
 /** Factory's own passes would wait here too, so the step looks again later. */

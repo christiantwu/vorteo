@@ -268,6 +268,43 @@ describe("run driver", () => {
     expect(pauses.filter((paused, at) => paused !== pauses[at - 1])).toEqual([true, false, true]);
   });
 
+  it("checks ResumeCondition atomically inside the driver turn before appending resumed", async () => {
+    const plan = { place: "0", try: 1, attempt: 1 };
+    const serviceActor = { kind: "service" as const, service: "lean-factory" };
+    const ownerActor = { kind: "owner" as const };
+    await store.create(runStart);
+    await store.append(RUN, { move: "about-to-start", ticket: plan });
+
+    const seen = outside();
+    const driver = createRunDriver({ store, ports: seen.ports });
+
+    expect(await driver.pause(RUN, serviceActor)).toEqual({ kind: "done" });
+    const firstPauseN = (await store.read(RUN)).moves.findLast((m) => m.move === "paused")?.n;
+    expect(firstPauseN).toBeTypeOf("number");
+
+    expect(
+      (await driver.resume(RUN, serviceActor, { expectedPauseMoveN: (firstPauseN ?? 0) + 99 }))
+        .kind,
+    ).toBe("refused");
+    expect((await driver.resume(RUN, serviceActor, { expectedPauseBy: ownerActor })).kind).toBe(
+      "refused",
+    );
+
+    expect(await driver.resume(RUN, ownerActor)).toEqual({ kind: "done" });
+    expect(await driver.pause(RUN, ownerActor)).toEqual({ kind: "done" });
+    const refused = await driver.resume(RUN, serviceActor, {
+      expectedPauseMoveN: firstPauseN,
+      expectedPauseBy: serviceActor,
+    });
+    expect(refused.kind).toBe("refused");
+
+    const latest = (await store.read(RUN)).moves.findLast(
+      (m) => m.move === "paused" || m.move === "resumed",
+    );
+    expect(latest?.move).toBe("paused");
+    expect(latest?.move === "paused" ? latest.by : null).toEqual(ownerActor);
+  });
+
   it("turns a step that cannot start into trouble You are asked about", async () => {
     const seen = outside();
     seen.broken.add("Plan");

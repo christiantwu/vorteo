@@ -1185,6 +1185,16 @@ test("a starter's seen and handled times follow its turns and clear when the sub
   const workdir = mkdtempSync(join(tmpdir(), "agent-manager-stop-facts-"));
   const storage = new AgentStorage(join(workdir, "agents"), logger);
   const starterSession = new (class extends ReportingSteerSession {
+    stagedOnStart: ((turnId: string) => AgentStreamEvent[]) | null = null;
+    override async startTurn(prompt: AgentPromptInput): Promise<{ turnId: string }> {
+      const result = await super.startTurn(prompt);
+      if (this.stagedOnStart) {
+        const events = this.stagedOnStart(result.turnId);
+        this.stagedOnStart = null;
+        for (const event of events) this.pushEvent(event);
+      }
+      return result;
+    }
     // Claude ends a turn it opened itself this way when it is stopped.
     override async interrupt(): Promise<void> {
       this.pushEvent({
@@ -1216,7 +1226,17 @@ test("a starter's seen and handled times follow its turns and clear when the sub
   const turn = async (
     agentId: string,
     session: SteeringTestSession,
-    end: "turn_completed" | "turn_canceled",
+    end:
+      | "turn_completed"
+      | "turn_canceled"
+      | {
+          type: "turn_failed";
+          error: string;
+          code?: string;
+          usageLimit?: { unproductive?: boolean };
+          toolCall?: boolean;
+          toolCallTurnId?: string;
+        },
     reply?: string,
   ) => {
     const run = drain(agentId);
@@ -1230,11 +1250,33 @@ test("a starter's seen and handled times follow its turns and clear when the sub
         item: { type: "assistant_message", text: reply },
       });
     }
-    session.pushEvent(
-      end === "turn_completed"
-        ? { type: "turn_completed", provider: "codex", turnId }
-        : { type: "turn_canceled", provider: "codex", turnId, reason: "Interrupted" },
-    );
+    if (typeof end === "object" && (end.toolCall || end.toolCallTurnId)) {
+      session.pushEvent({
+        type: "timeline",
+        provider: "codex",
+        turnId: end.toolCallTurnId ?? turnId,
+        item: {
+          type: "tool_call",
+          callId: `tc-${session.startCount}`,
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+    }
+    if (typeof end === "object") {
+      const { toolCall: _toolCall, toolCallTurnId: _toolCallTurnId, ...failure } = end;
+      session.pushEvent({ provider: "codex", turnId, ...failure });
+    } else if (end === "turn_completed") {
+      session.pushEvent({ type: "turn_completed", provider: "codex", turnId });
+    } else {
+      session.pushEvent({
+        type: "turn_canceled",
+        provider: "codex",
+        turnId,
+        reason: "Interrupted",
+      });
+    }
     await run;
   };
   const noted: Promise<void>[] = [];
@@ -1355,6 +1397,404 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     expect(await stored(child.id)).toMatchObject({ seen: expect.any(String), handled: undefined });
     await turn(starter.id, starterSession, "turn_completed");
     expect((await stored(child.id)).handled).toEqual(expect.any(String));
+
+    // An unproductive usage-limit rejection never reached model work, so the starter no longer
+    // counts as told and a later unrelated turn does not mark the stop handled.
+    await turn(child.id, childSession, "turn_completed", "Third stop ready.");
+    const thirdStop = observedNow(child.id);
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    expect(await stored(child.id)).toMatchObject({ seen: expect.any(String), handled: undefined });
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+    await turn(starter.id, starterSession, "turn_completed");
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // Finding 1: a late acknowledgment whose dispatch epoch predates the unproductive quota
+    // failure cannot restore stopSeenByParentAt after the failure already bumped the epoch.
+    const preFailureEpoch = manager.stopNoticeEpoch(starter.id);
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached",
+      usageLimit: { unproductive: true },
+    });
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop, preFailureEpoch);
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // Finding 3: a stale live tool_call tagged with an earlier turnId does not suppress clearing
+    // when the current turn fails unproductively at quota.
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached before work",
+      usageLimit: { unproductive: true },
+      toolCallTurnId: "stale-previous-turn",
+    });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // Productive quota failure (tool_call already ran even if provider reports unproductive: true)
+    // keeps stopSeenByParentAt aligned with QueueDeliveryWorker.
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached mid-turn",
+      usageLimit: { unproductive: true },
+      toolCall: true,
+    });
+    expect((await stored(child.id)).seen).toEqual(expect.any(String));
+
+    // A subsequent unproductive turn after a productive turn does not inherit the prior toolCall flag.
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached before work",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // A queued message requeued at a usage limit also clears stopSeenByParentAt even if the
+    // notice landed before requeue; once retried and completed normally it counts as handled.
+    const requeuedListeners = new Set<
+      (agentId: string, item: { id: string }, turnId?: string | null) => void
+    >();
+    manager.setMessageQueueControl({
+      read: async () => ({ agentId: starter.id, revision: 0, paused: false, items: [] }),
+      pause: async () => {},
+      wake: () => {},
+      acceptedHistory: async () => [],
+      recordProviderMessageId: async () => {},
+      reconcileHistory: async () => {},
+      suppressHistoryRestoration: async () => {},
+      queueRestartContinuation: async () => {},
+      onMessageQuotaRequeued: (listener) => {
+        requeuedListeners.add(listener);
+        return () => requeuedListeners.delete(listener);
+      },
+    } as Parameters<AgentManager["setMessageQueueControl"]>[0]);
+
+    // Finding 2: a retry acceptance racing against a delayed clearing sweep on an earlier sibling
+    // waits behind the sweep in the starter's serial lane so the sweep cannot delete the retry.
+    const sibling = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+      labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+    });
+    const siblingStop = observedNow(sibling.id);
+    await manager.noteStopNoticeTaken(sibling.id, starter.id, siblingStop);
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    expect((await stored(child.id)).seen).toEqual(expect.any(String));
+
+    let releaseSiblingSweep!: () => void;
+    const siblingSweepEntered = new Promise<void>((resolve) => {
+      const originalUpdate = storage.updateStopFacts.bind(storage);
+      let delayedOnce = false;
+      vi.spyOn(storage, "updateStopFacts").mockImplementation(async (id, update) => {
+        if (!delayedOnce && id === sibling.id) {
+          delayedOnce = true;
+          resolve();
+          await new Promise<void>((done) => {
+            releaseSiblingSweep = done;
+          });
+        }
+        return originalUpdate(id, update);
+      });
+    });
+    for (const listener of requeuedListeners) listener(starter.id, { id: "auto-1" });
+    await siblingSweepEntered;
+    // Finding 2 (extended): while the earlier sibling sweep is still delayed, the retry is
+    // accepted, its turn completes normally, AND a subsequent turn is canceled before the
+    // sweep finishes. Both seen and handled must survive in order.
+    const retryToken = manager.captureStopNoticeToken(starter.id);
+    const retryNote = manager.noteStopNoticeTaken(child.id, starter.id, thirdStop, retryToken);
+    await turn(starter.id, starterSession, "turn_completed");
+    await turn(starter.id, starterSession, "turn_canceled");
+    releaseSiblingSweep();
+    await retryNote;
+    vi.restoreAllMocks();
+    expect(await stored(sibling.id)).toMatchObject({ seen: undefined, handled: undefined });
+    expect(await stored(child.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+    // An already-handled stop stays handled across a later unproductive usage-limit rejection.
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(child.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+
+    // Finding 1b: if a turn completes normally before queued settlement delivers its token,
+    // noteStopNoticeTaken records both seen and handled atomically.
+    const lateCompleteToken = manager.captureStopNoticeToken(starter.id);
+    await turn(starter.id, starterSession, "turn_completed");
+    // Even if a subsequent turn is canceled before settlement resolves, the completed token stands.
+    await turn(starter.id, starterSession, "turn_canceled");
+    await manager.noteStopNoticeTaken(sibling.id, starter.id, siblingStop, lateCompleteToken);
+    expect(await stored(sibling.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+
+    // Round 4 Finding 1: terminal events emitted BEFORE startTurn() resolves are staged by
+    // AgentManager; bindTurnStopNoticeToken binds the turn's token before staged events release,
+    // so QueueDeliveryWorker capturing the token on turn_started inherits the exact outcome.
+    const stagedCases: Array<{
+      name: string;
+      event: (turnId: string) => AgentStreamEvent;
+      expectedOutcome: "canceled" | "completed";
+      expectSeen: boolean;
+      expectHandled: boolean;
+    }> = [
+      {
+        name: "staged-quota",
+        event: (turnId) => ({
+          type: "turn_failed",
+          provider: "codex",
+          turnId,
+          code: "quota_exhausted",
+          error: "Staged quota limit",
+          usageLimit: { unproductive: true },
+        }),
+        expectedOutcome: "canceled",
+        expectSeen: false,
+        expectHandled: false,
+      },
+      {
+        name: "staged-complete",
+        event: (turnId) => ({
+          type: "turn_completed",
+          provider: "codex",
+          turnId,
+        }),
+        expectedOutcome: "completed",
+        expectSeen: true,
+        expectHandled: true,
+      },
+      {
+        name: "staged-cancel",
+        event: (turnId) => ({
+          type: "turn_canceled",
+          provider: "codex",
+          turnId,
+          reason: "Staged cancel",
+        }),
+        expectedOutcome: "canceled",
+        expectSeen: false,
+        expectHandled: false,
+      },
+    ];
+    for (const stagedCase of stagedCases) {
+      const target = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+        labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+      });
+      const targetStop = observedNow(target.id);
+      starterSession.stagedOnStart = (turnId) => [stagedCase.event(turnId)];
+      let capturedFromWorker: ReturnType<typeof manager.captureStopNoticeToken> | undefined;
+      for await (const ev of manager.streamAgent(starter.id, stagedCase.name)) {
+        if (ev.type === "turn_started") {
+          capturedFromWorker = manager.captureStopNoticeToken(starter.id, ev.turnId);
+        }
+      }
+      expect(capturedFromWorker?.outcome, stagedCase.name).toBe(stagedCase.expectedOutcome);
+      await manager.noteStopNoticeTaken(target.id, starter.id, targetStop, capturedFromWorker);
+      expect(await stored(target.id), stagedCase.name).toMatchObject({
+        seen: stagedCase.expectSeen ? expect.any(String) : undefined,
+        handled: stagedCase.expectHandled ? expect.any(String) : undefined,
+      });
+    }
+
+    // Round 4 Finding 2: a delayed quota requeue from Turn A committing after Turn B has started
+    // and received a finish notice must NOT cancel Turn B's token or erase Turn B's seen mark.
+    const turnBChild = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+      labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+    });
+    const turnBStop = observedNow(turnBChild.id);
+    const turnAId = `active-turn-${starterSession.startCount + 1}`;
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Turn A limit",
+      usageLimit: { unproductive: true },
+    });
+    // Start Turn B and keep it open while it receives a notice and Turn A's delayed requeue lands.
+    const turnBRun = drain(starter.id);
+    await manager.waitForAgentRunStart(starter.id);
+    const turnBId = `active-turn-${starterSession.startCount}`;
+    const tokenB = manager.captureStopNoticeToken(starter.id, turnBId);
+    await manager.noteStopNoticeTaken(turnBChild.id, starter.id, turnBStop, tokenB);
+    expect(await stored(turnBChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: undefined,
+    });
+    for (const listener of requeuedListeners) listener(starter.id, { id: "auto-a" }, turnAId);
+    expect(tokenB.outcome).toBe("open");
+    expect(await stored(turnBChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: undefined,
+    });
+    starterSession.pushEvent({ type: "turn_completed", provider: "codex", turnId: turnBId });
+    await turnBRun;
+    expect(await stored(turnBChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: expect.any(String),
+    });
+
+    // Round 5 Finding 1: a bound-token notice from Turn A that survived a productive quota failure
+    // is still cleared when subsequent Turn B fails unproductively at quota, so unrelated Turn C
+    // cannot later mark the original stop handled.
+    const taggedChild = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+      labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+    });
+    const taggedStop = observedNow(taggedChild.id);
+    const prodRun = drain(starter.id);
+    await manager.waitForAgentRunStart(starter.id);
+    const prodTurnId = `active-turn-${starterSession.startCount}`;
+    const prodToken = manager.captureStopNoticeToken(starter.id, prodTurnId);
+    await manager.noteStopNoticeTaken(taggedChild.id, starter.id, taggedStop, prodToken);
+    starterSession.pushEvent({
+      type: "timeline",
+      provider: "codex",
+      turnId: prodTurnId,
+      item: {
+        type: "tool_call",
+        callId: "tc-prod-tagged",
+        name: "Bash",
+        status: "completed",
+        error: null,
+      },
+    });
+    starterSession.pushEvent({
+      type: "turn_failed",
+      provider: "codex",
+      turnId: prodTurnId,
+      code: "quota_exhausted",
+      error: "Productive quota limit",
+      usageLimit: { unproductive: true },
+    });
+    await prodRun;
+    expect(await stored(taggedChild.id)).toMatchObject({
+      seen: expect.any(String),
+      handled: undefined,
+    });
+    // Subsequent unproductive Turn B clears Turn A's tagged unhandled seen mark.
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Unproductive Turn B limit",
+      usageLimit: { unproductive: true },
+    });
+    expect(await stored(taggedChild.id)).toMatchObject({ seen: undefined, handled: undefined });
+    // Unrelated Turn C completing does not mark the cleared stop handled.
+    await turn(starter.id, starterSession, "turn_completed");
+    expect(await stored(taggedChild.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // Round 5 Finding 2: repeated ordinary failed turns retire their open stop-notice tokens so
+    // tracking collections stay strictly bounded.
+    for (let i = 0; i < 80; i += 1) {
+      await turn(starter.id, starterSession, {
+        type: "turn_failed",
+        error: `Ordinary failure ${i}`,
+      });
+      if ((i + 1) % 20 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    const openMap = (manager as unknown as { openStopNoticeTokens: Map<string, Set<unknown>> })
+      .openStopNoticeTokens;
+    const turnMap = (
+      manager as unknown as { turnStopNoticeTokens: Map<string, Map<string, unknown>> }
+    ).turnStopNoticeTokens;
+    expect(openMap.get(starter.id)?.size ?? 0).toBe(0);
+    expect(turnMap.get(starter.id)?.size ?? 0).toBeLessThanOrEqual(64);
+
+    // Round 6: delayed acknowledgment for a retired failed-turn token still observes the first
+    // intervening Turn B outcome (unproductive rejection, cancellation, or normal completion).
+    const retiredCases: Array<{
+      name: string;
+      turnB:
+        | "turn_completed"
+        | "turn_canceled"
+        | {
+            type: "turn_failed";
+            code: string;
+            error: string;
+            usageLimit: { unproductive: true };
+          };
+      turnC?: "turn_completed" | "turn_canceled";
+      expectSeen: boolean;
+      expectHandled: boolean;
+    }> = [
+      {
+        name: "retired-then-unproductive-quota-then-complete",
+        turnB: {
+          type: "turn_failed",
+          code: "quota_exhausted",
+          error: "Turn B limit",
+          usageLimit: { unproductive: true },
+        },
+        turnC: "turn_completed",
+        expectSeen: false,
+        expectHandled: false,
+      },
+      {
+        name: "retired-then-cancel-then-complete",
+        turnB: "turn_canceled",
+        turnC: "turn_completed",
+        expectSeen: false,
+        expectHandled: false,
+      },
+      {
+        name: "retired-then-complete-then-cancel",
+        turnB: "turn_completed",
+        turnC: "turn_canceled",
+        expectSeen: true,
+        expectHandled: true,
+      },
+    ];
+    for (const retiredCase of retiredCases) {
+      const target = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+        labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+      });
+      const targetStop = observedNow(target.id);
+      // Turn A starts, captures its token, and fails ordinarily (retiring the token while
+      // Turn A's queued settlement is still delayed).
+      const runA = drain(starter.id);
+      await manager.waitForAgentRunStart(starter.id);
+      const turnA = `active-turn-${starterSession.startCount}`;
+      const retiredToken = manager.captureStopNoticeToken(starter.id, turnA);
+      starterSession.pushEvent({
+        type: "turn_failed",
+        provider: "codex",
+        turnId: turnA,
+        error: "Ordinary Turn A failure",
+      });
+      await runA;
+      // Intervening Turn B (and optional Turn C) occur before Turn A's acceptance commits.
+      await turn(starter.id, starterSession, retiredCase.turnB);
+      if (retiredCase.turnC) {
+        await turn(starter.id, starterSession, retiredCase.turnC);
+      }
+      await manager.noteStopNoticeTaken(target.id, starter.id, targetStop, retiredToken);
+      expect(await stored(target.id), retiredCase.name).toMatchObject({
+        seen: retiredCase.expectSeen ? expect.any(String) : undefined,
+        handled: retiredCase.expectHandled ? expect.any(String) : undefined,
+      });
+    }
 
     // A turn that fails to start is a new stop nobody has been told of.
     childSession.refuseNextStart = true;

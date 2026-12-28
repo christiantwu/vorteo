@@ -552,6 +552,7 @@ const SourceSchema = z.object({
       runId: "run-1",
       name: "Build one piece",
       startedByAgentId: "agent-1",
+      questionAgentId: "agent-q",
       state: "resting",
       restingUntil: "2027-01-01T00:00:00.000Z",
     };
@@ -625,10 +626,61 @@ const SourceSchema = z.object({
       expect(checked).toMatchObject({ success: true, data: { message } });
     }
     // A daemon that does not run graphs, or has them off, says nothing about them.
-    for (const features of [{}, { graphRuns: false }, { graphRuns: true, graphPractice: true }]) {
+    for (const features of [
+      {},
+      { graphRuns: false },
+      { graphRuns: true, graphPractice: true },
+      { worktreeStorage: true },
+    ]) {
       const payload = { status: "server_info", serverId: "s", features };
       const message = { type: "status", payload };
       expect(validateWSOutboundMessage({ type: "session", message }).success).toBe(true);
+    }
+
+    for (const message of [
+      {
+        type: "worktree.storage.report.response",
+        payload: {
+          requestId: "r-storage-1",
+          report: {
+            madeAt: "2026-12-27T00:00:00.000Z",
+            idleDays: 7,
+            stoppedEarly: false,
+            worktrees: [
+              {
+                path: "/wt/demo",
+                repository: "/repo/demo",
+                branch: "feat/demo",
+                clean: true,
+                merged: true,
+                lastUsedAt: "2026-12-10T00:00:00.000Z",
+                threads: [],
+                keptBecause: null,
+                keptReasonText: null,
+                own: null,
+                installed: null,
+              },
+            ],
+            notLookedAt: [],
+            unreadableRepositories: [],
+            damagedThreadRecords: 0,
+            sizes: null,
+            savedFiles: null,
+          },
+          ...answered,
+        },
+      },
+      {
+        type: "worktree.storage.remove.response",
+        payload: {
+          requestId: "r-storage-2",
+          results: [{ path: "/wt/demo", removed: true, keptBecause: null, reason: null }],
+          ...answered,
+        },
+      },
+    ]) {
+      const checked = validateWSOutboundMessage({ type: "session", message });
+      expect(checked).toMatchObject({ success: true, data: { message } });
     }
   });
 

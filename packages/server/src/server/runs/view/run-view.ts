@@ -18,6 +18,7 @@ import {
 } from "../graph/schema.js";
 import {
   isPaused,
+  questionAgentIdOf,
   starterAgentIdOf,
   threadOfLink,
   type Move,
@@ -104,6 +105,7 @@ function summarize(run: RunToShow, decision: Decision): GraphRunSummary {
   const stop = moves.find((move) => move.move === "stop-pressed");
   const stoppedBy = stop?.move === "stop-pressed" ? stop.by?.kind : undefined;
   const startedByAgentId = starterAgentIdOf(start);
+  const questionAgentId = questionAgentIdOf(start);
   return {
     runId: start.runId,
     name: graph.name,
@@ -111,6 +113,7 @@ function summarize(run: RunToShow, decision: Decision): GraphRunSummary {
     graphVersion: start.graph.version,
     startedAt: start.startedAt,
     ...(startedByAgentId ? { startedByAgentId } : {}),
+    ...(questionAgentId && questionAgentId !== startedByAgentId ? { questionAgentId } : {}),
     state: stateOf(run, decision),
     ...(ended === null ? {} : { end: ended, endKind: endKindOf(ended) }),
     ...(endedAt ? { endedAt } : {}),
@@ -130,6 +133,7 @@ export function damagedRun(
 ): GraphRunSummary {
   const { runId, start } = run;
   const startedByAgentId = start ? starterAgentIdOf(start) : null;
+  const questionAgentId = start ? questionAgentIdOf(start) : null;
   return {
     runId,
     state: "damaged",
@@ -140,6 +144,7 @@ export function damagedRun(
           graphVersion: start.graph.version,
           startedAt: start.startedAt,
           ...(startedByAgentId ? { startedByAgentId } : {}),
+          ...(questionAgentId && questionAgentId !== startedByAgentId ? { questionAgentId } : {}),
         }
       : {}),
   };

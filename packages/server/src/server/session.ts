@@ -116,6 +116,10 @@ import {
   SavedGraphSession,
   type SessionSavedGraphs,
 } from "./session/graph-runs/saved-graph-session.js";
+import {
+  WorktreeStorageSession,
+  type SessionWorktreeStorage,
+} from "./session/worktree-storage-session.js";
 import { v4 as uuidv4 } from "uuid";
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
 import { basename, join, resolve, sep } from "path";
@@ -833,6 +837,8 @@ export interface SessionOptions {
   savedGraphs?: SessionSavedGraphs | null;
   /** Practice mode of Factory's projects, and null at the same time. */
   graphPractice?: SessionGraphPractice | null;
+  /** Manual worktree storage inspection and owner-selected cleanup. */
+  worktreeStorage?: SessionWorktreeStorage | null;
   checkoutDiffManager: CheckoutDiffManager;
   github?: ForgeService;
   createAgentMcpTransport?: AgentMcpTransportFactory;
@@ -1305,6 +1311,7 @@ export class Session {
   private readonly graphRunSession: GraphRunSession;
   private readonly savedGraphSession: SavedGraphSession;
   private readonly graphPracticeSession: GraphPracticeSession;
+  private readonly worktreeStorageSession: WorktreeStorageSession;
   private readonly projectConfigSession: ProjectConfigSession;
   private readonly daemonSession: DaemonSession;
   private readonly hubExecutionController: HubExecutionController | null;
@@ -1648,6 +1655,12 @@ export class Session {
       practice: options.graphPractice,
       reply: (message) => this.delivery.reply(message),
       isOwnerApp: () => this.canUseGraphRuns(this.delivery.currentSource),
+      logger: this.sessionLogger,
+    });
+    this.worktreeStorageSession = new WorktreeStorageSession({
+      storage: options.worktreeStorage,
+      reply: (message) => this.delivery.reply(message),
+      isOwnerApp: () => this.canUseWorktreeStorage(this.delivery.currentSource),
       logger: this.sessionLogger,
     });
     this.agentConfigSession = new AgentConfigSession({
@@ -3192,6 +3205,20 @@ export class Session {
 
   public setSourceCredential(source: object, credential: SessionCredentialKind | null): void {
     this.sourceCredentials.set(source, credential);
+  }
+
+  /**
+   * Whether the socket connected directly over local loopback or local IPC without proxy
+   * forwarding headers, relay metadata, or host-link routing. Fail-closed (false) when absent.
+   */
+  private readonly sourceDirectLocal = new WeakMap<object, boolean>();
+
+  public setSourceDirectLocal(source: object, directLocal: boolean): void {
+    this.sourceDirectLocal.set(source, directLocal);
+  }
+
+  isDirectLocalFor(source: object | undefined): boolean {
+    return source ? this.sourceDirectLocal.get(source) === true : false;
   }
 
   /**
@@ -5142,6 +5169,9 @@ export class Session {
       case "graph.practice.get.request":
       case "graph.practice.set.request":
         return this.graphPracticeSession.handle(msg);
+      case "worktree.storage.report.request":
+      case "worktree.storage.remove.request":
+        return this.worktreeStorageSession.handle(msg);
       default:
         return undefined;
     }
@@ -9476,7 +9506,7 @@ export class Session {
     const questions = await this.agentManager.readQuestions(msg.agentId);
     if (!isRunQuestion(questions.find(({ id }) => id === msg.questionId))) return;
     throw new Error(
-      "Only your own app, signed in with this Host's password, can answer a run's question.",
+      "Only your own app (signed in with this Host's password, or connected directly on this machine to a desktop-managed or passwordless Host) can answer a run's question.",
     );
   }
 
@@ -10170,12 +10200,40 @@ export class Session {
   }
 
   /**
-   * Who may see runs of graphs, stop one and settle its questions: the owner's own app, signed in
-   * with the daemon password, on any network and through the relay. A command-line tool, a local
-   * credential, a service, a plugin, a connection passed on by another daemon, and any connection
-   * to a daemon without a password may not.
+   * Who may see runs of graphs, stop one, manage saved graphs and practice, and settle a run's
+   * questions:
+   * 1. The owner's own app signed in with the daemon password, on any network and through the
+   *    relay (`isOwnerApp`).
+   * 2. The owner's desktop app on a daemon it manages, authenticated with the memory-only spawn
+   *    credential (`credential === "desktop"`) over a direct local connection.
+   * 3. The owner's own app on a passwordless daemon (`credential === "open"`) over a direct local
+   *    connection (loopback or local IPC with no proxy headers).
+   *
+   * Strictly refused: command-line, MCP, and hub clients, the on-disk local credential file
+   * (`credential === "local"`), service principals, plugins, routed or host-linked connections,
+   * remote/proxied/relay connections without a password, and calls without a verified socket.
    */
   canUseGraphRuns(source: object | undefined): boolean {
+    if (this.isOwnerApp(source)) return true;
+    if (!source) return false;
+    if (
+      !isOwnerAppClient(this.clientTypeFor(source)) ||
+      this.principalId !== "owner" ||
+      this.hostLinkFor(source) !== null ||
+      this.routedFor(source) ||
+      !this.isDirectLocalFor(source)
+    ) {
+      return false;
+    }
+    const credential = this.credentialFor(source);
+    return credential === "desktop" || credential === "open";
+  }
+
+  /**
+   * Manual worktree storage inspection and deletion stays strictly on the password-authenticated
+   * owner app predicate, independent of graph-run access expansion.
+   */
+  canUseWorktreeStorage(source: object | undefined): boolean {
     return this.isOwnerApp(source);
   }
 

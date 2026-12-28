@@ -121,7 +121,10 @@ const building: GraphItem[] = [
     outcomes: ["passed", "out of date"],
     again: ["failed", "out of date"],
   }),
-  action("Sensitive files", "factory-sensitive-files", { outcomes: ["none", "some"] }),
+  action("Sensitive files", "factory-sensitive-files", {
+    outcomes: ["none", "some", "out of date"],
+    again: ["out of date"],
+  }),
   choose({
     none: [],
     some: [
@@ -132,7 +135,10 @@ const building: GraphItem[] = [
       ),
     ],
   }),
-  action("Existing tests", "factory-existing-tests", { outcomes: ["unchanged", "changed"] }),
+  action("Existing tests", "factory-existing-tests", {
+    outcomes: ["unchanged", "changed", "out of date"],
+    again: ["out of date"],
+  }),
   choose({
     unchanged: [],
     changed: [

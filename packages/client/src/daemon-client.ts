@@ -315,6 +315,7 @@ function compatibleBearerPassword(password: string | null): string | null {
 
 type HelloAuth =
   | { kind: "password"; password: string }
+  | { kind: "desktopCredential"; token: string }
   | { kind: "localCredential"; token: string }
   | { kind: "serviceCredential"; token: string }
   | undefined;
@@ -357,6 +358,7 @@ function authFailureFromLegacyClose(event: unknown): DaemonAuthFailureReason | n
 
 function chooseConnectionAuth(
   config: DaemonClientConfig,
+  desktopCredential: string | undefined,
   localCredential: string | undefined,
 ): { helloAuth: HelloAuth; headers: Record<string, string>; protocols?: string[] } {
   // A service credential travels only in hello. Header bearers admit as owner, so
@@ -368,14 +370,16 @@ function chooseConnectionAuth(
     };
   }
   const password = normalizePassword(config.password);
+  const directCredential = desktopCredential || localCredential;
   let helloAuth: HelloAuth;
-  if (localCredential) helloAuth = { kind: "localCredential", token: localCredential };
+  if (desktopCredential) helloAuth = { kind: "desktopCredential", token: desktopCredential };
+  else if (localCredential) helloAuth = { kind: "localCredential", token: localCredential };
   else if (password) helloAuth = { kind: "password", password };
   const headers: Record<string, string> = {};
-  const compatibleBearer = localCredential ? null : compatibleBearerPassword(password);
+  const compatibleBearer = directCredential ? null : compatibleBearerPassword(password);
   // COMPAT(headerAuth): added in v0.9.1, remove after 2027-03-24.
   if (compatibleBearer) headers.Authorization = `Bearer ${compatibleBearer}`;
-  else if (!localCredential && config.authHeader) headers.Authorization = config.authHeader;
+  else if (!directCredential && config.authHeader) headers.Authorization = config.authHeader;
   return {
     helloAuth,
     headers,
@@ -386,11 +390,14 @@ function chooseConnectionAuth(
 function resolveConnectionAuth(
   config: DaemonClientConfig,
 ): ReturnType<typeof chooseConnectionAuth> | Promise<ReturnType<typeof chooseConnectionAuth>> {
-  const resolution = config.localCredential?.();
-  if (resolution instanceof Promise) {
-    return resolution.then((credential) => chooseConnectionAuth(config, credential));
+  const desktopResolution = config.desktopCredential?.();
+  const localResolution = config.localCredential?.();
+  if (desktopResolution instanceof Promise || localResolution instanceof Promise) {
+    return Promise.all([desktopResolution, localResolution]).then(([desktop, local]) =>
+      chooseConnectionAuth(config, desktop, local),
+    );
   }
-  return chooseConnectionAuth(config, resolution);
+  return chooseConnectionAuth(config, desktopResolution, localResolution);
 }
 
 function extractCorrelatedResponseIdentity(input: unknown): CorrelatedResponseIdentity | null {
@@ -552,6 +559,11 @@ export interface DaemonClientConfig {
   /** Pin installation connections across reconnects before any queued work is sent. */
   expectedServerId?: string;
   password?: string;
+  /**
+   * Memory-only owner credential handed by the Desktop main process to a daemon it spawned.
+   * Preferred over `localCredential` and `password` when available for the target.
+   */
+  desktopCredential?: () => string | undefined | Promise<string | undefined>;
   localCredential?: () => string | undefined | Promise<string | undefined>;
   /**
    * Service principal token issued by `paseo access service create`. When set, the
@@ -8890,6 +8902,43 @@ export class DaemonClient {
     this.requireGraphPractice();
     return this.sendNamespacedCorrelatedSessionRequest<"graph.practice.set.response">({
       message: { type: "graph.practice.set.request", projectId, ...choice },
+    });
+  }
+
+  private requireWorktreeStorage(): void {
+    // COMPAT(worktreeStorage): added 2026-12-27; gates manual storage report and removal requests.
+    if (this.lastServerInfoMessage?.features?.worktreeStorage !== true) {
+      throw new Error("Worktree storage cleanup is not available on this host.");
+    }
+  }
+
+  /** On-demand read-only storage report for worktrees and (when measured) saved files. */
+  async getWorktreeStorageReport(options?: { measure?: boolean; idleDays?: number }) {
+    this.requireWorktreeStorage();
+    return this.sendNamespacedCorrelatedSessionRequest<"worktree.storage.report.response">({
+      message: {
+        type: "worktree.storage.report.request",
+        ...(options?.measure !== undefined ? { measure: options.measure } : {}),
+        ...(options?.idleDays !== undefined ? { idleDays: options.idleDays } : {}),
+      },
+      timeout: options?.measure ? 120_000 : 45_000,
+    });
+  }
+
+  /**
+   * Explicitly removes only the owner-selected worktree paths that still pass every Host safety
+   * check. Never runs automatically and requires explicit owner confirmation.
+   */
+  async removeWorktreeStorage(options: { paths: string[]; idleDays?: number; acknowledged: true }) {
+    this.requireWorktreeStorage();
+    return this.sendNamespacedCorrelatedSessionRequest<"worktree.storage.remove.response">({
+      message: {
+        type: "worktree.storage.remove.request",
+        paths: options.paths,
+        ...(options.idleDays !== undefined ? { idleDays: options.idleDays } : {}),
+        acknowledged: options.acknowledged,
+      },
+      timeout: 300_000,
     });
   }
 
