@@ -524,26 +524,62 @@ export async function readDeliveryParityLog(
   return entries;
 }
 
+const orderTails = new Map<DeliveryStage, Promise<void>>();
 const ledgerWriteTails = new Map<string, Promise<void>>();
 
-/** Serializes ledger read-validate-append transactions per `(paseoHome, stage)` file. */
-async function withLedgerTurn<T>(key: string, work: () => Promise<T>): Promise<T> {
-  const prev = ledgerWriteTails.get(key) ?? Promise.resolve();
-  let release = () => {};
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
+export interface AppendParityOptions {
+  /** Optional hook invoked before canonicalizing `paseoHome`, used to test delayed path lookups. */
+  beforeCanonicalize?: () => Promise<void>;
+}
+
+/**
+ * Reserves strict FIFO ordering synchronously before any `await`, resolves the canonical ledger
+ * path inside that reservation, and enqueues the ledger transaction onto the canonical path lock
+ * before releasing the reservation so a faster concurrent lookup cannot overtake an earlier caller.
+ */
+async function withCanonicalLedgerTurn<T>(
+  stage: DeliveryStage,
+  resolveKey: () => Promise<string>,
+  work: () => Promise<T>,
+): Promise<T> {
+  const prevOrder = orderTails.get(stage) ?? Promise.resolve();
+  let releaseOrder = () => {};
+  const orderGate = new Promise<void>((resolve) => {
+    releaseOrder = resolve;
   });
-  const tail = prev.then(
-    () => gate,
-    () => gate,
+  const orderTail = prevOrder.then(
+    () => orderGate,
+    () => orderGate,
   );
-  ledgerWriteTails.set(key, tail);
-  await prev;
+  orderTails.set(stage, orderTail);
+
+  let prevLedger: Promise<void>;
+  let ledgerTail: Promise<void>;
+  let releaseLedger = () => {};
+  let lockKey = "";
+  try {
+    await prevOrder;
+    lockKey = await resolveKey();
+    prevLedger = ledgerWriteTails.get(lockKey) ?? Promise.resolve();
+    const ledgerGate = new Promise<void>((resolve) => {
+      releaseLedger = resolve;
+    });
+    ledgerTail = prevLedger.then(
+      () => ledgerGate,
+      () => ledgerGate,
+    );
+    ledgerWriteTails.set(lockKey, ledgerTail);
+  } finally {
+    releaseOrder();
+    if (orderTails.get(stage) === orderTail) orderTails.delete(stage);
+  }
+
+  await prevLedger;
   try {
     return await work();
   } finally {
-    release();
-    if (ledgerWriteTails.get(key) === tail) ledgerWriteTails.delete(key);
+    releaseLedger();
+    if (ledgerWriteTails.get(lockKey) === ledgerTail) ledgerWriteTails.delete(lockKey);
   }
 }
 
@@ -567,22 +603,31 @@ async function canonicalizePath(targetPath: string): Promise<string> {
   }
 }
 
-/** Appends one validated parity entry inside a serialized transaction after validating the log. */
+/** Appends one validated parity entry inside a FIFO-reserved, canonical-path-serialized transaction. */
 export async function appendDeliveryParityEntry(
   paseoHome: string,
   entry: DeliveryParityEntry,
+  options?: AppendParityOptions,
 ): Promise<DeliveryParityEntry[]> {
   const validated = DeliveryParityEntrySchema.parse(entry);
   const filePath = deliveryParityLogPath(paseoHome, validated.stage);
-  const canonicalHome = await canonicalizePath(paseoHome);
-  const lockKey = deliveryParityLogPath(canonicalHome, validated.stage);
-  return withLedgerTurn(lockKey, async () => {
-    const existing = await readDeliveryParityLog(paseoHome, validated.stage);
-    await mkdir(dirname(filePath), { recursive: true });
-    await assertNotSymlinkIfPresent(join(paseoHome, "delivery-graph"));
-    await assertNotSymlinkIfPresent(dirname(filePath));
-    await assertNotSymlinkIfPresent(filePath);
-    await appendFile(filePath, `${JSON.stringify(validated)}\n`, "utf8");
-    return [...existing, validated];
-  });
+  return withCanonicalLedgerTurn(
+    validated.stage,
+    async () => {
+      if (options?.beforeCanonicalize) {
+        await options.beforeCanonicalize();
+      }
+      const canonicalHome = await canonicalizePath(paseoHome);
+      return deliveryParityLogPath(canonicalHome, validated.stage);
+    },
+    async () => {
+      const existing = await readDeliveryParityLog(paseoHome, validated.stage);
+      await mkdir(dirname(filePath), { recursive: true });
+      await assertNotSymlinkIfPresent(join(paseoHome, "delivery-graph"));
+      await assertNotSymlinkIfPresent(dirname(filePath));
+      await assertNotSymlinkIfPresent(filePath);
+      await appendFile(filePath, `${JSON.stringify(validated)}\n`, "utf8");
+      return [...existing, validated];
+    },
+  );
 }

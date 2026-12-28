@@ -1102,8 +1102,17 @@ describe("Milestone 7 delivery graphs, actions, and parity qualification", () =>
         differences: [],
       });
     }
-    const [afterRelMismatch, afterAbsMatch] = await Promise.all([
-      appendDeliveryParityEntry(relativeAlias, {
+    let firstLookupStarted!: () => void;
+    const firstLookupStartedDone = new Promise<void>((resolve) => {
+      firstLookupStarted = resolve;
+    });
+    let releaseFirstLookup!: () => void;
+    const releaseFirstLookupGate = new Promise<void>((resolve) => {
+      releaseFirstLookup = resolve;
+    });
+    const relMismatchPromise = appendDeliveryParityEntry(
+      relativeAlias,
+      {
         recordedAt: "2026-12-27T18:10:00.000Z",
         stage: 2,
         graphId: "vorteo-delivery",
@@ -1112,21 +1121,41 @@ describe("Milestone 7 delivery graphs, actions, and parity qualification", () =>
         deliveryKey: "pr-alias-mis",
         matched: false,
         differences: ["head mismatch"],
-      }),
-      appendDeliveryParityEntry(aliasHome, {
-        recordedAt: "2026-12-27T18:11:00.000Z",
-        stage: 2,
-        graphId: "vorteo-delivery",
-        graphVersion: 2,
-        runId: "r-alias-ok",
-        deliveryKey: "pr-alias-ok",
-        matched: true,
-        differences: [],
-      }),
+      },
+      {
+        beforeCanonicalize: async () => {
+          firstLookupStarted();
+          await releaseFirstLookupGate;
+        },
+      },
+    );
+    await firstLookupStartedDone;
+    // Second caller arrives via absolute path while the first caller's path lookup is delayed;
+    // FIFO reservation ensures the mismatch still precedes the match.
+    const absMatchPromise = appendDeliveryParityEntry(aliasHome, {
+      recordedAt: "2026-12-27T18:11:00.000Z",
+      stage: 2,
+      graphId: "vorteo-delivery",
+      graphVersion: 2,
+      runId: "r-alias-ok",
+      deliveryKey: "pr-alias-ok",
+      matched: true,
+      differences: [],
+    });
+    // Give the event loop a tick so an unreserved caller would overtake here.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    releaseFirstLookup();
+    const [afterRelMismatch, afterAbsMatch] = await Promise.all([
+      relMismatchPromise,
+      absMatchPromise,
     ]);
     const aliasOnDisk = await readDeliveryParityLog(aliasHome, 2);
     expect(afterAbsMatch).toEqual(aliasOnDisk);
     expect(afterRelMismatch.length).toBe(aliasOnDisk.length - 1);
+    expect(aliasOnDisk.slice(-2).map((e) => e.deliveryKey)).toEqual([
+      "pr-alias-mis",
+      "pr-alias-ok",
+    ]);
     const aliasQual = evaluateDeliveryStageQualification(afterAbsMatch, {
       stage: 2,
       graphId: "vorteo-delivery",
