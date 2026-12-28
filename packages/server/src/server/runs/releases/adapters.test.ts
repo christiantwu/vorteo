@@ -629,4 +629,226 @@ describe("Milestone 8 Slice 8B release action adapters", () => {
       ),
     ]);
   });
+
+  it("prevents wrong-commit tag publication across deploy A -> tag B -> tag A and overlapping requests, and rejects leading-hyphen tag names", async () => {
+    const controller = new AbortController();
+
+    // 1) Leading-hyphen tag names (-beta, --force) are rejected before touching checkout.
+    const hyphenCheckout = makeCheckoutStub();
+    for (const badTag of ["-beta", "--force"]) {
+      const tagger = createReleaseTagPublisherAdapter({
+        checkout: hyphenCheckout,
+        records: ["RELEASES.csv"],
+        tagNameFor: () => badTag,
+      });
+      expect(
+        await tagger({
+          idempotencyKey: `hyphen:${badTag}`,
+          runId: "r-hyphen",
+          commit: COMMIT_1,
+          version: "26.12.2701-beta",
+          artifactDigest: null,
+          signal: controller.signal,
+        }),
+      ).toMatchObject({ kind: "failed" });
+    }
+    expect(hyphenCheckout.prepare).not.toHaveBeenCalled();
+    expect(hyphenCheckout.tag).not.toHaveBeenCalled();
+
+    // 2) deploy A -> tag B -> tag A invalidates stale preparation state so tag A re-prepares A
+    //    and tags COMMIT_1 rather than tagging COMMIT_2.
+    let simulatedHead: string | null = null;
+    const tagTargets = new Map<string, string>();
+    const seqCheckout = {
+      prepare: vi.fn(async ({ commit }: { commit: string }) => {
+        simulatedHead = commit;
+        return { head: commit };
+      }),
+      artifactEvidence: vi.fn(async () => ({
+        artifact: "dist/app.tgz",
+        digest: ARTIFACT_HEX,
+      })),
+      tag: vi.fn(async (name: string) => {
+        if (!simulatedHead) return { notStarted: "no head" };
+        tagTargets.set(name, simulatedHead);
+        return { tagged: true as const };
+      }),
+      tags: vi.fn(async () => Object.fromEntries(tagTargets)),
+      pushTags: vi.fn(async ({ names }: { names: readonly string[] }) => {
+        const pushed: { name: string; object: string }[] = [];
+        for (const name of names) {
+          pushed.push({ name, object: tagTargets.get(name) ?? "" });
+        }
+        return { pushed };
+      }),
+      commitRecords: vi.fn(async () => ({
+        commit: RECORDS_SHA,
+        parent: COMMIT_1,
+        paths: ["RELEASES.csv"],
+      })),
+    };
+
+    const ports = createReleaseActionPorts({
+      mainGuard: { branch: { head: async () => COMMIT_1 } },
+      deployVerify: {
+        checkout: seqCheckout,
+        stepAdapter: {
+          run: async (req) => ({
+            exitCode: 0,
+            stdout:
+              req.command === "scripts/deploy.sh"
+                ? "deployed\n"
+                : `${JSON.stringify({ version: "26.12.2701-beta", commit: COMMIT_1, artifact: "dist/app.tgz" })}\n`,
+          }),
+        },
+        records: ["RELEASES.csv"],
+        deployCommand: "scripts/deploy.sh",
+        verifyCommand: "scripts/verify.sh",
+        timeoutMs: 30_000,
+        outputPathFor: ({ phase }) => `/tmp/${phase}.log`,
+      },
+      tagPublisher: {
+        checkout: seqCheckout,
+        records: ["RELEASES.csv"],
+        tagNameFor: (version) => `release-${version}`,
+      },
+      records: {
+        checkout: seqCheckout,
+        branch: { head: async () => COMMIT_1 },
+        records: ["RELEASES.csv"],
+      },
+    });
+
+    expect(
+      await ports.deployAndVerify({
+        idempotencyKey: "seq-deploy-a",
+        runId: "r-a",
+        commit: COMMIT_1,
+        version: "26.12.2701-beta",
+        signal: controller.signal,
+      }),
+    ).toMatchObject({ kind: "verified" });
+
+    const tagB = await ports.publishTag({
+      idempotencyKey: "seq-tag-b",
+      runId: "r-b",
+      commit: COMMIT_2,
+      version: "26.12.2702-beta",
+      artifactDigest: null,
+      signal: controller.signal,
+    });
+    expect(tagB).toMatchObject({
+      kind: "published",
+      tagName: "release-26.12.2702-beta",
+      tagObject: COMMIT_2,
+    });
+
+    const tagA = await ports.publishTag({
+      idempotencyKey: "seq-tag-a",
+      runId: "r-a",
+      commit: COMMIT_1,
+      version: "26.12.2701-beta",
+      artifactDigest: null,
+      signal: controller.signal,
+    });
+    expect(tagA).toMatchObject({
+      kind: "published",
+      tagName: "release-26.12.2701-beta",
+      tagObject: COMMIT_1,
+    });
+    expect(tagTargets.get("release-26.12.2702-beta")).toBe(COMMIT_2);
+    expect(tagTargets.get("release-26.12.2701-beta")).toBe(COMMIT_1);
+
+    // 3) Overlapping concurrent publishTag requests with live verifiedCheckout serialize exclusively
+    //    so neither call can move HEAD between verification and tag creation.
+    let overlapHead = COMMIT_1;
+    const overlapTags = new Map<string, string>();
+    let releaseFirstVerify!: () => void;
+    let firstVerifyEntered!: () => void;
+    const firstVerifyReady = new Promise<void>((resolve) => {
+      firstVerifyEntered = resolve;
+    });
+    const firstVerifyGate = new Promise<void>((resolve) => {
+      releaseFirstVerify = resolve;
+    });
+    let atCall = 0;
+
+    const overlapCheckout = {
+      prepare: vi.fn(async ({ commit }: { commit: string }) => {
+        overlapHead = commit;
+        return { head: commit };
+      }),
+      tag: vi.fn(async (name: string) => {
+        overlapTags.set(name, overlapHead);
+        return { tagged: true as const };
+      }),
+      tags: vi.fn(async () => Object.fromEntries(overlapTags)),
+      pushTags: vi.fn(async ({ names }: { names: readonly string[] }) => {
+        const pushed: { name: string; object: string }[] = [];
+        for (const name of names) {
+          pushed.push({ name, object: overlapTags.get(name) ?? "" });
+        }
+        return { pushed };
+      }),
+    };
+    const overlapVerified = {
+      at: vi.fn(async ({ commit }: { commit: string }) => {
+        atCall += 1;
+        if (atCall === 1) {
+          firstVerifyEntered();
+          await firstVerifyGate;
+        }
+        if (overlapHead === commit) {
+          return { cwd: "/tmp/overlap", head: overlapHead };
+        }
+        return { notStarted: `HEAD is ${overlapHead}, expected ${commit}` };
+      }),
+    };
+
+    const overlapTagger = createReleaseTagPublisherAdapter({
+      checkout: overlapCheckout,
+      verifiedCheckout: overlapVerified,
+      records: ["RELEASES.csv"],
+      tagNameFor: (version) => `release-${version}`,
+    });
+
+    const p1 = overlapTagger({
+      idempotencyKey: "ov-1",
+      runId: "r-ov-1",
+      commit: COMMIT_1,
+      version: "26.12.2711-beta",
+      artifactDigest: null,
+      signal: controller.signal,
+    });
+    await firstVerifyReady;
+
+    const p2 = overlapTagger({
+      idempotencyKey: "ov-2",
+      runId: "r-ov-2",
+      commit: COMMIT_2,
+      version: "26.12.2712-beta",
+      artifactDigest: null,
+      signal: controller.signal,
+    });
+
+    // Give p2 a tick to prove it waits behind p1's exclusive checkout turn instead of mutating HEAD.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(overlapHead).toBe(COMMIT_1);
+    expect(overlapCheckout.prepare).not.toHaveBeenCalled();
+
+    releaseFirstVerify();
+    const [res1, res2] = await Promise.all([p1, p2]);
+    expect(res1).toMatchObject({
+      kind: "published",
+      tagName: "release-26.12.2711-beta",
+      tagObject: COMMIT_1,
+    });
+    expect(res2).toMatchObject({
+      kind: "published",
+      tagName: "release-26.12.2712-beta",
+      tagObject: COMMIT_2,
+    });
+    expect(overlapTags.get("release-26.12.2711-beta")).toBe(COMMIT_1);
+    expect(overlapTags.get("release-26.12.2712-beta")).toBe(COMMIT_2);
+  });
 });

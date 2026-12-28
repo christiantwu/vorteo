@@ -37,6 +37,44 @@ const LEGACY_PLACEHOLDER =
   /\{(?:version|commit|artifact|previousVersion|targetVersion|number|target)\}/u;
 const SAFE_TAG_SEGMENT_RE = /^[A-Za-z0-9._-]+$/u;
 
+const checkoutLocks = new WeakMap<object, Promise<void>>();
+const preparedCheckoutCommits = new WeakMap<object, string | null>();
+
+async function withCheckoutTurn<T>(checkout: object, work: () => Promise<T>): Promise<T> {
+  const prev = checkoutLocks.get(checkout) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  checkoutLocks.set(checkout, tail);
+  await prev;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (checkoutLocks.get(checkout) === tail) {
+      checkoutLocks.delete(checkout);
+    }
+  }
+}
+
+async function prepareTrackedCheckout(
+  checkout: Pick<DeliveryCheckoutPort, "prepare">,
+  input: { commit: string; records: readonly string[]; importTags: readonly string[] },
+): Promise<{ head: string } | { notStarted: string }> {
+  preparedCheckoutCommits.set(checkout, null);
+  const prepared = await checkout.prepare({
+    commit: input.commit,
+    records: [...input.records],
+    importTags: input.importTags,
+  });
+  if ("head" in prepared) {
+    preparedCheckoutCommits.set(checkout, normalizeSha40(prepared.head));
+  }
+  return prepared;
+}
+
 const VerifyReportSchema = z.strictObject({
   version: z.string().min(1),
   commit: z.string().regex(SHA_40).nullable().optional(),
@@ -125,7 +163,9 @@ function normalizeSha40(value: unknown): string | null {
 }
 
 function isSafeTagName(name: string): boolean {
-  if (!name || name === "@" || name.startsWith("/") || name.endsWith("/")) return false;
+  if (!name || name === "@" || name.startsWith("-") || name.startsWith("/") || name.endsWith("/")) {
+    return false;
+  }
   if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
   const segments = name.split("/");
   for (const segment of segments) {
@@ -315,100 +355,102 @@ export function createReleaseDeployVerifyAdapter(
     if (!commit || !version) {
       return { kind: "failed", reason: "Deploy and verify requires a 40-char commit and version." };
     }
-    const prepared = await options.checkout.prepare({
-      commit,
-      records: [...options.records],
-      importTags,
-    });
-    if ("notStarted" in prepared) {
-      return { kind: "failed", reason: prepared.notStarted };
-    }
-    if (normalizeSha40(prepared.head) !== commit) {
-      return {
-        kind: "failed",
-        reason: `Prepared release checkout is at ${prepared.head}, not ${commit}.`,
-      };
-    }
-
-    const env: Record<string, string> = {
-      [RELEASE_ENV.commit]: commit,
-      [RELEASE_ENV.version]: version,
-    };
-    const deployPhase = await runDeployOrVerifyPhase(options, {
-      phase: "deploy",
-      command: options.deployCommand,
-      heavy: options.heavy ?? true,
-      idempotencyKey,
-      commit,
-      version,
-      env,
-    });
-    if (!deployPhase.ok) return deployPhase.result;
-
-    const verifyPhase = await runDeployOrVerifyPhase(options, {
-      phase: "verify",
-      command: options.verifyCommand,
-      heavy: false,
-      idempotencyKey,
-      commit,
-      version,
-      env,
-    });
-    if (!verifyPhase.ok) return verifyPhase.result;
-
-    const report = parseVerifyReport(verifyPhase.stdout);
-    if (!report) {
-      return {
-        kind: "failed",
-        reason: "Verify step did not emit a valid JSON release report on its final line.",
-      };
-    }
-    if (report.version !== version) {
-      return {
-        kind: "failed",
-        reason: `Verify report version "${report.version}" does not match expected "${version}".`,
-      };
-    }
-    if (report.commit && report.commit.toLowerCase() !== commit) {
-      return {
-        kind: "failed",
-        reason: `Verify report commit ${report.commit} does not match expected ${commit}.`,
-      };
-    }
-
-    const artifactReq = options.artifactRequestFor?.({
-      commit,
-      version,
-      verifyArtifact: report.artifact ?? null,
-    });
-    if (artifactReq) {
-      if (!report.artifact || artifactReq.artifact !== report.artifact) {
+    return withCheckoutTurn(options.checkout, async () => {
+      const prepared = await prepareTrackedCheckout(options.checkout, {
+        commit,
+        records: options.records,
+        importTags,
+      });
+      if ("notStarted" in prepared) {
+        return { kind: "failed", reason: prepared.notStarted };
+      }
+      if (normalizeSha40(prepared.head) !== commit) {
         return {
           kind: "failed",
-          reason: `Artifact custody request "${artifactReq.artifact}" does not match verified artifact "${report.artifact ?? ""}".`,
+          reason: `Prepared release checkout is at ${prepared.head}, not ${commit}.`,
         };
       }
-      const evidence = await options.checkout.artifactEvidence(artifactReq);
-      if ("notStarted" in evidence) {
-        return { kind: "failed", reason: evidence.notStarted };
+
+      const env: Record<string, string> = {
+        [RELEASE_ENV.commit]: commit,
+        [RELEASE_ENV.version]: version,
+      };
+      const deployPhase = await runDeployOrVerifyPhase(options, {
+        phase: "deploy",
+        command: options.deployCommand,
+        heavy: options.heavy ?? true,
+        idempotencyKey,
+        commit,
+        version,
+        env,
+      });
+      if (!deployPhase.ok) return deployPhase.result;
+
+      const verifyPhase = await runDeployOrVerifyPhase(options, {
+        phase: "verify",
+        command: options.verifyCommand,
+        heavy: false,
+        idempotencyKey,
+        commit,
+        version,
+        env,
+      });
+      if (!verifyPhase.ok) return verifyPhase.result;
+
+      const report = parseVerifyReport(verifyPhase.stdout);
+      if (!report) {
+        return {
+          kind: "failed",
+          reason: "Verify step did not emit a valid JSON release report on its final line.",
+        };
+      }
+      if (report.version !== version) {
+        return {
+          kind: "failed",
+          reason: `Verify report version "${report.version}" does not match expected "${version}".`,
+        };
+      }
+      if (report.commit && report.commit.toLowerCase() !== commit) {
+        return {
+          kind: "failed",
+          reason: `Verify report commit ${report.commit} does not match expected ${commit}.`,
+        };
+      }
+
+      const artifactReq = options.artifactRequestFor?.({
+        commit,
+        version,
+        verifyArtifact: report.artifact ?? null,
+      });
+      if (artifactReq) {
+        if (!report.artifact || artifactReq.artifact !== report.artifact) {
+          return {
+            kind: "failed",
+            reason: `Artifact custody request "${artifactReq.artifact}" does not match verified artifact "${report.artifact ?? ""}".`,
+          };
+        }
+        const evidence = await options.checkout.artifactEvidence(artifactReq);
+        if ("notStarted" in evidence) {
+          return { kind: "failed", reason: evidence.notStarted };
+        }
+        return {
+          kind: "verified",
+          artifactDigest: `sha256:${evidence.digest}`,
+          summary: `Deployed and verified ${version} (${commit.slice(0, 12)}) with frozen artifact digest.`,
+        };
+      }
+      if (!report.artifact) {
+        return {
+          kind: "failed",
+          reason: "Verify report did not include an artifact identifier or digest.",
+        };
       }
       return {
         kind: "verified",
-        artifactDigest: `sha256:${evidence.digest}`,
-        summary: `Deployed and verified ${version} (${commit.slice(0, 12)}) with frozen artifact digest.`,
+        artifactDigest: report.artifact,
+        summary: `Deployed and verified ${version} (${commit.slice(0, 12)}).`,
       };
-    }
-    if (!report.artifact) {
-      return {
-        kind: "failed",
-        reason: "Verify report did not include an artifact identifier or digest.",
-      };
-    }
-    return {
-      kind: "verified",
-      artifactDigest: report.artifact,
-      summary: `Deployed and verified ${version} (${commit.slice(0, 12)}).`,
-    };
+    });
   };
 }
 
@@ -416,7 +458,6 @@ async function ensureCheckoutReadyForTag(
   options: ReleaseTagPublisherAdapterOptions,
   commit: string,
   importTags: readonly string[],
-  isPreparedAtCommit?: (commit: string) => boolean,
 ): Promise<string | null> {
   if (options.verifiedCheckout) {
     const verified = await options.verifiedCheckout.at({
@@ -424,15 +465,16 @@ async function ensureCheckoutReadyForTag(
       records: [...options.records],
     });
     if ("head" in verified && normalizeSha40(verified.head) === commit) {
+      preparedCheckoutCommits.set(options.checkout, commit);
       return null;
     }
-  } else if (isPreparedAtCommit?.(commit)) {
+  } else if (preparedCheckoutCommits.get(options.checkout) === commit) {
     return null;
   }
 
-  const prepared = await options.checkout.prepare({
+  const prepared = await prepareTrackedCheckout(options.checkout, {
     commit,
-    records: [...options.records],
+    records: options.records,
     importTags,
   });
   if ("notStarted" in prepared) return prepared.notStarted;
@@ -442,9 +484,14 @@ async function ensureCheckoutReadyForTag(
   return null;
 }
 
-function createTagPublisherWithPreparedTracker(
+/**
+ * Adapts `DeliveryCheckoutPort` atomic tag creation and push to `ReleaseActionPorts["publishTag"]`.
+ * Serializes checkout ownership across verification and tag publication, preserves pending
+ * append-only release record rows when the shared checkout is already verified at `commit`, never
+ * moves an existing tag, and converts unconfirmed pushes to `{ kind: "unknown" }`.
+ */
+export function createReleaseTagPublisherAdapter(
   options: ReleaseTagPublisherAdapterOptions,
-  isPreparedAtCommit?: (commit: string) => boolean,
 ): ReleaseActionPorts["publishTag"] {
   const importTags = options.importTags ?? [];
 
@@ -463,65 +510,51 @@ function createTagPublisherWithPreparedTracker(
       return { kind: "failed", reason: `Invalid release tag name "${tagName}".` };
     }
 
-    const prepProblem = await ensureCheckoutReadyForTag(
-      options,
-      commit,
-      importTags,
-      isPreparedAtCommit,
-    );
-    if (prepProblem) return { kind: "failed", reason: prepProblem };
+    return withCheckoutTurn(options.checkout, async () => {
+      const prepProblem = await ensureCheckoutReadyForTag(options, commit, importTags);
+      if (prepProblem) return { kind: "failed", reason: prepProblem };
 
-    const tagged = await options.checkout.tag(tagName);
-    if ("notStarted" in tagged) {
-      return { kind: "failed", reason: tagged.notStarted };
-    }
-    const pushed = await options.checkout.pushTags({
-      names: [tagName],
-      authorizePush: async (tags) => {
-        if (tags.length !== 1 || tags[0]!.name !== tagName || !normalizeSha40(tags[0]!.object)) {
-          return false;
-        }
-        return options.authorizeTagPush
-          ? options.authorizeTagPush({ idempotencyKey, commit, version, tags })
-          : true;
-      },
-    });
-    if ("unknown" in pushed) {
-      return { kind: "unknown", reason: pushed.unknown };
-    }
-    if ("refused" in pushed) {
-      return { kind: "failed", reason: pushed.refused };
-    }
-    if ("withheld" in pushed) {
-      return { kind: "failed", reason: "Release tag push was withheld by authorization." };
-    }
-    const publishedTags = "pushed" in pushed ? pushed.pushed : pushed.recovered;
-    const matched = publishedTags.find((entry) => entry.name === tagName);
-    const tagObject = normalizeSha40(matched?.object);
-    if (!matched || !tagObject) {
+      const tagged = await options.checkout.tag(tagName);
+      if ("notStarted" in tagged) {
+        return { kind: "failed", reason: tagged.notStarted };
+      }
+      const pushed = await options.checkout.pushTags({
+        names: [tagName],
+        authorizePush: async (tags) => {
+          if (tags.length !== 1 || tags[0]!.name !== tagName || !normalizeSha40(tags[0]!.object)) {
+            return false;
+          }
+          return options.authorizeTagPush
+            ? options.authorizeTagPush({ idempotencyKey, commit, version, tags })
+            : true;
+        },
+      });
+      if ("unknown" in pushed) {
+        return { kind: "unknown", reason: pushed.unknown };
+      }
+      if ("refused" in pushed) {
+        return { kind: "failed", reason: pushed.refused };
+      }
+      if ("withheld" in pushed) {
+        return { kind: "failed", reason: "Release tag push was withheld by authorization." };
+      }
+      const publishedTags = "pushed" in pushed ? pushed.pushed : pushed.recovered;
+      const matched = publishedTags.find((entry) => entry.name === tagName);
+      const tagObject = normalizeSha40(matched?.object);
+      if (!matched || !tagObject) {
+        return {
+          kind: "failed",
+          reason: `Tag push response did not return a valid 40-char object for "${tagName}".`,
+        };
+      }
       return {
-        kind: "failed",
-        reason: `Tag push response did not return a valid 40-char object for "${tagName}".`,
+        kind: "published",
+        tagName,
+        tagObject,
+        summary: `Published immutable tag ${tagName} (${tagObject.slice(0, 12)}).`,
       };
-    }
-    return {
-      kind: "published",
-      tagName,
-      tagObject,
-      summary: `Published immutable tag ${tagName} (${tagObject.slice(0, 12)}).`,
-    };
+    });
   };
-}
-
-/**
- * Adapts `DeliveryCheckoutPort` atomic tag creation and push to `ReleaseActionPorts["publishTag"]`.
- * Preserves pending append-only release record rows when the shared checkout is already verified
- * at `commit`, never moves an existing tag, and converts unconfirmed pushes to `{ kind: "unknown" }`.
- */
-export function createReleaseTagPublisherAdapter(
-  options: ReleaseTagPublisherAdapterOptions,
-): ReleaseActionPorts["publishTag"] {
-  return createTagPublisherWithPreparedTracker(options);
 }
 
 /**
@@ -551,75 +584,56 @@ export function createReleaseRecordsAdapter(
         reason: "Release records commit requires a 40-char commit and version.",
       };
     }
-    const expectedHead = normalizeSha40(await options.branch.head());
-    if (!expectedHead) {
-      return { kind: "failed", reason: "Could not read a valid 40-char default branch head." };
-    }
-    const message =
-      options.messageFor?.({ version, runId, tagName }) ??
-      `Record release ${version}${tagName ? ` (${tagName})` : ""} [run ${runId}]`;
-    const result = await options.checkout.commitRecords({
-      base: commit,
-      expectedHead,
-      records: [...options.records],
-      message,
-      authorizePush: async (pushInput) =>
-        options.authorizeRecordsPush
-          ? options.authorizeRecordsPush({ idempotencyKey, ...pushInput })
-          : true,
+    return withCheckoutTurn(options.checkout, async () => {
+      const expectedHead = normalizeSha40(await options.branch.head());
+      if (!expectedHead) {
+        return { kind: "failed", reason: "Could not read a valid 40-char default branch head." };
+      }
+      const message =
+        options.messageFor?.({ version, runId, tagName }) ??
+        `Record release ${version}${tagName ? ` (${tagName})` : ""} [run ${runId}]`;
+      const result = await options.checkout.commitRecords({
+        base: commit,
+        expectedHead,
+        records: [...options.records],
+        message,
+        authorizePush: async (pushInput) =>
+          options.authorizeRecordsPush
+            ? options.authorizeRecordsPush({ idempotencyKey, ...pushInput })
+            : true,
+      });
+      if (result === null) {
+        return { kind: "failed", reason: "No release record rows were appended to commit." };
+      }
+      if ("unknown" in result) {
+        return { kind: "unknown", reason: result.unknown };
+      }
+      if ("refused" in result) {
+        return { kind: "failed", reason: result.refused };
+      }
+      if ("withheld" in result) {
+        return { kind: "failed", reason: "Release records push was withheld by authorization." };
+      }
+      const record = "recovered" in result ? result.recovered : result;
+      const recordsCommit = normalizeSha40(record.commit);
+      if (!recordsCommit) {
+        return { kind: "failed", reason: `Invalid release records commit "${record.commit}".` };
+      }
+      return {
+        kind: "recorded",
+        recordsCommit,
+        summary: `Recorded release ${version} at ${recordsCommit.slice(0, 12)}.`,
+      };
     });
-    if (result === null) {
-      return { kind: "failed", reason: "No release record rows were appended to commit." };
-    }
-    if ("unknown" in result) {
-      return { kind: "unknown", reason: result.unknown };
-    }
-    if ("refused" in result) {
-      return { kind: "failed", reason: result.refused };
-    }
-    if ("withheld" in result) {
-      return { kind: "failed", reason: "Release records push was withheld by authorization." };
-    }
-    const record = "recovered" in result ? result.recovered : result;
-    const recordsCommit = normalizeSha40(record.commit);
-    if (!recordsCommit) {
-      return { kind: "failed", reason: `Invalid release records commit "${record.commit}".` };
-    }
-    return {
-      kind: "recorded",
-      recordsCommit,
-      summary: `Recorded release ${version} at ${recordsCommit.slice(0, 12)}.`,
-    };
   };
 }
 
 /** Composes all four disconnected release action adapters into one `ReleaseActionPorts`. */
 export function createReleaseActionPorts(options: ReleaseActionPortsOptions): ReleaseActionPorts {
-  let sharedPreparedCommit: string | null = null;
-  const sharesCheckout = options.deployVerify.checkout === options.tagPublisher.checkout;
-  const deployVerify = createReleaseDeployVerifyAdapter({
-    ...options.deployVerify,
-    checkout: {
-      artifactEvidence: options.deployVerify.checkout.artifactEvidence.bind(
-        options.deployVerify.checkout,
-      ),
-      prepare: async (input) => {
-        sharedPreparedCommit = null;
-        const result = await options.deployVerify.checkout.prepare(input);
-        if ("head" in result) {
-          sharedPreparedCommit = normalizeSha40(result.head);
-        }
-        return result;
-      },
-    },
-  });
   return {
     checkMainUnmoved: createReleaseMainGuardAdapter(options.mainGuard),
-    deployAndVerify: deployVerify,
-    publishTag: createTagPublisherWithPreparedTracker(
-      options.tagPublisher,
-      sharesCheckout ? (commit) => sharedPreparedCommit === commit : undefined,
-    ),
+    deployAndVerify: createReleaseDeployVerifyAdapter(options.deployVerify),
+    publishTag: createReleaseTagPublisherAdapter(options.tagPublisher),
     writeRecords: createReleaseRecordsAdapter(options.records),
   };
 }
