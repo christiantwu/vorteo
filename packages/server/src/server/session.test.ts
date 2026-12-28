@@ -9403,6 +9403,91 @@ test("only the owner's own app may name a folder from outside Vorteo, bring it i
   await send(routedApp, stop);
   expect(codeOf("graph.run.stop.response")).toBe("owner_only");
   expect(stopRun).toHaveBeenCalledOnce();
+
+  // Desktop-managed spawn credential and passwordless direct-local owner apps can view/stop
+  // graph runs and settle run questions, while still refusing disk local-credential, remote/proxied
+  // passwordless sockets, CLI/MCP, routed/host-linked sockets, and never loosening non-graph gates.
+  const desktopLocal = {};
+  const openLocal = {};
+  const openRemote = {};
+  const desktopRemote = {};
+  const localDiskDirect = {};
+  for (const source of [desktopLocal, openLocal, openRemote, desktopRemote, localDiskDirect]) {
+    session.updateClientCapabilities(null, source);
+  }
+  session.setSourceCredential(desktopLocal, "desktop");
+  session.setSourceDirectLocal(desktopLocal, true);
+  session.setSourceCredential(openLocal, "open");
+  session.setSourceDirectLocal(openLocal, true);
+  session.setSourceCredential(openRemote, "open");
+  session.setSourceDirectLocal(openRemote, false);
+  session.setSourceCredential(desktopRemote, "desktop");
+  session.setSourceDirectLocal(desktopRemote, false);
+  session.setSourceCredential(localDiskDirect, "local");
+  session.setSourceDirectLocal(localDiskDirect, true);
+
+  for (const allowed of [desktopLocal, openLocal]) {
+    expect(session.canUseGraphRuns(allowed)).toBe(true);
+    // Password-only non-graph owner gates remain strictly password-only.
+    expect(session.canMutateExecutionNodes(allowed)).toBe(false);
+    await send(allowed, find);
+    expect(codeOf("agent.import.host_source.find_conversations.response")).toBe("owner_only");
+    await send(allowed, stop);
+    expect(codeOf("graph.run.stop.response")).toBeNull();
+    await send(allowed, answer);
+    await send(allowed, list);
+  }
+  expect(stopRun).toHaveBeenCalledTimes(3);
+  expect(answerQuestion).toHaveBeenCalledTimes(3);
+  expect(listRuns).toHaveBeenCalledTimes(3);
+
+  for (const refused of [openRemote, desktopRemote, localDiskDirect]) {
+    expect(session.canUseGraphRuns(refused)).toBe(false);
+    await send(refused, stop);
+    expect(codeOf("graph.run.stop.response")).toBe("owner_only");
+    await send(refused, list);
+    await send(refused, answer);
+  }
+  expect(stopRun).toHaveBeenCalledTimes(3);
+  expect(answerQuestion).toHaveBeenCalledTimes(3);
+  expect(listRuns).toHaveBeenCalledTimes(3);
+
+  // A CLI client on a passwordless direct-local socket is still refused.
+  const localCli = {};
+  cli.updateClientCapabilities(null, localCli);
+  cli.setSourceCredential(localCli, "open");
+  cli.setSourceDirectLocal(localCli, true);
+  expect(cli.canUseGraphRuns(localCli)).toBe(false);
+
+  // End-to-end admission -> session check: on a passwordless daemon, a client presenting an
+  // on-disk localCredential classifies as "local" and is refused graph runs even on direct local,
+  // whereas an unauthenticated browser classifies as "open" and is admitted on direct local.
+  const { resolveSessionAdmission } = await import("./session-admission-auth.js");
+  const diskAdmitted = await resolveSessionAdmission({
+    credential: { kind: "localCredential", token: "disk-token" },
+    passwordHash: undefined,
+    localCredential: "disk-token",
+    directLocal: true,
+  });
+  expect(diskAdmitted.admission?.credential).toBe("local");
+  const diskSource = {};
+  session.updateClientCapabilities(null, diskSource);
+  session.setSourceCredential(diskSource, diskAdmitted.admission?.credential);
+  session.setSourceDirectLocal(diskSource, true);
+  expect(session.canUseGraphRuns(diskSource)).toBe(false);
+
+  const openAdmitted = await resolveSessionAdmission({
+    credential: undefined,
+    passwordHash: undefined,
+    localCredential: "disk-token",
+    directLocal: true,
+  });
+  expect(openAdmitted.admission?.credential).toBe("open");
+  const openSource = {};
+  session.updateClientCapabilities(null, openSource);
+  session.setSourceCredential(openSource, openAdmitted.admission?.credential);
+  session.setSourceDirectLocal(openSource, true);
+  expect(session.canUseGraphRuns(openSource)).toBe(true);
 });
 
 test("only the owner's own app may use saved graphs and practice mode, or hear of a change", async () => {
