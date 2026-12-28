@@ -105,14 +105,16 @@ function MobileMenuIcon({
     () => [styles.mobileMenuLine, styles.mobileMenuLineShort, color],
     [color],
   );
+  const markSize = docked ? 18 : 28;
+  let wrapperStyle = styles.mobileMenuIconWrapper;
+  if (drawsMark) {
+    wrapperStyle = docked ? styles.mobileMarkWrapper : styles.mobileMarkWrapperStandard;
+  }
   return (
-    <View
-      style={drawsMark ? styles.mobileMarkWrapper : styles.mobileMenuIconWrapper}
-      pointerEvents="none"
-    >
+    <View style={wrapperStyle} pointerEvents="none">
       {drawsMark ? (
         <ThemedVorteoMarkIcon
-          size={18}
+          size={markSize}
           uniProps={extraMuted ? extraMutedIconColorMapping : mutedIconColorMapping}
           testID="phone-home-vorteo-mark"
         />
@@ -123,7 +125,12 @@ function MobileMenuIcon({
           <View style={shortLineStyle} />
         </View>
       )}
-      {hasSafetyStop ? <View style={styles.safetyDot} testID="sidebar-menu-safety-dot" /> : null}
+      {hasSafetyStop ? (
+        <View
+          style={[styles.safetyDot, drawsMark && !docked && styles.safetyDotStandardMark]}
+          testID="sidebar-menu-safety-dot"
+        />
+      ) : null}
     </View>
   );
 }
@@ -276,6 +283,14 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "center",
     alignItems: "center",
   },
+  // The Vorteo mark SVG spans ~60% of its viewBox, so 28px optically matches neighboring 20px icons.
+  mobileMarkWrapperStandard: {
+    position: "relative",
+    width: 28,
+    height: 28,
+    justifyContent: "center",
+    alignItems: "center",
+  },
   mobileMenuIcon: {
     width: MOBILE_MENU_LINE_WIDTH,
     height: 12,
@@ -292,6 +307,10 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.statusDotWarning,
     borderWidth: 1.5,
     borderColor: theme.colors.surface0,
+  },
+  safetyDotStandardMark: {
+    top: 0,
+    right: 0,
   },
   desktopMenuIconSpace: {
     width: theme.iconSize.md,
