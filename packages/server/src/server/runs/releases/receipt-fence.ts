@@ -1,4 +1,5 @@
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { link, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 
@@ -155,42 +156,61 @@ export async function readReleaseReceipt(
   return validated.data;
 }
 
+export interface ClaimReceiptOptions {
+  /** Optional hook invoked after the temp receipt is flushed and closed, immediately before atomic `link()`. */
+  beforeLink?: () => Promise<void>;
+}
+
 /**
- * Atomically claims exclusive first-writer launch ownership (`O_CREAT | O_EXCL`) by writing a
- * `started` receipt. If a receipt already exists (`EEXIST`), reads and returns it instead of
- * claiming launch ownership.
+ * Atomically publishes a complete `started` receipt with exclusive first-writer ownership.
+ * Writes and syncs the full JSON payload to a private temporary file in the same directory, then
+ * publishes it with `link(2)` so concurrent readers never observe an empty or partial receipt and
+ * competing claimants receive `EEXIST` and read the already-complete receipt.
  */
 export async function claimStartedReleaseReceipt(
   stepDir: string,
   started: Extract<ReleaseStepReceipt, { status: "started" }>,
   trustedRoot?: string,
+  options?: ClaimReceiptOptions,
 ): Promise<ReceiptClaimResult> {
   const validated = StartedReceiptSchema.parse(started);
   await assertSafeReceiptHierarchy(stepDir, trustedRoot);
   await mkdir(stepDir, { recursive: true, mode: 0o700 });
   await assertSafeReceiptHierarchy(stepDir, trustedRoot);
   const filePath = releaseReceiptPath(stepDir);
+  const tempPath = join(stepDir, `.release-receipt.${randomUUID()}.tmp`);
   const payload = `${JSON.stringify(validated, null, 2)}\n`;
   try {
-    const handle = await open(filePath, "wx", 0o600);
+    const handle = await open(tempPath, "wx", 0o600);
     try {
       await handle.writeFile(payload, "utf8");
       await handle.sync();
     } finally {
       await handle.close();
     }
-    return { kind: "claimed" };
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
-    const existing = await readReleaseReceipt(
-      stepDir,
-      { action: validated.action, idempotencyKey: validated.idempotencyKey },
-      trustedRoot,
-    );
-    if (!existing) {
-      throw new Error(`Release receipt disappeared after EEXIST at ${filePath}`, { cause: error });
+    if (options?.beforeLink) {
+      await options.beforeLink();
+      await assertSafeReceiptHierarchy(stepDir, trustedRoot);
     }
-    return { kind: "existing", receipt: existing };
+    try {
+      await link(tempPath, filePath);
+      return { kind: "claimed" };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+      const existing = await readReleaseReceipt(
+        stepDir,
+        { action: validated.action, idempotencyKey: validated.idempotencyKey },
+        trustedRoot,
+      );
+      if (!existing) {
+        throw new Error(`Release receipt disappeared after EEXIST at ${filePath}`, {
+          cause: error,
+        });
+      }
+      return { kind: "existing", receipt: existing };
+    }
+  } finally {
+    await unlink(tempPath).catch(() => {});
   }
 }
 

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -644,6 +644,67 @@ describe("Milestone 8 Slice 8A release graphs and receipt-fenced actions", () =>
     await Promise.all([doerA.close(), doerB.close()]);
     expect(publishCalls).toBe(1);
     expect(outcomes.sort()).toEqual(["published", "unknown"]);
+
+    // 1b) Deterministic atomic-claim race: while Claimant 1 pauses after flushing its temp file
+    // and before linking, a concurrent reader sees null (never partial JSON), Claimant 2 wins the
+    // atomic link with a complete receipt, and Claimant 1 cleanly reads Claimant 2's receipt.
+    const atomicStepDir = store.stepDirectory("run-atomic-claim", ticket);
+    const expectedIdentity = {
+      action: RELEASE_PUBLISH_TAG_ACTION,
+      idempotencyKey: stepKey("run-atomic-claim", ticket),
+    };
+    let pausedBeforeLink!: () => void;
+    const pausedBeforeLinkDone = new Promise<void>((resolve) => {
+      pausedBeforeLink = resolve;
+    });
+    let releaseFirstLink!: () => void;
+    const releaseFirstLinkGate = new Promise<void>((resolve) => {
+      releaseFirstLink = resolve;
+    });
+    const firstClaim = claimStartedReleaseReceipt(
+      atomicStepDir,
+      {
+        status: "started",
+        ...expectedIdentity,
+        startedAt: "2026-12-27T18:56:00.000Z",
+      },
+      undefined,
+      {
+        beforeLink: async () => {
+          pausedBeforeLink();
+          await releaseFirstLinkGate;
+        },
+      },
+    );
+    await pausedBeforeLinkDone;
+    // Before link, the receipt path does not exist yet so readers never observe partial JSON.
+    expect(await readReleaseReceipt(atomicStepDir, expectedIdentity)).toBeNull();
+    // Competing claimant atomically publishes a complete receipt and wins ownership.
+    const secondClaim = await claimStartedReleaseReceipt(atomicStepDir, {
+      status: "started",
+      ...expectedIdentity,
+      startedAt: "2026-12-27T18:56:01.000Z",
+    });
+    expect(secondClaim).toEqual({ kind: "claimed" });
+    const midRaceRead = await readReleaseReceipt(atomicStepDir, expectedIdentity);
+    expect(midRaceRead).toMatchObject({
+      status: "started",
+      startedAt: "2026-12-27T18:56:01.000Z",
+    });
+    // First claimant resumes, hits EEXIST, and reads Claimant 2's complete receipt without error.
+    releaseFirstLink();
+    const firstResult = await firstClaim;
+    expect(firstResult).toEqual({
+      kind: "existing",
+      receipt: {
+        status: "started",
+        ...expectedIdentity,
+        startedAt: "2026-12-27T18:56:01.000Z",
+      },
+    });
+    // Temporary claim files are cleaned up completely.
+    const remainingFiles = await readdir(atomicStepDir);
+    expect(remainingFiles).toEqual(["release-receipt.json"]);
 
     // 2) Ancestor symlink under runs/<runId>/steps/<place> fails closed before any side effect.
     const outside = join(home, "outside-dir");
