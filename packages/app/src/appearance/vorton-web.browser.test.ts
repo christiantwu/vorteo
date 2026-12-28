@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { userEvent } from "vitest/browser";
+import { REGISTERED_THEMES } from "@/styles/theme";
+import { applyShellAppearance, applyShellTopChrome } from "./apply-shell.web";
 import { applyVortonWeb } from "./vorton-web.web";
 
 let stop = () => {};
@@ -90,4 +92,37 @@ it("keeps the shell still until a press that closes the keyboard has reached its
   await userEvent.click(button);
   expect(onClick).toHaveBeenCalledOnce();
   await vi.waitFor(() => expect(document.documentElement.dataset.vortonKeyboard).toBeUndefined());
+});
+
+it("resolves theme-color surfaces to opaque hex across light, dark, and fallback tags in scheme-first order", () => {
+  const existingMetas = Array.from(document.head.querySelectorAll('meta[name="theme-color"]'));
+  for (const meta of existingMetas) meta.remove();
+  const unscoped = document.createElement("meta");
+  unscoped.name = "theme-color";
+  unscoped.content = "#222222";
+  document.head.appendChild(unscoped);
+  document.documentElement.style.setProperty("--test-theme-surface", "rgb(24, 15, 13)");
+  try {
+    applyShellAppearance(
+      {
+        ...REGISTERED_THEMES.dark,
+        colors: { ...REGISTERED_THEMES.dark.colors, surface0: "var(--test-theme-surface)" },
+      },
+      false,
+    );
+    const metas = Array.from(
+      document.head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'),
+    );
+    expect(metas.map((meta) => meta.media || "")).toEqual([
+      "(prefers-color-scheme: light)",
+      "(prefers-color-scheme: dark)",
+      "",
+    ]);
+    expect(metas.map((meta) => meta.content)).toEqual(["#180f0d", "#180f0d", "#180f0d"]);
+  } finally {
+    applyShellTopChrome(false);
+    document.documentElement.style.removeProperty("--test-theme-surface");
+    for (const meta of document.head.querySelectorAll('meta[name="theme-color"]')) meta.remove();
+    for (const meta of existingMetas) document.head.appendChild(meta);
+  }
 });

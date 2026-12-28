@@ -92,7 +92,7 @@ describe("browser title bar", () => {
     expect(read({ overlay: overlay(true, 0) })).toBe("shown");
   });
 
-  it("offers the hideable title bar to installed desktop windows and keeps phone installs unchanged", () => {
+  it("offers the hideable title bar to installed desktop windows and leaves standalone orientation unlocked", () => {
     const publicDir = path.resolve(__dirname, "../../public");
     const html = readFileSync(path.join(publicDir, "index.html"), "utf8");
     const href = /<link rel="manifest" href="\/([^"]+)"/.exec(html)?.[1];
@@ -102,8 +102,10 @@ describe("browser title bar", () => {
     expect(html).toMatch(/<link rel="manifest"[^>]*crossorigin="use-credentials"/);
     const manifest = JSON.parse(readFileSync(path.join(publicDir, href!), "utf8"));
     expect(manifest.display_override).toEqual(["window-controls-overlay"]);
-    // Browsers without the overlay, including phones, fall back to these.
-    expect(manifest).toMatchObject({ id: "/", display: "standalone", orientation: "portrait" });
+    // Browsers without the overlay, including phones, fall back to standalone without locking
+    // orientation so unfolded foldables and tablets are not forced into portrait compatibility.
+    expect(manifest).toMatchObject({ id: "/", display: "standalone" });
+    expect(manifest.orientation).toBeUndefined();
   });
 });
 

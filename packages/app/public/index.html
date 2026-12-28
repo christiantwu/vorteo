@@ -4,6 +4,8 @@
     <meta charset="utf-8" />
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="robots" content="noindex,nofollow" />
+    <meta name="theme-color" content="#222222" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#222222" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#222222" />
     <!-- Optional font faces must not block the diagnostic bootstrap or entry execution. -->
     <link
@@ -93,7 +95,7 @@
     <!-- Browsers fetch a manifest without cookies unless told otherwise. A Lab's live interface
          serves this file only to the signed-in owner, so without use-credentials the browser
          receives the app page instead and reports that the app cannot be installed. -->
-    <link rel="manifest" href="/manifest-vorteo-a2d5836d6b64.json" crossorigin="use-credentials" />
+    <link rel="manifest" href="/manifest-vorteo-815c90d1cfc4.json" crossorigin="use-credentials" />
     <script>
       // Pinned PWAs open standalone so Android keeps the themed top system status/title bar while
       // the viewport fix in vorton-web.web.ts prevents any bottom gap. Each built-in theme has its
@@ -101,12 +103,12 @@
       // scripts/generate-install-manifests.mjs.
       // install-manifests:start
       var INSTALL_MANIFESTS = {
-        default: ["a2d5836d6b64", "3a8275225520"],
-        "#f0f0f2": ["9bd0edc3a787", "5944a88bec78"],
-        "#222222": ["b5650fdeb112", "954ccecbc4be"],
-        "#180f0d": ["18a0ee504f3c", "6ce43b4ed3d1"],
-        "#1c1f1e": ["43d3dd3edc8b", "87f7d47c881c"],
-        "#f6f6f7": ["f7f1feb1f549", "c02e6464f80c"],
+        default: ["815c90d1cfc4", "c4ba6e46acda"],
+        "#f0f0f2": ["d74e92e42ed7", "cdad7213c502"],
+        "#222222": ["385b3b3beca3", "a761a56d3858"],
+        "#180f0d": ["ac40cf3f9e02", "925f337a2320"],
+        "#1c1f1e": ["2b3050a4838d", "e755b62f19d4"],
+        "#f6f6f7": ["64cf82470f34", "13426360d5f0"],
       };
       // install-manifests:end
       var installCanvas = "default";
@@ -203,7 +205,9 @@
           document.documentElement.style.setProperty("--boot-ring-color", brand.foreground);
           document.documentElement.style.colorScheme =
             brand.colorScheme === "light" ? "light" : "dark";
-          document.querySelector('meta[name="theme-color"]').content = brand.background;
+          document.querySelectorAll('meta[name="theme-color"]').forEach(function (meta) {
+            meta.content = brand.background;
+          });
           window.__vorteoLinkInstallManifest(brand.background);
         }
       } catch (_) {

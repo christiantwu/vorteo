@@ -52,6 +52,58 @@ export function coverShellTopChrome(surface: ShellCoverSurface): () => void {
   };
 }
 
+const THEME_COLOR_MEDIAS = [
+  "(prefers-color-scheme: light)",
+  "(prefers-color-scheme: dark)",
+  "",
+] as const;
+
+function toHexColor(value: string): string | null {
+  const trimmed = value.trim();
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
+  const match =
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(
+      trimmed,
+    );
+  if (!match) return null;
+  if (match[4] !== undefined) {
+    const rawAlpha = match[4];
+    const alpha = rawAlpha.endsWith("%") ? Number(rawAlpha.slice(0, -1)) / 100 : Number(rawAlpha);
+    if (!Number.isFinite(alpha) || alpha < 1) return null;
+  }
+  const channel = (raw: string) =>
+    Math.min(255, Math.max(0, Math.round(Number(raw))))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${channel(match[1]!)}${channel(match[2]!)}${channel(match[3]!)}`;
+}
+
+function syncThemeColorMetas(content: string): void {
+  const head = document.head;
+  if (!head) return;
+  const existing = Array.from(head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'));
+  const unscoped = existing.find((meta) => !meta.media) ?? null;
+  for (const media of THEME_COLOR_MEDIAS) {
+    let meta = existing.find((candidate) => (candidate.media || "") === media);
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "theme-color";
+      if (media) {
+        meta.media = media;
+        // Media-scoped tags must precede any unscoped fallback so Chrome matches them first.
+        head.insertBefore(meta, unscoped);
+      } else {
+        head.appendChild(meta);
+      }
+      existing.push(meta);
+    }
+    meta.content = content;
+  }
+  for (const meta of existing) {
+    if (meta.content !== content) meta.content = content;
+  }
+}
+
 function applyTopChrome(theme: Theme): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -62,21 +114,16 @@ function applyTopChrome(theme: Theme): void {
   } else {
     root.style.removeProperty("--vorteo-top-inset-background");
   }
-  let tint = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
-  if (!tint) {
-    tint = document.createElement("meta");
-    tint.name = "theme-color";
-    document.head.appendChild(tint);
-  }
   // Chrome reads a concrete color from metadata. Resolve CSS variables supplied by
-  // themes against the root before applying the hint to the installed PWA.
+  // themes against the root and emit opaque hex across light, dark, and fallback tags.
   const surface = compactTopChrome ? compactSurface : theme.colors.surface0;
   const probe = document.createElement("span");
   probe.style.color = surface;
   root.appendChild(probe);
   const color = getComputedStyle(probe).color;
   probe.remove();
-  tint.content = color || surface;
+  const resolved = toHexColor(color) ?? toHexColor(surface) ?? (color || surface);
+  syncThemeColorMetas(resolved);
 }
 
 /** Keep browser chrome hints and the entire canvas on the central content color. */
