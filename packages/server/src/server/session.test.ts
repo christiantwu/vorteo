@@ -9432,6 +9432,7 @@ test("only the owner's own app may name a folder from outside Vorteo, bring it i
     expect(session.canUseGraphRuns(allowed)).toBe(true);
     // Password-only non-graph owner gates remain strictly password-only.
     expect(session.canMutateExecutionNodes(allowed)).toBe(false);
+    expect(session.canUseWorktreeStorage(allowed)).toBe(false);
     await send(allowed, find);
     expect(codeOf("agent.import.host_source.find_conversations.response")).toBe("owner_only");
     await send(allowed, stop);
