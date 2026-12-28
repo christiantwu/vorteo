@@ -1,0 +1,9 @@
+### Features
+
+- Enable drag-and-drop reordering for pinned items in both the flat floating sidebar Pinned list (`PinnedRows`) and pinned threads inside docked Pinned groups (`PinnedGroups`), persisting order through `pinnedWorkspaceOrder`.
+- Add a Pinned shortcut immediately underneath Questions in the collapsed sidebar rail that opens an anchored floating panel so pinned threads, workspaces, and folders can be switched (or reordered) without expanding the whole sidebar.
+- Make all expanded sidebar accordion sections resizable down to a single row from their bottom edge and remove visible resting grab handles on touch and desktop so users touch or drag the edge directly.
+
+## Maintenance review
+
+Extended `packages/app/src/folders-view/list/pinned-rows.tsx`, `packages/app/src/components/sidebar/pinned-rows.tsx`, and `packages/app/src/components/sidebar/pinned-groups.ts` to order and drag-reorder pinned items using the existing `pinnedWorkspaceOrder` sidebar order store (no protocol or server changes). Extracted `useGlobalPinnedItems` in `packages/app/src/components/sidebar/global-pinned-card.tsx`, added `useOptionalFolderSidebar` in `packages/app/src/folders-view/state/folder-sidebar-provider.tsx`, and added `SidebarRailPinnedPopover` in `packages/app/src/components/sidebar/rail-pinned-popover.tsx`, mounted immediately below Questions in `packages/app/src/components/sidebar/rail-top-icons.tsx`. Updated `packages/app/src/components/card-height-handle.tsx` and `packages/app/src/components/sidebar/global-card-shell.tsx` to remove visible resting grab handles and allow all expanded sidebar accordion sections to resize down to one row. Verified with focused unit and browser tests, typecheck, and lint; awaiting Builds guarded static web publication on M2. README overview and onboarding are unchanged.
