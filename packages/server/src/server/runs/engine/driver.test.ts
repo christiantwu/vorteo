@@ -647,5 +647,72 @@ describe("run driver", () => {
     const terminalRecover = await driver4.recover(run3);
     expect(terminalRecover).toEqual({ actions: [], open: [], ended: "Done" });
     expect(seen4.ends).toEqual(["Done"]);
+
+    // 4) Close between the second stopOnce record read settling and stopOf() prevents a late graph load.
+    const run5 = "run-second-stop-lookup-close";
+    await store.create({ ...runStart, runId: run5 });
+    const seen5 = outside();
+    const start5Entered = Promise.withResolvers<void>();
+    const start5Gate = Promise.withResolvers<void>();
+    seen5.ports.startStep = async (start) => {
+      start5Entered.resolve();
+      await start5Gate.promise;
+      return { kind: "thread", agentId: `thread-${start.step.name}` };
+    };
+    const stopStepCalled = Promise.withResolvers<void>();
+    seen5.ports.stopStep = async () => {
+      stopStepCalled.resolve();
+    };
+    let readCallsAfterStop = 0;
+    let interceptSecondRead = false;
+    const secondReadEntered = Promise.withResolvers<void>();
+    const secondReadGate = Promise.withResolvers<void>();
+    const wrappedStore5 = {
+      ...store,
+      read: async (id: string) => {
+        const res = await store.read(id);
+        if (interceptSecondRead && id === run5) {
+          readCallsAfterStop += 1;
+          // In stopOnce: first read is before stopOf(first), second read is after pendingStart.done.
+          if (readCallsAfterStop === 2) {
+            secondReadEntered.resolve();
+            await secondReadGate.promise;
+          }
+        }
+        return res;
+      },
+    };
+    let graphLoadsAfterClose = 0;
+    let closed5 = false;
+    seen5.ports.loadGraph = async () => {
+      if (closed5) {
+        graphLoadsAfterClose += 1;
+        throw new Error("loadGraph must not run after close()");
+      }
+      return reviewed;
+    };
+    const errors5: unknown[] = [];
+    const driver5 = createRunDriver({
+      store: wrappedStore5,
+      ports: seen5.ports,
+      onError: (_runId, error) => errors5.push(error),
+    });
+    const adv5 = driver5.advance(run5);
+    await start5Entered.promise;
+
+    await driver5.stop(run5);
+    await stopStepCalled.promise;
+    interceptSecondRead = true;
+    start5Gate.resolve();
+    await secondReadEntered.promise;
+
+    const close5 = driver5.close();
+    closed5 = true;
+    secondReadGate.resolve();
+    await close5;
+    await adv5;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(graphLoadsAfterClose).toBe(0);
+    expect(errors5).toEqual([]);
   });
 });

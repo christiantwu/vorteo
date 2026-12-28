@@ -374,8 +374,11 @@ export function createRunDriver({
   /** Call in turn. Writes what is due until an effect is owed or nothing is left to write. */
   async function writeDue(runId: string): Promise<Due> {
     for (let round = 0; round < MOST_ROUNDS; round += 1) {
+      if (driverClosed) return { decision: { actions: [], open: [], ended: null }, effects: [] };
       const record = await store.read(runId);
+      if (driverClosed) return { decision: { actions: [], open: [], ended: null }, effects: [] };
       const decision = decide(await graphOf(record), record.moves);
+      if (driverClosed) return { decision, effects: [] };
       const due = mayWork(record.start)
         ? decision.actions
         : decision.actions.filter((action) => action.kind !== "start-step");
@@ -407,8 +410,11 @@ export function createRunDriver({
     summary: string,
     attachments: string[] = [],
   ): Promise<boolean> {
+    if (driverClosed) return false;
     const record = await store.read(runId);
+    if (driverClosed) return false;
     const { open } = decide(await graphOf(record), record.moves);
+    if (driverClosed) return false;
     if (!open.some((candidate) => sameTicket(candidate, ticket))) return false;
     await store.append(runId, {
       move: "finished",
@@ -456,11 +462,13 @@ export function createRunDriver({
     const begun = await inTurn(runId, async () => {
       if (driverClosed) return null;
       const record = await store.read(runId);
+      if (driverClosed) return null;
       // Another start may have tied the ticket since this one was found to be owed.
       if (linkOf(record.moves, ticket)) return null;
       // Stop may have been pressed, or the ticket closed, since the start was written. A ticket
       // stays open after Stop until its own stop is written, so Stop is looked for by itself.
       const { open, ended } = decide(await graphOf(record), record.moves);
+      if (driverClosed) return null;
       if (ended !== null || isStopping(record.moves)) return null;
       // Not while its lock is in doubt. The start stays owed, and recovery makes it later.
       if (!mayWork(record.start)) return null;
@@ -528,7 +536,9 @@ export function createRunDriver({
       const pendingStart = starting.get(startKey(runId, ticket));
       if (pendingStart) await Promise.race([pendingStart.done, closedSignal]);
       if (driverClosed) return;
-      const after = await stopOf(await readRecord(runId), ticket, why);
+      const afterRecord = await readRecord(runId);
+      if (driverClosed) return;
+      const after = await stopOf(afterRecord, ticket, why);
       if (driverClosed) return;
       if (after.link) await ports.stopStep(after);
     }
@@ -562,7 +572,9 @@ export function createRunDriver({
     if (driverClosed) return;
     const work = make().then(
       () => undefined,
-      (error: unknown) => fail(runId, error),
+      (error: unknown) => {
+        if (!driverClosed) fail(runId, error);
+      },
     );
     const set = following.get(runId) ?? new Set();
     following.set(runId, set);
@@ -580,8 +592,11 @@ export function createRunDriver({
     body: MoveBody,
     guard: (record: RunRecord, decision: Decision) => boolean,
   ): Promise<boolean> {
+    if (driverClosed) return false;
     const record = await store.read(runId);
+    if (driverClosed) return false;
     const decision = decide(await graphOf(record), record.moves);
+    if (driverClosed) return false;
     if (!guard(record, decision)) return false;
     await store.append(runId, body);
     return true;
@@ -656,8 +671,11 @@ export function createRunDriver({
 
   /** Call in turn. The effects owed for moves already in the record. */
   async function owed(runId: string): Promise<{ effects: Effect[]; checks: StepToCheck[] }> {
+    if (driverClosed) return { effects: [], checks: [] };
     const record = await store.read(runId);
+    if (driverClosed) return { effects: [], checks: [] };
     const graph = await graphOf(record);
+    if (driverClosed) return { effects: [], checks: [] };
     const { moves, start: run } = record;
     const paused = isPaused(moves);
     onPauseChange(runId, paused);
@@ -705,7 +723,7 @@ export function createRunDriver({
 
   return {
     async start(run) {
-      if (driverClosed) return;
+      if (driverClosed) throw new Error(DRIVER_CLOSING);
       await trackRead(store.create(run));
       if (!driverClosed) follow(run.runId);
     },
@@ -724,7 +742,13 @@ export function createRunDriver({
           const pending = starting.get(key);
           if (pending) return { wait: pending.done };
           const record = await store.read(runId);
+          if (driverClosed) {
+            return { verdict: { kind: "refused", reason: DRIVER_CLOSING } as FinishVerdict };
+          }
           const judged = judgeFinish(await graphOf(record), record.moves, call);
+          if (driverClosed) {
+            return { verdict: { kind: "refused", reason: DRIVER_CLOSING } as FinishVerdict };
+          }
           if (judged.kind === "accepted") await store.append(runId, judged.body);
           return { verdict: judged };
         });
@@ -776,7 +800,9 @@ export function createRunDriver({
       const verdict = await inTurn(runId, async (): Promise<AnswerVerdict> => {
         if (driverClosed) return { kind: "refused", reason: DRIVER_CLOSING };
         const record = await store.read(runId);
+        if (driverClosed) return { kind: "refused", reason: DRIVER_CLOSING };
         const graph = await graphOf(record);
+        if (driverClosed) return { kind: "refused", reason: DRIVER_CLOSING };
         const asked = openQuestions(record.moves).find((question) => question.place === place);
         if (!asked) return { kind: "refused", reason: "No question is open at this place." };
         const question = actionsBefore(graph, record.moves, asked.n).find(
