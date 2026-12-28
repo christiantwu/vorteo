@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RecoverableMergeGate } from "../../factory/lean/merge-gate.js";
 import type { Acceptance, PullRef, Verdict } from "../../factory/lean/types.js";
+import { createDeliveryActions } from "./actions.js";
 import {
   createDeliveryActionPorts,
   createInstallationUpgradeAdapter,
   createLeanDeliveryMergeAdapter,
   type DeliveryPullFacts,
 } from "./adapters.js";
+import { buildVorteoDeliveryGraph, DELIVERY_STEP_NAMES } from "./graphs.js";
 
 const tempDirs: string[] = [];
 
@@ -751,5 +753,319 @@ describe("Milestone 7 Slice 7B delivery action adapters", () => {
         makeUpdateStatusPayload(),
       ).inspectInstallRequest({ requestId: UPGRADE_ID, signal: controller.signal }),
     ).toMatchObject({ kind: "failed" });
+  });
+
+  it("sanitizes coordinator report text and parse errors end-to-end through createDeliveryActions and enforces ancestor fsync on concurrent and retried claims", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vorteo-delivery-r3-"));
+    tempDirs.push(dir);
+    const syntheticToken = "synthetic-host-cred-r3";
+    const stage4Graph = buildVorteoDeliveryGraph({ stage: 4, buildsAgentId: "builds-1" });
+    const installStep = stage4Graph.items.find(
+      (item) => item.kind === "step" && item.name === DELIVERY_STEP_NAMES.installAction,
+    );
+    if (!installStep || installStep.kind !== "step") {
+      throw new Error("Missing stage 4 installRequest step");
+    }
+
+    async function runInstallActionCase(
+      caseName: string,
+      fetchImpl: typeof fetch,
+    ): Promise<{ kind: "finish" | "trouble"; serialized: string }> {
+      const caseReceipts = join(dir, `case-${caseName}`, "receipts");
+      const installAdapter = createInstallationUpgradeAdapter({
+        client: {
+          origin: "https://vorteo.example.test",
+          token: syntheticToken,
+          kind: "host-agent",
+        },
+        receiptDir: caseReceipts,
+        trustedRoot: dir,
+        fetchImpl,
+      });
+      let settled: { kind: "finish" | "trouble"; serialized: string } | null = null;
+      let resolveSettled!: (value: { kind: "finish" | "trouble"; serialized: string }) => void;
+      const done = new Promise<{ kind: "finish" | "trouble"; serialized: string }>((resolve) => {
+        resolveSettled = resolve;
+      });
+      const actions = createDeliveryActions({
+        ports: {
+          mergeThroughGate: async () => ({ kind: "refused", reason: "unused" }),
+          ...installAdapter,
+        },
+        report: {
+          finish: async (...args: unknown[]) => {
+            settled = { kind: "finish", serialized: JSON.stringify(args) };
+            resolveSettled(settled);
+            return { kind: "accepted", body: {} as never };
+          },
+          trouble: async (...args: unknown[]) => {
+            settled = { kind: "trouble", serialized: JSON.stringify(args) };
+            resolveSettled(settled);
+          },
+        },
+        onProblem: (_runId, error) => {
+          settled = { kind: "trouble", serialized: String(error) };
+          resolveSettled(settled);
+        },
+      });
+      actions.start({
+        run: {
+          runId: `run-${caseName}`,
+          request: "test",
+          directory: dir,
+          startedBy: { agentId: "coord-1" },
+          inner: null,
+          graph: { id: stage4Graph.id, version: stage4Graph.version },
+          spendingLimitTokens: null,
+        },
+        ticket: { place: "4", try: 1, attempt: 1 },
+        step: installStep,
+        given: { values: { merge_commit: MERGE_SHA }, lastResults: [] },
+      });
+      const outcome = await done;
+      await actions.close();
+      return outcome;
+    }
+
+    // 1) record.detail echoing synthetic credentials across failed, rejected, cancelled, and succeeded statuses.
+    for (const status of ["failed", "rejected", "cancelled", "succeeded"] as const) {
+      const result = await runInstallActionCase(`detail-${status}`, async (input, init) => {
+        const url = requestUrl(input);
+        if (init?.method === "POST") {
+          return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+            status: 200,
+          });
+        }
+        if (url.includes("/update-status")) {
+          return new Response(
+            JSON.stringify(
+              makeUpdateStatusPayload({
+                current: {
+                  sourceCommit: MERGE_SHA,
+                  reviewedCommit: MERGE_SHA,
+                  release: null,
+                  aheadOf: "release-26.12.2700-beta",
+                  version: `26.12.2700-${syntheticToken}`,
+                },
+              }),
+            ),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify(
+            makeSourceUpgradePayload({
+              status,
+              detail: `Coordinator ${status} with Authorization: Bearer ${syntheticToken} (${syntheticToken})`,
+            }),
+          ),
+          { status: 200 },
+        );
+      });
+      expect(result.serialized).not.toContain(syntheticToken);
+      expect(result.serialized).toContain("[redacted]");
+    }
+
+    // 2) Release-alignment mismatch diagnostics echoing synthetic credentials.
+    const alignLeak = await runInstallActionCase("align-leak", async (input, init) => {
+      const url = requestUrl(input);
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+          status: 200,
+        });
+      }
+      if (url.includes("/update-status")) {
+        return new Response(
+          JSON.stringify(
+            makeUpdateStatusPayload({
+              coordinatorFollow: {
+                available: false,
+                detail: "mismatch",
+                current: {
+                  coordinatorRelease: `/releases/${syntheticToken}`,
+                  runningRelease: `/releases/${HEAD_1}`,
+                  hostRelease: `/releases/Bearer ${syntheticToken}`,
+                },
+                job: null,
+              },
+            }),
+          ),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "succeeded" })), {
+        status: 200,
+      });
+    });
+    expect(alignLeak.kind).toBe("trouble");
+    expect(alignLeak.serialized).not.toContain(syntheticToken);
+
+    // 3) Malformed JSON and response-body read exceptions on GET and POST never leak credentials.
+    const badJsonGet = await runInstallActionCase("bad-json-get", async (_input, init) => {
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+          status: 200,
+        });
+      }
+      return new Response(`${syntheticToken} Bearer ${syntheticToken} not-valid-json`, {
+        status: 200,
+      });
+    });
+    expect(badJsonGet.kind).toBe("trouble");
+    expect(badJsonGet.serialized).not.toContain(syntheticToken);
+
+    const streamErrGet = await runInstallActionCase("stream-err-get", async (_input, init) => {
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+          status: 200,
+        });
+      }
+      const fakeResponse = new Response("", { status: 200 });
+      vi.spyOn(fakeResponse, "text").mockRejectedValue(
+        new Error(`stream aborted for Bearer ${syntheticToken}`),
+      );
+      return fakeResponse;
+    });
+    expect(streamErrGet.kind).toBe("trouble");
+    expect(streamErrGet.serialized).not.toContain(syntheticToken);
+
+    // 4) POST transport exception drops credential-bearing cause and sanitizes message.
+    const controller = new AbortController();
+    const postErrAdapter = createInstallationUpgradeAdapter({
+      client: { origin: "https://vorteo.example.test", token: syntheticToken, kind: "host-agent" },
+      receiptDir: join(dir, "post-err", "receipts"),
+      trustedRoot: dir,
+      fetchImpl: async () => {
+        throw new Error(`transport failed with Bearer ${syntheticToken}`);
+      },
+    });
+    let caughtPostErr: unknown = null;
+    try {
+      await postErrAdapter.submitInstallRequest({
+        idempotencyKey: "post-cause:1",
+        runId: "r-cause",
+        commit: MERGE_SHA,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      caughtPostErr = error;
+    }
+    expect(caughtPostErr).toBeInstanceOf(Error);
+    expect((caughtPostErr as Error).message).not.toContain(syntheticToken);
+    expect((caughtPostErr as Error).cause).toBeUndefined();
+
+    // 5) Delayed parent sync concurrency: Caller A creates receiptDir and pauses in syncDir(parent);
+    //    Caller B observes existing receiptDir and must still sync parent before POSTing.
+    const concParent = join(dir, "concurrent-parent");
+    const concLeaf = join(concParent, "leaf");
+    let releaseParentA!: () => void;
+    let parentACalled!: () => void;
+    const parentAPaused = new Promise<void>((resolve) => {
+      parentACalled = resolve;
+    });
+    const parentAGate = new Promise<void>((resolve) => {
+      releaseParentA = resolve;
+    });
+    let parentSyncCalls = 0;
+    const concEvents: string[] = [];
+    const concAdapter = createInstallationUpgradeAdapter({
+      client: { origin: "https://vorteo.example.test", token: "tok-conc", kind: "host-agent" },
+      receiptDir: concLeaf,
+      trustedRoot: dir,
+      syncDir: async (target) => {
+        if (target === concParent) {
+          parentSyncCalls += 1;
+          const callNum = parentSyncCalls;
+          concEvents.push(`sync-parent-start:${callNum}`);
+          if (callNum === 1) {
+            parentACalled();
+            await parentAGate;
+          }
+          concEvents.push(`sync-parent-done:${callNum}`);
+          return;
+        }
+        concEvents.push(`sync:${target}`);
+      },
+      fetchImpl: async () => {
+        concEvents.push("post");
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+          status: 200,
+        });
+      },
+    });
+
+    const callerA = concAdapter.submitInstallRequest({
+      idempotencyKey: "conc:A",
+      runId: "r-conc-a",
+      commit: MERGE_SHA,
+      signal: controller.signal,
+    });
+    await parentAPaused;
+
+    // Caller B starts while Caller A is still paused inside syncDir(concParent).
+    await concAdapter.submitInstallRequest({
+      idempotencyKey: "conc:B",
+      runId: "r-conc-b",
+      commit: MERGE_SHA,
+      signal: controller.signal,
+    });
+    const firstPostIdx = concEvents.indexOf("post");
+    expect(firstPostIdx).toBeGreaterThan(0);
+    // Caller B's own sync of concParent AND concLeaf completed before its POST.
+    expect(concEvents.slice(0, firstPostIdx)).toContain("sync-parent-done:2");
+    expect(concEvents.slice(0, firstPostIdx)).toContain(`sync:${concLeaf}`);
+
+    releaseParentA();
+    await callerA;
+
+    // 6) Failed parent sync followed by retry: Attempt 1 fails after mkdir(leaf) with zero POSTs;
+    //    Attempt 2 sees existing leaf and retries syncDir(parent) before POSTing.
+    const retryParent = join(dir, "retry-parent");
+    const retryLeaf = join(retryParent, "leaf");
+    let failFirstParentSync = true;
+    const retryEvents: string[] = [];
+    let retryPosts = 0;
+    const retryAdapter = createInstallationUpgradeAdapter({
+      client: { origin: "https://vorteo.example.test", token: "tok-retry", kind: "host-agent" },
+      receiptDir: retryLeaf,
+      trustedRoot: dir,
+      syncDir: async (target) => {
+        if (target === retryParent && failFirstParentSync) {
+          failFirstParentSync = false;
+          retryEvents.push("sync-parent-fail");
+          throw new Error("EIO syncing retry parent");
+        }
+        retryEvents.push(`sync:${target}`);
+      },
+      fetchImpl: async () => {
+        retryPosts += 1;
+        retryEvents.push("post");
+        return new Response(JSON.stringify(makeSourceUpgradePayload({ status: "pending" })), {
+          status: 200,
+        });
+      },
+    });
+
+    await expect(
+      retryAdapter.submitInstallRequest({
+        idempotencyKey: "retry-sync:1",
+        runId: "r-retry-sync",
+        commit: MERGE_SHA,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow(/EIO syncing retry parent/);
+    expect(retryPosts).toBe(0);
+    expect(await readdir(retryLeaf)).toEqual([]);
+
+    await retryAdapter.submitInstallRequest({
+      idempotencyKey: "retry-sync:1",
+      runId: "r-retry-sync",
+      commit: MERGE_SHA,
+      signal: controller.signal,
+    });
+    expect(retryPosts).toBe(1);
+    const retryPostIdx = retryEvents.indexOf("post");
+    expect(retryEvents.slice(0, retryPostIdx)).toContain(`sync:${retryParent}`);
+    expect(retryEvents.slice(0, retryPostIdx)).toContain(`sync:${retryLeaf}`);
   });
 });

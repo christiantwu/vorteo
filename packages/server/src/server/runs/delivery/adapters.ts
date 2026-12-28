@@ -342,8 +342,37 @@ function sanitizeCredentialText(text: string, token: string): string {
   let cleaned = text.replace(/\bBearer\s+\S+/giu, "Bearer [redacted]");
   if (token) {
     cleaned = cleaned.split(token).join("[redacted]");
+    const encoded = encodeURIComponent(token);
+    if (encoded && encoded !== token) {
+      cleaned = cleaned.split(encoded).join("[redacted]");
+    }
   }
   return cleaned;
+}
+
+async function readJsonBody(
+  response: Response,
+  token: string,
+  label: string,
+): Promise<{ ok: true; value: unknown } | { ok: false; reason: string }> {
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (error) {
+    const raw = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      reason: `${label}: ${sanitizeCredentialText(raw, token)}`,
+    };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return {
+      ok: false,
+      reason: `${label}: coordinator returned invalid JSON.`,
+    };
+  }
 }
 
 function splitNativeRelativePath(rel: string): string[] {
@@ -424,12 +453,18 @@ async function ensureSafeReceiptDirectory(
     if (!existed) {
       try {
         await mkdir(cursor, { mode: 0o700 });
-        await syncDir(parent);
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
       }
       await assertNoSymlink(cursor);
+      const info = await lstat(cursor);
+      if (!info.isDirectory()) {
+        throw new Error(`Delivery install receipt ancestor is not a directory: ${cursor}`);
+      }
     }
+    // Always sync every ancestor directory entry on every claim (including existing and EEXIST
+    // paths) so a concurrent creator or failed prior sync cannot leave an ancestor unsynced before POST.
+    await syncDir(parent);
   }
 }
 
@@ -537,7 +572,11 @@ async function writeSubmittedReceipt(
 }
 
 async function extractCoordinatorError(response: Response, token: string): Promise<string> {
-  const payload = (await response.json().catch(() => null)) as { error?: unknown } | null;
+  const body = await readJsonBody(response, token, "Coordinator error response");
+  const payload =
+    body.ok && body.value && typeof body.value === "object"
+      ? (body.value as { error?: unknown })
+      : null;
   const rawDetail = typeof payload?.error === "string" ? payload.error.trim() : "";
   const safeDetail = rawDetail ? `: ${sanitizeCredentialText(rawDetail, token)}` : "";
   return `Installation coordinator rejected request (${response.status})${safeDetail}`;
@@ -603,7 +642,9 @@ async function resolveServedInterfaceFromUpdateStatus(input: {
   if (!response.ok) {
     return { ok: false, reason: await extractCoordinatorError(response, input.token) };
   }
-  const parsed = AgentUpdateStatusSchema.safeParse(await response.json());
+  const body = await readJsonBody(response, input.token, "Coordinator update-status");
+  if (!body.ok) return body;
+  const parsed = AgentUpdateStatusSchema.safeParse(body.value);
   if (!parsed.success) {
     return { ok: false, reason: "Coordinator update-status returned an invalid payload." };
   }
@@ -611,12 +652,20 @@ async function resolveServedInterfaceFromUpdateStatus(input: {
   if (!current || current.sourceCommit.toLowerCase() !== input.installedCommit) {
     return {
       ok: false,
-      reason: `Coordinator update-status reports installed commit ${current?.sourceCommit ?? "none"}, expected ${input.installedCommit}.`,
+      reason: sanitizeCredentialText(
+        `Coordinator update-status reports installed commit ${current?.sourceCommit ?? "none"}, expected ${input.installedCommit}.`,
+        input.token,
+      ),
     };
   }
   const alignmentError = verifyCoordinatorAlignment(parsed.data.coordinatorFollow);
-  if (alignmentError) return { ok: false, reason: alignmentError };
-  const served = current.version?.trim() || current.release?.trim() || "";
+  if (alignmentError) {
+    return { ok: false, reason: sanitizeCredentialText(alignmentError, input.token) };
+  }
+  const served = sanitizeCredentialText(
+    current.version?.trim() || current.release?.trim() || "",
+    input.token,
+  );
   if (!served) {
     return {
       ok: false,
@@ -691,7 +740,9 @@ export function createInstallationUpgradeAdapter(
     };
 
     // Never abort an in-flight POST on caller stop(); only bound with the coordinator timeout.
-    let response: Response;
+    // Capture only the sanitized message so credential-bearing transport errors cannot leak via cause.
+    let response: Response | null = null;
+    let transportFailure: string | null = null;
     try {
       response = await fetchImpl(new URL("/api/installation/source-upgrades", base), {
         method: "POST",
@@ -705,18 +756,28 @@ export function createInstallationUpgradeAdapter(
       });
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
-      throw new Error(sanitizeCredentialText(raw, token), { cause: error });
+      transportFailure = sanitizeCredentialText(raw, token);
+    }
+    if (transportFailure !== null || !response) {
+      throw new Error(transportFailure ?? "Source upgrade request failed.");
     }
     if (!response.ok) {
       throw new Error(await extractCoordinatorError(response, token));
     }
-    const parsed = SourceUpgradeSchema.safeParse(await response.json());
+    const body = await readJsonBody(response, token, "Source upgrade submission");
+    if (!body.ok) {
+      throw new Error(body.reason);
+    }
+    const parsed = SourceUpgradeSchema.safeParse(body.value);
     if (!parsed.success) {
       throw new Error("Installation coordinator returned an invalid source-upgrade record.");
     }
     if (parsed.data.sourceCommit.toLowerCase() !== commit) {
       throw new Error(
-        `Installation coordinator created upgrade ${parsed.data.id} for ${parsed.data.sourceCommit}, expected ${commit}.`,
+        sanitizeCredentialText(
+          `Installation coordinator created upgrade ${parsed.data.id} for ${parsed.data.sourceCommit}, expected ${commit}.`,
+          token,
+        ),
       );
     }
     await writeSubmittedReceipt(
@@ -778,8 +839,11 @@ export function createInstallationUpgradeAdapter(
     return {
       kind: "installed",
       installedCommit: effectiveCommit,
-      servedInterface,
-      summary: record.detail || `Installed commit ${effectiveCommit}.`,
+      servedInterface: sanitizeCredentialText(servedInterface, token),
+      summary: sanitizeCredentialText(
+        record.detail || `Installed commit ${effectiveCommit}.`,
+        token,
+      ),
     };
   }
 
@@ -807,7 +871,11 @@ export function createInstallationUpgradeAdapter(
     if (!response.ok) {
       return { kind: "failed", reason: await extractCoordinatorError(response, token) };
     }
-    const parsed = SourceUpgradeSchema.safeParse(await response.json());
+    const body = await readJsonBody(response, token, "Source upgrade status");
+    if (!body.ok) {
+      return { kind: "failed", reason: body.reason };
+    }
+    const parsed = SourceUpgradeSchema.safeParse(body.value);
     if (!parsed.success) {
       return {
         kind: "failed",
@@ -818,32 +886,36 @@ export function createInstallationUpgradeAdapter(
     if (record.id !== requestId) {
       return {
         kind: "failed",
-        reason: `Coordinator returned upgrade ${record.id} when inspecting ${requestId}.`,
+        reason: sanitizeCredentialText(
+          `Coordinator returned upgrade ${record.id} when inspecting ${requestId}.`,
+          token,
+        ),
       };
     }
 
+    const safeDetail = record.detail ? sanitizeCredentialText(record.detail, token) : "";
     switch (record.status) {
       case "pending":
       case "approved":
       case "running":
         return {
           kind: "pending",
-          reason: record.detail || `Source upgrade ${requestId} is ${record.status}.`,
+          reason: safeDetail || `Source upgrade ${requestId} is ${record.status}.`,
         };
       case "rejected":
         return {
           kind: "rejected",
-          reason: record.detail || `Source upgrade ${requestId} was rejected.`,
+          reason: safeDetail || `Source upgrade ${requestId} was rejected.`,
         };
       case "cancelled":
         return {
           kind: "superseded",
-          reason: record.detail || `Source upgrade ${requestId} was cancelled.`,
+          reason: safeDetail || `Source upgrade ${requestId} was cancelled.`,
         };
       case "failed":
         return {
           kind: "failed",
-          reason: record.detail || `Source upgrade ${requestId} failed.`,
+          reason: safeDetail || `Source upgrade ${requestId} failed.`,
         };
       case "succeeded":
         return resolveSucceededUpgrade(record, requestId, inspectSignal);
