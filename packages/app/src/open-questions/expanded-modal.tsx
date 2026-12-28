@@ -929,6 +929,7 @@ function PostponedMainSection({
 /** The answered questions under the waiting and postponed ones in the main pane. */
 function AnsweredSection({
   serverId,
+  serverIds,
   answered,
   origins,
   visible,
@@ -938,6 +939,7 @@ function AnsweredSection({
   onLayoutRow,
 }: {
   serverId?: string;
+  serverIds?: ReadonlyMap<string, string>;
   answered: readonly AgentQuestion[];
   origins?: ReadonlyMap<string, string>;
   visible: boolean;
@@ -951,6 +953,7 @@ function AnsweredSection({
     <View style={styles.answeredSection}>
       <AnsweredQuestions
         serverId={serverId}
+        serverIds={serverIds}
         answered={answered}
         origins={origins}
         visible={visible}
@@ -1469,6 +1472,7 @@ export function ExpandedOpenQuestionsWorkspace({
   postponedOpen,
   answeredOpen,
   answeredOrigins,
+  answeredServerIds,
   sendingScope,
   leadingContent,
   leadingCount = 0,
@@ -1490,6 +1494,8 @@ export function ExpandedOpenQuestionsWorkspace({
   answeredOpen?: boolean;
   /** The asking thread's title by question id, for answers that came from another thread. */
   answeredOrigins?: ReadonlyMap<string, string>;
+  /** Per-question host id for multi-host answered lists. */
+  answeredServerIds?: ReadonlyMap<string, string>;
   /** The threads whose unconfirmed answers this view mentions; every thread when absent. */
   sendingScope?: AnswerScope;
   leadingContent?: ReactNode;
@@ -1688,6 +1694,7 @@ export function ExpandedOpenQuestionsWorkspace({
             {sendingInEmpty ? null : <AnswersOnTheirWay scope={sendingScope} />}
             <AnsweredSection
               serverId={answeredServerId}
+              serverIds={answeredServerIds}
               answered={filteredAnswered}
               origins={answeredOrigins}
               visible={answeredVisible}
@@ -1760,6 +1767,7 @@ export function ExpandedOpenQuestionsModal({
   postponedOpen,
   answeredOpen,
   answeredOrigins,
+  answeredServerIds,
   sendingScope,
   leadingContent,
   leadingCount = 0,
@@ -1782,6 +1790,7 @@ export function ExpandedOpenQuestionsModal({
   postponedOpen?: boolean;
   answeredOpen?: boolean;
   answeredOrigins?: ReadonlyMap<string, string>;
+  answeredServerIds?: ReadonlyMap<string, string>;
   /** The threads whose unconfirmed answers this view mentions; every thread when absent. */
   sendingScope?: AnswerScope;
   /** Optional leading items rendered above questions (e.g. pending approvals in global mode). */
@@ -1965,6 +1974,7 @@ export function ExpandedOpenQuestionsModal({
         postponedOpen={postponedOpen}
         answeredOpen={answeredOpen}
         answeredOrigins={answeredOrigins}
+        answeredServerIds={answeredServerIds}
         sendingScope={sendingScope}
         leadingContent={leadingContent}
         leadingCount={leadingCount}

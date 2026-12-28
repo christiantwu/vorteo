@@ -769,6 +769,69 @@ function buildThreadApprovals(
   }));
 }
 
+/** Answered questions across all non-archived threads, newest first, with thread origin labels and host ids. */
+export interface GlobalAnsweredQuestions {
+  answered: AgentQuestion[];
+  origins: Map<string, string>;
+  serverIds: Map<string, string>;
+}
+
+/**
+ * Every answered question across hosts and projects, sorted newest `answeredAt` first.
+ * Archived threads and threads being archived are left out, matching `collectThreadQuestions`.
+ * Host labels appear in origins only when more than one host has answered questions.
+ */
+export function collectGlobalAnsweredQuestions(
+  hosts: readonly QuestionHostInput[],
+): GlobalAnsweredQuestions {
+  const rows: Array<{
+    question: AgentQuestion;
+    serverId: string;
+    threadTitle: string;
+    projectLabel: string | null;
+    hostLabel: string;
+  }> = [];
+  const hostsWithAnswered = new Set<string>();
+  for (const host of hosts) {
+    for (const agent of host.agents) {
+      if (agent.archivedAt || host.pendingArchive.has(agent.id)) continue;
+      const workspace = agent.workspaceId ? host.workspaces.get(agent.workspaceId) : undefined;
+      const threadTitle = agent.title?.trim() || "Untitled thread";
+      const project = workspace ? projectLabel(workspace) : null;
+      for (const question of agent.questions ?? []) {
+        if (question.status !== "answered") continue;
+        hostsWithAnswered.add(host.serverId);
+        rows.push({
+          question,
+          serverId: host.serverId,
+          threadTitle,
+          projectLabel: project,
+          hostLabel: host.hostLabel,
+        });
+      }
+    }
+  }
+  rows.sort(
+    (left, right) =>
+      (right.question.answeredAt ?? "").localeCompare(left.question.answeredAt ?? "") ||
+      left.question.id.localeCompare(right.question.id),
+  );
+  const showHost = hostsWithAnswered.size > 1;
+  const answered: AgentQuestion[] = [];
+  const origins = new Map<string, string>();
+  const serverIds = new Map<string, string>();
+  for (const row of rows) {
+    if (origins.has(row.question.id)) continue;
+    answered.push(row.question);
+    const origin = [row.threadTitle, row.projectLabel, showHost ? row.hostLabel : null]
+      .filter(Boolean)
+      .join(" · ");
+    origins.set(row.question.id, origin);
+    serverIds.set(row.question.id, row.serverId);
+  }
+  return { answered, origins, serverIds };
+}
+
 /**
  * Pending owner-facing approvals (including bypass safety stops and owner-escalated approvals)
  * from every thread beneath `rootAgentId`, at any depth. Mirrors `collectThreadApprovals` and

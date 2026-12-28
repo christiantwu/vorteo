@@ -850,7 +850,7 @@ function OpenQuestionsContent({
         answered={allAnswered}
         answeredOrigins={lent.origins}
         postponedOpen={false}
-        answeredOpen={!hasUnanswered && postponedCount === 0}
+        answeredOpen={false}
         sendingScope={scope}
         initialFocusedKey={modalFocusedKey}
       />
@@ -1324,6 +1324,7 @@ export function TriageQuestionItem({
 
 export function AnsweredQuestions({
   serverId,
+  serverIds,
   answered,
   origins,
   visible,
@@ -1334,6 +1335,8 @@ export function AnsweredQuestions({
   onLayoutRow,
 }: {
   serverId?: string;
+  /** Per-question host id for multi-host answered lists (e.g. All open questions modal). */
+  serverIds?: ReadonlyMap<string, string>;
   answered: readonly AgentQuestion[];
   /** The asking thread's title, by question id, for answers lent by a thread beneath. */
   origins?: ReadonlyMap<string, string>;
@@ -1345,7 +1348,7 @@ export function AnsweredQuestions({
   onRegisterRow?: (questionId: string, node: View | null) => void;
   onLayoutRow?: (questionId: string, y: number, height: number) => void;
 }) {
-  const heldCount = useHeldAnswerCount(serverId, answered);
+  const heldCount = useHeldAnswerCount(serverId ?? serverIds?.values().next().value, answered);
   const docked = useIsDockedChrome();
   const useCompactHeading = compactHeading && !docked;
   return (
@@ -1368,7 +1371,7 @@ export function AnsweredQuestions({
         ? answered.map((question, index) => (
             <AnsweredQuestionRow
               key={question.id}
-              serverId={serverId}
+              serverId={serverIds?.get(question.id) ?? serverId}
               question={question}
               origin={origins?.get(question.id)}
               active={activeQuestionId === question.id}

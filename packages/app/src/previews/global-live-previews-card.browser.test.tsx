@@ -5,6 +5,7 @@ import { View } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
+import { useCollapsedGridCards } from "@/components/sidebar/global-card-shell";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSessionStore, type WorkspaceDescriptor } from "@/stores/session-store";
 import { GlobalLivePreviewsCard } from "./global-live-previews-card";
@@ -250,6 +251,16 @@ function removeWorkspaceScriptFromStore(workspaceId?: string, scriptName?: strin
   });
 }
 
+function CollapsedPreviewsGridSlot() {
+  const entry = useCollapsedGridCards((state) => state.entries.globalPreviews);
+  if (!entry) return null;
+  return (
+    <button type="button" data-testid={`${entry.testID}-grid-row`} onClick={entry.onPress}>
+      {entry.title}
+    </button>
+  );
+}
+
 function mountCard(): HTMLDivElement {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const container = document.createElement("div");
@@ -261,6 +272,7 @@ function mountCard(): HTMLDivElement {
       <QueryClientProvider client={queryClient}>
         <SafeAreaProvider initialMetrics={SAFE_METRICS}>
           <View style={SIDEBAR_STYLE}>
+            <CollapsedPreviewsGridSlot />
             <GlobalLivePreviewsCard />
           </View>
         </SafeAreaProvider>
@@ -349,17 +361,18 @@ describe("GlobalLivePreviewsCard batch cleanup menu", () => {
       0,
     );
 
-    // Collapsing hides the filter and cleanup controls while keeping the count on the right.
+    // Collapsing stacks Previews into the sidebar grid as a single button without filter/cleanup controls.
     const toggle = page.getByTestId("global-live-previews-card-toggle");
     await toggle.click();
-    await expect.element(page.getByTestId("global-live-previews-card-count")).toBeVisible();
+    const gridButton = page.getByTestId("global-live-previews-card-grid-row");
+    await expect.element(gridButton).toBeVisible();
     expect(
       document.querySelector('[data-testid="global-live-previews-filter-trigger"]'),
     ).toBeNull();
     expect(
       document.querySelector('[data-testid="global-live-previews-cleanup-trigger"]'),
     ).toBeNull();
-    await toggle.click();
+    await gridButton.click();
     await expect.element(page.getByTestId("global-live-previews-filter-trigger")).toBeVisible();
 
     const trigger = page.getByTestId("global-live-previews-cleanup-trigger");

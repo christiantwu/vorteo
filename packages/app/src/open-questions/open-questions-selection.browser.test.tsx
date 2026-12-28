@@ -687,7 +687,7 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
         '[data-testid="mock-expanded-questions-modal"]',
       );
       expect(answeredModal).not.toBeNull();
-      expect(answeredModal?.getAttribute("data-answered-open")).toBe("true");
+      expect(answeredModal?.getAttribute("data-answered-open")).toBe("false");
     } finally {
       act(() => rootAnswered.unmount());
       containerAnswered.remove();

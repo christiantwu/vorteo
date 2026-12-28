@@ -407,7 +407,8 @@ function StatusGroupRows({
   const activeWorkspaceSelection = useActiveWorkspaceSelection();
   const docked = useIsDockedChrome();
   // The rows give up their step in a sidebar too narrow for it; Show more follows them.
-  const rowLevel = Math.min(1, useWorkspaceRowDepthLimit());
+  const depthLimit = useWorkspaceRowDepthLimit();
+  const rowLevel = docked ? Math.min(1, depthLimit) : Math.min(2, depthLimit);
   const expandedStyle = docked ? styles.statusGroupBlockExpanded : styles.activeGroupExpanded;
   // Only Idle hides its rows past the limit; every other group asks to be seen whole.
   const { bucket } = group.leading;
@@ -516,7 +517,7 @@ function StatusGroupHeader({
   // On the standard themes the heading keeps the height and the mark column of the rows under it.
   const rowStyle = useCallback(
     ({ pressed }: PressableStateCallbackType) => [
-      docked ? styles.statusGroupRow : [styles.activeGroupRow, rowDensity, sidebarIndentStyle(0)],
+      docked ? styles.statusGroupRow : [styles.activeGroupRow, rowDensity, sidebarIndentStyle(1)],
       // CSS hover outranks the base class, so the pressed fill wins by leaving the hover fill out.
       !pressed && styles.statusGroupRowHoverable,
       pressed && styles.statusGroupRowPressed,
@@ -929,8 +930,8 @@ function StatusWorkspaceRowInnerContent({
       loading={isArchiving}
       isDragging={isDragging}
       showPinMarker={showPinMarker}
-      // One step in under its group's heading; a pinned copy has no heading and stays at the edge.
-      indentLevel={activeRowFrame && !inStatusGroup ? 0 : 1}
+      // Indent one step under the Threads heading on standard themes, and another under each group.
+      indentLevel={activeRowFrame && inStatusGroup ? 2 : 1}
     >
       {({ contextMenuOpen, onContextMenuOpenChange, indentLevel, rowInset }) => {
         const showShortcut = showShortcutBadge && shortcutNumber !== null;
