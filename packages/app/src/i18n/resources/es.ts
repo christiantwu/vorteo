@@ -219,7 +219,7 @@ export const es: TranslationResources = {
       daemonClientUnavailable: "ClienteDaemonno disponible",
       daemonClientDisconnected: "El clienteDaemonestá desconectado",
       noFileFound: "No se encontró ningún archivo para{{token}}",
-      folderOutsideWorkspace: "{{path}} está fuera de este espacio de trabajo",
+      folderOutsideWorkspace: "{{path}} está fuera de este hilo",
       unexpectedDictationError: "Se produjo un error inesperado al manejar el dictado.",
       hostConnectionLost:
         "Se perdió la conexión con el host. Inténtalo de nuevo cuando se reconecte.",
@@ -243,13 +243,13 @@ export const es: TranslationResources = {
       close: "Cerrar menú",
     },
     commandCenter: {
-      placeholder: "Buscar comandos, archivos, espacios de trabajo y agentes...",
+      placeholder: "Buscar comandos, archivos e hilos...",
       filePlaceholder: "Buscar archivos...",
       searchingFiles: "Buscando archivos...",
       noMatches: "No hay coincidencias",
       actions: "Comportamiento",
       files: "Archivos",
-      workspaces: "Espacios de trabajo",
+      workspaces: "Hilos de nivel superior",
       agents: "Hilos",
       newAgent: "Nuevo hilo",
       open: "Abrir {{name}}",
@@ -559,9 +559,9 @@ export const es: TranslationResources = {
       copyMessage: "Copiar mensaje",
       forkMenu: "Bifurcar el hilo desde aquí",
       forkInNewTab: "Bifurcar en una pestaña nueva",
-      forkInNewWorkspace: "Bifurcar en un espacio de trabajo nuevo",
+      forkInNewWorkspace: "Bifurcar en un hilo nuevo",
       forkUnavailable: "Actualiza el host para usar esto.",
-      forkMissingWorkspace: "Este agente no está en un espacio de trabajo.",
+      forkMissingWorkspace: "Este hilo no se puede bifurcar desde aquí.",
       forkFailed: "No se pudo bifurcar el hilo",
       openFile: "Abrir archivo",
       copied: "Copiado",
@@ -1123,7 +1123,7 @@ export const es: TranslationResources = {
     searchPlaceholder: "Buscar sesiones...",
     scope: {
       host: "Sesiones en {{host}}",
-      workspace: "Este espacio de trabajo",
+      workspace: "Este hilo",
     },
     filters: {
       all: "Todo",
@@ -1157,15 +1157,15 @@ export const es: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "Cargando espacio de trabajo",
+      loading: "Cargando hilo",
       connecting: "Conectando",
       hostOffline: "{{hostName}}está desconectado",
       cannotReachHost: "No se puede alcanzar{{hostName}}",
       hostStatus: "Estado deHost:{{status}}",
-      needsHostUpgrade: "Actualiza tu host para restaurar este espacio de trabajo",
+      needsHostUpgrade: "Actualiza tu host para restaurar este hilo",
       manageHost: "Administrar host",
       recovery: {
-        archivedTitle: "Espacio de trabajo archivado",
+        archivedTitle: "Hilo archivado",
         restoreDescription:
           "Restaura {{workspaceName}} para volver a sus agentes. Su worktree usará la rama {{branch}}.",
         restoreWithoutBranchDescription:
@@ -1176,14 +1176,14 @@ export const es: TranslationResources = {
         keptNamedFiles: "Se conservaron sus archivos: {{files}}",
         restoreAction: "Restaurar",
         unarchiveAction: "Desarchivar",
-        restoringTitle: "Restaurando espacio de trabajo",
+        restoringTitle: "Restaurando hilo",
         restoringAction: "Restaurando...",
-        unavailableTitle: "Espacio de trabajo no disponible",
-        checkFailedTitle: "No se pudo comprobar el espacio de trabajo",
+        unavailableTitle: "Hilo no disponible",
+        checkFailedTitle: "No se pudo comprobar el hilo",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "GuionesWorkspace",
+      scriptsAccessibility: "Scripts del hilo",
       copyPath: "Copiar ruta",
       copyBranchName: "Copiar nombre de rama",
       copied: "Copiado",
@@ -1243,7 +1243,7 @@ export const es: TranslationResources = {
         noVisibleFiles: "No hay archivos visibles",
       },
       states: {
-        unavailable: "Workspaceno está disponible",
+        unavailable: "El hilo no está disponible",
         loading: "Cargando archivos...",
       },
       errors: {
@@ -1260,12 +1260,12 @@ export const es: TranslationResources = {
       },
     },
     setup: {
-      updateHost: "Actualiza el host para ver los detalles de configuración del espacio de trabajo",
+      updateHost: "Actualiza el host para ver los detalles de configuración del hilo",
       descriptor: {
         label: "Configuración",
         completed: "Configuración completada",
         failed: "Error de configuración",
-        workspace: "Configuración deWorkspace",
+        workspace: "Configuración del hilo",
         blocked: "Configuración bloqueada",
       },
       status: {
@@ -1275,7 +1275,7 @@ export const es: TranslationResources = {
         waiting: "Esperando el resultado de la configuración",
         blocked: "Bloqueado",
       },
-      waiting: "Configurando el espacio de trabajo...",
+      waiting: "Configurando el hilo...",
       blocked: {
         title: "No se ejecutó la configuración",
         description:
@@ -1284,11 +1284,11 @@ export const es: TranslationResources = {
         runFailed: "No se pudo ejecutar la configuración",
       },
       empty: {
-        noCommands: "No se ejecutó ningún comando de configuración para este espacio de trabajo.",
+        noCommands: "No se ejecutó ningún comando de configuración para este hilo.",
       },
       accessibility: {
-        noCommands: "No se ejecutó ningún comando de configuración para este espacio de trabajo",
-        log: "Registro de configuración deWorkspace",
+        noCommands: "No se ejecutó ningún comando de configuración para este hilo",
+        log: "Registro de configuración del hilo",
       },
       log: {
         noOutput: "Sin salida",
@@ -1297,7 +1297,7 @@ export const es: TranslationResources = {
     browser: {
       unavailable: {
         title: "El navegador es solo para escritorio",
-        subtitle: "Abra este espacio de trabajo en Electron para usar el navegador integrado.",
+        subtitle: "Abra este hilo en Electron para usar el navegador integrado.",
       },
       session: "Sesión de navegador{{browserId}}",
       controls: {
@@ -1352,15 +1352,15 @@ export const es: TranslationResources = {
       fallback: {
         newAgent: "Nuevo hilo",
         setup: "Configuración",
-        workspaceSetup: "Configuración deWorkspace",
+        workspaceSetup: "Configuración del hilo",
         terminal: "Terminal",
         browser: "Navegador",
         agent: "Hilo",
-        workspace: "Workspace",
+        workspace: "Hilo",
       },
       switcher: {
         trigger: "Cambiar pestañas ({{count}}abierto)",
-        title: "Pestañas del workspace",
+        title: "Pestañas del hilo",
         searchPlaceholder: "Pestañas de búsqueda",
       },
       menu: {
@@ -1459,25 +1459,24 @@ export const es: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "AccionesWorkspace",
-        workspaceTools: "Herramientas del workspace",
-        workspaceActionsUnhealthy: "Acciones del workspace, hay un servicio con problemas",
-        workspaceActionsRunning: "Acciones del workspace, hay un script en ejecución",
-        workspaceActionsChanged: "Acciones del workspace, hay archivos modificados",
+        workspaceActions: "Acciones del hilo",
+        workspaceTools: "Herramientas del hilo",
+        workspaceActionsUnhealthy: "Acciones del hilo, hay un servicio con problemas",
+        workspaceActionsRunning: "Acciones del hilo, hay un script en ejecución",
+        workspaceActionsChanged: "Acciones del hilo, hay archivos modificados",
         newAgent: "Nuevo hilo",
         newTerminal: "Nueva terminal",
         newBrowser: "Nueva pestaña del navegador",
         importSession: "Importar sesión",
-        copyPath: "Copiar ruta del espacio de trabajo",
+        copyPath: "Copiar ruta del hilo",
         copyBranchName: "Copiar nombre de sucursal",
         showSetup: "Mostrar configuración",
       },
       toasts: {
-        workspacePathUnavailable: "La rutaWorkspaceaún no está disponible",
+        workspacePathUnavailable: "La ruta del hilo aún no está disponible",
         branchNameUnavailable: "Nombre de la sucursal no disponible",
-        terminalQueued:
-          "Preparando el espacio de trabajo, abriendo la terminal cuando esté listo...",
-        workspacePathCopiedLabel: "RutaWorkspace",
+        terminalQueued: "Preparando el hilo, abriendo la terminal cuando esté listo...",
+        workspacePathCopiedLabel: "Ruta del hilo",
         branchNameCopiedLabel: "Nombre de la sucursal",
       },
     },
@@ -1493,7 +1492,7 @@ export const es: TranslationResources = {
         view: "Ver terminal",
       },
       accessibility: {
-        trigger: "GuionesWorkspace",
+        trigger: "Scripts del hilo",
         openService: "Ver servicio {{scriptName}}",
         viewTerminal: "Ver terminal{{scriptName}}",
         runScript: "Ejecute el script{{scriptName}}",
@@ -1564,7 +1563,7 @@ export const es: TranslationResources = {
           success: "Actualizado",
         },
         archive: {
-          label: "Archivar espacio de trabajo",
+          label: "Archivar hilo",
           pending: "Archivando...",
           success: "Archivado",
         },
@@ -1632,7 +1631,7 @@ export const es: TranslationResources = {
           mergePrNoGithub:
             "FusionarPRno está disponible en este momento porqueGitHubno está conectado",
           archiveNotWorktree:
-            "El archivo no está disponible aquí porque este espacio de trabajo no se creó como un árbol de trabajoVorteo",
+            "El archivo no está disponible aquí porque este hilo no se creó como un árbol de trabajoVorteo",
           mergePrNoForge:
             "Fusionar {{noun}} no está disponible en este momento porque {{brand}} no está conectado",
           mergePrMissing:
@@ -1736,7 +1735,7 @@ export const es: TranslationResources = {
         modifiedFile: "Modificado",
         commits: {
           title: "Commits",
-          countLabel: "{{count}} commits del espacio de trabajo",
+          countLabel: "{{count}} commits en este hilo",
           noneAhead: "Aún no hay commits por delante de {{baseRef}}",
           fileDiffEmpty: "No hay cambios para mostrar",
           fileDiffError: "Error al cargar el diff del archivo",
@@ -1748,9 +1747,9 @@ export const es: TranslationResources = {
       openInEditor: {
         open: "Abierto",
         chooseEditor: "Elige editor",
-        openIn: "Abrir espacio de trabajo en{{target}}",
+        openIn: "Abrir hilo en{{target}}",
         openFileIn: "Open {{fileName}} in {{target}}",
-        failedOpen: "No se pudo abrir el espacio de trabajo",
+        failedOpen: "No se pudo abrir el hilo",
       },
       pr: {
         actions: {
@@ -1909,8 +1908,8 @@ export const es: TranslationResources = {
       save: "Guardar",
       delete: "Eliminar",
       deleteTitle: "¿Eliminar {{name}}?",
-      deleteMessage_one: "Esto quita la etiqueta de {{count}} espacio de trabajo en este host.",
-      deleteMessage_other: "Esto quita la etiqueta de {{count}} espacios de trabajo en este host.",
+      deleteMessage_one: "Esto quita la etiqueta de {{count}} hilo en este host.",
+      deleteMessage_other: "Esto quita la etiqueta de {{count}} hilos en este host.",
       offline: "Este host está desconectado.",
       updateHost: "Actualiza este host para gestionar etiquetas.",
     },
@@ -2015,7 +2014,7 @@ export const es: TranslationResources = {
       show: "Mostrar {{count}} hilos",
       hide: "Ocultar hilos",
       untitled: "Hilo sin título",
-      foldHint: "{{count}} hilos. Pulsa el número para desplegarlos bajo este espacio de trabajo.",
+      foldHint: "{{count}} hilos. Pulsa el número para desplegarlos bajo este hilo.",
       openQuestions: "{{count}} preguntas abiertas",
       migratedFromDevBadge: "Importado",
       migratedFromDevTooltip: "Conversación importada",
@@ -2040,7 +2039,7 @@ export const es: TranslationResources = {
         created: "Creación",
         manual: "Manual",
         lastPrompt: "Último prompt",
-        updateHost: "Actualiza los hosts para ordenar los espacios de trabajo",
+        updateHost: "Actualiza los hosts para ordenar los hilos",
       },
       grouping: {
         label: "Agrupación",
@@ -2081,8 +2080,8 @@ export const es: TranslationResources = {
       },
     },
     filterEmpty: {
-      title: "Ningún espacio de trabajo coincide",
-      description: "Cambia o borra los filtros de la barra lateral para ver espacios de trabajo.",
+      title: "Ningún hilo coincide",
+      description: "Cambia o borra los filtros de la barra lateral para ver hilos.",
       clear: "Borrar filtros",
     },
     pinned: {
@@ -2102,7 +2101,7 @@ export const es: TranslationResources = {
     },
     actions: {
       addProject: "Agregar proyecto",
-      newWorkspace: "Nuevo espacio de trabajo",
+      newWorkspace: "Nuevo hilo",
       hosts: "Hosts",
       settings: "Ajustes",
       closeSidebar: "Cerrar barra lateral",
@@ -2137,7 +2136,7 @@ export const es: TranslationResources = {
         collapse: "Contraer {{name}}",
         expand: "Expandir {{name}}",
         newFolder: "Nueva carpeta",
-        newWorkspaceFolder: "Nueva carpeta de espacios de trabajo",
+        newWorkspaceFolder: "Nueva carpeta de hilos",
         newSubfolder: "Nueva carpeta dentro",
         rename: "Renombrar carpeta",
         delete: "Eliminar carpeta",
@@ -2173,7 +2172,7 @@ export const es: TranslationResources = {
         remove: "Eliminar proyecto",
         removing: "Eliminando...",
         removeBlockedSystem:
-          "Vorteo System contiene el código fuente y los espacios de trabajo de mantenimiento de esta instalación, así que no se puede quitar.",
+          "Vorteo System contiene el código fuente y los hilos de mantenimiento de esta instalación, así que no se puede quitar.",
       },
       confirmations: {
         removeTitle: "¿Quitar proyecto?",
@@ -2184,7 +2183,7 @@ export const es: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "Hostno está conectado",
-        removeFailed: "No se pudieron eliminar algunos espacios de trabajo",
+        removeFailed: "No se pudieron eliminar algunos hilos",
         updateHostToRemove: "Actualiza el host para eliminar proyectos.",
       },
       empty: {
@@ -2207,46 +2206,46 @@ export const es: TranslationResources = {
         pending: "Pendientes: {{count}}",
       },
       actions: {
-        menu: "AccionesWorkspace",
-        newWorkspace: "Nuevo espacio de trabajo",
+        menu: "Acciones del hilo",
+        newWorkspace: "Nuevo hilo",
         showMore: "Mostrar más",
         showLess: "Mostrar menos",
-        createWorkspaceFor: "Crea un nuevo espacio de trabajo para{{projectName}}",
+        createWorkspaceFor: "Crea un nuevo hilo para {{projectName}}",
         copyPath: "Copiar ruta",
         copyBranchName: "Copiar nombre de sucursal",
-        rename: "Cambiar nombre del espacio de trabajo",
+        rename: "Cambiar nombre del hilo",
         pin: "Anclar arriba",
         unpin: "Desanclar",
         archive: "Archivo",
-        archiveWorkspace: "Archivar espacio de trabajo",
+        archiveWorkspace: "Archivar hilo",
         hideFromSidebar: "Ocultar de la barra lateral",
         archiving: "Archivando...",
         hiding: "Ocultación...",
       },
       confirmations: {
-        hideTitle: "¿Ocultar espacio de trabajo?",
+        hideTitle: "¿Ocultar hilo?",
         hideMessage:
           '¿Ocultar "{{workspaceName}}" de la barra lateral?\n\nLos archivos en el disco no se cambiarán.',
         hideConfirm: "Esconder",
         cancel: "Cancelar",
       },
       rename: {
-        title: "Cambiar nombre del espacio de trabajo",
+        title: "Cambiar nombre del hilo",
         submit: "Rebautizar",
         invalidBranchName: "Nombre de sucursal no válido",
       },
       toasts: {
-        workspacePathUnavailable: "RutaWorkspaceno disponible",
+        workspacePathUnavailable: "Ruta del hilo no disponible",
         pathCopied: "Ruta copiada",
         branchNameCopied: "Nombre de la sucursal copiado",
         hostDisconnected: "Hostno está conectado",
-        hideFailed: "No se pudo ocultar el espacio de trabajo",
-        archiveFailed: "No se pudo archivar el espacio de trabajo",
+        hideFailed: "No se pudo ocultar el hilo",
+        archiveFailed: "No se pudo archivar el hilo",
       },
     },
   },
   newWorkspace: {
-    title: "Nuevo espacio de trabajo",
+    title: "Nuevo hilo",
     create: "Crear",
     isolation: {
       local: "Local",
@@ -2509,7 +2508,7 @@ export const es: TranslationResources = {
     openPath: "Abrir ruta",
   },
   branchSwitcher: {
-    triggerTooltip: "Cambiar rama del espacio de trabajo",
+    triggerTooltip: "Cambiar rama del hilo",
     currentBranch: "Sucursal actual:{{branchName}}. Presione para cambiar de rama.",
     placeholder: "Cambiar de rama...",
     searchPlaceholder: "Filtrar ramas...",
@@ -2528,7 +2527,7 @@ export const es: TranslationResources = {
     stashRestored: "Se restauraron los cambios ocultos",
   },
   agentAutocomplete: {
-    searchingWorkspace: "Buscando espacio de trabajo...",
+    searchingWorkspace: "Buscando hilo...",
     loadingCommands: "Cargando comandos...",
     noFiles: "No se encontraron archivos ni directorios",
     noCommands: "No se encontraron comandos",
@@ -2548,14 +2547,14 @@ export const es: TranslationResources = {
     dialogFilterName: "Imágenes",
   },
   workspaceSetup: {
-    title: "Crear espacio de trabajo",
+    title: "Crear hilo",
     errors: {
       failedCreateWorktree: "No se pudo crear el árbol de trabajo",
       failedOpenProject: "No se pudo abrir el proyecto",
       selectModel: "Selecciona un modelo",
       hostDisconnected: "Hostno está conectado",
-      pendingRequired: "No hay ninguna configuración de espacio de trabajo pendiente",
-      composerStateRequired: "Se requiere el estado del compositor de configuraciónWorkspace",
+      pendingRequired: "No hay ninguna configuración de hilo pendiente",
+      composerStateRequired: "Se requiere el estado del compositor de configuración del hilo",
     },
   },
   onboarding: {
@@ -2596,7 +2595,7 @@ export const es: TranslationResources = {
         orchestration: {
           label: "Orquestación",
           title: "Deja que los agentes usen Vorteo",
-          description: "Deja que tus agentes creen espacios de trabajo y hablen con otros agentes",
+          description: "Deja que tus agentes creen hilos y hablen con otros agentes",
         },
         phone: {
           label: "Móvil",
@@ -2687,7 +2686,7 @@ export const es: TranslationResources = {
       modelDefaultsLoading: "Los valores predeterminados del modelo aún se están cargando",
       waitingForModels: "Tu mensaje se enviará cuando terminen de cargarse los modelos.",
       noModelAvailable: "No hay ningún modelo disponible para el proveedor seleccionado",
-      workspaceDirectoryNotFound: "DirectorioWorkspaceno encontrado",
+      workspaceDirectoryNotFound: "Directorio del hilo no encontrado",
       hostDisconnected: "Hostno está conectado",
     },
   },
@@ -2993,7 +2992,7 @@ export const es: TranslationResources = {
           source: "Código fuente",
         },
       },
-      directoryMissing: "No se encontró el directorio de Workspace.",
+      directoryMissing: "No se encontró el directorio del hilo.",
       loading: "Cargando archivo...",
       noPreview: "No hay vista previa disponible",
       binaryPreviewUnavailable: "Vista previa binaria no disponible",
@@ -3027,15 +3026,15 @@ export const es: TranslationResources = {
     },
     files: {
       label: "Archivos",
-      subtitle: "Archivos del espacio de trabajo",
-      tooltip: "Explorar archivos del espacio de trabajo",
+      subtitle: "Archivos del hilo",
+      tooltip: "Explorar archivos del hilo",
       chooseFile: "Elige un archivo",
     },
     sharedFiles: {
       incomplete: "No se pudo leer el historial de algunos hilos.",
       label: "Archivos compartidos",
-      subtitle: "Archivos compartidos en este espacio de trabajo",
-      tooltip: "Explorar los archivos compartidos en los hilos de este espacio de trabajo",
+      subtitle: "Archivos compartidos en este hilo",
+      tooltip: "Explorar los archivos compartidos en este hilo",
       filterLabel: "Tipo",
       filterAll: "Todos",
       filterImages: "Imágenes",
@@ -3071,7 +3070,7 @@ export const es: TranslationResources = {
       commitSubtitle: "Diferencias del commit",
       uncommittedSubtitle: "Cambios sin confirmar",
       baseSubtitle: "Comparado con {{baseRef}}",
-      directoryMissing: "No se encontró el directorio de Workspace.",
+      directoryMissing: "No se encontró el directorio del hilo.",
       empty: "Sin cambios",
       loadError: "No se pudieron cargar las diferencias",
       capabilityMissing: "Actualiza el host para ver las diferencias de los commits.",
@@ -3213,7 +3212,7 @@ export const es: TranslationResources = {
       sending: "Enviando comentarios ({{count}})",
       chooseAgent: "Elegir un hilo",
       sent: "Comentarios enviados a {{recipient}}",
-      "no-agents": "Abre una pestaña de agente en este espacio de trabajo para enviar comentarios.",
+      "no-agents": "Abre una pestaña de hilo aquí para enviar comentarios.",
       disconnected: "Conéctate al host para enviar comentarios.",
       "no-context": "Los comentarios guardados ya no coinciden con este diff.",
       failed: "No se pudieron enviar los comentarios. Inténtalo de nuevo.",
@@ -3410,7 +3409,7 @@ export const es: TranslationResources = {
       agents: "Agents",
       metadata: "Metadatos",
       voice: "Voz",
-      workspaces: "Workspaces",
+      workspaces: "Hilos",
       providers: "Proveedores",
       usage: "Uso",
       terminals: "Terminals",
@@ -3421,12 +3420,12 @@ export const es: TranslationResources = {
     metadataGeneration: {
       title: "Nombrar hilos automáticamente",
       description:
-        "Elige el modelo que Vorteo usa para títulos de espacios de trabajo, nombres de ramas, mensajes de commit y borradores de pull requests",
+        "Elige el modelo que Vorteo usa para títulos de hilos, nombres de ramas, mensajes de commit y borradores de pull requests",
       selection: "Selección de modelo",
       automatic: "Automática",
       preferred: "Manual",
       automaticHint:
-        "Haiku da nombre a los hilos de Claude con la cuenta del propio hilo. Los demás conservan su primera línea. El título del nuevo espacio de trabajo y el nombre de la rama usan la cuenta del primer hilo.",
+        "Haiku da nombre a los hilos de Claude con la cuenta del propio hilo. Los demás conservan su primera línea. El título y el nombre de rama de un hilo nuevo usan la cuenta de ese hilo.",
       preferredHint:
         "Los modelos configurados generan nombres y metadatos para los hilos de todas las cuentas. Los nombres automáticos de los hilos solo usan modelos que pueden funcionar sin herramientas.",
       model: "Modelo",
@@ -3785,7 +3784,7 @@ export const es: TranslationResources = {
       },
       sections: {
         general: "General",
-        workspaces: "Proyectos y espacios de trabajo",
+        workspaces: "Proyectos e hilos",
         tabsPanes: "Pestañas y paneles",
         layout: "Diseño",
         agentInput: "EntradaAgent",
@@ -3793,15 +3792,15 @@ export const es: TranslationResources = {
       help: {
         toggleFocusMode: "Alternar modo de enfoque",
         openProject: "Abrir proyecto",
-        newWorkspace: "Nuevo espacio de trabajo",
+        newWorkspace: "Nuevo hilo",
         newWorktree: "Nuevo árbol de trabajo",
-        archiveWorkspace: "Archivar espacio de trabajo",
+        archiveWorkspace: "Archivar hilo",
         newTab: "Nueva pestaña",
         closeCurrentTab: "Cerrar pestaña actual",
-        jumpToWorkspace: "Saltar al espacio de trabajo",
+        jumpToWorkspace: "Saltar al hilo",
         jumpToTab: "Saltar a la pestaña",
-        previousWorkspace: "Espacio de trabajo anterior",
-        nextWorkspace: "Siguiente espacio de trabajo",
+        previousWorkspace: "Hilo anterior",
+        nextWorkspace: "Siguiente hilo",
         previousTab: "Pestaña anterior",
         nextTab: "Pestaña siguiente",
         splitPaneRight: "Panel dividido a la derecha",
@@ -3908,7 +3907,7 @@ export const es: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "my-workspace",
+          workspaceName: "my-thread",
         },
       },
       notFound: "Hostno encontrado",
@@ -4025,7 +4024,7 @@ export const es: TranslationResources = {
         },
       },
       workspaces: {
-        unavailable: "Connect to this host to manage workspaces",
+        unavailable: "Conéctate a este host para gestionar hilos",
       },
       terminalProfiles: {
         unavailable: "Connect to this host to manage terminal profiles",
@@ -4263,7 +4262,7 @@ export const es: TranslationResources = {
       system: {
         title: "Acerca de Vorteo System",
         description:
-          "Este proyecto sirve para hacer evolucionar esta instalación de Vorteo. Se basa en el checkout con el que se construyó la instalación y también contiene espacios de trabajo de mantenimiento que gestiona el daemon, como el Vorteo :: Mechanic. El daemon lo vuelve a crear y depende de él, así que no se puede quitar ni renombrar.",
+          "Este proyecto sirve para hacer evolucionar esta instalación de Vorteo. Se basa en el checkout con el que se construyó la instalación y también contiene hilos de mantenimiento que gestiona el daemon, como el Vorteo :: Mechanic. El daemon lo vuelve a crear y depende de él, así que no se puede quitar ni renombrar.",
       },
       readFailures: {
         invalidTitle: "{{file}} no se pudo analizar",

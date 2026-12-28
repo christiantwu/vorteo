@@ -21773,8 +21773,9 @@ test("in-flight restart steer retry from a cancelled drain cannot clear a newer 
     // Same delivery ID preserved for drain A across initial and retry attempts.
     expect(seenIds[0]).toBe(seenIds[1]);
 
-    // Cancel drain A and start drain B while drain A's retry is still in flight.
-    expect(fixture.manager.cancelRestartDrain(drainA)).toBe(true);
+    // Cancel drain A and start drain B while drain A's retry is still in flight. A cancel is
+    // refused until drain A's own preparation has settled, so ask until it is accepted.
+    await expect.poll(() => fixture.manager.cancelRestartDrain(drainA)).toBe(true);
     const drainB = randomUUID();
     fixture.manager.beginRestartDrain(drainB);
 

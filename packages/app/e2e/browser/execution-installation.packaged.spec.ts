@@ -2807,15 +2807,8 @@ test("shared plugins preserve source review on failure and project one catalog t
       await client.close();
     }
   }
-  // The plugin's provider joined the shared settings on its own, after this page last read them. For
-  // up to a minute the app refuses the first click on this switch because of that; the reload steps
-  // around it until the app reads the settings again by itself.
-  await page.reload();
-  await page
-    .getByTestId("shared-plugins-list")
-    .filter({ visible: true })
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
+  // The plugin's provider joined the shared settings on its own, after this page last read them. The
+  // first click must still count.
   await card.getByRole("switch").click();
   await expect(card.getByRole("switch")).not.toBeChecked();
   await expectSettingsDelivered(page);

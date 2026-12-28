@@ -111,7 +111,7 @@ export const ru: TranslationResources = {
       daemonClientUnavailable: "Daemon клиента недоступен",
       daemonClientDisconnected: "Daemon клиента отключен",
       noFileFound: "Файл для {{token}} не найден",
-      folderOutsideWorkspace: "{{path}} находится вне этого рабочего пространства",
+      folderOutsideWorkspace: "{{path}} находится вне этой беседы",
       unexpectedDictationError: "При обработке диктовки произошла непредвиденная ошибка.",
       hostConnectionLost: "Соединение с хостом потеряно. Повторите попытку после переподключения.",
       hostRequestTimeout: "Хост не ответил вовремя. Проверьте подключение и попробуйте ещё раз.",
@@ -133,13 +133,13 @@ export const ru: TranslationResources = {
       close: "Закрыть меню",
     },
     commandCenter: {
-      placeholder: "Поиск команд, файлов, рабочих пространств и агентов...",
+      placeholder: "Поиск команд, файлов и бесед...",
       filePlaceholder: "Поиск файлов...",
       searchingFiles: "Поиск файлов...",
       noMatches: "Нет совпадений",
       actions: "Действия",
       files: "Файлы",
-      workspaces: "Рабочие пространства",
+      workspaces: "Беседы верхнего уровня",
       agents: "Беседы",
       newAgent: "Новая беседа",
       open: "Открыть {{name}}",
@@ -450,9 +450,9 @@ export const ru: TranslationResources = {
       copyMessage: "Копировать сообщение",
       forkMenu: "Форкнуть беседу отсюда",
       forkInNewTab: "Создать форк в новой вкладке",
-      forkInNewWorkspace: "Создать форк в новом рабочем пространстве",
+      forkInNewWorkspace: "Создать форк в новой беседе",
       forkUnavailable: "Обновите хост, чтобы использовать эту функцию.",
-      forkMissingWorkspace: "Этот агент не связан с рабочим пространством.",
+      forkMissingWorkspace: "Эту беседу нельзя форкнуть отсюда.",
       forkFailed: "Не удалось создать форк беседы",
       openFile: "Открыть файл",
       copied: "Скопировано",
@@ -1038,7 +1038,7 @@ export const ru: TranslationResources = {
     searchPlaceholder: "Поиск сессий...",
     scope: {
       host: "Сессии на {{host}}",
-      workspace: "Это рабочее пространство",
+      workspace: "Эта беседа",
     },
     filters: {
       all: "Все",
@@ -1072,12 +1072,12 @@ export const ru: TranslationResources = {
   },
   workspace: {
     route: {
-      loading: "Загрузка рабочего пространства",
+      loading: "Загрузка беседы",
       connecting: "Подключение",
       hostOffline: "{{hostName}} не в сети",
       cannotReachHost: "Не удаётся связаться с {{hostName}}",
       hostStatus: "Статус хоста: {{status}}",
-      needsHostUpgrade: "Обновите хост, чтобы восстановить это рабочее пространство",
+      needsHostUpgrade: "Обновите хост, чтобы восстановить эту беседу",
       manageHost: "Управление хостом",
       recovery: {
         archivedTitle: "Рабочая область в архиве",
@@ -1086,19 +1086,19 @@ export const ru: TranslationResources = {
         restoreWithoutBranchDescription:
           "Восстановите «{{workspaceName}}», чтобы вернуться к его агентам. Новая ветка будет создана от сохранённой базовой или ветки репозитория по умолчанию.",
         unarchiveDescription:
-          "Рабочее пространство «{{workspaceName}}» находится в архиве. Разархивируйте его, чтобы снова открыть.",
+          "Беседа «{{workspaceName}}» находится в архиве. Разархивируйте её, чтобы снова открыть.",
         keptFiles: "Файлы сохранены.",
         keptNamedFiles: "Файлы сохранены: {{files}}",
         restoreAction: "Восстановить",
         unarchiveAction: "Разархивировать",
-        restoringTitle: "Восстановление рабочего пространства",
+        restoringTitle: "Восстановление беседы",
         restoringAction: "Восстановление...",
         unavailableTitle: "Рабочая область недоступна",
-        checkFailedTitle: "Не удалось проверить рабочее пространство",
+        checkFailedTitle: "Не удалось проверить беседу",
       },
     },
     hoverCard: {
-      scriptsAccessibility: "Скрипты рабочего пространства",
+      scriptsAccessibility: "Скрипты беседы",
       copyPath: "Копировать путь",
       copyBranchName: "Копировать имя ветки",
       copied: "Скопировано",
@@ -1158,7 +1158,7 @@ export const ru: TranslationResources = {
         noVisibleFiles: "Нет видимых файлов",
       },
       states: {
-        unavailable: "Рабочее пространство недоступно",
+        unavailable: "Беседа недоступна",
         loading: "Загрузка файлов...",
       },
       errors: {
@@ -1175,12 +1175,12 @@ export const ru: TranslationResources = {
       },
     },
     setup: {
-      updateHost: "Обновите хост, чтобы просмотреть сведения о настройке рабочего пространства",
+      updateHost: "Обновите хост, чтобы просмотреть сведения о настройке беседы",
       descriptor: {
         label: "Настройка",
         completed: "Настройка завершена",
         failed: "Настройка не удалась",
-        workspace: "Настройка рабочего пространства",
+        workspace: "Настройка беседы",
         blocked: "Настройка заблокирована",
       },
       status: {
@@ -1190,20 +1190,20 @@ export const ru: TranslationResources = {
         waiting: "Ожидание вывода команд настройки",
         blocked: "Заблокировано",
       },
-      waiting: "Настройка рабочего пространства...",
+      waiting: "Настройка беседы...",
       blocked: {
         title: "Настройка не запускалась",
         description:
           "Этот PR поступил из другого репозитория — {{repository}}. Его настройка и скрипты могут выполнить код, который вы не проверяли.",
         run: "Запустить настройку",
-        runFailed: "Не удалось запустить настройку рабочего пространства",
+        runFailed: "Не удалось запустить настройку беседы",
       },
       empty: {
-        noCommands: "Для этого рабочего пространства не выполнялись команды настройки.",
+        noCommands: "Для этой беседы не выполнялись команды настройки.",
       },
       accessibility: {
-        noCommands: "Для этого рабочего пространства не выполнялись команды настройки.",
-        log: "Журнал настройки рабочего пространства",
+        noCommands: "Для этой беседы не выполнялись команды настройки.",
+        log: "Журнал настройки беседы",
       },
       log: {
         noOutput: "Нет вывода",
@@ -1212,8 +1212,7 @@ export const ru: TranslationResources = {
     browser: {
       unavailable: {
         title: "Встроенный браузер доступен только в настольном приложении",
-        subtitle:
-          "Откройте это рабочее пространство в Electron, чтобы использовать встроенный браузер.",
+        subtitle: "Откройте эту беседу в Electron, чтобы использовать встроенный браузер.",
       },
       session: "Сеанс браузера {{browserId}}",
       controls: {
@@ -1269,15 +1268,15 @@ export const ru: TranslationResources = {
       fallback: {
         newAgent: "Новая беседа",
         setup: "Настройка",
-        workspaceSetup: "Настройка рабочего пространства",
+        workspaceSetup: "Настройка беседы",
         terminal: "Терминал",
         browser: "Браузер",
         agent: "Беседа",
-        workspace: "Рабочее пространство",
+        workspace: "Беседа",
       },
       switcher: {
         trigger: "Переключить вкладки (открыто: {{count}})",
-        title: "Вкладки рабочего пространства",
+        title: "Вкладки беседы",
         searchPlaceholder: "Поиск вкладок",
       },
       menu: {
@@ -1375,25 +1374,24 @@ export const ru: TranslationResources = {
     },
     header: {
       actions: {
-        workspaceActions: "Действия с рабочим пространством",
-        workspaceTools: "Инструменты рабочего пространства",
-        workspaceActionsUnhealthy: "Действия с рабочим пространством, есть неисправный сервис",
-        workspaceActionsRunning: "Действия с рабочим пространством, выполняется скрипт",
-        workspaceActionsChanged: "Действия с рабочим пространством, есть изменённые файлы",
+        workspaceActions: "Действия с беседой",
+        workspaceTools: "Инструменты беседы",
+        workspaceActionsUnhealthy: "Действия с беседой, есть неисправный сервис",
+        workspaceActionsRunning: "Действия с беседой, выполняется скрипт",
+        workspaceActionsChanged: "Действия с беседой, есть изменённые файлы",
         newAgent: "Новая беседа",
         newTerminal: "Новый терминал",
         newBrowser: "Новая вкладка браузера",
         importSession: "Импортировать сессию",
-        copyPath: "Скопировать путь к рабочему пространству",
+        copyPath: "Скопировать путь к беседе",
         copyBranchName: "Скопировать название ветки",
-        showSetup: "Показать настройку рабочего пространства",
+        showSetup: "Показать настройку беседы",
       },
       toasts: {
-        workspacePathUnavailable: "Путь к рабочему пространству пока недоступен.",
+        workspacePathUnavailable: "Путь к беседе пока недоступен.",
         branchNameUnavailable: "Имя ветки недоступно",
-        terminalQueued:
-          "Рабочее пространство подготавливается. Терминал откроется, когда оно будет готово...",
-        workspacePathCopiedLabel: "Путь к рабочему пространству",
+        terminalQueued: "Беседа подготавливается. Терминал откроется, когда она будет готова...",
+        workspacePathCopiedLabel: "Путь к беседе",
         branchNameCopiedLabel: "Имя ветки",
       },
     },
@@ -1409,7 +1407,7 @@ export const ru: TranslationResources = {
         view: "Открыть терминал",
       },
       accessibility: {
-        trigger: "Скрипты рабочего пространства",
+        trigger: "Скрипты беседы",
         openService: "Открыть сервис {{scriptName}}",
         viewTerminal: "Открыть терминал скрипта {{scriptName}}",
         runScript: "Запустить скрипт {{scriptName}}",
@@ -1480,7 +1478,7 @@ export const ru: TranslationResources = {
           success: "Обновлено",
         },
         archive: {
-          label: "Архивировать рабочее пространство",
+          label: "Архивировать беседу",
           pending: "Архивирование...",
           success: "В архиве",
         },
@@ -1539,7 +1537,7 @@ export const ru: TranslationResources = {
           updateCurrent: "Обновление недоступно: эта ветка уже синхронизирована с {{baseRef}}.",
           mergePrNoGithub: "Слияние PR сейчас недоступно: GitHub не подключён.",
           archiveNotWorktree:
-            "Архивирование недоступно: это рабочее пространство не было создано как worktree Vorteo.",
+            "Архивирование недоступно: эта беседа не была создана как worktree Vorteo.",
           mergePrNoForge: "Слияние {{noun}} сейчас недоступно: {{brand}} не подключён.",
           mergePrMissing: "Слияние PR недоступно: PR ещё не создан.",
           mergePrDraft: "Слияние PR недоступно: PR всё ещё является черновиком.",
@@ -1636,7 +1634,7 @@ export const ru: TranslationResources = {
         modifiedFile: "Файл изменён",
         commits: {
           title: "Коммиты",
-          countLabel: "Коммитов в рабочем пространстве: {{count}}",
+          countLabel: "Коммитов в этой беседе: {{count}}",
           noneAhead: "Пока нет коммитов, отсутствующих в {{baseRef}}",
           fileDiffEmpty: "Нет изменений для отображения",
           fileDiffError: "Не удалось загрузить дифф файла",
@@ -1648,9 +1646,9 @@ export const ru: TranslationResources = {
       openInEditor: {
         open: "Открыть",
         chooseEditor: "Выбрать редактор",
-        openIn: "Открыть рабочее пространство в {{target}}",
+        openIn: "Открыть беседу в {{target}}",
         openFileIn: "Открыть {{fileName}} в {{target}}",
-        failedOpen: "Не удалось открыть рабочее пространство",
+        failedOpen: "Не удалось открыть беседу",
       },
       pr: {
         actions: {
@@ -1809,8 +1807,8 @@ export const ru: TranslationResources = {
       save: "Сохранить",
       delete: "Удалить",
       deleteTitle: "Удалить метку «{{name}}»?",
-      deleteMessage_one: "Метка будет снята с {{count}} рабочего пространства на этом хосте.",
-      deleteMessage_other: "Метка будет снята с {{count}} рабочих пространств на этом хосте.",
+      deleteMessage_one: "Метка будет снята с {{count}} беседы на этом хосте.",
+      deleteMessage_other: "Метка будет снята с {{count}} бесед на этом хосте.",
       offline: "Этот хост не в сети.",
       updateHost: "Обновите этот хост для управления метками.",
     },
@@ -1914,8 +1912,7 @@ export const ru: TranslationResources = {
       show: "Показать потоки: {{count}}",
       hide: "Скрыть потоки",
       untitled: "Поток без названия",
-      foldHint:
-        "Потоков: {{count}}. Нажмите на число, чтобы развернуть их под этим рабочим пространством.",
+      foldHint: "Потоков: {{count}}. Нажмите на число, чтобы развернуть их под этой беседой.",
       openQuestions: "Открытых вопросов: {{count}}",
       migratedFromDevBadge: "Импортировано",
       migratedFromDevTooltip: "Импортированный диалог",
@@ -1940,7 +1937,7 @@ export const ru: TranslationResources = {
         created: "Дата создания",
         manual: "Вручную",
         lastPrompt: "Последний запрос",
-        updateHost: "Обновите хосты для сортировки рабочих пространств",
+        updateHost: "Обновите хосты для сортировки бесед",
       },
       grouping: {
         label: "Группировка",
@@ -1981,9 +1978,8 @@ export const ru: TranslationResources = {
       },
     },
     filterEmpty: {
-      title: "Нет подходящих рабочих пространств",
-      description:
-        "Измените или очистите фильтры боковой панели, чтобы увидеть рабочие пространства.",
+      title: "Нет подходящих бесед",
+      description: "Измените или очистите фильтры боковой панели, чтобы увидеть беседы.",
       clear: "Очистить фильтры",
     },
     pinned: {
@@ -2003,7 +1999,7 @@ export const ru: TranslationResources = {
     },
     actions: {
       addProject: "Добавить проект",
-      newWorkspace: "Новое рабочее пространство",
+      newWorkspace: "Новая беседа",
       hosts: "Хосты",
       settings: "Настройки",
       closeSidebar: "Закрыть боковую панель",
@@ -2038,7 +2034,7 @@ export const ru: TranslationResources = {
         collapse: "Свернуть {{name}}",
         expand: "Развернуть {{name}}",
         newFolder: "Новая папка",
-        newWorkspaceFolder: "Новая папка рабочих пространств",
+        newWorkspaceFolder: "Новая папка бесед",
         newSubfolder: "Новая папка внутри",
         rename: "Переименовать папку",
         delete: "Удалить папку",
@@ -2074,7 +2070,7 @@ export const ru: TranslationResources = {
         remove: "Удалить проект",
         removing: "Удаление...",
         removeBlockedSystem:
-          "Vorteo System содержит исходный код и служебные рабочие пространства этой установки, поэтому его нельзя удалить.",
+          "Vorteo System содержит исходный код и служебные беседы этой установки, поэтому его нельзя удалить.",
       },
       confirmations: {
         removeTitle: "Удалить проект?",
@@ -2085,7 +2081,7 @@ export const ru: TranslationResources = {
       },
       toasts: {
         hostDisconnected: "Хост не подключён",
-        removeFailed: "Не удалось удалить некоторые рабочие пространства.",
+        removeFailed: "Не удалось удалить некоторые беседы.",
         updateHostToRemove: "Обновите хост, чтобы удалять проекты.",
       },
       empty: {
@@ -2108,46 +2104,46 @@ export const ru: TranslationResources = {
         pending: "Ожидают: {{count}}",
       },
       actions: {
-        menu: "Действия рабочего пространства",
-        newWorkspace: "Новое рабочее пространство",
+        menu: "Действия беседы",
+        newWorkspace: "Новая беседа",
         showMore: "Показать ещё",
         showLess: "Показать меньше",
-        createWorkspaceFor: "Создать новое рабочее пространство для {{projectName}}",
+        createWorkspaceFor: "Создать новую беседу для {{projectName}}",
         copyPath: "Копировать путь",
         copyBranchName: "Скопировать имя ветки",
-        rename: "Переименовать рабочее пространство",
+        rename: "Переименовать беседу",
         pin: "Закрепить вверху",
         unpin: "Открепить",
         archive: "Архивировать",
-        archiveWorkspace: "Архивировать рабочее пространство",
+        archiveWorkspace: "Архивировать беседу",
         hideFromSidebar: "Скрыть на боковой панели",
         archiving: "Архивирование...",
         hiding: "Скрытие...",
       },
       confirmations: {
-        hideTitle: "Скрыть рабочее пространство?",
+        hideTitle: "Скрыть беседу?",
         hideMessage:
           "Скрыть «{{workspaceName}}» на боковой панели?\n\nФайлы на диске не будут изменены.",
         hideConfirm: "Скрыть",
         cancel: "Отмена",
       },
       rename: {
-        title: "Переименовать рабочее пространство",
+        title: "Переименовать беседу",
         submit: "Переименовать",
         invalidBranchName: "Недопустимое имя ветки",
       },
       toasts: {
-        workspacePathUnavailable: "Путь к рабочему пространству недоступен",
+        workspacePathUnavailable: "Путь к беседе недоступен",
         pathCopied: "Путь скопирован",
         branchNameCopied: "Имя ветки скопировано",
         hostDisconnected: "Хост не подключён",
-        hideFailed: "Не удалось скрыть рабочее пространство",
-        archiveFailed: "Не удалось архивировать рабочее пространство",
+        hideFailed: "Не удалось скрыть беседу",
+        archiveFailed: "Не удалось архивировать беседу",
       },
     },
   },
   newWorkspace: {
-    title: "Новое рабочее пространство",
+    title: "Новая беседа",
     create: "Создать",
     isolation: {
       local: "Локально",
@@ -2410,7 +2406,7 @@ export const ru: TranslationResources = {
     openPath: "Открыть путь",
   },
   branchSwitcher: {
-    triggerTooltip: "Переключить ветку рабочего пространства",
+    triggerTooltip: "Переключить ветку беседы",
     currentBranch: "Текущая ветка: {{branchName}}. Нажмите, чтобы переключить ветку.",
     placeholder: "Сменить ветку...",
     searchPlaceholder: "Фильтровать ветки...",
@@ -2430,7 +2426,7 @@ export const ru: TranslationResources = {
     stashRestored: "Изменения из stash восстановлены.",
   },
   agentAutocomplete: {
-    searchingWorkspace: "Поиск в рабочем пространстве...",
+    searchingWorkspace: "Поиск в беседе...",
     loadingCommands: "Загрузка команд...",
     noFiles: "Файлы и каталоги не найдены",
     noCommands: "Команды не найдены",
@@ -2450,14 +2446,14 @@ export const ru: TranslationResources = {
     dialogFilterName: "Изображения",
   },
   workspaceSetup: {
-    title: "Создать рабочее пространство",
+    title: "Создать беседу",
     errors: {
       failedCreateWorktree: "Не удалось создать worktree.",
       failedOpenProject: "Не удалось открыть проект",
       selectModel: "Выберите модель",
       hostDisconnected: "Хост не подключён",
-      pendingRequired: "Нет ожидающей настройки рабочего пространства.",
-      composerStateRequired: "Редактор настройки рабочего пространства ещё не готов.",
+      pendingRequired: "Нет ожидающей настройки беседы.",
+      composerStateRequired: "Редактор настройки беседы ещё не готов.",
     },
   },
   onboarding: {
@@ -2498,8 +2494,7 @@ export const ru: TranslationResources = {
         orchestration: {
           label: "Оркестрация",
           title: "Дайте агентам доступ к Vorteo",
-          description:
-            "Разрешите агентам создавать рабочие пространства и общаться с другими агентами",
+          description: "Разрешите агентам создавать беседы и общаться с другими агентами",
         },
         phone: {
           label: "Мобильный",
@@ -2590,7 +2585,7 @@ export const ru: TranslationResources = {
       modelDefaultsLoading: "Настройки модели по умолчанию всё ещё загружаются",
       waitingForModels: "Сообщение будет отправлено, когда модели загрузятся.",
       noModelAvailable: "Для выбранного провайдера нет доступных моделей.",
-      workspaceDirectoryNotFound: "Каталог рабочего пространства не найден",
+      workspaceDirectoryNotFound: "Каталог беседы не найден",
       hostDisconnected: "Хост не подключён",
     },
   },
@@ -2898,7 +2893,7 @@ export const ru: TranslationResources = {
           source: "Исходный текст",
         },
       },
-      directoryMissing: "Каталог рабочего пространства не найден.",
+      directoryMissing: "Каталог беседы не найден.",
       loading: "Загрузка файла...",
       noPreview: "Предварительный просмотр недоступен",
       binaryPreviewUnavailable: "Предварительный просмотр двоичного файла недоступен.",
@@ -2933,15 +2928,15 @@ export const ru: TranslationResources = {
     },
     files: {
       label: "Файлы",
-      subtitle: "Файлы рабочего пространства",
-      tooltip: "Просмотр файлов рабочего пространства",
+      subtitle: "Файлы беседы",
+      tooltip: "Просмотр файлов беседы",
       chooseFile: "Выберите файл",
     },
     sharedFiles: {
       incomplete: "Не удалось прочитать историю некоторых веток.",
       label: "Общие файлы",
-      subtitle: "Файлы, которыми делились в этом рабочем пространстве",
-      tooltip: "Просмотр файлов из тредов этого рабочего пространства",
+      subtitle: "Файлы, которыми делились в этой беседе",
+      tooltip: "Просмотр файлов из этой беседы",
       filterLabel: "Тип",
       filterAll: "Все",
       filterImages: "Изображения",
@@ -2977,7 +2972,7 @@ export const ru: TranslationResources = {
       commitSubtitle: "Изменения в коммите",
       uncommittedSubtitle: "Незафиксированные изменения",
       baseSubtitle: "Сравнение с {{baseRef}}",
-      directoryMissing: "Каталог рабочего пространства не найден.",
+      directoryMissing: "Каталог беседы не найден.",
       empty: "Нет изменений",
       loadError: "Не удалось загрузить список изменений",
       capabilityMissing: "Обновите хост, чтобы просматривать изменения в коммитах.",
@@ -3316,7 +3311,7 @@ export const ru: TranslationResources = {
       agents: "Агенты",
       metadata: "Метаданные",
       voice: "Голос",
-      workspaces: "Рабочие пространства",
+      workspaces: "Беседы",
       providers: "Провайдеры",
       usage: "Использование",
       terminals: "Терминалы",
@@ -3327,12 +3322,12 @@ export const ru: TranslationResources = {
     metadataGeneration: {
       title: "Автоматические названия тредов",
       description:
-        "Выберите модель, которую Vorteo будет использовать для названий рабочих пространств и веток, сообщений коммитов и черновиков PR",
+        "Выберите модель, которую Vorteo будет использовать для названий бесед и веток, сообщений коммитов и черновиков PR",
       selection: "Выбор модели",
       automatic: "Автоматически",
       preferred: "Вручную",
       automaticHint:
-        "Haiku даёт названия тредам Claude в их собственных аккаунтах. Остальные треды сохраняют первую строку. Для названия нового рабочего пространства и ветки используется аккаунт первого треда.",
+        "Haiku даёт названия тредам Claude в их собственных аккаунтах. Остальные треды сохраняют первую строку. Для названия новой беседы и её ветки используется аккаунт этой беседы.",
       preferredHint:
         "Настроенные модели создают названия и метаданные для тредов всех аккаунтов. Автоматическое именование тредов использует только модели, которые могут работать без инструментов.",
       model: "Модель",
@@ -3692,7 +3687,7 @@ export const ru: TranslationResources = {
       },
       sections: {
         general: "Общие",
-        workspaces: "Проекты и рабочие пространства",
+        workspaces: "Проекты и беседы",
         tabsPanes: "Вкладки и панели",
         layout: "Макет",
         agentInput: "Ввод для агента",
@@ -3700,15 +3695,15 @@ export const ru: TranslationResources = {
       help: {
         toggleFocusMode: "Переключить режим фокусировки",
         openProject: "Открыть проект",
-        newWorkspace: "Новое рабочее пространство",
+        newWorkspace: "Новая беседа",
         newWorktree: "Новый worktree",
-        archiveWorkspace: "Архивировать рабочее пространство",
+        archiveWorkspace: "Архивировать беседу",
         newTab: "Новая вкладка",
         closeCurrentTab: "Закрыть текущую вкладку",
-        jumpToWorkspace: "Перейти к рабочему пространству",
+        jumpToWorkspace: "Перейти к беседе",
         jumpToTab: "Перейти на вкладку",
-        previousWorkspace: "Предыдущее рабочее пространство",
-        nextWorkspace: "Следующее рабочее пространство",
+        previousWorkspace: "Предыдущая беседа",
+        nextWorkspace: "Следующая беседа",
         previousTab: "Предыдущая вкладка",
         nextTab: "Следующая вкладка",
         splitPaneRight: "Разделить панель справа",
@@ -3816,7 +3811,7 @@ export const ru: TranslationResources = {
           },
         },
         preview: {
-          workspaceName: "my-workspace",
+          workspaceName: "my-thread",
         },
       },
       notFound: "Хост не найден",
@@ -3936,7 +3931,7 @@ export const ru: TranslationResources = {
         },
       },
       workspaces: {
-        unavailable: "Подключитесь к этому хосту, чтобы управлять рабочими пространствами",
+        unavailable: "Подключитесь к этому хосту, чтобы управлять беседами",
       },
       terminalProfiles: {
         unavailable: "Подключитесь к этому хосту, чтобы управлять профилями терминала",
@@ -4175,7 +4170,7 @@ export const ru: TranslationResources = {
       system: {
         title: "О Vorteo System",
         description:
-          "Этот проект нужен для развития этой установки Vorteo. Он основан на копии исходного кода, из которой собрана установка, и также содержит служебные рабочие пространства, которыми управляет демон, например Vorteo :: Mechanic. Демон пересоздаёт его и полагается на него, поэтому проект нельзя удалить или переименовать.",
+          "Этот проект нужен для развития этой установки Vorteo. Он основан на копии исходного кода, из которой собрана установка, и также содержит служебные беседы, которыми управляет демон, например Vorteo :: Mechanic. Демон пересоздаёт его и полагается на него, поэтому проект нельзя удалить или переименовать.",
       },
       readFailures: {
         invalidTitle: "Не удалось разобрать {{file}}",

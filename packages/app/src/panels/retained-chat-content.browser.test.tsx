@@ -13,10 +13,15 @@ import type { StreamItem } from "@/types/stream";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { RetainedPanelActivity, useRetainedPanelActive } from "@/components/retained-panel";
+import {
+  RetainedPanel,
+  RetainedPanelActivity,
+  useRetainedPanelActive,
+} from "@/components/retained-panel";
 import { RetainedChatContent as NativeChat } from "./retained-chat-content.native";
 import { RetainedChatContent as WebChat } from "./retained-chat-content.web";
 import { useMountedTabSet } from "@/screens/workspace/use-mounted-tab-set";
+import { TimelineSyncStatus } from "@/timeline/sync-status";
 
 import {
   ComposerEditingScope,
@@ -53,6 +58,8 @@ const SHEET_PANE_HOST: SheetPaneHost = {
     throw new Error("The environment probe builds no pane content");
   },
 };
+const ignoreDismiss = () => {};
+const RECONNECTING = { status: "reconnecting" } as const;
 let root: Root;
 let container: HTMLDivElement;
 beforeEach(() => {
@@ -170,6 +177,34 @@ it("web chats come to rest after two hidden ones each took an update", async () 
   } finally {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   }
+});
+
+it("a chat shown again has one connection notice, and none once its Host is back", async () => {
+  function Notice({ online }: { online: boolean }) {
+    const active = useRetainedPanelActive();
+    // As the chat panel does: a hidden chat has nothing to report.
+    const sync = active && !online ? RECONNECTING : null;
+    return <TimelineSyncStatus sync={sync} error={null} toast={null} onDismiss={ignoreDismiss} />;
+  }
+  const render = (active: boolean, online: boolean) =>
+    act(async () =>
+      root.render(
+        <RetainedPanel active={active}>
+          <WebChat>
+            <Notice online={online} />
+          </WebChat>
+        </RetainedPanel>,
+      ),
+    );
+  const notices = () => container.querySelectorAll('[role="status"]').length;
+  await render(true, false);
+  await render(false, false);
+  await render(true, false);
+  expect(notices()).toBe(1);
+  await render(false, false);
+  await render(false, true);
+  await render(true, true);
+  expect(notices()).toBe(0);
 });
 
 it("retains modified panels beyond the LRU cap and evicts them normally after save", () => {

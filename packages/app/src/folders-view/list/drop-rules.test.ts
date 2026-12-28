@@ -367,6 +367,42 @@ describe("where the existing drop resolver lands a folder-sidebar row", () => {
     expect(land(threadKey("permit"), folderKey("roof"), 0.1, pinnedIndex)).toBeNull();
     expect(land(folderKey("roof"), threadKey("permit"), 0.9, pinnedIndex)).toBeNull();
   });
+
+  test("P5b with pinsAtTop false, an unpinned thread drops into slot 0 above a pinned row", () => {
+    const pinnedThreads = new Set([threadKey("permit")]);
+    const topThreads = [thread("permit", null), thread("other", null)];
+    const standardTree = buildFolderTree({
+      tree: {
+        ...TREE,
+        treeOrder: { root: [threadKey("permit"), threadKey("other"), folderKey("roof")] },
+      },
+      threads: topThreads,
+      pinnedThreads,
+      pinsAtTop: false,
+    });
+    const standardRows = flattenFolderTree(standardTree);
+    const standardIndex = folderDropIndex(standardRows, { pinsAtTop: false });
+    const placement = land(threadKey("other"), threadKey("permit"), 0.1, standardIndex);
+    expect(placement).toMatchObject({
+      mode: "between",
+      beforeKey: threadKey("permit"),
+      index: 0,
+    });
+    // Without spot support, a pinned thread still needs spots to reorder when pinsAtTop is false.
+    const pinnedRow = standardRows.find((candidate) => candidate.key === threadKey("permit"))!;
+    expect(
+      planFolderDrop({
+        dragged: pinnedRow,
+        placement: between(null, folderKey("roof")),
+        parents: standardTree.parents,
+        entries: (folderId) => folderTreeEntries(standardTree, folderId),
+        everyEntry: (folderId) => folderTreeEntries(standardTree, folderId),
+        topFolderId: null,
+        threadsStay: false,
+        pinsAtTop: false,
+      }),
+    ).toEqual({ kind: "refused", words: DROP_HOST_KEEPS_NO_SPOTS });
+  });
 });
 
 describe("carrying out a planned drop", () => {

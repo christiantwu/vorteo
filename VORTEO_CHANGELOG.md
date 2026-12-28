@@ -1,5 +1,34 @@
 # Vorteo changelog
 
+## 26.12.2700 - 2026-12-27
+
+### Maintenance
+
+- The streaming performance command now runs both browser tests instead of silently skipping them.
+- A test of cancelled restarts no longer fails now and then on a slow computer.
+- The feature list no longer repeats entries word for word.
+- A Factory test no longer fails on a busy computer when another read takes the failure it set up.
+- The feature list and the sub-agent guide describe workers where they are now: under their thread in the sidebar, not in a card in the conversation.
+- A release whose tag reached GitHub without its page can get the page afterwards with one command.
+- Removed the unused code of the **Needs you**, **Working** and **All** row that used to appear under a thread with many started threads. Nothing looks different.
+
+### Fixes
+
+- You can drag a thread to the very top of the Threads list. Pinned threads used to hold the first place there without showing it. They still appear under Pinned. The Strata themes are unchanged.
+- On a phone, the text under "Move threads on at" in an account's environment access keeps a readable width.
+- A refused "Remove from Host" shows its whole reason inside the card instead of running past the edge.
+- Switching a plugin on or off, or removing it, no longer fails the first time because the plugin had just added its own provider.
+- Escape closes Find the first time, even with the mouse resting on "Toggle replace".
+- If an account is switched off elsewhere while its sign-in window is open, the window says so instead of reporting a lost connection.
+- Returning to a chat no longer shows "Reconnecting host" for a moment once its Host is back, or two such notices at once.
+- The Reconnect window in a thread's context details no longer says the connection to the Host was lost when it is fine.
+
+### Improvements
+
+- Spanish, French, Portuguese, Russian, Japanese, Korean, Chinese and Arabic now say thread wherever they said workspace.
+- The Questions page has no dividing lines between its list and the question, or above the postponed and answered questions. The Strata themes keep theirs.
+- Pressing a thread's Questions card opens it in place instead of over the whole window. With nothing waiting, it shows your answered questions, and one line leads to the postponed ones. **Expand** on the right opens the full view.
+
 ## 26.12.2603 - 2026-12-26
 
 ### Maintenance

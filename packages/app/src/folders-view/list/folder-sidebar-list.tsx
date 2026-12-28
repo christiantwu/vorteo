@@ -80,7 +80,7 @@ import { FolderRow } from "./folder-row";
 import { FolderPreviewProvider, FolderRowHoverCard } from "./folder-rail-preview";
 import { useFolderRequestControls, useFolderRowControls } from "./folder-sidebar-controls";
 import { FinishedThreadsLine } from "./finished-threads-line";
-import { MoreThreadsLine, ThreadFilterLine } from "./started-thread-lines";
+import { MoreThreadsLine } from "./started-thread-lines";
 import { FolderThreadLine, type FolderThreadMenuState } from "./folder-thread-line";
 import { useFolderTreeDrop } from "./folder-tree-drop";
 import { archiveAwareToasts } from "./toast-wait";
@@ -93,18 +93,6 @@ type SidebarRow = SidebarListRow<FolderSidebarThread>;
 
 /** How many rows one group under a starter shows before the rest go behind a line. */
 const STARTED_GROUP_LIMIT = 8;
-
-function needsYou(thread: FolderSidebarThread): boolean {
-  return threadNeedGroup(thread) <= 1;
-}
-
-function isWorking(thread: FolderSidebarThread): boolean {
-  return thread.row.state === "running";
-}
-
-function allStartedThreads(): "all" {
-  return "all";
-}
 
 /** A run of a graph that is going, or that went wrong and was not looked at, is never kept back. */
 function isAlwaysShown({ isRun, row }: FolderSidebarThread): boolean {
@@ -123,10 +111,8 @@ function useHasSystemHelpers(): (thread: FolderSidebarThread) => boolean {
 
 /**
  * The rows as drawn: each starter's finished threads behind their one line and, on the standard
- * themes, each group under an open starter cut to its newest few. The per-starter Needs you /
- * Working / All filter row is omitted on standard themes (the top Active / All switch serves that
- * role), so persisted per-starter filters never hide rows here.
- * An open thread's system sub-agents come first under it.
+ * themes, each group under an open starter cut to its newest few. An open thread's system
+ * sub-agents come first under it.
  */
 function useListRows(
   focus: FolderFocus<FolderSidebarThread>,
@@ -143,12 +129,8 @@ function useListRows(
     if (!limits) return rows;
     return limitStartedThreads(rows, {
       groupOf: threadNeedGroup,
-      needsYou,
-      isWorking,
       isAlwaysShown,
       limit: STARTED_GROUP_LIMIT,
-      filterMinimum: Number.POSITIVE_INFINITY,
-      filterOf: allStartedThreads,
       showsAll: (starterKey, group) => groupsShown[moreRowKey(starterKey, group)] === true,
     });
   }, [finished, finishedShown, focus.rows, groupsShown, limits]);
@@ -305,14 +287,6 @@ const FolderListRow = memo(function FolderListRow({
       threads: row.threads,
       ofRun: row.ofRun,
       open: row.open,
-      indentLevel: row.level,
-    });
-  }
-  if (row.kind === "filter") {
-    return createElement(ThreadFilterLine, {
-      starterKey: row.starterKey,
-      filter: row.filter,
-      counts: { all: row.all, needYou: row.needYou, working: row.working },
       indentLevel: row.level,
     });
   }

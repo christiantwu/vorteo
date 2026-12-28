@@ -12,7 +12,6 @@ import {
   type FolderListRow,
   type FolderTreeThreadNode,
   type FolderViewThreadRow,
-  type StartedThreadFilter,
 } from "@/folders-view/model/rows";
 import type { TreeFolder } from "@/folders-view/model/tree-wire";
 import type {
@@ -109,16 +108,6 @@ export interface DrawnFinishedRow extends DrawnRow {
   open: boolean;
 }
 
-/** The choices at the top of an open starter with many threads. */
-export interface DrawnFilterRow extends DrawnRow {
-  kind: "filter";
-  starterKey: string;
-  filter: StartedThreadFilter;
-  all: number;
-  needYou: number;
-  working: number;
-}
-
 /** The line that shows the rest of one group under a starter, or takes them back. */
 export interface DrawnMoreRow extends DrawnRow {
   kind: "more";
@@ -138,7 +127,6 @@ export type DrawnFolderListRow =
   | DrawnFolderRow
   | DrawnThreadRow
   | DrawnFinishedRow
-  | DrawnFilterRow
   | DrawnMoreRow
   | DrawnSystemRow;
 
@@ -261,10 +249,6 @@ export function drawFolderRows(input: DrawFolderRowsInput): DrawnFolderListRow[]
     if (row.kind === "finished") {
       const { under: starterKey, threads, ofRun, open } = row;
       return { kind: "finished", key, depth, level, starterKey, threads, ofRun, open };
-    }
-    if (row.kind === "filter") {
-      const { under: starterKey, filter, counts } = row;
-      return { kind: "filter", key, depth, level, starterKey, filter, ...counts };
     }
     if (row.kind === "more") return { kind: "more", key, depth, level, hidden: row.hidden };
     if (row.kind === "system") {
