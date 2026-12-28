@@ -544,6 +544,29 @@ No Host supplies claims today, so none of this can go wrong yet. Each must be se
 - **A job's push never drops commits.** It is refused unless the new commit contains the branch's current one. An issue's push leaves that check to its caller, as before.
 - **Without machine keys, claims are unsigned.** Anyone who can push to the repository could then write one. A Host with keys refuses unsigned job claims.
 
+## Delivery graphs (Milestone 7)
+
+**Status: Slice 7A built and tested in isolation; disconnected from `openGraphRuns` and `bootstrap.ts`.** `packages/server/src/server/runs/delivery/` stages Vorteo's own delivery onto the graph engine with **Vorteo :: Builds** as the borrowed judge (`by: "existing-thread"`):
+
+| Part             | File                       | What it does                                                                                                                                                                                                                                                                                               |
+| ---------------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Staged graphs    | `runs/delivery/graphs.ts`  | Builds save-checked `vorteo-delivery` graphs for Stages 1 through 4 (`actionsRequiredForStage` returns `[]` for Stages 1 and 2, `["merge"]` for Stage 3, and `["merge", "delivery-install-request"]` for Stage 4).                                                                                         |
+| Delivery actions | `runs/delivery/actions.ts` | Disconnected action doer implementing `merge` (delegating to an injected merge gate pinned to `pr` and `head`) and `delivery-install-request` (submitting an idempotency-keyed tracked installation coordinator request and observing its recorded owner decision, never approving on the owner's behalf). |
+| Parity ledger    | `runs/delivery/parity.ts`  | Extracts structured delivery evidence from a run's append-only moves, compares it against Builds' real delivery receipt, and records durable append-only entries under `$PASEO_HOME/delivery-graph/parity/stage-<N>.jsonl`.                                                                                |
+
+- **Stages 1 and 2 need no built-in actions.** Stage 1 delegates preparation, validation, merge, and install to the borrowed Builds thread; Stage 2 moves required-check waits (`@{head}`) and pull-request merge waits (`#{pr}`) onto the engine's dynamic signal waits with a Repeat loop for repair.
+- **Each stage qualifies on five consecutive distinct matches.** `evaluateDeliveryStageQualification` counts consecutive distinct matched deliveries on the exact `(graphId, graphVersion, stage)`, resets the streak on any mismatch, and fails closed on damaged JSONL lines or symlinked ledger paths.
+
+## Release graphs (Milestone 8)
+
+**Status: Slice 8A built and tested in isolation; disconnected from `openGraphRuns` and `bootstrap.ts`, and `factory/lean/delivery/executor.ts` remains untouched.** `packages/server/src/server/runs/releases/` models Beta, Promote, and Roll back releases on the graph engine:
+
+| Part            | File                             | What it does                                                                                                                                                                                                                                                                                                             |
+| --------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Release graphs  | `runs/releases/graphs.ts`        | Save-checked `release-beta`, `release-promote`, and `release-rollback` graph builders with preparation steps, owner approval gates on Promote and Roll back, read-only `release-check-main-unmoved` guard, and zero-retry side-effect actions (`release-deploy-verify`, `release-publish-tag`, `release-write-records`). |
+| Receipt fence   | `runs/releases/receipt-fence.ts` | Atomic per-ticket receipt file (`release-receipt.json`) written before any side effect starts; refuses symlinks, corrupt JSON, and mismatched identities fail-closed.                                                                                                                                                    |
+| Release actions | `runs/releases/actions.ts`       | Disconnected action doer that replays completed/failed receipts idempotently and converts any unfinished `started` receipt after a crash into outcome `unknown`, routing to the owner's explicit resolution step instead of retrying a side effect automatically.                                                        |
+
 ## Differences from the Threads and Graphs specification
 
 The specification this work started from is a reference, not a contract. These are the places the engine departs from it on purpose:
