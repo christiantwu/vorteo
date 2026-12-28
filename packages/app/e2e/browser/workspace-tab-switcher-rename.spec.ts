@@ -121,7 +121,7 @@ test.describe("Workspace session rename (compact tab switcher)", () => {
       await expect(page.locator('[data-testid^="workspace-header-tab-item-"]')).toHaveCount(1);
       await expect.poll(() => fetchAgentTitle(session.client, session.agentId)).toBe(renamed);
       await expect(page.getByRole("button", { name: "Bottom sheet backdrop" })).toHaveCount(1);
-      await expect(page.getByText("Rename thread", { exact: true })).toBeHidden();
+      await expect(page.getByTestId(modalPrefix)).toBeHidden();
       await captureScreen(page, testInfo, "renamed-tab-in-switcher");
     } finally {
       await session.cleanup();

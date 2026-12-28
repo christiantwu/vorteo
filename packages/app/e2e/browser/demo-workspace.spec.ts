@@ -378,22 +378,21 @@ test("shares card disclosure preferences across workspaces and reloads without f
   await expect(tasks).toHaveAttribute("aria-expanded", "false");
   await expect(journal).toHaveAttribute("aria-expanded", "false");
   await resizeAndSettle(page, { width: 390, height: 844 });
-  // A fresh inline layout has its own defaults, independent of desktop choices.
-  await expect(tasks).toHaveAttribute("aria-expanded", "true");
-  await expect(journal).toHaveAttribute("aria-expanded", "true");
-  await tasks.click();
-  await journal.click();
-  await resizeAndSettle(page, { width: 1800, height: 1000 });
+  // Card open/closed state is shared across desktop and compact layouts so resizing never reopens folded cards.
   await expect(tasks).toHaveAttribute("aria-expanded", "false");
   await expect(journal).toHaveAttribute("aria-expanded", "false");
   await tasks.click();
+  await expect(tasks).toHaveAttribute("aria-expanded", "true");
+  await resizeAndSettle(page, { width: 1800, height: 1000 });
+  await expect(tasks).toHaveAttribute("aria-expanded", "true");
+  await expect(journal).toHaveAttribute("aria-expanded", "false");
   await row("0-0").click();
   await expect(tasks).toHaveAttribute("aria-expanded", "true");
   await resizeAndSettle(page, { width: 390, height: 844 });
-  await expect(tasks).toHaveAttribute("aria-expanded", "false");
+  await expect(tasks).toHaveAttribute("aria-expanded", "true");
   await expect(journal).toHaveAttribute("aria-expanded", "false");
   await page.reload();
-  await expect(tasks).toHaveAttribute("aria-expanded", "false");
+  await expect(tasks).toHaveAttribute("aria-expanded", "true");
   await expect(journal).toHaveAttribute("aria-expanded", "false");
   await page.screenshot({ path: info.outputPath("retained-card-preferences-phone.png") });
   await resizeAndSettle(page, { width: 1800, height: 1000 });
