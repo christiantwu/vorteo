@@ -1,6 +1,11 @@
 import type { GatewayListResult } from "@getpaseo/protocol/provider-gateway-test";
 import type { SidebarStateChange } from "@getpaseo/protocol/sidebar-state";
 import type {
+  PlaceRef as SharingPlaceRef,
+  ShareCapability,
+  ShareRolePreset,
+} from "@getpaseo/protocol/sharing";
+import type {
   HeldRestart,
   SendAgentMessageResponseMessage,
   WorkspaceMatch,
@@ -8363,6 +8368,102 @@ export class DaemonClient {
       requestId: options?.requestId,
       message: { type: "access.service_principals.revoke.request", principalId },
       responseType: "access.service_principals.revoke.response",
+      timeout: options?.timeout,
+    });
+  }
+
+  // COMPAT(sharing): added in 26.12.2401, remove gate after 2027-06-24 once daemon floor >= 26.12.2401.
+  // Owner sharing management. Callers send these only when the daemon advertises
+  // `features.sharing`; each answers with `error` set when the daemon refused.
+
+  async getSharingOverview(options?: {
+    requestId?: string;
+    timeout?: number;
+  }): Promise<CorrelatedResponsePayload<"sharing.get_overview.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "sharing.get_overview.request" },
+      responseType: "sharing.get_overview.response",
+      timeout: options?.timeout,
+    });
+  }
+
+  /** Places a workspace under a space, or under the root with null. Placing is what shares it. */
+  async placeSharingWorkspace(
+    input: { workspaceId: string; spaceId: string | null },
+    options?: { requestId?: string; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"sharing.place_workspace.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "sharing.place_workspace.request", ...input },
+      responseType: "sharing.place_workspace.response",
+      timeout: options?.timeout,
+    });
+  }
+
+  /** The response carries the invitation token once; the daemon keeps only its hash. */
+  async createSharingInvite(
+    input: {
+      place: SharingPlaceRef;
+      preset: ShareRolePreset | null;
+      capabilities: ShareCapability[] | null;
+      /** Only these Google addresses may redeem; null lets anyone with the link. */
+      emailAllowlist: string[] | null;
+      expiresAt: string;
+      maxUses: number;
+    },
+    options?: { requestId?: string; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"sharing.create_invite.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "sharing.create_invite.request", ...input },
+      responseType: "sharing.create_invite.response",
+      timeout: options?.timeout,
+    });
+  }
+
+  async revokeSharingInvite(
+    inviteId: string,
+    options?: { requestId?: string; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"sharing.revoke_invite.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "sharing.revoke_invite.request", inviteId },
+      responseType: "sharing.revoke_invite.response",
+      timeout: options?.timeout,
+    });
+  }
+
+  async removeSharingGrant(
+    grantId: string,
+    options?: { requestId?: string; timeout?: number },
+  ): Promise<CorrelatedResponsePayload<"sharing.remove_grant.response">> {
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "sharing.remove_grant.request", grantId },
+      responseType: "sharing.remove_grant.response",
+      timeout: options?.timeout,
+    });
+  }
+
+  /** Marks a place private, or clears the mark. A private place stops inherited access. */
+  async setSharingPrivate(
+    input: { place: SharingPlaceRef; isPrivate: boolean },
+    options?: { requestId?: string; timeout?: number },
+  ): Promise<
+    CorrelatedResponsePayload<"sharing.set_private.response" | "sharing.clear_private.response">
+  > {
+    if (input.isPrivate)
+      return this.sendCorrelatedSessionRequest({
+        requestId: options?.requestId,
+        message: { type: "sharing.set_private.request", place: input.place },
+        responseType: "sharing.set_private.response",
+        timeout: options?.timeout,
+      });
+    return this.sendCorrelatedSessionRequest({
+      requestId: options?.requestId,
+      message: { type: "sharing.clear_private.request", place: input.place },
+      responseType: "sharing.clear_private.response",
       timeout: options?.timeout,
     });
   }
