@@ -6,6 +6,7 @@ import { OpenTabTitle, useTitleRepeatsWorkspace } from "./open-tab-title";
 import { WorkspaceHeaderProjectRow } from "@/screens/workspace/workspace-header-project-row";
 
 export { MobileWorkspaceTabSwitcher } from "./tab-switcher";
+export { MobileHeaderQuickActions, MobileHeaderTabsMenuSection } from "./mobile-header-extras";
 
 interface CompactWorkspaceHeaderProps {
   serverId: string;

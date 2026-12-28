@@ -63,8 +63,8 @@ test("compact opens files in a sheet and started threads from the sidebar", asyn
       await expect(
         sheetHeader(page, "linked.ts").getByRole("button", { name: "Open as tab" }),
       ).toHaveCount(0);
-      await expectOpenTabCount(page, 1);
       await closeSheet(page, "linked.ts");
+      await expectOpenTabCount(page, 1);
     });
 
     await test.step("a sheet with unsaved edits closes only through the guarded close", async () => {

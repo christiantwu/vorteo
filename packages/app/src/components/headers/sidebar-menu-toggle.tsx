@@ -95,7 +95,10 @@ function MobileMenuIcon({
   extraMuted: boolean;
   hasSafetyStop: boolean;
 }) {
-  const drawsMark = useLayoutSetting("homeLinks") === "icons";
+  const docked = useIsDockedChrome();
+  const homeLinks = useLayoutSetting("homeLinks");
+  // Standard themes always use the Vorteo mark in the mobile toolbar; Strata follows homeLinks.
+  const drawsMark = !docked || homeLinks === "icons";
   const color = extraMuted ? styles.mobileMenuLineExtraMuted : styles.mobileMenuLineMuted;
   const lineStyle = useMemo(() => [styles.mobileMenuLine, color], [color]);
   const shortLineStyle = useMemo(

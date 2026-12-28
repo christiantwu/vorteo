@@ -142,6 +142,49 @@ export interface WorkspaceHeaderWorkspaceActions {
   normalizedWorkspaceId: string;
 }
 
+function WorkspaceHeaderActionsMenuShell({
+  mark = null,
+  pages,
+  leadingItems,
+  children,
+}: {
+  mark?: WorkspaceMenuMark | null;
+  pages?: readonly MenuPageDefinition[];
+  leadingItems?: ReactNode;
+  children?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  return (
+    <DropdownMenu compactMode="sheet">
+      <DropdownMenuTrigger
+        testID="workspace-header-menu-trigger"
+        style={workspaceHeaderMenuButtonStyle}
+        hitSlop={COMPACT_HEADER_BUTTON_HIT_SLOP}
+        accessibilityRole="button"
+        accessibilityLabel={t(workspaceMenuLabelKey(mark))}
+      >
+        {mark ? (
+          <WorkspaceMenuMarkedIcon mark={mark}>
+            <WorkspaceHeaderMenuTriggerIcon />
+          </WorkspaceMenuMarkedIcon>
+        ) : (
+          <WorkspaceHeaderMenuTriggerIcon />
+        )}
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="start"
+        width={260}
+        testID="workspace-header-menu"
+        pages={pages}
+        sheetTitle={t("workspace.header.actions.workspaceActions")}
+      >
+        {leadingItems}
+        {children}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
 function WorkspaceHeaderActionsMenu({
   normalizedServerId,
   normalizedWorkspaceId,
@@ -162,12 +205,21 @@ function WorkspaceHeaderActionsMenu({
         : null,
     [descriptor, normalizedServerId],
   );
-  if (!workspace)
-    return overflow ? (
-      <WorkspaceOverflowItemsContext.Provider value={null}>
+  if (!workspace) {
+    if (overflow) {
+      return (
+        <WorkspaceOverflowItemsContext.Provider value={null}>
+          {children}
+        </WorkspaceOverflowItemsContext.Provider>
+      );
+    }
+    if (!leadingItems) return null;
+    return (
+      <WorkspaceHeaderActionsMenuShell mark={mark} pages={extraPages} leadingItems={leadingItems}>
         {children}
-      </WorkspaceOverflowItemsContext.Provider>
-    ) : null;
+      </WorkspaceHeaderActionsMenuShell>
+    );
+  }
   return (
     <WorkspaceHeaderActionsMenuLoaded
       workspace={workspace}
@@ -307,40 +359,16 @@ function WorkspaceHeaderActionsMenuLoaded({
   }
   return (
     <>
-      <DropdownMenu compactMode="sheet">
-        <DropdownMenuTrigger
-          testID="workspace-header-menu-trigger"
-          style={workspaceHeaderMenuButtonStyle}
-          hitSlop={COMPACT_HEADER_BUTTON_HIT_SLOP}
-          accessibilityRole="button"
-          accessibilityLabel={t(workspaceMenuLabelKey(mark))}
-        >
-          {mark ? (
-            <WorkspaceMenuMarkedIcon mark={mark}>
-              <WorkspaceHeaderMenuTriggerIcon />
-            </WorkspaceMenuMarkedIcon>
-          ) : (
-            <WorkspaceHeaderMenuTriggerIcon />
-          )}
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="start"
-          width={260}
-          testID="workspace-header-menu"
-          pages={pages}
-          sheetTitle={t("workspace.header.actions.workspaceActions")}
-        >
-          {leadingItems}
-          {includeCompactPluginButtons && pluginMenu.rows.length > 0 ? (
-            <>
-              {pluginMenu.rows}
-              <DropdownMenuSeparator />
-            </>
-          ) : null}
-          {items}
-          {children}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <WorkspaceHeaderActionsMenuShell mark={mark} pages={pages} leadingItems={leadingItems}>
+        {includeCompactPluginButtons && pluginMenu.rows.length > 0 ? (
+          <>
+            {pluginMenu.rows}
+            <DropdownMenuSeparator />
+          </>
+        ) : null}
+        {items}
+        {children}
+      </WorkspaceHeaderActionsMenuShell>
       {sheets}
     </>
   );
@@ -400,6 +428,8 @@ function HeaderMenuProfileItem({
 
 export interface WorkspaceHeaderMenuMobileProps extends WorkspaceHeaderWorkspaceActions {
   children?: ReactNode;
+  /** Optional top section (New thread, New terminal, open tabs + divider) above workspace actions. */
+  tabsSection?: ReactNode;
   normalizedServerId: string;
   normalizedWorkspaceId: string;
   scripts: UseWorkspaceScriptsMenuPagesInput;
@@ -422,6 +452,7 @@ export interface WorkspaceHeaderMenuMobileProps extends WorkspaceHeaderWorkspace
 export function WorkspaceHeaderMenuMobile({
   normalizedServerId,
   normalizedWorkspaceId,
+  tabsSection,
   scripts,
   showCreateBrowserTab,
   createTerminalDisabled,
@@ -447,52 +478,75 @@ export function WorkspaceHeaderMenuMobile({
   const scriptsMenu = useWorkspaceScriptsMenuPages(scripts);
   const hasChanges = useWorkspaceHasDiffStat(normalizedServerId, normalizedWorkspaceId);
   const mark = workspaceMenuMark(scriptsMenu.tone, hasChanges);
+  const leadingItems = tabsSection ? (
+    <>
+      {tabsSection}
+      {scriptsMenu.trigger}
+    </>
+  ) : (
+    scriptsMenu.trigger
+  );
+
+  const showLowerNewAgent = !tabsSection;
+  const showLowerLaunchGroup = showLowerNewAgent || showCreateBrowserTab;
 
   return (
     <WorkspaceHeaderActionsMenu
       normalizedServerId={normalizedServerId}
       normalizedWorkspaceId={normalizedWorkspaceId}
-      leadingItems={scriptsMenu.trigger}
+      leadingItems={leadingItems}
       extraPages={scriptsMenu.pages}
       mark={mark}
       includeCompactPluginButtons
     >
       {children}
-      <DropdownMenuSeparator />
-      <DropdownMenuItem
-        testID="workspace-header-new-agent"
-        leading={MENU_NEW_AGENT_ICON}
-        onSelect={onCreateDraftTab}
-      >
-        {t("workspace.header.actions.newAgent")}
-      </DropdownMenuItem>
-      {showCreateBrowserTab ? (
-        <DropdownMenuItem
-          testID="workspace-header-new-browser"
-          leading={MENU_NEW_BROWSER_ICON}
-          onSelect={onCreateBrowser}
-        >
-          {t("workspace.header.actions.newBrowser")}
-        </DropdownMenuItem>
+      {showLowerLaunchGroup ? (
+        <>
+          <DropdownMenuSeparator />
+          {showLowerNewAgent ? (
+            <DropdownMenuItem
+              testID="workspace-header-new-agent"
+              leading={MENU_NEW_AGENT_ICON}
+              onSelect={onCreateDraftTab}
+            >
+              {t("workspace.header.actions.newAgent")}
+            </DropdownMenuItem>
+          ) : null}
+          {showCreateBrowserTab ? (
+            <DropdownMenuItem
+              testID="workspace-header-new-browser"
+              leading={MENU_NEW_BROWSER_ICON}
+              onSelect={onCreateBrowser}
+            >
+              {t("workspace.header.actions.newBrowser")}
+            </DropdownMenuItem>
+          ) : null}
+        </>
       ) : null}
-      <DropdownMenuSeparator />
-      <DropdownMenuLabel>{t("workspace.tabs.actions.terminalProfilesMenu")}</DropdownMenuLabel>
-      <DropdownMenuItem
-        testID="workspace-header-new-terminal"
-        leading={MENU_NEW_TERMINAL_ICON}
-        disabled={createTerminalDisabled}
-        onSelect={onCreateTerminal}
-      >
-        {t("workspace.header.actions.newTerminal")}
-      </DropdownMenuItem>
-      {profiles.map((profile) => (
-        <HeaderMenuProfileItem
-          key={profile.id}
-          profile={profile}
-          disabled={createTerminalDisabled}
-          onCreateTerminalWithProfile={onCreateTerminalWithProfile}
-        />
-      ))}
+      {showLowerNewAgent || profiles.length > 0 ? (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuLabel>{t("workspace.tabs.actions.terminalProfilesMenu")}</DropdownMenuLabel>
+          {showLowerNewAgent ? (
+            <DropdownMenuItem
+              testID="workspace-header-new-terminal"
+              leading={MENU_NEW_TERMINAL_ICON}
+              disabled={createTerminalDisabled}
+              onSelect={onCreateTerminal}
+            >
+              {t("workspace.header.actions.newTerminal")}
+            </DropdownMenuItem>
+          ) : null}
+          {profiles.map((profile) => (
+            <HeaderMenuProfileItem
+              key={profile.id}
+              profile={profile}
+              disabled={createTerminalDisabled}
+              onCreateTerminalWithProfile={onCreateTerminalWithProfile}
+            />
+          ))}
+        </>
+      ) : null}
       <DropdownMenuSeparator />
       <DropdownMenuItem
         testID="workspace-header-edit-terminal-profiles"

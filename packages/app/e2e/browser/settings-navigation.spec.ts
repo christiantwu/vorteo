@@ -426,7 +426,7 @@ test.describe("Settings — compact master-detail", () => {
         agentId: workspace.agentId,
       });
 
-      const switcher = page.getByTestId("workspace-tab-switcher-trigger").filter({ visible: true });
+      const switcher = page.getByTestId("workspace-header-menu-trigger").filter({ visible: true });
       const newAgent = page.getByTestId("workspace-tab-switcher-new-agent");
       await switcher.click();
       await expect(newAgent).toBeInViewport();

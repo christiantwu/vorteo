@@ -9,7 +9,7 @@ appId: ${PASEO_MAESTRO_APP_ID}
 
 - extendedWaitUntil:
     visible:
-      id: "workspace-header-title"
+      id: "workspace-header-menu-trigger"
     timeout: 60000
 
 - extendedWaitUntil:

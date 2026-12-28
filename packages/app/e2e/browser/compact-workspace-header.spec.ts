@@ -56,7 +56,10 @@ async function expectHeaderContentsFit(page: Page, info: TestInfo, long: boolean
   const menu = page.getByTestId("menu-button").filter({ visible: true });
   const threadClip = page.getByTestId("workspace-header-open-tab-clip");
   const thread = page.getByTestId("workspace-header-open-tab");
-  const trigger = page.getByRole("button", { name: /Switch tabs/ });
+  const trigger = page
+    .getByTestId("workspace-header-menu-trigger")
+    .filter({ visible: true })
+    .first();
   const measure = async () => ({
     menu: await menu.boundingBox(),
     threadClip: await threadClip.boundingBox(),
@@ -119,7 +122,7 @@ async function openWorkspaceWithScripts(page: Page) {
       provider: "mock",
       cwd: workspace.repoPath,
       workspaceId: workspace.workspaceId,
-      title: "Scripts menu check",
+      title: "Menu check",
       modeId: "load-test",
       model: "e2e-fast-stream",
     });

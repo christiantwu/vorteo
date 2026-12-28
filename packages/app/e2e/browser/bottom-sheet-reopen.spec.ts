@@ -13,7 +13,7 @@ async function openMockAgentAtMobileBreakpoint(page: Page) {
     model: "ten-second-stream",
   });
   await openAgentRoute(page, session);
-  await expect(page.getByTestId("workspace-tab-switcher-trigger")).toBeVisible({
+  await expect(page.getByTestId("workspace-header-menu-trigger")).toBeVisible({
     timeout: 30_000,
   });
   await expectComposerVisible(page);
@@ -75,7 +75,7 @@ async function closeBottomSheetWithBackdrop(page: Page) {
 }
 
 async function openTabSwitcher(page: Page) {
-  const trigger = page.getByRole("button", { name: /Switch tabs/ });
+  const trigger = page.getByTestId("workspace-header-menu-trigger");
   await trigger.click();
   await expectBottomSheetOpen(page);
 }

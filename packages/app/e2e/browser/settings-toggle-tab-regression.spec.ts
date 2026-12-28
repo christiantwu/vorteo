@@ -436,7 +436,7 @@ test.describe("Phone Settings toggle", () => {
       await expect(page).toHaveURL(buildHostWorkspaceRoute(getServerId(), agent.workspaceId));
       await expect(composer).toHaveValue("Keep this phone draft");
       await expect(
-        page.getByTestId("workspace-tab-switcher-trigger").filter({ visible: true }),
+        page.getByTestId("workspace-header-menu-trigger").filter({ visible: true }),
       ).toBeVisible();
     } finally {
       await agent.cleanup();

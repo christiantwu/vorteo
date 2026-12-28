@@ -222,7 +222,7 @@ async function reopenMarkedWorkspaceAfterBackgroundTurn(page: Page, workspace: M
   await workspace.client.waitForFinish(workspace.agentId, 20_000);
   // Reopen the ordinary workspace route, without an agent open intent that would repair focus.
   await page.goto(route);
-  await expect(page.getByRole("button", { name: /Switch tabs/ })).toBeVisible();
+  await expect(page.getByTestId("workspace-header-menu-trigger")).toBeVisible();
 }
 
 async function expectRestoredCompactChat(page: Page) {
