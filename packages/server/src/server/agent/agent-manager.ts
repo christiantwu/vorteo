@@ -1535,6 +1535,8 @@ interface ManagedAgentBase {
   stopsLeft?: number;
   /** Runtime only: turns canceled since loading. See `noteStopNoticeTaken`. */
   turnsCanceled?: number;
+  /** Runtime only: whether the active turn observed a live tool call. */
+  activeTurnHadToolCall?: boolean;
   /** Runtime only: `stopsLeft` in the turn last asked to stop. See `settleStopsToldTo`. */
   turnAskedToStop?: number;
   /** Runtime only: the last time given by `nextStopFactTime`, in milliseconds. */
@@ -3726,6 +3728,8 @@ export class AgentManager {
   private messageQueueQuotaRequeuedSubscription: (() => void) | null = null;
   private messageQueueRemovedSubscription: (() => void) | null = null;
   private readonly manualStopListeners = new Set<(agentId: string) => void>();
+  /** Per-starter serialization lane for stop-fact writes and clearing sweeps. */
+  private readonly stopFactLanes = new Map<string, Promise<void>>();
   /**
    * The Previews gallery service. It lives here only so agent tools and client sessions,
    * which already hold the manager, reach it without another constructor parameter.
@@ -13387,30 +13391,62 @@ export class AgentManager {
    * this is saved, since the report may have been dropped with it. The first time stands if the
    * starter is told of the same stop again.
    */
+  /**
+   * Current cancellation/rejection epoch for `starterAgentId`, captured at dispatch time so a
+   * late acknowledgment cannot record a stop whose starter turn already failed or was canceled.
+   */
+  stopNoticeEpoch(starterAgentId: string): number {
+    return this.agents.get(starterAgentId)?.turnsCanceled ?? 0;
+  }
+
+  private serializeStopFactsForStarter<T>(
+    starterAgentId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.stopFactLanes.get(starterAgentId) ?? Promise.resolve();
+    const result = previous.then(action, action);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.stopFactLanes.set(starterAgentId, tail);
+    void tail.then(() => {
+      if (this.stopFactLanes.get(starterAgentId) === tail) {
+        this.stopFactLanes.delete(starterAgentId);
+      }
+      return undefined;
+    });
+    return result;
+  }
+
   async noteStopNoticeTaken(
     childAgentId: string,
     starterAgentId: string,
     observedAt: string,
+    capturedEpoch?: number,
   ): Promise<void> {
     const registry = this.registry;
     if (!registry) return;
-    const child = this.agents.get(childAgentId);
-    if (child && (child.activeTurnId || child.lifecycle === "running")) return;
-    const canceled = this.agents.get(starterAgentId)?.turnsCanceled;
-    const at = this.nextStopFactTime(starterAgentId);
-    const saved = await registry.updateStopFacts(childAgentId, (record) =>
-      getParentAgentIdFromLabels(record.labels) !== starterAgentId ||
-      (record.stopSeenByParentAt && record.stopSeenByParentId === starterAgentId) ||
-      describesEarlierStop(record.stopFactsResetAt, observedAt) ||
-      this.agents.get(starterAgentId)?.turnsCanceled !== canceled
-        ? null
-        : {
-            stopSeenByParentId: starterAgentId,
-            stopSeenByParentAt: at,
-            stopHandledByParentAt: null,
-          },
-    );
-    if (saved) this.publishStopFacts(saved);
+    const canceled = capturedEpoch ?? this.stopNoticeEpoch(starterAgentId);
+    await this.serializeStopFactsForStarter(starterAgentId, async () => {
+      if (this.stopNoticeEpoch(starterAgentId) !== canceled) return;
+      const child = this.agents.get(childAgentId);
+      if (child && (child.activeTurnId || child.lifecycle === "running")) return;
+      const at = this.nextStopFactTime(starterAgentId);
+      const saved = await registry.updateStopFacts(childAgentId, (record) =>
+        getParentAgentIdFromLabels(record.labels) !== starterAgentId ||
+        (record.stopSeenByParentAt && record.stopSeenByParentId === starterAgentId) ||
+        describesEarlierStop(record.stopFactsResetAt, observedAt) ||
+        this.stopNoticeEpoch(starterAgentId) !== canceled
+          ? null
+          : {
+              stopSeenByParentId: starterAgentId,
+              stopSeenByParentAt: at,
+              stopHandledByParentAt: null,
+            },
+      );
+      if (saved) this.publishStopFacts(saved);
+    });
   }
 
   /**
@@ -13490,25 +13526,27 @@ export class AgentManager {
   ): Promise<void> {
     const registry = this.registry;
     if (!registry) return;
-    const endedAt = this.nextStopFactTime(starterAgentId);
-    const patch = change(endedAt);
-    const startedHere = (record: StoredAgentRecord): boolean =>
-      getParentAgentIdFromLabels(record.labels) === starterAgentId;
-    const waiting = (record: StoredAgentRecord): boolean =>
-      startedHere(record) &&
-      record.stopSeenByParentId === starterAgentId &&
-      record.stopSeenByParentAt !== undefined &&
-      record.stopSeenByParentAt <= endedAt &&
-      !record.stopHandledByParentAt;
-    for (const record of await registry.list()) {
-      // The list does not show a told mark that is still being written. The change itself waits
-      // for that write, so only there can the mark be judged.
-      if (!startedHere(record)) continue;
-      const saved = await registry.updateStopFacts(record.id, (current) =>
-        waiting(current) ? patch : null,
-      );
-      if (saved) this.publishStopFacts(saved);
-    }
+    await this.serializeStopFactsForStarter(starterAgentId, async () => {
+      const endedAt = this.nextStopFactTime(starterAgentId);
+      const patch = change(endedAt);
+      const startedHere = (record: StoredAgentRecord): boolean =>
+        getParentAgentIdFromLabels(record.labels) === starterAgentId;
+      const waiting = (record: StoredAgentRecord): boolean =>
+        startedHere(record) &&
+        record.stopSeenByParentId === starterAgentId &&
+        record.stopSeenByParentAt !== undefined &&
+        record.stopSeenByParentAt <= endedAt &&
+        !record.stopHandledByParentAt;
+      for (const record of await registry.list()) {
+        // The list does not show a told mark that is still being written. The change itself waits
+        // for that write, so only there can the mark be judged.
+        if (!startedHere(record)) continue;
+        const saved = await registry.updateStopFacts(record.id, (current) =>
+          waiting(current) ? patch : null,
+        );
+        if (saved) this.publishStopFacts(saved);
+      }
+    });
   }
 
   /** Saves the opening sentence of the reply that ended a thread's turn, for the thread list. */
@@ -16118,6 +16156,7 @@ export class AgentManager {
   ): void {
     agent.activeTurnId = turnId;
     agent.activeTurnStartedAt = startedAt;
+    agent.activeTurnHadToolCall = false;
     agent.quietSince = undefined;
     if (startedByHost) this.quietTurns.open(agent.id, this.now());
     else this.quietTurns.close(agent.id);
@@ -19085,6 +19124,9 @@ export class AgentManager {
     if (!fromHistory) {
       this.touchUpdatedAt(agent);
       this.noteProviderEvent(agent, event);
+      if (event.type === "timeline" && event.item.type === "tool_call") {
+        agent.activeTurnHadToolCall = true;
+      }
       if (this.agentStreamCoalescer.handle(agent.id, event)) {
         this.traceCoalescerBuffered(agent, event, eventTurnId);
         return false;
@@ -19498,7 +19540,7 @@ export class AgentManager {
     // Awaited only for a usage limit: a wait on every failure lets a caller waiting for the turn
     // to start see it running before this failure has been recorded.
     if (event.code === "quota_exhausted" && !fromHistory) {
-      if (event.usageLimit?.unproductive === true) {
+      if (event.usageLimit?.unproductive === true && !agent.activeTurnHadToolCall) {
         this.noteTurnCanceled(agent);
       }
       await this.holdForLiveUsageLimit(agent, event);

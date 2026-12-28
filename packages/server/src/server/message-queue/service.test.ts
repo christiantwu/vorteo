@@ -995,6 +995,222 @@ it("notifies quota requeue and re-arms followed delivery when a requeued message
   }
 });
 
+it("keeps followers alive across uncertain attempts until history repair, retry, or discard", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-uncertain-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  let mode: "uncertain" | "quota" | "ok" = "uncertain";
+  let retryAcceptedCount = 0;
+  try {
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => true,
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              if (mode === "uncertain") {
+                throw new Error("Stream ended before acceptance");
+              }
+              yield { type: "turn_started", provider: "codex", turnId: prompt };
+              if (mode === "quota") {
+                mode = "uncertain";
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: prompt };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    // 1) Uncertain initial attempt resolved via history acceptance settles savedInQueue(true).
+    const repaired = await service.queueFollowedMessage("agent", "uncertain-repair", "notice 1");
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    const repairedAttempt = (await service.read("agent")).items[0]!;
+    await store.settle({
+      agentId: "agent",
+      messageId: repairedAttempt.id,
+      attemptId:
+        repairedAttempt.delivery.status === "uncertain" ? repairedAttempt.delivery.attemptId : "",
+      outcome: { status: "accepted", turnId: "repaired-turn" },
+    });
+    expect(await repaired.savedInQueue).toBe(true);
+
+    // 2) Uncertain initial attempt discarded by owner settles savedInQueue(false).
+    const discarded = await service.queueFollowedMessage("agent", "uncertain-discard", "notice 2");
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    const snap = await service.read("agent");
+    await service.mutate("agent", {
+      kind: "resolve",
+      action: "discard",
+      operationId: "discard-uncertain",
+      messageId: "uncertain-discard",
+      expectedRevision: snap.items[0]!.revision,
+    });
+    expect(await discarded.savedInQueue).toBe(false);
+
+    // 3) Uncertain initial attempt retried by owner settles savedInQueue(true) on retry acceptance.
+    const retriedInitial = await service.queueFollowedMessage(
+      "agent",
+      "uncertain-retry",
+      "notice 2b",
+    );
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    mode = "ok";
+    const retrySnap = await service.read("agent");
+    await service.mutate("agent", {
+      kind: "resolve",
+      action: "retry",
+      operationId: "retry-uncertain",
+      messageId: "uncertain-retry",
+      expectedRevision: retrySnap.items[0]!.revision,
+    });
+    expect(await retriedInitial.savedInQueue).toBe(true);
+    await expect.poll(async () => (await service.read("agent")).items).toEqual([]);
+
+    // 4) Quota requeue followed by an uncertain retry still fires onRetryAccepted when repaired.
+    mode = "quota";
+    const retried = await service.queueFollowedMessage(
+      "agent",
+      "quota-then-uncertain",
+      "notice 3",
+      {
+        onRetryAccepted: () => {
+          retryAcceptedCount += 1;
+        },
+      },
+    );
+    expect(await retried.savedInQueue).toBe(true);
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("queued");
+    service.wake("agent");
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("uncertain");
+    const uncertainRetry = (await service.read("agent")).items[0]!;
+    await store.settle({
+      agentId: "agent",
+      messageId: uncertainRetry.id,
+      attemptId:
+        uncertainRetry.delivery.status === "uncertain" ? uncertainRetry.delivery.attemptId : "",
+      outcome: { status: "accepted", turnId: "repaired-retry" },
+    });
+    expect(retryAcceptedCount).toBe(1);
+  } finally {
+    service.close();
+    await service.read("agent").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("does not fire onRetryAccepted when a requeued followed notice is edited to unrelated text", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-queue-followed-edited-"));
+  const store = new MessageQueueStore(root);
+  const service = new MessageQueueService(store, new QueueAttachmentStore(root));
+  let attempt = 0;
+  let quotaHeld = false;
+  let retryAcceptedCount = 0;
+  try {
+    const agent = { lifecycle: "idle", pendingPermissions: new Map(), session: {} };
+    await service.startDelivery(
+      createAgentQueueDelivery({
+        attachments: { prompt: async (item: { text: string }) => item.text } as never,
+        agentManager: {
+          isRestartDraining: () => false,
+          getAgent: () => agent,
+          needsTimelineHydration: () => false,
+          canJoinQueuedAnswer: () => false,
+          hasInFlightRun: () => false,
+          prepareAccountOrderTurn: async () => "ready",
+          holdForAccountOrder: () => {},
+          prepareQuotaReserveAdmission: async () => {},
+          admitQueuedMessageQuota: async () => !quotaHeld,
+          startQueuedMessage: (_id: string, prompt: string) =>
+            (async function* () {
+              attempt += 1;
+              yield { type: "turn_started", provider: "codex", turnId: `${prompt}-${attempt}` };
+              if (attempt === 1) {
+                quotaHeld = true;
+                yield {
+                  type: "turn_failed",
+                  provider: "codex",
+                  code: "quota_exhausted",
+                  error: "Usage limit",
+                  usageLimit: { unproductive: true },
+                };
+                return;
+              }
+              yield { type: "turn_completed", provider: "codex", turnId: `${prompt}-${attempt}` };
+            })(),
+        } as unknown as AgentManager,
+        agentStorage: {
+          get: async () => ({ id: "agent" }),
+          list: async () => [],
+        } as unknown as AgentStorage,
+        logger: pino({ level: "silent" }),
+      }),
+    );
+
+    const followed = await service.queueFollowedMessage("agent", "auto-edit", "helper finished", {
+      onRetryAccepted: () => {
+        retryAcceptedCount += 1;
+      },
+    });
+    expect(await followed.savedInQueue).toBe(true);
+    await expect
+      .poll(async () => (await service.read("agent")).items[0]?.delivery.status)
+      .toBe("queued");
+
+    // Owner replaces the requeued notification with unrelated text while keeping the same ID.
+    const snap = await service.read("agent");
+    await service.mutate("agent", {
+      kind: "edit",
+      operationId: "edit-requeued",
+      messageId: "auto-edit",
+      text: "Unrelated owner prompt",
+      attachments: [],
+      expectedRevision: snap.items[0]!.revision,
+    });
+
+    quotaHeld = false;
+    service.wake("agent");
+    await expect.poll(async () => (await service.read("agent")).items).toEqual([]);
+    expect(retryAcceptedCount).toBe(0);
+  } finally {
+    service.close();
+    await service.read("agent").catch(() => undefined);
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 it.each(["switch first", "floor first"])(
   "a message held by a waiting switch and a floor goes out once, in order, after both (%s)",
   async (order) => {

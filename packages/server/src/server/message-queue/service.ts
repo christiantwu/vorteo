@@ -340,6 +340,10 @@ export class MessageQueueService {
     };
     const stopAccepted = this.onMessageAccepted((acceptedBy, item) => {
       if (acceptedBy !== agentId || item.id !== messageId) return;
+      if (item.text !== text || item.attachments.length > 0) {
+        finish(false);
+        return;
+      }
       const delivering = this.delivery?.isDelivering(agentId, messageId) === true;
       if (!settled) {
         settled = true;
@@ -355,12 +359,14 @@ export class MessageQueueService {
     });
     const stopAttemptEnded = this.onAttemptEnded((endedAgentId, endedMessageId, requeued) => {
       if (endedAgentId !== agentId || endedMessageId !== messageId) return;
+      if (!inFlight) return;
       inFlight = false;
       if (!requeued) cleanup();
     });
     const stopChanges = this.subscribe(agentId, (snapshot) => {
       if (snapshot.revision < savedRevision || inFlight) return;
-      if (!snapshot.items.some((item) => item.id === messageId)) finish(false);
+      const current = snapshot.items.find((item) => item.id === messageId);
+      if (!current || current.text !== text || current.attachments.length > 0) finish(false);
     });
     this.followedCleanups.add(cleanup);
     try {

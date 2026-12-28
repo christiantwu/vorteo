@@ -1224,6 +1224,7 @@ test("a starter's seen and handled times follow its turns and clear when the sub
           error: string;
           code?: string;
           usageLimit?: { unproductive?: boolean };
+          toolCall?: boolean;
         },
     reply?: string,
   ) => {
@@ -1238,8 +1239,23 @@ test("a starter's seen and handled times follow its turns and clear when the sub
         item: { type: "assistant_message", text: reply },
       });
     }
+    if (typeof end === "object" && end.toolCall) {
+      session.pushEvent({
+        type: "timeline",
+        provider: "codex",
+        turnId,
+        item: {
+          type: "tool_call",
+          callId: `tc-${session.startCount}`,
+          name: "Bash",
+          status: "completed",
+          error: null,
+        },
+      });
+    }
     if (typeof end === "object") {
-      session.pushEvent({ provider: "codex", turnId, ...end });
+      const { toolCall: _toolCall, ...failure } = end;
+      session.pushEvent({ provider: "codex", turnId, ...failure });
     } else if (end === "turn_completed") {
       session.pushEvent({ type: "turn_completed", provider: "codex", turnId });
     } else {
@@ -1387,6 +1403,30 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     await turn(starter.id, starterSession, "turn_completed");
     expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
 
+    // Finding 1: a late acknowledgment whose dispatch epoch predates the unproductive quota
+    // failure cannot restore stopSeenByParentAt after the failure already bumped the epoch.
+    const preFailureEpoch = manager.stopNoticeEpoch(starter.id);
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached",
+      usageLimit: { unproductive: true },
+    });
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop, preFailureEpoch);
+    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
+
+    // Productive quota failure (tool_call already ran even if provider reports unproductive: true)
+    // keeps stopSeenByParentAt aligned with QueueDeliveryWorker.
+    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    await turn(starter.id, starterSession, {
+      type: "turn_failed",
+      code: "quota_exhausted",
+      error: "Account limit reached mid-turn",
+      usageLimit: { unproductive: true },
+      toolCall: true,
+    });
+    expect((await stored(child.id)).seen).toEqual(expect.any(String));
+
     // A queued message requeued at a usage limit also clears stopSeenByParentAt even if the
     // notice landed before requeue; once retried and completed normally it counts as handled.
     const requeuedListeners = new Set<(agentId: string, item: { id: string }) => void>();
@@ -1404,11 +1444,42 @@ test("a starter's seen and handled times follow its turns and clear when the sub
         return () => requeuedListeners.delete(listener);
       },
     } as Parameters<AgentManager["setMessageQueueControl"]>[0]);
+
+    // Finding 2: a retry acceptance racing against a delayed clearing sweep on an earlier sibling
+    // waits behind the sweep in the starter's serial lane so the sweep cannot delete the retry.
+    const sibling = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      workspaceId: undefined,
+      labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+    });
+    const siblingStop = observedNow(sibling.id);
+    await manager.noteStopNoticeTaken(sibling.id, starter.id, siblingStop);
     await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
     expect((await stored(child.id)).seen).toEqual(expect.any(String));
+
+    let releaseSiblingSweep!: () => void;
+    const siblingSweepEntered = new Promise<void>((resolve) => {
+      const originalUpdate = storage.updateStopFacts.bind(storage);
+      let delayedOnce = false;
+      vi.spyOn(storage, "updateStopFacts").mockImplementation(async (id, update) => {
+        if (!delayedOnce && id === sibling.id) {
+          delayedOnce = true;
+          resolve();
+          await new Promise<void>((done) => {
+            releaseSiblingSweep = done;
+          });
+        }
+        return originalUpdate(id, update);
+      });
+    });
     for (const listener of requeuedListeners) listener(starter.id, { id: "auto-1" });
-    expect(await stored(child.id)).toMatchObject({ seen: undefined, handled: undefined });
-    await manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    await siblingSweepEntered;
+    // Retry arrives before the delayed sweep finishes; no flush in between.
+    const retryNote = manager.noteStopNoticeTaken(child.id, starter.id, thirdStop);
+    releaseSiblingSweep();
+    await retryNote;
+    vi.restoreAllMocks();
+    expect(await stored(sibling.id)).toMatchObject({ seen: undefined, handled: undefined });
+    expect(await stored(child.id)).toMatchObject({ seen: expect.any(String), handled: undefined });
     await turn(starter.id, starterSession, "turn_completed");
     expect(await stored(child.id)).toMatchObject({
       seen: expect.any(String),

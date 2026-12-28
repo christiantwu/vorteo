@@ -794,8 +794,9 @@ async function restartedDaemon(
       serverId: "origin",
       logger,
       retryDelayMs: 1,
-      onStopNoticeTaken: (childAgentId, starterAgentId, observedAt) =>
-        void manager.noteStopNoticeTaken(childAgentId, starterAgentId, observedAt),
+      captureStopNoticeEpoch: (starterAgentId) => manager.stopNoticeEpoch(starterAgentId),
+      onStopNoticeTaken: (childAgentId, starterAgentId, observedAt, capturedEpoch) =>
+        void manager.noteStopNoticeTaken(childAgentId, starterAgentId, observedAt, capturedEpoch),
       ...createFinishObservation({
         agentManager: manager,
         agentStorage: storage,
@@ -1074,4 +1075,45 @@ test("an adoption that cannot be reopened ends the watch with an honest notice",
   await expect.poll(async () => (await daemon.store.list()).length).toBe(0);
   expect(service.hasPendingForChild(daemon.child.id)).toBe(false);
   expect(service.hasPendingForCaller("parent")).toBe(false);
+});
+
+test("late start acknowledgment after an epoch bump does not restore a rejected stop notice", async () => {
+  const daemon = await restartedDaemon("close", false, { startedByCaller: true });
+  let starterEpoch = 0;
+  const captured: Array<{ child: string; starter: string; epoch: number | undefined }> = [];
+  const service = createFinishSubscriptions({
+    store: daemon.store,
+    messages: () => daemon.delivery,
+    callerIsActive: async () => true,
+    serverId: "origin",
+    logger: daemon.logger,
+    retryDelayMs: 1,
+    captureStopNoticeEpoch: () => starterEpoch,
+    onStopNoticeTaken: (child, starter, _observedAt, epoch) => {
+      captured.push({ child, starter, epoch });
+    },
+    ...createFinishObservation({
+      agentManager: daemon.manager,
+      agentStorage: daemon.storage,
+      waitForResume: async () => {},
+      messages: () => daemon.delivery,
+      hosts: () => {
+        throw new Error("No remote hosts");
+      },
+      pendingAdoption: () => false,
+      serverId: "origin",
+      logger: daemon.logger,
+    }),
+  });
+  services.push(service);
+  await service.start();
+  await until(() => daemon.delivery.prompts.length === 1);
+  // Dispatch fires at epoch 0 before acknowledgment resolves.
+  daemon.delivery.dispatches[0]?.("turn_started");
+  // Starter turn fails unproductively at a usage limit, bumping epoch to 1 before ack arrives.
+  starterEpoch = 1;
+  daemon.delivery.acknowledgments[0]!.resolve("turn_started");
+  await expect
+    .poll(() => captured)
+    .toEqual([{ child: daemon.child.id, starter: "parent", epoch: 0 }]);
 });
