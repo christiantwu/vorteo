@@ -34,6 +34,7 @@ import { SidebarWorkspaceShortcutBadge } from "./sidebar-workspace-row-content";
 import { resolveSidebarWorkspacePrimaryLabel } from "./sidebar-workspace-title";
 import { threadWantsYou } from "./thread-outline-model";
 import { SidebarRowFullHeightActions, sidebarTrailingActionStyles } from "./trailing-actions";
+import { useShowSidebarTasksFlower } from "./sidebar-width";
 import { useSidebarActionSize } from "./use-sidebar-action-size";
 import { useSidebarRowDensity } from "./use-sidebar-row-density";
 import { useSidebarWorkspaceBudget } from "./workspace-row-budget";
@@ -228,9 +229,10 @@ function ActiveRowQuestions({ serverId, workspaceId }: { serverId: string; works
 
 /** The checklist's flower in the same centred box as the menu that covers it. */
 function ActiveRowChecklist({ serverId, workspaceId }: { serverId: string; workspaceId: string }) {
+  const showFlower = useShowSidebarTasksFlower();
   const progress = useSidebarWorkspaceBudget()?.checklistProgress ?? null;
   const actionSize = useSidebarActionSize();
-  if (progress === null || progress.total === 0) return null;
+  if (!showFlower || progress === null || progress.total === 0) return null;
   return (
     <View style={[styles.checklist, actionSize]}>
       <WorkspaceChecklistProgress
