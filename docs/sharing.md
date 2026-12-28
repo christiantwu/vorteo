@@ -2,7 +2,7 @@
 
 Sharing lets the owner give other people, signed in with Google, authority over specific folders and workspaces. This page is the design contract. It says which parts are built; anything not marked built is a decision, not shipped behavior.
 
-Status on 2026-12-24: the schemas in `packages/protocol/src/sharing.ts` exist, and the policy engine, store and path confinement under `packages/server/src/server/sharing/` are built and tested in isolation. Nothing calls them, nothing is reachable from a client, and no daemon advertises `server_info.features.sharing`.
+Status on 2026-12-28: read-only sharing is built and off by default. The policy engine, store, session guard, Google sign-in, gateway, the owner's Sharing screen and the guest's reading page exist and are tested in isolation; see "Running it" for how an operator switches it on. No daemon has run with sharing on, and no live Google sign-in has been made. Sending messages, execution isolation, groups management and everything beyond reading are decisions, not shipped behavior.
 
 ## Decisions
 

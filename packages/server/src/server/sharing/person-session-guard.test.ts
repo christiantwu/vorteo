@@ -478,6 +478,14 @@ describe("person session guard", () => {
       },
       {
         type: "tool_call",
+        callId: "c5",
+        name: "mcp__y",
+        status: "completed",
+        error: null,
+        detail: { type: "plain_text", label: "Result", text: "token v-secret" },
+      },
+      {
+        type: "tool_call",
         callId: "c4",
         name: "Task",
         status: "running",
