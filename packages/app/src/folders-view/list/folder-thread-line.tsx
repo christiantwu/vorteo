@@ -454,14 +454,16 @@ function FloatingFolderThreadLine({
     const menu = renderMenu
       ? renderMenu(title, { open: menuOpen, onOpenChange: setMenuOpen })
       : null;
-    if (focusKey === null) return menu;
+    // On touch layouts, keep only ⋮ visible on thread rows because Focus sits at the top of
+    // FolderThreadMenu. Running graph runs use GraphRunMenu (Stop only), so keep their inline Focus.
+    if (focusKey === null || (inlineMenu && menu !== null && row.run === undefined)) return menu;
     return (
       <>
         <ThreadFocusButton threadKey={focusKey} agentId={row.agentId} name={title} />
         {menu}
       </>
     );
-  }, [focusKey, menuOpen, renderMenu, row.agentId, title]);
+  }, [focusKey, inlineMenu, menuOpen, renderMenu, row.agentId, row.run, title]);
   const contextMenu = useThreadContextMenu({ title, workspace, renderContextMenu });
   const inlineControls = useMemo(
     () => (

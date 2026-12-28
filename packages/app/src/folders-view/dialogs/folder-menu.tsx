@@ -3,6 +3,7 @@ import { Fragment, useCallback, useMemo, useState, type ReactNode } from "react"
 import { MoreVertical } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
 import { withUnistyles } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { useProjectFolderMenu } from "@/components/sidebar-workspace-list";
 import { WorkspaceMenuItems } from "@/components/sidebar/sidebar-workspace-menu";
 import {
@@ -35,6 +36,8 @@ import { buildFolderSettingsRoute, buildProjectSettingsRoute } from "@/utils/hos
 import { useWorkspaceLabelMenuPages } from "@/workspace-labels/picker";
 import { useWorkspaceMenuActions } from "@/workspace/use-workspace-menu-actions";
 import { useWorkspaceSessionMenu } from "@/workspace/use-workspace-session-menu";
+import { useVortonTouch } from "@/vorton-touch";
+import type { NewRequest } from "./new-button";
 import { useOpenedOnce } from "./use-opened-once";
 import { folderMenuItems, guardFolderRemoval, type FolderMenuItemId } from "./folder-menu-model";
 import {
@@ -43,6 +46,7 @@ import {
   EXPAND_LABEL,
   FOCUS_LABEL,
   NEW_FOLDER_LABEL,
+  NEW_THREAD_TITLE,
   PIN_LABEL,
   SET_PREFERRED_PLACE_LABEL,
   UNPIN_LABEL,
@@ -73,6 +77,8 @@ interface FolderMenuProps {
   collapsed: boolean;
   actions: FolderSidebarActions;
   onRequest: (request: FolderMenuRequest) => void;
+  /** Creates a new thread or subfolder inside this folder (offered at top of touch menus). */
+  onNew?: (request: NewRequest) => void;
   onFailed?: (item: FolderMenuItemId) => void;
   /** The Project this folder stands for: its settings join the menu. */
   project?: SidebarProjectEntry;
@@ -225,6 +231,7 @@ function FolderMenuView({
   collapsed,
   actions,
   onRequest,
+  onNew,
   onFailed,
   onUnpin,
   anchorRect,
@@ -233,10 +240,14 @@ function FolderMenuView({
   pages,
 }: FolderMenuViewProps) {
   const { t } = useTranslation();
+  const docked = useIsDockedChrome();
+  const touch = useVortonTouch();
   const { id, name } = folder;
   const focusTarget = useMemo(() => ({ kind: "folder" as const, folderId: id }), [id]);
   const focus = useSidebarFocusAction(focusTarget);
+  const canNewThread = !docked && touch && onNew !== undefined;
   const labels: Record<FolderMenuItemId, string> = {
+    "new-thread": NEW_THREAD_TITLE,
     "new-folder": NEW_FOLDER_LABEL,
     expand: EXPAND_LABEL,
     collapse: COLLAPSE_LABEL,
@@ -275,6 +286,9 @@ function FolderMenuView({
   const select = useCallback(
     (kind: FolderMenuItemId) => {
       switch (kind) {
+        case "new-thread":
+          onNew?.({ kind: "thread", parentId: id });
+          break;
         case "expand":
         case "collapse":
           actions.setFolderCollapsed({ folderId: id, collapsed: kind === "collapse" });
@@ -308,7 +322,7 @@ function FolderMenuView({
           onRequest({ kind, folderId: id });
       }
     },
-    [actions, focus, id, onFailed, onRequest, onUnpin, removeFolder, settingsTarget],
+    [actions, focus, id, onFailed, onNew, onRequest, onUnpin, removeFolder, settingsTarget],
   );
 
   return (
@@ -323,6 +337,7 @@ function FolderMenuView({
         pinned,
         hasPlace,
         canFocus: focus !== null,
+        canNewThread,
         hasChildren,
         collapsed,
         projectSettings: settingsTarget !== null,

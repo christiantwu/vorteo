@@ -25,7 +25,7 @@ import { FadeText } from "@/components/ui/fade-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { useIsWindowNarrowerThan, useWindowDimensions } from "@/appearance/interface-geometry";
-import { COMPACT_CONTENT_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
 import { i18n } from "@/i18n/i18next";
 import { ArtifactLinkContext, useArtifactLinkOpener } from "@/previews/artifact-link-context";
@@ -58,9 +58,14 @@ import {
   questionMediaCount,
 } from "./question-meta";
 
-/** Width of the desktop outline rail, and the minimum workspace width before showing it. */
+/**
+ * Width of the desktop outline rail, plus the minimum window width (laptop-class >= 1080, keeping
+ * phones, tablets, and the unfolded Galaxy Fold single-column) and minimum workspace container
+ * width (>= 800 beside a sidebar) before showing the left rail.
+ */
 const RAIL_WIDTH = 300;
-export const QUESTIONS_RAIL_MIN_WIDTH = RAIL_WIDTH + COMPACT_CONTENT_WIDTH;
+export const QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH = 1080;
+export const QUESTIONS_RAIL_MIN_WIDTH = 800;
 
 const MODAL_ICON = <TaskCardIcon kind="question" />;
 const ThemedImageIcon = withUnistyles(ImageIcon);
@@ -1113,16 +1118,18 @@ function useQuestionJumps({
 function PostponedList({
   entries,
   open,
+  onToggle,
   activeKey,
   onOpen,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   open: boolean;
+  onToggle?: () => void;
   activeKey: string | null;
   onOpen: (key: string) => void;
 }) {
   return (
-    <PostponedSection count={entries.length} open={open}>
+    <PostponedSection count={entries.length} open={open} onToggle={onToggle}>
       {entries.map((entry) => (
         <RailItem
           key={entry.key}
@@ -1137,6 +1144,7 @@ function PostponedList({
 }
 
 export function useWorkspaceSingleColumn(): {
+  width: number;
   singleColumn: boolean;
   handleRootLayout: (event: LayoutChangeEvent) => void;
 } {
@@ -1147,8 +1155,13 @@ export function useWorkspaceSingleColumn(): {
     const next = Math.round(event.nativeEvent.layout.width);
     if (next > 0) setWorkspaceWidth((current) => (current === next ? current : next));
   }, []);
+  const width = workspaceWidth ?? windowWidth;
   return {
-    singleColumn: compact || (workspaceWidth ?? windowWidth) < QUESTIONS_RAIL_MIN_WIDTH,
+    width,
+    singleColumn:
+      compact ||
+      windowWidth < QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH ||
+      width < QUESTIONS_RAIL_MIN_WIDTH,
     handleRootLayout,
   };
 }
@@ -1285,6 +1298,7 @@ function QuestionsRail({
   testID,
   filtered,
   postponed,
+  postponedVisible,
   answered,
   answeredOrigins,
   needle,
@@ -1292,11 +1306,13 @@ function QuestionsRail({
   activeAnsweredId,
   onJump,
   onOpenPostponed,
+  onTogglePostponed,
   onOpenAnswered,
 }: {
   testID: string;
   filtered: readonly ExpandedQuestionEntry[];
   postponed: readonly ExpandedQuestionEntry[];
+  postponedVisible: boolean;
   answered: readonly AgentQuestion[];
   answeredOrigins?: ReadonlyMap<string, string>;
   needle: string;
@@ -1304,6 +1320,7 @@ function QuestionsRail({
   activeAnsweredId: string | null;
   onJump: (key: string) => void;
   onOpenPostponed: (key: string) => void;
+  onTogglePostponed: () => void;
   onOpenAnswered: (questionId: string) => void;
 }) {
   return (
@@ -1322,12 +1339,15 @@ function QuestionsRail({
             onJump={onJump}
           />
         ))}
-        <PostponedList
-          entries={postponed}
-          open={needle !== ""}
-          activeKey={resolvedActiveKey}
-          onOpen={onOpenPostponed}
-        />
+        {postponedVisible ? (
+          <PostponedList
+            entries={postponed}
+            open
+            onToggle={onTogglePostponed}
+            activeKey={resolvedActiveKey}
+            onOpen={onOpenPostponed}
+          />
+        ) : null}
         <AnsweredRailList
           answered={answered}
           origins={answeredOrigins}
@@ -1548,7 +1568,7 @@ export function ExpandedOpenQuestionsWorkspace({
   const showRail = showsRail(
     singleColumn,
     filtered.length,
-    postponed.length,
+    postponedVisible ? postponed.length : 0,
     filteredAnswered.length,
   );
   const activeRailKey = showRail ? resolvedActiveKey : null;
@@ -1578,6 +1598,7 @@ export function ExpandedOpenQuestionsWorkspace({
             testID={testID}
             filtered={filtered}
             postponed={postponed}
+            postponedVisible={postponedVisible}
             answered={filteredAnswered}
             answeredOrigins={answeredOrigins}
             needle={needle}
@@ -1585,6 +1606,7 @@ export function ExpandedOpenQuestionsWorkspace({
             activeAnsweredId={activeAnsweredId}
             onJump={jumpToEntry}
             onOpenPostponed={openPostponed}
+            onTogglePostponed={togglePostponed}
             onOpenAnswered={openAnswered}
           />
         ) : null}

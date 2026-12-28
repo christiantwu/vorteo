@@ -562,8 +562,9 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       expect(useConversationTargetStore.getState().target?.id).toBe(postponed.id);
       expect(container.querySelector('[data-testid="mock-expanded-questions-modal"]')).toBeNull();
 
-      // Clicking the Questions card title opens it in place with a one-line postponed summary (never
-      // listing postponed question bodies inside the card), without opening the modal.
+      // Clicking the Questions card title opens it in place with a folded inline Postponed accordion
+      // matching Answered, without opening the modal; clicking that accordion unfolds the postponed
+      // question right inside the card.
       const toggleBtnPostponed = container.querySelector<HTMLElement>(
         '[data-testid="open-questions-toggle"]',
       );
@@ -572,10 +573,20 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
         toggleBtnPostponed?.click();
       });
       expect(container.querySelector('[data-testid="mock-expanded-questions-modal"]')).toBeNull();
-      expect(
-        container.querySelector('[data-testid="open-questions-postponed-summary"]')?.textContent,
-      ).toContain("1 postponed");
+      const postponedAccordion = container.querySelector<HTMLElement>(
+        '[data-testid="open-questions-postponed-toggle"]',
+      );
+      expect(postponedAccordion?.textContent).toContain("Postponed (1)");
+      expect(postponedAccordion?.getAttribute("aria-expanded")).toBe("false");
       expect(container.querySelector(`[data-testid="open-question-${postponed.id}"]`)).toBeNull();
+
+      act(() => {
+        postponedAccordion?.click();
+      });
+      expect(postponedAccordion?.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        container.querySelector(`[data-testid="open-question-${postponed.id}"]`),
+      ).not.toBeNull();
 
       // Clicking the right-hand Expand button while the card is open launches the modal focused on that postponed question.
       const expandBtn = container.querySelector<HTMLElement>(

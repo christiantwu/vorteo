@@ -174,14 +174,11 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      // Left rail has both Postponed and Answered accordions.
-      const railPostponedToggle = container.querySelector(
-        '[data-testid="questions-postponed-toggle"]',
-      ) as HTMLElement | null;
+      // Left rail hides Postponed while closed (avoiding duplicate accordions) and keeps Answered.
+      expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
       const railAnsweredToggle = container.querySelector(
         '[data-testid="questions-answered-rail-toggle"]',
       ) as HTMLElement | null;
-      expect(railPostponedToggle).not.toBeNull();
       expect(railAnsweredToggle).not.toBeNull();
 
       // Primary split region places Postponed (1) above Answered (1).
@@ -204,20 +201,28 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       ).toBeNull();
       expect(container.querySelector('[data-testid="answered-question-q-answered-1"]')).toBeNull();
 
-      // Unfold Postponed in the rail and click its item -> unfolds main Postponed accordion.
+      // Opening Postponed in the main pane reveals it open in the left rail; clicking its rail header folds it again.
       act(() => {
-        railPostponedToggle!.click();
+        mainPostponedToggle!.click();
       });
       const railPostponedItem = container.querySelector(
         '[data-testid="open-questions-modal-rail-q-postponed-1"]',
       ) as HTMLElement | null;
       expect(railPostponedItem).not.toBeNull();
-      act(() => {
-        railPostponedItem!.click();
-      });
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
       ).not.toBeNull();
+      const railPostponedToggle = container.querySelector(
+        '[data-testid="questions-postponed-toggle"]',
+      ) as HTMLElement | null;
+      expect(railPostponedToggle).not.toBeNull();
+      act(() => {
+        railPostponedToggle!.click();
+      });
+      expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+      ).toBeNull();
 
       // Unfold Answered in the rail and click its item -> unfolds main Answered accordion with original option previews.
       act(() => {
@@ -271,6 +276,45 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
 
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+      ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("hides the left rail and Postponed sidebar section while Postponed is closed on All caught up", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsWorkspace
+              serverId="srv-1"
+              entries={[makeEntry(POSTPONED_QUESTION)]}
+              postponedOpen={false}
+              active
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+      expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
+
+      const mainToggle = container.querySelector(
+        '[data-testid="open-questions-postponed-main-toggle"]',
+      ) as HTMLElement | null;
+      expect(mainToggle).not.toBeNull();
+      act(() => {
+        mainToggle!.click();
+      });
+
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-rail-q-postponed-1"]'),
       ).not.toBeNull();
     } finally {
       act(() => root.unmount());
@@ -478,15 +522,15 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
     }
   });
 
-  it("eliminates the left rail on mobile-class widths above 500px so all questions scroll in one column", async () => {
-    await page.viewport(560, 844);
+  it("eliminates the left rail on unfolded foldable and tablet widths below laptop size so all questions scroll in one column", async () => {
+    await page.viewport(933, 704);
     const secondWaiting: AgentQuestion = {
       ...WAITING_QUESTION,
       id: "q-waiting-2",
       question: "Which sidebar density should be default?",
     };
     const container = document.createElement("div");
-    container.style.width = "560px";
+    container.style.width = "933px";
     container.style.height = "700px";
     container.style.display = "flex";
     document.body.appendChild(container);

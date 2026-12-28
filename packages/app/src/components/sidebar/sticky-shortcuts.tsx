@@ -11,7 +11,7 @@ import {
   Workflow,
   type LucideIcon,
 } from "lucide-react-native";
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Text, View, type LayoutChangeEvent } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -33,7 +33,7 @@ import type { Theme } from "@/styles/theme";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
 import { panelSpacingForWidth } from "@/styles/use-panel-spacing";
 import { buildSchedulesRoute, buildSessionsRoute } from "@/utils/host-routes";
-import { useVortonTouch } from "@/vorton-touch";
+import { useVortonTouch, VORTON_INLINE_PILL } from "@/vorton-touch";
 import { sidebarContainerRowStyles } from "./container-row";
 import {
   GLOBAL_CARD_KINDS,
@@ -43,14 +43,19 @@ import {
   useGlobalCardsPresence,
   type GlobalCardKind,
 } from "./global-card-shell";
-import { SIDEBAR_UNIFIED_ICON_SIZE, SIDEBAR_UNIFIED_ICON_STROKE } from "./icon-metrics";
-import { useSidebarScrollTop } from "./list-reach";
+import { SIDEBAR_UNIFIED_ICON_STROKE } from "./icon-metrics";
+import { reportSidebarStickyShortcutsLead, useSidebarScrollTop } from "./list-reach";
 import { QuestionsBubbleIcon } from "./questions-bubble-icon";
 import { useSidebarPageRows, type SidebarPageId } from "./sidebar-nav-rows";
 import { useSidebarWidth } from "./sidebar-width";
+import {
+  MIN_DESKTOP_BUTTON_SIZE,
+  resolveStickyShortcutButtonMetrics,
+  selectVisibleStickyShortcuts,
+  type StickyShortcutButtonMetrics as ButtonMetrics,
+  type StickyShortcutId,
+} from "./sticky-shortcuts-model";
 
-const MIN_DESKTOP_BUTTON_SIZE = 28;
-const UPPER_TOOLBAR_ICON_SIZE = 16;
 const PAGE_ICONS: Record<SidebarPageId, LucideIcon> = {
   dashboard: LayoutDashboard,
   history: History,
@@ -83,51 +88,6 @@ const selectedColor = (theme: Theme) => ({
   color: theme.colors.foreground,
   strokeWidth: theme.docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE,
 });
-
-interface ButtonMetrics {
-  size: number;
-  radius: number;
-  iconSize: number;
-  hairline: boolean;
-}
-
-function edgeInsetFor(maxSize: number, size: number, iconSize: number): number {
-  const upperIconInset = (maxSize - UPPER_TOOLBAR_ICON_SIZE) / 2;
-  const ownIconInset = (size - iconSize) / 2;
-  return Math.max(0, Math.round(upperIconInset - ownIconInset));
-}
-
-function resolveButtonMetrics(input: {
-  rowWidth: number;
-  itemCount: number;
-  maxSize: number;
-  minSize: number;
-  controlRadius: number;
-  hairline: boolean;
-}): { metrics: ButtonMetrics; edgeInset: number; wraps: boolean } {
-  const { rowWidth, itemCount, maxSize, minSize, controlRadius, hairline } = input;
-  let size = maxSize;
-  if (rowWidth > 0 && itemCount > 0 && maxSize * itemCount > rowWidth) {
-    // Shrink only as needed, keeping outer icon glyphs aligned with the upper toolbar buttons.
-    let candidate = Math.max(minSize, Math.floor(rowWidth / itemCount));
-    for (let step = 0; step < 3; step += 1) {
-      const iconSize = candidate >= 32 ? SIDEBAR_UNIFIED_ICON_SIZE : 15;
-      const inset = edgeInsetFor(maxSize, candidate, iconSize);
-      const next = Math.max(minSize, Math.floor((rowWidth - 2 * inset) / itemCount));
-      if (next >= candidate) break;
-      candidate = next;
-    }
-    size = Math.min(maxSize, candidate);
-  }
-  const iconSize = size >= 32 ? SIDEBAR_UNIFIED_ICON_SIZE : 15;
-  // Keep a rounded-rectangle silhouette like the upper toolbar even when shrunk on narrow sidebars.
-  const radius = Math.min(controlRadius, Math.round(size * 0.36));
-  const wraps = rowWidth > 0 && itemCount > 0 && size * itemCount > rowWidth;
-  const maxInset =
-    rowWidth > 0 && itemCount > 0 ? Math.max(0, Math.floor((rowWidth - size * itemCount) / 2)) : 0;
-  const edgeInset = wraps ? 0 : Math.min(edgeInsetFor(maxSize, size, iconSize), maxInset);
-  return { metrics: { size, radius, iconSize, hairline }, edgeInset, wraps };
-}
 
 function ShortcutButton({
   icon,
@@ -178,6 +138,7 @@ function ShortcutButton({
   );
   // On web the glyph strokes with the button's CSS color, which brightens on hover.
   const docked = useIsDockedChrome();
+  const touch = useVortonTouch();
   const Icon = icon;
   const Themed = THEMED_ICONS.get(icon);
   const glyph =
@@ -212,6 +173,9 @@ function ShortcutButton({
           accessibilityLabel={label}
           accessibilityState={selected ? SELECTED : undefined}
           tabIndex={hidden ? -1 : undefined}
+          dataSet={
+            touch && metrics.size < SIDEBAR_TOUCH_CONTROL_HEIGHT ? VORTON_INLINE_PILL : undefined
+          }
           onPress={onPress}
           style={buttonStyle}
           highlightStyle={sidebarContainerRowStyles.rowPressed}
@@ -359,7 +323,7 @@ export function useHasStickyShortcuts(): boolean {
  * rounded-rectangle buttons and outer icon alignment, and carries attention dots when needed.
  */
 export function SidebarStickyShortcuts() {
-  const pastTopBlock = useSidebarScrollTop((state) => state.pastTopBlock);
+  const visible = useSidebarScrollTop((state) => state.stickyShortcutsVisible);
   const scrollToTop = useSidebarScrollTop((state) => state.scrollToTop);
   const items = useStickyShortcutItems();
   const cardStates = useGlobalCardStates((state) => state.states);
@@ -377,54 +341,78 @@ export function SidebarStickyShortcuts() {
     if (next > 0) setMeasuredWidth((current) => (current === next ? current : next));
   }, []);
 
-  const itemCount =
-    items.pages.length +
-    (graphs.shown ? 1 : 0) +
-    (buildQueue.shown ? 1 : 0) +
-    items.sections.length;
+  const availableIds = useMemo<StickyShortcutId[]>(() => {
+    const ids: StickyShortcutId[] = [...items.pages];
+    if (graphs.shown) ids.push("graphs");
+    if (buildQueue.shown) ids.push("buildQueue");
+    for (const kind of items.sections) {
+      if (kind === "globalPinned" || kind === "globalPreviews" || kind === "globalQuestions") {
+        ids.push(kind);
+      }
+    }
+    return ids;
+  }, [buildQueue.shown, graphs.shown, items.pages, items.sections]);
+
   const fallbackWidth = Number.isFinite(sidebarWidth)
     ? Math.max(0, sidebarWidth - 2 * panelSpacingForWidth(sidebarWidth))
     : 0;
   const rowWidth = measuredWidth > 0 ? measuredWidth : fallbackWidth;
-  const { metrics, edgeInset, wraps } = useMemo(
+  const minSize = touch ? SIDEBAR_TOUCH_CONTROL_HEIGHT : MIN_DESKTOP_BUTTON_SIZE;
+  const visibleIds = useMemo(
+    () => new Set(selectVisibleStickyShortcuts({ available: availableIds, rowWidth, minSize })),
+    [availableIds, minSize, rowWidth],
+  );
+  const itemCount = visibleIds.size;
+  const { metrics, edgeInset } = useMemo(
     () =>
-      resolveButtonMetrics({
+      resolveStickyShortcutButtonMetrics({
         rowWidth,
         itemCount,
         maxSize: touch ? SIDEBAR_TOUCH_CONTROL_HEIGHT : sidebarControlHeight,
-        minSize: touch ? SIDEBAR_TOUCH_CONTROL_HEIGHT : MIN_DESKTOP_BUTTON_SIZE,
+        minSize,
         controlRadius,
         hairline,
       }),
-    [controlRadius, hairline, itemCount, rowWidth, sidebarControlHeight, touch],
+    [controlRadius, hairline, itemCount, minSize, rowWidth, sidebarControlHeight, touch],
   );
+  useEffect(() => {
+    if (itemCount > 0) reportSidebarStickyShortcutsLead(metrics.size + 4);
+  }, [itemCount, metrics.size]);
   const rowInsetStyle = useMemo(
     () => (edgeInset > 0 ? inlineUnistylesStyle({ paddingHorizontal: edgeInset }) : null),
     [edgeInset],
   );
 
   if (itemCount === 0) return null;
-  if (!isWeb && !pastTopBlock) return null;
-  const hidden = !pastTopBlock;
+  if (!isWeb && !visible) return null;
+  const hidden = !visible;
   return (
     <View
       style={styles.clip}
-      pointerEvents={pastTopBlock ? "box-none" : "none"}
+      pointerEvents={visible ? "box-none" : "none"}
       aria-hidden={hidden || undefined}
       accessibilityElementsHidden={hidden}
       importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
-      testID={pastTopBlock ? "sidebar-sticky-shortcuts" : undefined}
+      testID={visible ? "sidebar-sticky-shortcuts" : undefined}
     >
       <View
-        style={[styles.bar, pastTopBlock ? styles.barVisible : styles.barHidden]}
-        pointerEvents={pastTopBlock ? "box-none" : "none"}
+        style={[styles.bar, visible ? styles.barVisible : styles.barHidden]}
+        pointerEvents={visible ? "box-none" : "none"}
         onLayout={handleLayout}
       >
-        <View style={[styles.row, wraps && styles.rowWrapped, rowInsetStyle]}>
-          {items.pages.map((page) => (
-            <PageShortcut key={page} page={page} toTop={toTop} hidden={hidden} metrics={metrics} />
-          ))}
-          {graphs.shown ? (
+        <View style={[styles.row, rowInsetStyle]}>
+          {items.pages.map((page) =>
+            visibleIds.has(page) ? (
+              <PageShortcut
+                key={page}
+                page={page}
+                toTop={toTop}
+                hidden={hidden}
+                metrics={metrics}
+              />
+            ) : null,
+          )}
+          {graphs.shown && visibleIds.has("graphs") ? (
             <ShortcutButton
               icon={GRAPHS_ICON}
               label={graphs.label}
@@ -436,7 +424,7 @@ export function SidebarStickyShortcuts() {
               testID="sidebar-shortcut-graphs"
             />
           ) : null}
-          {buildQueue.shown ? (
+          {buildQueue.shown && visibleIds.has("buildQueue") ? (
             <ShortcutButton
               icon={BUILD_QUEUE_ICON}
               label={buildQueue.label}
@@ -447,19 +435,21 @@ export function SidebarStickyShortcuts() {
               testID="sidebar-shortcut-build-queue"
             />
           ) : null}
-          {items.sections.map((kind) => (
-            <SectionShortcut
-              key={kind}
-              kind={kind}
-              icon={SECTION_ICONS[kind] ?? Pin}
-              count={cardStates[kind]?.count}
-              state={cardStates[kind]?.state ?? null}
-              detailLabel={cardStates[kind]?.label}
-              toTop={toTop}
-              hidden={hidden}
-              metrics={metrics}
-            />
-          ))}
+          {items.sections.map((kind) =>
+            visibleIds.has(kind as StickyShortcutId) ? (
+              <SectionShortcut
+                key={kind}
+                kind={kind}
+                icon={SECTION_ICONS[kind] ?? Pin}
+                count={cardStates[kind]?.count}
+                state={cardStates[kind]?.state ?? null}
+                detailLabel={cardStates[kind]?.label}
+                toTop={toTop}
+                hidden={hidden}
+                metrics={metrics}
+              />
+            ) : null,
+          )}
         </View>
         <View pointerEvents="none" style={styles.fade} />
       </View>
@@ -512,11 +502,6 @@ const styles = StyleSheet.create((theme) => ({
     justifyContent: "space-between",
     paddingBottom: theme.spacing[1],
     backgroundColor: theme.colors.surfaceSidebar,
-  },
-  rowWrapped: {
-    flexWrap: "wrap",
-    justifyContent: "flex-start",
-    gap: theme.spacing[1],
   },
   fade: {
     height: 16,
