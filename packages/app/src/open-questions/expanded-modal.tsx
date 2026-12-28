@@ -1118,16 +1118,18 @@ function useQuestionJumps({
 function PostponedList({
   entries,
   open,
+  onToggle,
   activeKey,
   onOpen,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   open: boolean;
+  onToggle?: () => void;
   activeKey: string | null;
   onOpen: (key: string) => void;
 }) {
   return (
-    <PostponedSection count={entries.length} open={open}>
+    <PostponedSection count={entries.length} open={open} onToggle={onToggle}>
       {entries.map((entry) => (
         <RailItem
           key={entry.key}
@@ -1296,6 +1298,7 @@ function QuestionsRail({
   testID,
   filtered,
   postponed,
+  postponedVisible,
   answered,
   answeredOrigins,
   needle,
@@ -1303,11 +1306,13 @@ function QuestionsRail({
   activeAnsweredId,
   onJump,
   onOpenPostponed,
+  onTogglePostponed,
   onOpenAnswered,
 }: {
   testID: string;
   filtered: readonly ExpandedQuestionEntry[];
   postponed: readonly ExpandedQuestionEntry[];
+  postponedVisible: boolean;
   answered: readonly AgentQuestion[];
   answeredOrigins?: ReadonlyMap<string, string>;
   needle: string;
@@ -1315,6 +1320,7 @@ function QuestionsRail({
   activeAnsweredId: string | null;
   onJump: (key: string) => void;
   onOpenPostponed: (key: string) => void;
+  onTogglePostponed: () => void;
   onOpenAnswered: (questionId: string) => void;
 }) {
   return (
@@ -1333,12 +1339,15 @@ function QuestionsRail({
             onJump={onJump}
           />
         ))}
-        <PostponedList
-          entries={postponed}
-          open={needle !== ""}
-          activeKey={resolvedActiveKey}
-          onOpen={onOpenPostponed}
-        />
+        {postponedVisible ? (
+          <PostponedList
+            entries={postponed}
+            open
+            onToggle={onTogglePostponed}
+            activeKey={resolvedActiveKey}
+            onOpen={onOpenPostponed}
+          />
+        ) : null}
         <AnsweredRailList
           answered={answered}
           origins={answeredOrigins}
@@ -1559,7 +1568,7 @@ export function ExpandedOpenQuestionsWorkspace({
   const showRail = showsRail(
     singleColumn,
     filtered.length,
-    postponed.length,
+    postponedVisible ? postponed.length : 0,
     filteredAnswered.length,
   );
   const activeRailKey = showRail ? resolvedActiveKey : null;
@@ -1589,6 +1598,7 @@ export function ExpandedOpenQuestionsWorkspace({
             testID={testID}
             filtered={filtered}
             postponed={postponed}
+            postponedVisible={postponedVisible}
             answered={filteredAnswered}
             answeredOrigins={answeredOrigins}
             needle={needle}
@@ -1596,6 +1606,7 @@ export function ExpandedOpenQuestionsWorkspace({
             activeAnsweredId={activeAnsweredId}
             onJump={jumpToEntry}
             onOpenPostponed={openPostponed}
+            onTogglePostponed={togglePostponed}
             onOpenAnswered={openAnswered}
           />
         ) : null}
