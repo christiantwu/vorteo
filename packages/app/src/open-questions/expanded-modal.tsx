@@ -1234,7 +1234,7 @@ function showsRail(input: {
 }): boolean {
   const shownPostponed = input.postponedVisible ? input.postponed : 0;
   const shownAnswered = input.answeredVisible ? input.answered : 0;
-  return !input.singleColumn && (input.queued > 1 || shownPostponed > 0 || shownAnswered > 0);
+  return !input.singleColumn && (input.queued > 0 || shownPostponed > 0 || shownAnswered > 0);
 }
 
 function resolveEmptyLayout(input: {

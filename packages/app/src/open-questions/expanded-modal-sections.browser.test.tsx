@@ -180,8 +180,8 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      // Left rail stays hidden while Postponed and Answered are folded and <=1 waiting question exists.
-      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+      // Left rail shows waiting questions while hiding folded Postponed and Answered sections.
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).not.toBeNull();
       expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
       expect(container.querySelector('[data-testid="questions-answered-rail-toggle"]')).toBeNull();
 
@@ -227,7 +227,6 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
       ).toBeNull();
-      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
 
       // Opening Answered in the main pane reveals it in the left rail and shows original option previews.
       act(() => {
@@ -260,7 +259,7 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       act(() => {
         railAnsweredToggle!.click();
       });
-      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+      expect(container.querySelector('[data-testid="questions-answered-rail-toggle"]')).toBeNull();
       expect(container.querySelector('[data-testid="answered-question-q-answered-1"]')).toBeNull();
     } finally {
       act(() => root.unmount());
