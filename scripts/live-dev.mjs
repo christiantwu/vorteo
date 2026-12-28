@@ -737,6 +737,9 @@ function fastForwardLocked(paths, oldHead, target, label, log) {
 function realignLocked(paths, oldHead, mainSha, log) {
   const name = `${compactTimestamp()}-${oldHead.slice(0, 12)}`;
   const backupRef = LIVE_SYNC_BACKUP_PREFIX + name;
+  // Lets the publisher follow an interface built from the replaced commit onto main. Recorded
+  // first, so an interrupted rebuild below cannot leave a backup without it.
+  git(paths.checkout, ["update-ref", LIVE_SYNC_LANDING_PREFIX + name, mainSha]);
   git(paths.checkout, ["update-ref", backupRef, oldHead]);
   let rebuilt = false;
   try {
@@ -757,8 +760,6 @@ function realignLocked(paths, oldHead, mainSha, log) {
     }
     throw new LiveDevRefusal(refusal);
   }
-  // Lets the publisher follow an interface built from the replaced commit onto main.
-  git(paths.checkout, ["update-ref", LIVE_SYNC_LANDING_PREFIX + name, mainSha]);
   rmSync(paths.mergeBuildPending, { force: true });
   if (rebuilt) requestDevRestart(paths);
   writeRevision(paths);
