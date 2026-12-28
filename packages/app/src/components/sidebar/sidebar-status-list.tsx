@@ -514,15 +514,18 @@ function StatusGroupHeader({
   const accessibilityState = useMemo(() => ({ expanded: !collapsed }), [collapsed]);
   const docked = useIsDockedChrome();
   const rowDensity = useSidebarRowDensity();
+  const headerLevel = Math.min(1, useWorkspaceRowDepthLimit());
   // On the standard themes the heading keeps the height and the mark column of the rows under it.
   const rowStyle = useCallback(
     ({ pressed }: PressableStateCallbackType) => [
-      docked ? styles.statusGroupRow : [styles.activeGroupRow, rowDensity, sidebarIndentStyle(1)],
+      docked
+        ? styles.statusGroupRow
+        : [styles.activeGroupRow, rowDensity, sidebarIndentStyle(headerLevel)],
       // CSS hover outranks the base class, so the pressed fill wins by leaving the hover fill out.
       !pressed && styles.statusGroupRowHoverable,
       pressed && styles.statusGroupRowPressed,
     ],
-    [docked, rowDensity],
+    [docked, headerLevel, rowDensity],
   );
 
   return (

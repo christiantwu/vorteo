@@ -745,8 +745,10 @@ function GlobalOpenQuestionsModal({
     onClose();
     onBeforeNavigate?.();
   }, [onBeforeNavigate, onClose]);
+  const docked = useIsDockedChrome();
   const { entries, overlay } = useGlobalQuestionList(threads, approvals, beforeModalNavigate);
-  const { answered, origins, serverIds } = useGlobalAnsweredQuestions(visible);
+  // Strata (docked) keeps its original global modal without an Answered section.
+  const { answered, origins, serverIds } = useGlobalAnsweredQuestions(visible && !docked);
   return (
     <ExpandedOpenQuestionsModal
       visible={visible}

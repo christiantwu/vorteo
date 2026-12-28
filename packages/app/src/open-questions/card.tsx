@@ -557,6 +557,7 @@ function OpenQuestionsContent({
 }) {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalFocusedKey, setModalFocusedKey] = useState<string | null>(null);
+  const docked = useIsDockedChrome();
   const openPostponedInModal = useCallback((questionId: string) => {
     setModalFocusedKey(questionId);
     setModalOpen(true);
@@ -850,7 +851,7 @@ function OpenQuestionsContent({
         answered={allAnswered}
         answeredOrigins={lent.origins}
         postponedOpen={false}
-        answeredOpen={false}
+        answeredOpen={docked && !hasUnanswered && postponedCount === 0}
         sendingScope={scope}
         initialFocusedKey={modalFocusedKey}
       />
@@ -1322,6 +1323,8 @@ export function TriageQuestionItem({
   );
 }
 
+const ANSWERED_PAGE_SIZE = 50;
+
 export function AnsweredQuestions({
   serverId,
   serverIds,
@@ -1348,9 +1351,16 @@ export function AnsweredQuestions({
   onRegisterRow?: (questionId: string, node: View | null) => void;
   onLayoutRow?: (questionId: string, y: number, height: number) => void;
 }) {
-  const heldCount = useHeldAnswerCount(serverId ?? serverIds?.values().next().value, answered);
+  const heldCount = useHeldAnswerCount(serverId, answered, serverIds);
   const docked = useIsDockedChrome();
   const useCompactHeading = compactHeading && !docked;
+  const [shownLimit, setShownLimit] = useState(ANSWERED_PAGE_SIZE);
+  useEffect(() => {
+    if (!visible) setShownLimit(ANSWERED_PAGE_SIZE);
+  }, [visible]);
+  const showMore = useCallback(() => setShownLimit((limit) => limit + ANSWERED_PAGE_SIZE), []);
+  const visibleAnswered = visible ? answered.slice(0, shownLimit) : [];
+  const remaining = Math.max(0, answered.length - visibleAnswered.length);
   return (
     <View style={styles.answered}>
       <Button
@@ -1368,7 +1378,7 @@ export function AnsweredQuestions({
           : `Answered (${answered.length})`}
       </Button>
       {visible
-        ? answered.map((question, index) => (
+        ? visibleAnswered.map((question, index) => (
             <AnsweredQuestionRow
               key={question.id}
               serverId={serverIds?.get(question.id) ?? serverId}
@@ -1381,6 +1391,17 @@ export function AnsweredQuestions({
             />
           ))
         : null}
+      {visible && remaining > 0 ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          onPress={showMore}
+          style={styles.answeredToggle}
+          testID="open-questions-answered-show-more"
+        >
+          {`Show ${Math.min(ANSWERED_PAGE_SIZE, remaining)} more (${remaining} remaining)`}
+        </Button>
+      ) : null}
     </View>
   );
 }

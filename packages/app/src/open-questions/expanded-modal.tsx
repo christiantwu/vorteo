@@ -496,6 +496,8 @@ function AnsweredRailItem({
 }
 
 /** The Answered accordion at the foot of the desktop outline rail, matching Postponed above it. */
+const ANSWERED_RAIL_PAGE_SIZE = 50;
+
 function AnsweredRailList({
   answered,
   origins,
@@ -509,6 +511,13 @@ function AnsweredRailList({
   activeQuestionId: string | null;
   onOpen: (questionId: string) => void;
 }) {
+  const [shownLimit, setShownLimit] = useState(ANSWERED_RAIL_PAGE_SIZE);
+  useEffect(() => {
+    if (!open) setShownLimit(ANSWERED_RAIL_PAGE_SIZE);
+  }, [open]);
+  const showMore = useCallback(() => setShownLimit((limit) => limit + ANSWERED_RAIL_PAGE_SIZE), []);
+  const visibleAnswered = answered.slice(0, shownLimit);
+  const remaining = Math.max(0, answered.length - visibleAnswered.length);
   return (
     <QuestionsRailSection
       title="Answered"
@@ -520,7 +529,7 @@ function AnsweredRailList({
       sectionTestID="questions-answered-rail-section"
       toggleTestID="questions-answered-rail-toggle"
     >
-      {answered.map((question) => (
+      {visibleAnswered.map((question) => (
         <AnsweredRailItem
           key={question.id}
           question={question}
@@ -529,6 +538,16 @@ function AnsweredRailList({
           onOpen={onOpen}
         />
       ))}
+      {remaining > 0 ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          onPress={showMore}
+          testID="questions-answered-rail-show-more"
+        >
+          {`Show ${Math.min(ANSWERED_RAIL_PAGE_SIZE, remaining)} more (${remaining} remaining)`}
+        </Button>
+      ) : null}
     </QuestionsRailSection>
   );
 }
