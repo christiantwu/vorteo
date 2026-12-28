@@ -3523,6 +3523,7 @@ export async function createPaseoDaemon(
                 readProfileRouteFacts: createAgentCommandDependencies.readProfileRouteFacts,
                 graphRuns,
                 leanFactory,
+                worktreeStorage: mergedWorktrees,
                 onAccountConnected: (providerId) =>
                   signedOutAccounts.confirmSignedIn(providerId, "sign-in"),
                 resetCredits,

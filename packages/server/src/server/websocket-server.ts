@@ -88,6 +88,7 @@ import type { ScheduleService } from "./schedule/service.js";
 import type { GraphRunSummary } from "@getpaseo/protocol/graph-runs";
 import type { GraphSummary } from "@getpaseo/protocol/graphs";
 import type { PracticeControl } from "./factory/lean/practice/control.js";
+import type { SessionWorktreeStorage } from "./session/worktree-storage-session.js";
 import type { RunService } from "./runs/service.js";
 import { openRunFeed } from "./runs/view/run-feed.js";
 import type { ScheduleChangeEvent } from "./schedule/store.js";
@@ -314,6 +315,8 @@ interface WebSocketServerConfig {
   graphRuns?: RunService | null;
   /** Null when Lean Factory could not open. Its practice mode is null while graph runs are off. */
   leanFactory?: FactoryWithPractice | null;
+  /** Manual worktree storage inspection and owner-selected cleanup. */
+  worktreeStorage?: SessionWorktreeStorage | null;
   /** A sign-in started from this daemon finished on the account. */
   onAccountConnected?: (providerId: string) => void;
   /** Loaded by the daemon, whose quota checks read the same resets. */
@@ -923,6 +926,7 @@ export class VoiceAssistantWebSocketServer {
   private unsubscribeScheduleChanges: (() => void) | null = null;
   private readonly graphRuns: RunService | null | undefined;
   private readonly leanFactory: FactoryWithPractice | null | undefined;
+  private readonly worktreeStorage: SessionWorktreeStorage | null | undefined;
   private readonly closeRunFeed: (() => void) | undefined;
   private readonly browserToolsBroker: BrowserToolsBroker | null;
   private readonly hubRelationships: HubRelationshipManagement | null;
@@ -1016,6 +1020,7 @@ export class VoiceAssistantWebSocketServer {
     this.readProfileRouteFacts = wsConfig.readProfileRouteFacts;
     this.graphRuns = wsConfig.graphRuns;
     this.leanFactory = wsConfig.leanFactory;
+    this.worktreeStorage = wsConfig.worktreeStorage;
     this.closeRunFeed = this.followGraphRuns();
     this.advertiseDaemonStatusRpc = wsConfig.daemonStatusRpc !== false;
     this.advertiseRelayConfig = wsConfig.relayConfig !== false;
@@ -1715,6 +1720,10 @@ export class VoiceAssistantWebSocketServer {
 
   private offersGraphPractice(session: Session, socket: WebSocketLike): boolean {
     return Boolean(this.graphPractice) && this.offersGraphRuns(session, socket);
+  }
+
+  private offersWorktreeStorage(session: Session, socket: WebSocketLike): boolean {
+    return Boolean(this.worktreeStorage) && session.canUseWorktreeStorage(socket);
   }
 
   private publishGraphRunChanged(run: GraphRunSummary): void {
@@ -2676,6 +2685,7 @@ export class VoiceAssistantWebSocketServer {
       graphRuns: this.graphRuns,
       savedGraphs: this.graphRuns,
       graphPractice: this.graphPractice,
+      worktreeStorage: this.worktreeStorage,
       hubExecutionAgents: options.hubExecutionAgents,
       hubRelationships: options.hubRelationships,
       servicePrincipals: options.servicePrincipals,
@@ -3398,6 +3408,8 @@ export class VoiceAssistantWebSocketServer {
         savedGraphs: this.offersGraphRuns(session, socket),
         // COMPAT(graphPractice): added 2026-12-25; retain gate through 2027-06-25.
         graphPractice: this.offersGraphPractice(session, socket),
+        // COMPAT(worktreeStorage): added 2026-12-27; retain gate through 2027-06-27.
+        worktreeStorage: this.offersWorktreeStorage(session, socket),
         // COMPAT(providerUsageForecast): added 2026-12-06, remove gate after 2027-06-06.
         providerUsageForecast: true,
         // COMPAT(providerUsageRecentHistory): added 2026-12-23, remove gate after 2027-06-23.

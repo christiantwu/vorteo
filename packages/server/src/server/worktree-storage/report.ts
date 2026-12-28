@@ -18,7 +18,7 @@ import {
   type SurroundingsInput,
 } from "./examine.js";
 import { createMeasure, listFileSizes, type DiskUse, type WorktreeSize } from "./sizes.js";
-import { placeOfThread, readSavedThreads } from "./threads.js";
+import { placeOfThread, readSavedThreads, type ThreadPlace } from "./threads.js";
 
 // What could be reclaimed on this machine, how big it is, and why the rest must stay. It changes
 // no file, branch or record, has Git write nothing, takes no Git lock and does not fetch.
@@ -91,6 +91,8 @@ export interface StorageReportInput extends Pick<
   now?: number;
   /** Where the providers' own folders are. */
   userHome?: string;
+  /** Additional live threads (e.g. in-memory loaded agents) merged with disk records. */
+  extraThreads?: readonly ThreadPlace[];
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -137,7 +139,7 @@ async function fillReport(
   const repositories = await readRepositories(report, waiting, input);
   const saved = await readSavedThreads(join(input.paseoHome, "agents"), stop);
   report.damagedThreadRecords = saved.damaged.length;
-  const threads = saved.records.map(placeOfThread);
+  const threads = [...saved.records.map(placeOfThread), ...(input.extraThreads ?? [])];
   const surroundings = await readSurroundings({ ...input, threads, damaged: saved.damaged }, stop);
   const all = repositories.flatMap((repository) =>
     repository.worktrees.map((worktree) => ({ repository, worktree })),
@@ -195,6 +197,21 @@ async function readRepositories(
   return [...repositories.values()];
 }
 
+function uniqueThreadSummaries(threads: Examined["facts"]["threads"]): WorktreeEntry["threads"] {
+  const byId = new Map<string, WorktreeEntry["threads"][number]>();
+  for (const { id, title, listed, unfinished } of threads) {
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, { id, title, listed, unfinished });
+    } else {
+      existing.title ??= title;
+      existing.listed ||= listed;
+      existing.unfinished ||= unfinished;
+    }
+  }
+  return [...byId.values()];
+}
+
 function entryFor({ facts, reason }: Examined, repository: RepositoryWorktrees): WorktreeEntry {
   const work = facts.work === "unreadable" ? null : facts.work;
   const changed = (work?.loss?.changedFiles.length ?? 0) > 0;
@@ -205,12 +222,7 @@ function entryFor({ facts, reason }: Examined, repository: RepositoryWorktrees):
     clean: work && (changed || !work.loss?.incomplete) ? !changed : null,
     merged: work?.merged ?? null,
     lastUsedAt: facts.lastUsedAt === null ? null : new Date(facts.lastUsedAt).toISOString(),
-    threads: facts.threads.map(({ id, title, listed, unfinished }) => ({
-      id,
-      title,
-      listed,
-      unfinished,
-    })),
+    threads: uniqueThreadSummaries(facts.threads),
     keptBecause: reason,
     own: null,
     installed: null,

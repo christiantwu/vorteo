@@ -8905,6 +8905,43 @@ export class DaemonClient {
     });
   }
 
+  private requireWorktreeStorage(): void {
+    // COMPAT(worktreeStorage): added 2026-12-27; gates manual storage report and removal requests.
+    if (this.lastServerInfoMessage?.features?.worktreeStorage !== true) {
+      throw new Error("Worktree storage cleanup is not available on this host.");
+    }
+  }
+
+  /** On-demand read-only storage report for worktrees and (when measured) saved files. */
+  async getWorktreeStorageReport(options?: { measure?: boolean; idleDays?: number }) {
+    this.requireWorktreeStorage();
+    return this.sendNamespacedCorrelatedSessionRequest<"worktree.storage.report.response">({
+      message: {
+        type: "worktree.storage.report.request",
+        ...(options?.measure !== undefined ? { measure: options.measure } : {}),
+        ...(options?.idleDays !== undefined ? { idleDays: options.idleDays } : {}),
+      },
+      timeout: options?.measure ? 120_000 : 45_000,
+    });
+  }
+
+  /**
+   * Explicitly removes only the owner-selected worktree paths that still pass every Host safety
+   * check. Never runs automatically and requires explicit owner confirmation.
+   */
+  async removeWorktreeStorage(options: { paths: string[]; idleDays?: number; acknowledged: true }) {
+    this.requireWorktreeStorage();
+    return this.sendNamespacedCorrelatedSessionRequest<"worktree.storage.remove.response">({
+      message: {
+        type: "worktree.storage.remove.request",
+        paths: options.paths,
+        ...(options.idleDays !== undefined ? { idleDays: options.idleDays } : {}),
+        acknowledged: options.acknowledged,
+      },
+      timeout: 300_000,
+    });
+  }
+
   async startProviderLogin(providerId: string) {
     return this.sendNamespacedCorrelatedSessionRequest<"provider.login.start.response">({
       message: { type: "provider.login.start.request", providerId },

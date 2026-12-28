@@ -523,6 +523,7 @@ interface SessionForTestOptions {
   graphRuns?: SessionOptions["graphRuns"];
   savedGraphs?: SessionOptions["savedGraphs"];
   graphPractice?: SessionOptions["graphPractice"];
+  worktreeStorage?: SessionOptions["worktreeStorage"];
   maintenanceRestart?: SessionOptions["maintenanceRestart"];
   coordinatorBootstrap?: SessionOptions["coordinatorBootstrap"];
   workspaceRuntimeStore?: WorkspaceRuntimeStore;
@@ -633,6 +634,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     graphRuns: options.graphRuns,
     savedGraphs: options.savedGraphs,
     graphPractice: options.graphPractice,
+    worktreeStorage: options.worktreeStorage,
     creationService: createTestCreationService(),
     clientId: options.clientId ?? "test-client",
     ...(options.principalId !== undefined ? { principalId: options.principalId } : {}),
@@ -9577,6 +9579,88 @@ test("only the owner's own app may use saved graphs and practice mode, or hear o
   session.emitServerMessage({ type: "graph.changed", payload: { graph: { graphId, version: 2 } } });
   session.emitServerMessage({ type: "graph.practice.changed", payload: { projectId: "p" } });
   expect(targetedMessages.map(({ source }) => source === ownerApp)).toEqual([true, true]);
+});
+
+test("only the owner's own app may inspect or manually delete worktree storage", async () => {
+  const targetedMessages: Array<{ source: object; message: SessionOutboundMessage }> = [];
+  const report = vi.fn(async () => ({
+    madeAt: "2026-12-27T00:00:00.000Z",
+    idleDays: 7,
+    stoppedEarly: false,
+    worktrees: [],
+    notLookedAt: [],
+    unreadableRepositories: [],
+    damagedThreadRecords: 0,
+    sizes: null,
+    savedFiles: null,
+  }));
+  const removeSelected = vi.fn(async ({ paths }: { paths: readonly string[] }) => ({
+    kind: "done" as const,
+    results: paths.map((path) => ({ path, removed: true, keptBecause: null, reason: null })),
+  }));
+  const session = createSessionForTest({
+    targetedMessages,
+    principalId: "owner",
+    clientType: "browser",
+    worktreeStorage: { report, removeSelected },
+  });
+  const ownerApp = {};
+  const localProgram = {};
+  for (const source of [ownerApp, localProgram]) session.updateClientCapabilities(null, source);
+  session.setSourceCredential(ownerApp, "password");
+  session.setSourceCredential(localProgram, "local");
+  const ask = async (source: object, msg: SessionInboundMessage) => {
+    targetedMessages.length = 0;
+    await session.handleMessage(msg, source);
+    expect(targetedMessages).toHaveLength(1);
+    expect(targetedMessages[0].source).toBe(source);
+    return (targetedMessages[0].message as { payload: unknown }).payload;
+  };
+
+  const reportReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.report.request",
+    requestId: "r-1",
+    measure: false,
+    idleDays: 7,
+  });
+  const removeReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.remove.request",
+    requestId: "r-2",
+    paths: ["/tmp/wt-a"],
+    idleDays: 7,
+    acknowledged: true,
+  });
+  const unconfirmedRemoveReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.remove.request",
+    requestId: "r-3",
+    paths: ["/tmp/wt-a"],
+    idleDays: 7,
+    acknowledged: false,
+  });
+
+  expect(await ask(localProgram, reportReq)).toMatchObject({ code: "owner_only", report: null });
+  expect(await ask(localProgram, removeReq)).toMatchObject({ code: "owner_only", results: [] });
+  expect(await ask(localProgram, unconfirmedRemoveReq)).toMatchObject({
+    code: "owner_only",
+    results: [],
+  });
+  expect(report).not.toHaveBeenCalled();
+  expect(removeSelected).not.toHaveBeenCalled();
+
+  expect(await ask(ownerApp, reportReq)).toMatchObject({ code: null, error: null });
+  expect(await ask(ownerApp, unconfirmedRemoveReq)).toMatchObject({
+    code: "refused",
+    results: [],
+  });
+  expect(removeSelected).not.toHaveBeenCalled();
+
+  expect(await ask(ownerApp, removeReq)).toMatchObject({
+    code: null,
+    error: null,
+    results: [{ path: "/tmp/wt-a", removed: true, keptBecause: null, reason: null }],
+  });
+  expect(report).toHaveBeenCalledOnce();
+  expect(removeSelected).toHaveBeenCalledOnce();
 });
 
 test("only the owner's own app may turn a thread's delete check off", async () => {
