@@ -1,8 +1,10 @@
 import React from "react";
 import { Pressable, View } from "react-native";
-import { Scan, ZoomIn, ZoomOut } from "lucide-react-native";
+import { Scan, X, ZoomIn, ZoomOut } from "lucide-react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
+import { MODAL_CLOSE_ICON_STROKE } from "@/components/adaptive-modal-sheet";
 import { isWeb } from "@/constants/platform";
 import { CAN_HOVER, hoverStyle, revealOnGroupHover } from "@/styles/hover";
 import { useVortonTouch } from "@/vorton-touch";
@@ -80,8 +82,11 @@ function ViewportToolbarButton({
   visible: boolean;
 }) {
   const Icon = action.icon;
+  const docked = useIsDockedChrome();
   const isCompact = useVortonTouch();
   const iconSize = isCompact ? 22 : 20;
+  const opticalClose = !docked && Icon === X;
+  const resolvedSize = opticalClose ? Math.round(iconSize * 1.4) : iconSize;
   const buttonStyle = React.useCallback(
     ({ pressed }: { pressed: boolean }) => [
       styles.toolbarButton,
@@ -106,7 +111,11 @@ function ViewportToolbarButton({
       {/* Web tints through the button's CSS `color`, which follows `:hover`. Apply disabled
           opacity on the icon wrapper so `buttonReveal`'s 0 resting opacity is never overridden. */}
       <View style={disabled ? styles.disabled : undefined} pointerEvents="none">
-        <Icon size={iconSize} color={isWeb ? "currentColor" : styles.icon.color} />
+        <Icon
+          size={resolvedSize}
+          strokeWidth={opticalClose ? MODAL_CLOSE_ICON_STROKE : undefined}
+          color={isWeb ? "currentColor" : styles.icon.color}
+        />
       </View>
     </Pressable>
   );
