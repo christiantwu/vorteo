@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from "react";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { CompactHeader } from "@/components/headers/compact-header";
 import type { WorkspaceTabDescriptor } from "@/screens/workspace/workspace-tabs-types";
 import { OpenTabTitle, useTitleRepeatsWorkspace } from "./open-tab-title";
@@ -20,9 +21,9 @@ interface CompactWorkspaceHeaderProps {
 }
 
 /**
- * The compact header with the workspace's project row and controls. It names what is open, with
- * the workspace on the line under it: a phone has no tab strip to show the thread's title. A
- * workspace that took its first thread's name is not named twice.
+ * The compact header with the active thread or tab title and controls. Standard themes render a
+ * single row matching desktop tabs; docked themes (Strata) keep the second workspace/project/host
+ * line beneath it, skipping the workspace name when the first thread already matches it.
  */
 export function CompactWorkspaceHeader({
   isLoading,
@@ -34,18 +35,22 @@ export function CompactWorkspaceHeader({
   workspaceId,
   activeTab,
 }: CompactWorkspaceHeaderProps) {
+  const docked = useIsDockedChrome();
   const repeatsWorkspace = useTitleRepeatsWorkspace(activeTab, serverId, title);
   const workspaceName = activeTab && !repeatsWorkspace ? title : undefined;
+  // Standard themes keep the mobile header to a single row showing the active thread/tab name,
+  // matching desktop tabs; Strata keeps its two-row workspace subtitle.
   const projectRow = useMemo(
-    () => (
-      <WorkspaceHeaderProjectRow
-        workspaceName={workspaceName}
-        subtitle={subtitle}
-        isSubtitleDistinct={isSubtitleDistinct}
-        serverId={serverId}
-      />
-    ),
-    [workspaceName, subtitle, isSubtitleDistinct, serverId],
+    () =>
+      docked ? (
+        <WorkspaceHeaderProjectRow
+          workspaceName={workspaceName}
+          subtitle={subtitle}
+          isSubtitleDistinct={isSubtitleDistinct}
+          serverId={serverId}
+        />
+      ) : undefined,
+    [docked, workspaceName, subtitle, isSubtitleDistinct, serverId],
   );
 
   const titleLine = useMemo(

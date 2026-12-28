@@ -7,12 +7,11 @@ import { useHostBadges } from "@/hosts/use-host-badges";
 /**
  * Which project the workspace belongs to, and which machine it runs on.
  *
- * Compact gets both, on their own line under the workspace name: this header is the only thing on
- * screen that says where the workspace lives, because the sidebar that normally carries the host
- * badge is closed. It still follows the host's own badge setting, so a purely local setup stays
- * quiet. A project name that only repeats the workspace name is dropped on wide, where the two sit
- * side by side, and kept on compact, where the line exists for the host anyway. On compact with a
- * tab open the title is the tab's, so this line starts with the workspace's name.
+ * Docked themes (Strata) show this line on compact under the workspace or tab name; standard
+ * themes use a single-row compact header without it. A project name that only repeats the
+ * workspace name is dropped on wide, where the two sit side by side, and kept on compact docked,
+ * where the line exists for the host anyway. On compact docked with a tab open the title is the
+ * tab's, so this line starts with the workspace's name.
  */
 export function WorkspaceHeaderProjectRow({
   workspaceName,
