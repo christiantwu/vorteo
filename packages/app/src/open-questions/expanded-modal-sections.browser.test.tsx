@@ -11,6 +11,7 @@ import {
   ExpandedOpenQuestionsWorkspace,
   type ExpandedQuestionEntry,
 } from "./expanded-modal";
+import { collectGlobalAnsweredQuestions } from "./global-model";
 
 vi.mock("expo-router", () => ({
   usePathname: () => "/",
@@ -179,12 +180,10 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      // Left rail hides Postponed while closed (avoiding duplicate accordions) and keeps Answered.
+      // Left rail shows waiting questions while hiding folded Postponed and Answered sections.
+      expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).not.toBeNull();
       expect(container.querySelector('[data-testid="questions-postponed-toggle"]')).toBeNull();
-      const railAnsweredToggle = container.querySelector(
-        '[data-testid="questions-answered-rail-toggle"]',
-      ) as HTMLElement | null;
-      expect(railAnsweredToggle).not.toBeNull();
+      expect(container.querySelector('[data-testid="questions-answered-rail-toggle"]')).toBeNull();
 
       // Primary split region places Postponed (1) above Answered (1).
       const mainPostponedToggle = container.querySelector(
@@ -229,17 +228,14 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
       ).toBeNull();
 
-      // Unfold Answered in the rail and click its item -> unfolds main Answered accordion with original option previews.
+      // Opening Answered in the main pane reveals it in the left rail and shows original option previews.
       act(() => {
-        railAnsweredToggle!.click();
+        mainAnsweredToggle!.click();
       });
       const railAnsweredItem = container.querySelector(
         '[data-testid="open-questions-modal-rail-answered-q-answered-1"]',
       ) as HTMLElement | null;
       expect(railAnsweredItem).not.toBeNull();
-      act(() => {
-        railAnsweredItem!.click();
-      });
       expect(
         container.querySelector('[data-testid="answered-question-q-answered-1"]'),
       ).not.toBeNull();
@@ -255,6 +251,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       );
       expect(firstTile?.textContent).toContain("R6-V3 Soft Frost");
       expect(secondTile?.textContent).toContain("R6-V4 Gold Logo");
+
+      const railAnsweredToggle = container.querySelector(
+        '[data-testid="questions-answered-rail-toggle"]',
+      ) as HTMLElement | null;
+      expect(railAnsweredToggle).not.toBeNull();
+      act(() => {
+        railAnsweredToggle!.click();
+      });
+      expect(container.querySelector('[data-testid="questions-answered-rail-toggle"]')).toBeNull();
+      expect(container.querySelector('[data-testid="answered-question-q-answered-1"]')).toBeNull();
     } finally {
       act(() => root.unmount());
     }
@@ -730,6 +736,110 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       });
       expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("collects global answered questions newest-first and renders Answered collapsed below Postponed in the global modal", async () => {
+    await page.viewport(1280, 900);
+    const olderAnswered: AgentQuestion = {
+      ...ANSWERED_WITH_MEDIA,
+      id: "q-answered-older",
+      question: "Older answered question?",
+      answer: "Older choice",
+      answeredAt: "2026-12-24T12:00:00.000Z",
+    };
+    const newerAnswered: AgentQuestion = {
+      ...ANSWERED_WITH_MEDIA,
+      id: "q-answered-newer",
+      question: "Newer answered question?",
+      answer: "Newer choice",
+      answeredAt: "2026-12-26T12:00:00.000Z",
+    };
+    const collected = collectGlobalAnsweredQuestions([
+      {
+        serverId: "srv-1",
+        hostLabel: "M5",
+        agents: [
+          {
+            id: "agent-a",
+            title: "Alpha thread",
+            workspaceId: "ws-1",
+            archivedAt: null,
+            questions: [olderAnswered],
+            tasks: [],
+          },
+          {
+            id: "agent-b",
+            title: "Beta thread",
+            workspaceId: "ws-2",
+            archivedAt: null,
+            questions: [newerAnswered],
+            tasks: [],
+          },
+        ],
+        workspaces: new Map(),
+        pendingArchive: new Set(),
+      },
+    ]);
+    expect(collected.answered.map((q) => q.id)).toEqual(["q-answered-newer", "q-answered-older"]);
+    expect(collected.origins.get("q-answered-newer")).toBe("Beta thread");
+    expect(collected.serverIds.get("q-answered-older")).toBe("srv-1");
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsModal
+              visible
+              onClose={NOOP}
+              title="All open questions"
+              compactTitle="All questions"
+              entries={[makeEntry(POSTPONED_QUESTION)]}
+              answered={collected.answered}
+              answeredOrigins={collected.origins}
+              answeredServerIds={collected.serverIds}
+              postponedOpen={false}
+              answeredOpen={false}
+              testID="global-answered-modal"
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      const postponedToggle = document.body.querySelector(
+        '[data-testid="open-questions-postponed-main-toggle"]',
+      ) as HTMLElement | null;
+      const answeredToggle = document.body.querySelector(
+        '[data-testid="open-questions-answered-toggle"]',
+      ) as HTMLElement | null;
+      expect(postponedToggle).not.toBeNull();
+      expect(answeredToggle).not.toBeNull();
+      expect(answeredToggle!.textContent).toContain("Answered (2)");
+      expect(
+        Boolean(
+          postponedToggle!.compareDocumentPosition(answeredToggle!) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
+      // Both Postponed and Answered start collapsed even with zero waiting questions.
+      expect(
+        document.body.querySelector('[data-testid="answered-question-q-answered-newer"]'),
+      ).toBeNull();
+
+      act(() => {
+        answeredToggle!.click();
+      });
+      expect(
+        document.body.querySelector('[data-testid="answered-question-q-answered-newer"]'),
+      ).not.toBeNull();
+      expect(
+        document.body.querySelector('[data-testid="answered-question-q-answered-older"]'),
+      ).not.toBeNull();
     } finally {
       act(() => root.unmount());
     }

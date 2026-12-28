@@ -502,7 +502,7 @@ export function ThreadOutlineRow({
           disclosure !== null && styles.leadingHoverGroup,
           ...outlineRowSurface({ docked, lit, trailing: trailing !== undefined }),
           // The rail column adds the row inset where a theme draws its line.
-          rail && sidebarIndentStyle(indentLevel, 0),
+          (rail || indentLevel > 0) && sidebarIndentStyle(indentLevel, 0),
         ]}
       >
         {rail ? <ThreadRail agentId={agentId} lit={lit} /> : null}

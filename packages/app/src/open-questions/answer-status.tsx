@@ -73,13 +73,22 @@ function useMarksWaitingAnswers(serverId: string | undefined): boolean | null {
   });
 }
 
-/** How many of these answers the Host says a stopped thread is keeping waiting. */
+/** How many of these answers their Host says a stopped thread is keeping waiting. */
 export function useHeldAnswerCount(
   serverId: string | undefined,
   answered: readonly AgentQuestion[],
+  serverIds?: ReadonlyMap<string, string>,
 ): number {
-  const marksWaiting = useMarksWaitingAnswers(serverId);
-  return answered.filter((question) => answerWhereabouts(question, marksWaiting)?.heldSince).length;
+  return useSessionStore((state) => {
+    let count = 0;
+    for (const question of answered) {
+      const hostId = serverIds?.get(question.id) ?? serverId;
+      const info = state.sessions[hostId ?? ""]?.serverInfo;
+      const marksWaiting = info ? hostSupportsFeature(info, "agentQuestionDelivery") : null;
+      if (answerWhereabouts(question, marksWaiting)?.heldSince) count += 1;
+    }
+    return count;
+  });
 }
 
 /** Where a saved answer is, once it is no longer on its way to the Host. */

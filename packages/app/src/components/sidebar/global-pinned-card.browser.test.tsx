@@ -376,7 +376,9 @@ test("renders Pinned as a collapsible top section matching History, Schedules, a
   await expect.element(page.getByTestId("sidebar-schedules")).toBeVisible();
   await expect.element(page.getByTestId("global-pinned-card")).toBeVisible();
   await expect.element(page.getByTestId("global-pinned-folder-folder-1")).toBeVisible();
-  await expect.element(page.getByTestId("global-open-questions-card")).toBeVisible();
+  const questionsGridRow = page.getByTestId("global-open-questions-card-grid-row");
+  await expect.element(questionsGridRow).toBeVisible();
+  expect(page.getByTestId("global-open-questions-card-toggle").query()).toBeNull();
 
   const historyText = page.getByTestId("sidebar-sessions").element().querySelector("[dir='auto']");
   const schedulesText = page
@@ -384,32 +386,45 @@ test("renders Pinned as a collapsible top section matching History, Schedules, a
     .element()
     .querySelector("[dir='auto']");
   const pinnedTitle = page.getByTestId("global-pinned-card-toggle-title").element();
-  const questionsTitle = page.getByTestId("global-open-questions-card-toggle-title").element();
+  // The tile's count bubble is text too, so find the title by its words.
+  const questionsTitle = [...questionsGridRow.element().querySelectorAll("[dir='auto']")].find(
+    (element) => element.textContent === "Questions",
+  );
 
   expect(historyText).not.toBeNull();
   expect(schedulesText).not.toBeNull();
+  expect(questionsTitle).toBeDefined();
   const historyFontSize = getComputedStyle(historyText!).fontSize;
   expect(getComputedStyle(schedulesText!).fontSize).toBe(historyFontSize);
   expect(getComputedStyle(pinnedTitle).fontSize).toBe(historyFontSize);
-  expect(getComputedStyle(questionsTitle).fontSize).toBe(historyFontSize);
+  expect(getComputedStyle(questionsTitle!).fontSize).toBe(historyFontSize);
   expect(
     Math.abs(pinnedTitle.getBoundingClientRect().left - historyText!.getBoundingClientRect().left),
   ).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(
-      questionsTitle.getBoundingClientRect().left - historyText!.getBoundingClientRect().left,
-    ),
-  ).toBeLessThanOrEqual(1);
 
-  // Collapsing Pinned stacks it into the top page grid; clicking its grid cell re-expands it below.
+  // Modal-only Questions stays in the top page grid before accordion sections (Previews, Pinned).
+  const pinnedCard = page.getByTestId("global-pinned-card").element();
+  expect(
+    Boolean(
+      questionsGridRow.element().compareDocumentPosition(pinnedCard) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+  ).toBe(true);
+
+  // Collapsing Pinned stacks it into the grid right after Questions, and clicking re-expands it.
   const toggle = page.getByTestId("global-pinned-card-toggle");
   await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
   await toggle.click();
-  const gridRow = page.getByTestId("global-pinned-card-grid-row");
-  await expect.element(gridRow).toBeVisible();
-  await expect.element(gridRow).toHaveAttribute("aria-expanded", "false");
-  expect(page.getByTestId("global-pinned-card-body").query()).toBeNull();
-  await gridRow.click();
+  const pinnedGridRow = page.getByTestId("global-pinned-card-grid-row");
+  await expect.element(pinnedGridRow).toBeVisible();
+  expect(
+    Boolean(
+      questionsGridRow.element().compareDocumentPosition(pinnedGridRow.element()) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+  ).toBe(true);
+
+  await pinnedGridRow.click();
   await expect
     .element(page.getByTestId("global-pinned-card-toggle"))
     .toHaveAttribute("aria-expanded", "true");

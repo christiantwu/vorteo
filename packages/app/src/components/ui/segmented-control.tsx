@@ -11,6 +11,9 @@ import { useContainedControlSize } from "@/components/ui/control-size";
 import { isWeb } from "@/constants/platform";
 import { hoverStyle } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
+import { VORTON_INLINE_PILL } from "@/vorton-touch";
+
+const COMPACT_TOUCH_HIT_SLOP = { top: 6, bottom: 6 } as const;
 
 type SegmentedControlIconRenderer = (props: { color: string; size: number }) => ReactNode;
 
@@ -31,6 +34,8 @@ interface SegmentedControlProps<T extends string> {
   value: T;
   onValueChange: (value: T) => void;
   size?: ControlSize;
+  /** Keep the shorter visual height on touch devices while preserving a 44px touch target. */
+  compactTouch?: boolean;
   hideLabels?: boolean;
   style?: StyleProp<ViewStyle>;
   testID?: string;
@@ -60,6 +65,7 @@ export function SegmentedControl<T extends string>({
   value,
   onValueChange,
   size: sizeProp,
+  compactTouch = false,
   hideLabels = false,
   style,
   testID,
@@ -79,8 +85,8 @@ export function SegmentedControl<T extends string>({
 
   const outerStyle = useMemo(() => (style ? [styles.outer, style] : styles.outer), [style]);
   const containerStyle = useMemo(
-    () => [styles.container, containerSizeStyle],
-    [containerSizeStyle],
+    () => [styles.container, containerSizeStyle, compactTouch && styles.containerCompactTouch],
+    [compactTouch, containerSizeStyle],
   );
 
   const containerRef = useRef<View>(null);
@@ -109,6 +115,7 @@ export function SegmentedControl<T extends string>({
               option={option}
               isSelected={isSelected}
               isTabStop={option.value === tabStop}
+              compactTouch={compactTouch}
               iconSize={iconSize}
               hideLabels={hideLabels}
               segmentSizeStyle={segmentSizeStyle}
@@ -195,6 +202,7 @@ function SegmentItem<T extends string>({
   option,
   isSelected,
   isTabStop,
+  compactTouch,
   iconSize,
   hideLabels,
   segmentSizeStyle,
@@ -205,6 +213,7 @@ function SegmentItem<T extends string>({
   option: SegmentedControlOption<T>;
   isSelected: boolean;
   isTabStop: boolean;
+  compactTouch: boolean;
   iconSize: number;
   hideLabels: boolean;
   segmentSizeStyle: StyleProp<ViewStyle>;
@@ -226,12 +235,13 @@ function SegmentItem<T extends string>({
     ({ pressed }: PressableStateCallbackType) => [
       styles.segment,
       segmentSizeStyle,
+      compactTouch && styles.segmentCompactTouch,
       isSelected && styles.segmentSelected,
       !isSelected && !pressed && !option.disabled && styles.segmentHoverable,
       pressed && !isSelected && styles.segmentPressed,
       option.disabled && styles.segmentDisabled,
     ],
-    [isSelected, option.disabled, segmentSizeStyle],
+    [compactTouch, isSelected, option.disabled, segmentSizeStyle],
   );
   const accessibilityState = useMemo(
     () => ({ checked: isSelected, disabled: option.disabled }),
@@ -248,6 +258,8 @@ function SegmentItem<T extends string>({
       accessibilityLabel={option.accessibilityLabel ?? option.label}
       tabIndex={isTabStop ? 0 : -1}
       disabled={option.disabled}
+      dataSet={compactTouch ? VORTON_INLINE_PILL : undefined}
+      hitSlop={compactTouch ? COMPACT_TOUCH_HIT_SLOP : undefined}
       testID={option.testID}
       onPress={handlePress}
       style={pressableStyle}
@@ -302,6 +314,13 @@ const styles = StyleSheet.create((theme) => {
     containerMd: {
       ...geometry.segmentedContainerMd,
     },
+    // Midpoint touch capsule height (36px: 32px segments + 2px top/bottom inset) with a 44px target.
+    // Explicit `height` is required on the segments because `VORTON_INLINE_PILL` resets `min-height: 0 !important`.
+    containerCompactTouch: {
+      height: 36,
+      minHeight: 36,
+      padding: 2,
+    },
     segment: {
       flexDirection: "row",
       alignItems: "center",
@@ -316,6 +335,12 @@ const styles = StyleSheet.create((theme) => {
     },
     segmentMd: {
       ...geometry.segmentedSegmentMd,
+    },
+    segmentCompactTouch: {
+      height: 32,
+      minHeight: 32,
+      paddingVertical: 0,
+      paddingHorizontal: theme.spacing[3],
     },
     // The standard themes mark the selected segment with a bolder inner highlight over the outer
     // track and a medium-weight label, never an outline. Themes that frame their controls keep the

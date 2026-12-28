@@ -45,12 +45,14 @@ import { clearQuestionFocusRequest, useQuestionFocusRequest } from "./focus-requ
 import { ApprovalItem } from "./approval-item";
 import {
   buildGlobalQuestionList,
+  collectGlobalAnsweredQuestions,
   collectGlobalOpenQuestions,
   collectThreadApprovals,
   collectThreadQuestions,
   globalListSummary,
   isPostponedMember,
   nextGlobalMember,
+  type GlobalAnsweredQuestions,
   type GlobalListItem,
   type GlobalOpenQuestion,
   type StandaloneQuestionItem,
@@ -694,6 +696,35 @@ function useGlobalQuestionList(
   return { list, views, entries, ...globalListSummary(list), next, overlay };
 }
 
+const EMPTY_GLOBAL_ANSWERED: GlobalAnsweredQuestions = {
+  answered: [],
+  origins: new Map(),
+  serverIds: new Map(),
+};
+
+/** Every thread's answered questions across connected hosts, collected only while the modal is open. */
+function useGlobalAnsweredQuestions(enabled: boolean): GlobalAnsweredQuestions {
+  const sources = useSessionStore(useShallow(selectQuestionSources));
+  const hosts = useHosts();
+  const pending = usePendingArchiveState();
+  return useMemo(() => {
+    if (!enabled) return EMPTY_GLOBAL_ANSWERED;
+    const labels = new Map(hosts.map((host) => [host.serverId, host.label]));
+    const inputs: QuestionHostInput[] = [];
+    for (let index = 0; index < sources.length; index += 3) {
+      const serverId = sources[index] as string;
+      inputs.push({
+        serverId,
+        hostLabel: labels.get(serverId) ?? serverId,
+        agents: (sources[index + 1] as HostSession["agents"]).values(),
+        workspaces: sources[index + 2] as HostSession["workspaces"],
+        pendingArchive: selectPendingArchiveAgentIds(pending, serverId),
+      });
+    }
+    return collectGlobalAnsweredQuestions(inputs);
+  }, [enabled, hosts, pending, sources]);
+}
+
 /** The All open questions modal over the global list, optionally opened on one question. */
 function GlobalOpenQuestionsModal({
   threads,
@@ -714,7 +745,10 @@ function GlobalOpenQuestionsModal({
     onClose();
     onBeforeNavigate?.();
   }, [onBeforeNavigate, onClose]);
+  const docked = useIsDockedChrome();
   const { entries, overlay } = useGlobalQuestionList(threads, approvals, beforeModalNavigate);
+  // Strata (docked) keeps its original global modal without an Answered section.
+  const { answered, origins, serverIds } = useGlobalAnsweredQuestions(visible && !docked);
   return (
     <ExpandedOpenQuestionsModal
       visible={visible}
@@ -722,7 +756,11 @@ function GlobalOpenQuestionsModal({
       title="All open questions"
       compactTitle="All questions"
       entries={entries}
+      answered={answered}
+      answeredOrigins={origins}
+      answeredServerIds={serverIds}
       postponedOpen={false}
+      answeredOpen={false}
       leadingContent={overlay}
       initialFocusedKey={initialFocusedKey}
       testID="global-open-questions-modal"
@@ -789,26 +827,18 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
   const hasMembers = list.length > 0;
   const active = list.filter((member) => !isPostponedMember(member));
   const openNext = next?.open;
-  // Standard themes omit the Next pill so the Questions row stays clean; Strata (docked) keeps it.
-  const fullRowActions = useMemo(
-    () => (
-      <>
-        <PostponedCount count={postponed} />
-        {docked && next && openNext ? (
-          <SidebarNextQuestionPill target={next} onPress={openNext} />
-        ) : null}
-      </>
-    ),
-    [docked, next, openNext, postponed],
-  );
+  // Standard themes keep the sidebar Questions row clean: tapping the row opens the full-screen
+  // modal directly, so the zoom button, postponed counter, and Next pill stay on Strata only.
   const headerActions = useMemo(
-    () => (
-      <>
-        {fullRowActions}
-        {hasMembers ? <SidebarExpandQuestionsButton onPress={openModal} /> : null}
-      </>
-    ),
-    [fullRowActions, hasMembers, openModal],
+    () =>
+      docked ? (
+        <>
+          <PostponedCount count={postponed} />
+          {next && openNext ? <SidebarNextQuestionPill target={next} onPress={openNext} /> : null}
+          {hasMembers ? <SidebarExpandQuestionsButton onPress={openModal} /> : null}
+        </>
+      ) : null,
+    [docked, hasMembers, next, openModal, openNext, postponed],
   );
   // The last item leaving takes the full view with it; without this it would open again by itself
   // when something else is asked.
@@ -844,7 +874,8 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
         hideCount={!docked}
         actions={headerActions}
         onRowPress={openModal}
-        modalOnly={!docked && (touch || isCompact)}
+        modalOnly={!docked}
+        gridStackable
         gridState={gridState}
         testID="global-open-questions-card"
       >
