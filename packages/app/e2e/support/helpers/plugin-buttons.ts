@@ -194,14 +194,19 @@ function workspaceMenuRow(page: Page, title: string): Locator {
   return compactWorkspaceMenu(page).getByRole("menuitem", { name: title, exact: true });
 }
 
-async function expectWorkspaceMenuRows(page: Page, titles: readonly string[]) {
+async function expectWorkspaceMenuRows(page: Page, titles: readonly string[], start = 0) {
   const rows = compactWorkspaceMenu(page).getByRole("menuitem");
-  const firstRow = await workspaceMenuRow(page, titles[0]).elementHandle();
-  // New thread, New terminal and the open tabs come first; the plugin's rows stay together below.
-  const start = await rows.evaluateAll((all, first) => all.indexOf(first as Element), firstRow);
   for (const [index, title] of titles.entries()) {
     await expect(rows.nth(start + index)).toHaveAccessibleName(title);
   }
+}
+
+/** New thread, New terminal and the open tabs come first in the menu; plugin rows follow them. */
+async function firstPluginRowIndex(page: Page, title: string): Promise<number> {
+  const row = await workspaceMenuRow(page, title).elementHandle();
+  return compactWorkspaceMenu(page)
+    .getByRole("menuitem")
+    .evaluateAll((all, first) => all.findIndex((candidate) => candidate === first), row);
 }
 
 async function chooseInWorkspaceMenu(page: Page, title: string) {
@@ -498,13 +503,17 @@ export async function withButtonShowcase(
       useCompactWorkspaceMenu: () =>
         test.step("compact workspace menu carries header buttons with their actions, menus, and content", async () => {
           await openCompactWorkspaceMenu(page);
-          await expectWorkspaceMenuRows(page, [
-            "Deploy application",
-            "Header checks",
-            "Header status",
-            "Open deployment logs",
-            "Production locked",
-          ]);
+          await expectWorkspaceMenuRows(
+            page,
+            [
+              "Deploy application",
+              "Header checks",
+              "Header status",
+              "Open deployment logs",
+              "Production locked",
+            ],
+            await firstPluginRowIndex(page, "Deploy application"),
+          );
           const copyPath = compactWorkspaceMenu(page).getByTestId("workspace-header-copy-path");
           await expect(copyPath).toHaveAccessibleName("Copy path");
           await expect(copyPath).toBeVisible();

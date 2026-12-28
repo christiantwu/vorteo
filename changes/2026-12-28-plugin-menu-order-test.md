@@ -4,4 +4,4 @@
 
 ## Maintenance review
 
-Scope: one browser test helper. The new order came with the phone toolbar in this release; the plugin documentation never promised the first place.
+Scope: one browser test helper. Its submenus still have to start with the plugin's own rows. The new order came with the phone toolbar in this release; the plugin documentation never promised the first place.
