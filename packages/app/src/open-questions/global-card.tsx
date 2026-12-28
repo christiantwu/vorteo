@@ -695,15 +695,18 @@ function useGlobalQuestionList(
   return { list, views, entries, ...globalListSummary(list), next, overlay };
 }
 
+const renderLargeFullPageIcon = (color: string) => <Maximize2 size={19} color={color} />;
+
 /** Opens the full-page Open questions view from the modal header. */
 function FullPageQuestionsButton({ onPress }: { onPress: () => void }) {
+  const docked = useIsDockedChrome();
   return (
     <Tooltip enabledOnDesktop enabledOnMobile={false}>
       <TooltipTrigger asChild>
         <Button
           variant="ghost"
           size="sm"
-          leftIcon={Maximize2}
+          leftIcon={docked ? Maximize2 : renderLargeFullPageIcon}
           onPress={onPress}
           accessibilityLabel="Open all open questions as a full page"
           testID="global-open-questions-full-page"

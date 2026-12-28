@@ -4,6 +4,7 @@ import { Minimize2, Search, X } from "lucide-react-native";
 import { useCallback, useMemo, useRef, useState, type ReactElement } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { MenuHeader } from "@/components/headers/menu-header";
 import { ScreenTitle } from "@/components/headers/screen-title";
 import { Button } from "@/components/ui/button";
@@ -27,6 +28,8 @@ const ThemedSearchInput = withUnistyles(EditingTextInput, (theme) => ({
   placeholderTextColor: theme.colors.foregroundExtraMuted,
 }));
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
+const renderLargeReturnToWindowIcon = (color: string) => <Minimize2 size={19} color={color} />;
+const renderLargeCloseIcon = (color: string) => <X size={20} color={color} />;
 
 /** Minimum workspace widths before the single-row header also keeps the counter text beside the filter field. */
 const SUBTITLE_WITH_SEARCH_MIN_WIDTH = 860;
@@ -58,6 +61,7 @@ function QuestionsScreenContent(): ReactElement {
     else router.replace("/");
   }, []);
 
+  const docked = useIsDockedChrome();
   const isCompact = useIsCompactFormFactor();
   const touch = useVortonTouch();
   const { width, singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
@@ -95,7 +99,7 @@ function QuestionsScreenContent(): ReactElement {
         )}
         {showSearch ? (
           <View style={[styles.searchInputWrap, touch && styles.searchInputWrapTouch]}>
-            <ThemedSearchIcon size={14} uniProps={mutedIcon} />
+            <ThemedSearchIcon size={docked ? 14 : 16} uniProps={mutedIcon} />
             <ThemedSearchInput
               ref={searchInputRef}
               initialValue={filterText}
@@ -120,14 +124,14 @@ function QuestionsScreenContent(): ReactElement {
                 dataSet={VORTON_INLINE_PILL}
                 testID="questions-screen-search-clear"
               >
-                <ThemedClearIcon size={13} uniProps={mutedIcon} />
+                <ThemedClearIcon size={docked ? 13 : 16} uniProps={mutedIcon} />
               </PressHighlight>
             ) : null}
           </View>
         ) : null}
       </View>
     ),
-    [filterText, isCompact, resetFilterText, showSearch, touch, width],
+    [docked, filterText, isCompact, resetFilterText, showSearch, touch, width],
   );
 
   const headerRight = useMemo(
@@ -144,7 +148,7 @@ function QuestionsScreenContent(): ReactElement {
               <Button
                 variant="ghost"
                 size="sm"
-                leftIcon={Minimize2}
+                leftIcon={docked ? Minimize2 : renderLargeReturnToWindowIcon}
                 onPress={returnToWindow}
                 accessibilityLabel="Return questions to a window"
                 testID="questions-screen-return-to-window"
@@ -160,7 +164,7 @@ function QuestionsScreenContent(): ReactElement {
             <Button
               variant="ghost"
               size="sm"
-              leftIcon={X}
+              leftIcon={docked ? X : renderLargeCloseIcon}
               onPress={goBack}
               accessibilityLabel="Close questions"
               testID="questions-screen-close"
@@ -172,7 +176,7 @@ function QuestionsScreenContent(): ReactElement {
         </Tooltip>
       </View>
     ),
-    [firstKey, goBack, returnToWindow, showSubtitle, subtitleText],
+    [docked, firstKey, goBack, returnToWindow, showSubtitle, subtitleText],
   );
 
   const emptyAction = useMemo(

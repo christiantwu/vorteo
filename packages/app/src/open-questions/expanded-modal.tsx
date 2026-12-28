@@ -25,6 +25,7 @@ import { FadeText } from "@/components/ui/fade-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { useIsWindowNarrowerThan, useWindowDimensions } from "@/appearance/interface-geometry";
+import { useIsDockedChrome } from "@/appearance/shape";
 import { useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
 import { i18n } from "@/i18n/i18next";
@@ -67,7 +68,8 @@ const RAIL_WIDTH = 300;
 export const QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH = 1080;
 export const QUESTIONS_RAIL_MIN_WIDTH = 800;
 
-const MODAL_ICON = <TaskCardIcon kind="question" />;
+const MODAL_ICON_DOCKED = <TaskCardIcon kind="question" />;
+const MODAL_ICON_STANDARD = <TaskCardIcon kind="question" size={20} />;
 const ThemedImageIcon = withUnistyles(ImageIcon);
 const ThemedClockIcon = withUnistyles(Clock);
 const ThemedTodoIcon = withUnistyles(ListTodo);
@@ -1755,10 +1757,11 @@ export function ExpandedOpenQuestionsModal({
   const searchable = entries.length + answered.length > 1;
   const compactSubtitle = computeCompactSubtitle(entries, leadingCount);
   const inlineChips = !compactHeader && filter.hasFilters ? filter.strip() : null;
+  const docked = useIsDockedChrome();
   const header = useMemo(
     () => ({
       layout: "compact" as const,
-      leading: MODAL_ICON,
+      leading: docked ? MODAL_ICON_DOCKED : MODAL_ICON_STANDARD,
       // Narrow headers keep the title and one count; the cards carry the rest.
       title: compactHeader ? "Questions" : title,
       subtitle: compactHeader ? compactSubtitle : subtitleText,
@@ -1778,6 +1781,7 @@ export function ExpandedOpenQuestionsModal({
     [
       compactHeader,
       compactSubtitle,
+      docked,
       filterResetKey,
       headerActions,
       inlineChips,

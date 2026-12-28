@@ -492,7 +492,10 @@ export function SheetHeaderIconButton({
       testID={testID}
     >
       {({ pressed }) => (
-        <Icon size={16} color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted} />
+        <Icon
+          size={theme.docked ? 16 : 20}
+          color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted}
+        />
       )}
     </Pressable>
   );
@@ -592,7 +595,10 @@ function CompactSheetHeaderView({
         ) : null}
         {search && searching ? (
           <View style={styles.compactSearchField}>
-            <Search size={theme.iconSize.sm} color={theme.colors.foregroundMuted} />
+            <Search
+              size={theme.docked ? theme.iconSize.sm : 18}
+              color={theme.colors.foregroundMuted}
+            />
             <AdaptiveTextInput
               // @ts-expect-error - outlineStyle is web-only
               style={[styles.compactSearchInput, isWeb && { outlineStyle: "none" }]}
@@ -694,7 +700,7 @@ function DefaultSheetHeaderView({
           >
             {({ pressed }) => (
               <ArrowLeft
-                size={18}
+                size={theme.docked ? 18 : 20}
                 color={pressed ? theme.colors.foreground : theme.colors.foregroundMuted}
               />
             )}
