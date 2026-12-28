@@ -48,7 +48,6 @@ Each idea says why it waits and what should bring it back.
 
 ## From building more kinds of steps
 
-37. **A wait for something an earlier step made.** A wait's target is fixed text, so a saved graph cannot wait for the pull request its own step opened. The target could name a value given by an earlier step, checked at save like any other value. _Why later:_ it adds to the format, and a graph saved for one pull request can name its number. _Revisit when:_ a graph that opens a pull request must wait for its merge without Vorteo's own merge step.
 38. **One look at GitHub for many waits.** Each wait asks GitHub by itself once a minute. The checklist's monitor already shares its looks and slows down near GitHub's limit, but it cannot tell a pass from a failure. _Why later:_ a few waits cost little of the limit. _Revisit when:_ dozens of runs wait at once.
 
 39. **Ask before giving up on a borrowed thread.** When its time runs out, you could choose "Wait longer" or "Release anyway". _Why later:_ the step ends as "timed out", nothing is interrupted, and the next brief still waits for the present turn to end. _Revisit when:_ a borrowed thread is timed out while it was doing the right thing.
