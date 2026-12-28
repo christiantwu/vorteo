@@ -1,5 +1,5 @@
-import { appendFile, lstat, mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { appendFile, lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 
 import { stepAt } from "../engine/decide.js";
@@ -39,8 +39,12 @@ export interface RunDeliveryEvidence {
   head: string | null;
   pr: number | null;
   checksPassed: boolean;
+  checksWaitPr: number | null;
+  checksWaitHead: string | null;
   prMergeWaitPassed: boolean;
+  mergeWaitPr: number | null;
   mergeActionPassed: boolean;
+  installAndVerifyPassed: boolean;
   installActionPassed: boolean;
   verifyDeliveryPassed: boolean;
   mergeCommit: string | null;
@@ -101,12 +105,27 @@ function asPositiveInt(value: unknown): number | null {
   return null;
 }
 
-function applyAuthoritativeStepMove(
+interface WaitTargets {
+  checks: { pr: number | null; head: string | null } | null;
+  mergeWaitPr: number | null;
+}
+
+function matchesPreparedIdentity(
+  state: RunDeliveryEvidence,
+  pr: number | null,
+  head: string | null,
+): boolean {
+  return state.pr !== null && state.head !== null && pr === state.pr && head === state.head;
+}
+
+function applyPreMergeStepMove(
   stepName: string,
   outcome: string,
   values: Readonly<Record<string, unknown>>,
+  carriedValues: Readonly<Record<string, unknown>>,
+  waitTargets: WaitTargets,
   state: RunDeliveryEvidence,
-): void {
+): boolean {
   if (
     (stepName === DELIVERY_STEP_NAMES.prepareStage1 ||
       stepName === DELIVERY_STEP_NAMES.preparePr) &&
@@ -115,18 +134,36 @@ function applyAuthoritativeStepMove(
     state.branch = asNonEmptyString(values.branch);
     state.head = asSha40(values.head);
     state.pr = asPositiveInt(values.pr);
-    return;
+    return true;
   }
   if (stepName === DELIVERY_STEP_NAMES.deliverStage1 && outcome === "delivered") {
     state.mergeCommit = asSha40(values.merge_commit);
     state.installedCommit = asSha40(values.installed_commit);
     state.servedInterface = asNonEmptyString(values.served_interface);
-    return;
+    return true;
   }
   if (stepName === DELIVERY_STEP_NAMES.waitChecks && outcome === "passed") {
-    state.checksPassed = true;
-    return;
+    const target = waitTargets.checks ?? {
+      pr: asPositiveInt(carriedValues.pr),
+      head: asSha40(carriedValues.head),
+    };
+    waitTargets.checks = null;
+    state.checksWaitPr = target.pr;
+    state.checksWaitHead = target.head;
+    state.checksPassed = matchesPreparedIdentity(state, target.pr, target.head);
+    return true;
   }
+  return false;
+}
+
+function applyPostMergeStepMove(
+  stepName: string,
+  outcome: string,
+  values: Readonly<Record<string, unknown>>,
+  carriedValues: Readonly<Record<string, unknown>>,
+  waitTargets: WaitTargets,
+  state: RunDeliveryEvidence,
+): void {
   if (stepName === DELIVERY_STEP_NAMES.mergeAndInstall && outcome === "merged") {
     state.mergeCommit = asSha40(values.merge_commit);
     state.installedCommit = asSha40(values.installed_commit);
@@ -134,15 +171,25 @@ function applyAuthoritativeStepMove(
     return;
   }
   if (stepName === DELIVERY_STEP_NAMES.waitMerged && outcome === "passed") {
-    state.prMergeWaitPassed = true;
+    const targetPr = waitTargets.mergeWaitPr ?? asPositiveInt(carriedValues.pr);
+    waitTargets.mergeWaitPr = null;
+    state.mergeWaitPr = targetPr;
+    state.prMergeWaitPassed = state.pr !== null && targetPr === state.pr;
     return;
   }
   if (stepName === DELIVERY_STEP_NAMES.mergeAction && outcome === "merged") {
-    state.mergeActionPassed = true;
-    state.mergeCommit = asSha40(values.merge_commit);
+    state.mergeActionPassed = matchesPreparedIdentity(
+      state,
+      asPositiveInt(carriedValues.pr),
+      asSha40(carriedValues.head),
+    );
+    if (state.mergeActionPassed) {
+      state.mergeCommit = asSha40(values.merge_commit);
+    }
     return;
   }
   if (stepName === DELIVERY_STEP_NAMES.installAndVerify && outcome === "installed") {
+    state.installAndVerifyPassed = true;
     state.installedCommit = asSha40(values.installed_commit);
     state.servedInterface = asNonEmptyString(values.served_interface);
     return;
@@ -159,9 +206,22 @@ function applyAuthoritativeStepMove(
   }
 }
 
+function applyAuthoritativeStepMove(
+  stepName: string,
+  outcome: string,
+  values: Readonly<Record<string, unknown>>,
+  carriedValues: Readonly<Record<string, unknown>>,
+  waitTargets: WaitTargets,
+  state: RunDeliveryEvidence,
+): void {
+  if (applyPreMergeStepMove(stepName, outcome, values, carriedValues, waitTargets, state)) return;
+  applyPostMergeStepMove(stepName, outcome, values, carriedValues, waitTargets, state);
+}
+
 /**
  * Extracts structured delivery evidence from a completed or in-progress run's append-only moves.
- * Reads each field exclusively from its authoritative step and success outcome, and resets
+ * Reads each field exclusively from its authoritative step and success outcome, tracks carried
+ * step values so signal waits and merges must bind to the prepared PR and head, and resets
  * superseded preparation/check/merge evidence across Repeat `again` boundaries.
  */
 export function extractRunDeliveryEvidence(
@@ -175,8 +235,12 @@ export function extractRunDeliveryEvidence(
     head: null,
     pr: null,
     checksPassed: false,
+    checksWaitPr: null,
+    checksWaitHead: null,
     prMergeWaitPassed: false,
+    mergeWaitPr: null,
     mergeActionPassed: false,
+    installAndVerifyPassed: false,
     installActionPassed: false,
     verifyDeliveryPassed: false,
     mergeCommit: null,
@@ -184,6 +248,8 @@ export function extractRunDeliveryEvidence(
     servedInterface: null,
     installRequestId: null,
   };
+  let carriedValues: Record<string, unknown> = {};
+  const waitTargets: WaitTargets = { checks: null, mergeWaitPr: null };
 
   for (const move of moves) {
     if (move.move === "ended") {
@@ -197,14 +263,47 @@ export function extractRunDeliveryEvidence(
       state.head = null;
       state.pr = null;
       state.checksPassed = false;
+      state.checksWaitPr = null;
+      state.checksWaitHead = null;
+      state.prMergeWaitPassed = false;
+      state.mergeWaitPr = null;
       state.mergeActionPassed = false;
+      state.installAndVerifyPassed = false;
+      state.installActionPassed = false;
+      state.verifyDeliveryPassed = false;
       state.mergeCommit = null;
+      state.installedCommit = null;
+      state.servedInterface = null;
+      state.installRequestId = null;
+      carriedValues = {};
+      waitTargets.checks = null;
+      waitTargets.mergeWaitPr = null;
+      continue;
+    }
+    if (move.move === "started") {
+      const step = stepAt(graph, move.ticket.place);
+      if (step?.name === DELIVERY_STEP_NAMES.waitChecks) {
+        waitTargets.checks = {
+          pr: asPositiveInt(carriedValues.pr),
+          head: asSha40(carriedValues.head),
+        };
+      } else if (step?.name === DELIVERY_STEP_NAMES.waitMerged) {
+        waitTargets.mergeWaitPr = asPositiveInt(carriedValues.pr);
+      }
       continue;
     }
     if (move.move !== "finished") continue;
     const step = stepAt(graph, move.ticket.place);
     if (!step) continue;
-    applyAuthoritativeStepMove(step.name, move.outcome, move.result.values, state);
+    applyAuthoritativeStepMove(
+      step.name,
+      move.outcome,
+      move.result.values,
+      carriedValues,
+      waitTargets,
+      state,
+    );
+    carriedValues = { ...carriedValues, ...move.result.values };
   }
 
   return state;
@@ -263,10 +362,19 @@ function compareStageRequirements(
     differences.push("Stage 2+ requires the engine's required-checks wait to pass.");
   }
   if (stage === 2 && !observed.prMergeWaitPassed) {
-    differences.push("Stage 2 requires the engine's pull-request-merged wait to pass.");
+    const mismatchDetail =
+      observed.mergeWaitPr !== null && observed.pr !== null && observed.mergeWaitPr !== observed.pr
+        ? ` (wait targeted #${observed.mergeWaitPr} instead of prepared #${observed.pr})`
+        : "";
+    differences.push(
+      `Stage 2 requires the engine's pull-request-merged wait to pass for the prepared PR${mismatchDetail}.`,
+    );
   }
   if (stage >= 3 && !observed.mergeActionPassed) {
     differences.push("Stage 3+ requires the built-in merge action to confirm the merge.");
+  }
+  if (stage === 3 && !observed.installAndVerifyPassed) {
+    differences.push('Stage 3 requires Install and verify to finish with outcome "installed".');
   }
   if (stage === 4) {
     compareStage4Requirements(expected, observed, differences);
@@ -439,6 +547,26 @@ async function withLedgerTurn<T>(key: string, work: () => Promise<T>): Promise<T
   }
 }
 
+async function canonicalizePath(targetPath: string): Promise<string> {
+  const resolved = resolvePath(targetPath);
+  const suffix: string[] = [];
+  let current = resolved;
+  while (true) {
+    try {
+      const real = await realpath(current);
+      return suffix.length > 0 ? join(real, ...suffix.toReversed()) : real;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        return resolved;
+      }
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      suffix.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /** Appends one validated parity entry inside a serialized transaction after validating the log. */
 export async function appendDeliveryParityEntry(
   paseoHome: string,
@@ -446,7 +574,9 @@ export async function appendDeliveryParityEntry(
 ): Promise<DeliveryParityEntry[]> {
   const validated = DeliveryParityEntrySchema.parse(entry);
   const filePath = deliveryParityLogPath(paseoHome, validated.stage);
-  return withLedgerTurn(filePath, async () => {
+  const canonicalHome = await canonicalizePath(paseoHome);
+  const lockKey = deliveryParityLogPath(canonicalHome, validated.stage);
+  return withLedgerTurn(lockKey, async () => {
     const existing = await readDeliveryParityLog(paseoHome, validated.stage);
     await mkdir(dirname(filePath), { recursive: true });
     await assertNotSymlinkIfPresent(join(paseoHome, "delivery-graph"));

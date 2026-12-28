@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { dirname, join, relative, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -929,6 +929,211 @@ describe("Milestone 7 delivery graphs, actions, and parity qualification", () =>
         differences: [],
       }),
     ).rejects.toThrow(/missing trailing newline/i);
+  });
+
+  it("rejects Stage 2 overwritten merge-wait PR, Stage 3 failed Install and verify carry-on, and aliased ledger path races", async () => {
+    // 1. Stage 2: Prepare reports PR 12, but Merge and install overwrites pr="15" before the merge wait.
+    const graph2 = buildVorteoDeliveryGraph({ buildsAgentId: BUILDS_AGENT_ID, stage: 2 });
+    const stage2SpoofedPrMoves = [
+      {
+        n: 1,
+        at: "2026-12-27T18:00:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.0", try: 1, attempt: 1 },
+        outcome: "ready",
+        result: {
+          summary: "",
+          values: { branch: "feat/s2", head: SHA_1, pr: "12" },
+          commit: null,
+          attachments: [],
+        },
+      },
+      {
+        n: 2,
+        at: "2026-12-27T18:00:30.000Z",
+        move: "started" as const,
+        ticket: { place: "0.1", try: 1, attempt: 1 },
+        link: { kind: "wait" as const },
+      },
+      {
+        n: 3,
+        at: "2026-12-27T18:01:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.1", try: 1, attempt: 1 },
+        outcome: "passed",
+        result: { summary: "", values: {}, commit: null, attachments: [] },
+      },
+      {
+        n: 4,
+        at: "2026-12-27T18:02:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "1", try: 1, attempt: 1 },
+        outcome: "merged",
+        result: {
+          summary: "",
+          values: {
+            merge_commit: MERGE_SHA,
+            installed_commit: MERGE_SHA,
+            served_interface: "26.12.2702",
+            pr: "15",
+          },
+          commit: null,
+          attachments: [],
+        },
+      },
+      {
+        n: 5,
+        at: "2026-12-27T18:02:30.000Z",
+        move: "started" as const,
+        ticket: { place: "3", try: 1, attempt: 1 },
+        link: { kind: "wait" as const },
+      },
+      {
+        n: 6,
+        at: "2026-12-27T18:03:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "3", try: 1, attempt: 1 },
+        outcome: "passed",
+        result: { summary: "", values: {}, commit: null, attachments: [] },
+      },
+      { n: 7, at: "2026-12-27T18:03:10.000Z", move: "ended" as const, end: "Done" },
+    ];
+    const stage2Extracted = extractRunDeliveryEvidence(graph2, stage2SpoofedPrMoves);
+    expect(stage2Extracted.pr).toBe(12);
+    expect(stage2Extracted.mergeWaitPr).toBe(15);
+    expect(stage2Extracted.prMergeWaitPassed).toBe(false);
+    const stage2Cmp = compareDeliveryStageEvidence(
+      {
+        deliveryKey: "pr-12",
+        branch: "feat/s2",
+        head: SHA_1,
+        pr: 12,
+        checksPassed: true,
+        mergeCommit: MERGE_SHA,
+        installedCommit: MERGE_SHA,
+        servedInterface: "26.12.2702",
+      },
+      stage2Extracted,
+      2,
+    );
+    expect(stage2Cmp.matched).toBe(false);
+    expect(stage2Cmp.differences.some((d) => d.includes("#15 instead of prepared #12"))).toBe(true);
+
+    // 2. Stage 3: Checks and Merge pass, but Install and verify fails and owner carries on with nullable expected fields.
+    const graph3 = buildVorteoDeliveryGraph({ buildsAgentId: BUILDS_AGENT_ID, stage: 3 });
+    const stage3FailedInstallMoves = [
+      {
+        n: 1,
+        at: "2026-12-27T18:00:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.0", try: 1, attempt: 1 },
+        outcome: "ready",
+        result: {
+          summary: "",
+          values: { branch: "feat/s3", head: SHA_1, pr: "13" },
+          commit: null,
+          attachments: [],
+        },
+      },
+      {
+        n: 2,
+        at: "2026-12-27T18:01:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.1", try: 1, attempt: 1 },
+        outcome: "passed",
+        result: { summary: "", values: {}, commit: null, attachments: [] },
+      },
+      {
+        n: 3,
+        at: "2026-12-27T18:02:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.3", try: 1, attempt: 1 },
+        outcome: "merged",
+        result: { summary: "", values: { merge_commit: MERGE_SHA }, commit: null, attachments: [] },
+      },
+      {
+        n: 4,
+        at: "2026-12-27T18:03:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "1", try: 1, attempt: 1 },
+        outcome: "failed",
+        result: {
+          summary: "Install failed, owner carried on",
+          values: { installed_commit: "", served_interface: "" },
+          commit: null,
+          attachments: [],
+        },
+      },
+      { n: 5, at: "2026-12-27T18:03:30.000Z", move: "ended" as const, end: "Done" },
+    ];
+    const stage3Extracted = extractRunDeliveryEvidence(graph3, stage3FailedInstallMoves);
+    expect(stage3Extracted.mergeActionPassed).toBe(true);
+    expect(stage3Extracted.installAndVerifyPassed).toBe(false);
+    const stage3Cmp = compareDeliveryStageEvidence(
+      {
+        deliveryKey: "pr-13",
+        branch: "feat/s3",
+        head: SHA_1,
+        pr: 13,
+        checksPassed: true,
+        mergeCommit: MERGE_SHA,
+        installedCommit: null,
+        servedInterface: null,
+      },
+      stage3Extracted,
+      3,
+    );
+    expect(stage3Cmp.matched).toBe(false);
+    expect(stage3Cmp.differences.some((d) => d.includes("Install and verify"))).toBe(true);
+
+    // 3. Equivalent relative and absolute ledger paths serialize under the same canonical key.
+    const aliasHome = await mkdtemp(join(tmpdir(), "vorteo-delivery-alias-"));
+    tempDirs.push(aliasHome);
+    const relativeAlias = relative(process.cwd(), aliasHome);
+    for (let i = 1; i <= 4; i += 1) {
+      await appendDeliveryParityEntry(aliasHome, {
+        recordedAt: `2026-12-27T18:0${i}:00.000Z`,
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: `r-seed-${i}`,
+        deliveryKey: `pr-seed-${i}`,
+        matched: true,
+        differences: [],
+      });
+    }
+    const [afterRelMismatch, afterAbsMatch] = await Promise.all([
+      appendDeliveryParityEntry(relativeAlias, {
+        recordedAt: "2026-12-27T18:10:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: "r-alias-mis",
+        deliveryKey: "pr-alias-mis",
+        matched: false,
+        differences: ["head mismatch"],
+      }),
+      appendDeliveryParityEntry(aliasHome, {
+        recordedAt: "2026-12-27T18:11:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: "r-alias-ok",
+        deliveryKey: "pr-alias-ok",
+        matched: true,
+        differences: [],
+      }),
+    ]);
+    const aliasOnDisk = await readDeliveryParityLog(aliasHome, 2);
+    expect(afterAbsMatch).toEqual(aliasOnDisk);
+    expect(afterRelMismatch.length).toBe(aliasOnDisk.length - 1);
+    const aliasQual = evaluateDeliveryStageQualification(afterAbsMatch, {
+      stage: 2,
+      graphId: "vorteo-delivery",
+      graphVersion: 2,
+    });
+    expect(aliasQual.consecutiveDistinctMatches).toBe(1);
+    expect(aliasQual.qualified).toBe(false);
   });
 });
 
