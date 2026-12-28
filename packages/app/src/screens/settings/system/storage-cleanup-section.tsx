@@ -3,7 +3,7 @@ import type {
   WorktreeStorageReport,
 } from "@getpaseo/protocol/worktree-storage";
 import { CheckSquare, Square, Trash2 } from "lucide-react-native";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { SettingsCard } from "@/components/settings";
@@ -21,13 +21,17 @@ import { toErrorMessage } from "@/utils/error-messages";
 import { selectSystemEnvironments } from "./system-adapter-model";
 import {
   IDLE_DAY_PRESETS,
+  MAX_MANUAL_REMOVE_PATHS,
   basenameOfPath,
   formatFileTotal,
   formatStorageBytes,
+  isStorageReportCurrent,
   partitionWorktrees,
   reconcileWorktreeSelection,
+  selectRemovableBatch,
   summarizeRemoveResults,
   summarizeStorageReport,
+  toggleWorktreeSelection,
   type KeptWorktreeGroup,
   type RemoveSummary,
   type StorageSummary,
@@ -230,6 +234,7 @@ function RemovableWorktreesCard({
   removable,
   selectedPaths,
   busy,
+  staleRule,
   deleting,
   confirmingDelete,
   onTogglePath,
@@ -242,6 +247,7 @@ function RemovableWorktreesCard({
   removable: readonly WorktreeStorageEntry[];
   selectedPaths: ReadonlySet<string>;
   busy: boolean;
+  staleRule: boolean;
   deleting: boolean;
   confirmingDelete: boolean;
   onTogglePath: (path: string) => void;
@@ -251,6 +257,13 @@ function RemovableWorktreesCard({
   onCancelDelete: () => void;
   onConfirmDelete: () => void;
 }) {
+  const selectionDisabled = busy || staleRule;
+  const atBatchLimit = selectedPaths.size >= MAX_MANUAL_REMOVE_PATHS;
+  const selectAllLabel =
+    removable.length > MAX_MANUAL_REMOVE_PATHS
+      ? `Select first ${MAX_MANUAL_REMOVE_PATHS}`
+      : "Select all";
+
   return (
     <SettingsCard testID="system-storage-removable">
       <View style={styles.cardBody}>
@@ -261,16 +274,16 @@ function RemovableWorktreesCard({
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={busy}
+                disabled={selectionDisabled}
                 onPress={onSelectAll}
                 testID="storage-select-all"
               >
-                Select all
+                {selectAllLabel}
               </Button>
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={busy || selectedPaths.size === 0}
+                disabled={selectionDisabled || selectedPaths.size === 0}
                 onPress={onClearSelection}
                 testID="storage-clear-selection"
               >
@@ -280,26 +293,41 @@ function RemovableWorktreesCard({
           ) : null}
         </View>
 
+        {staleRule ? (
+          <Text style={styles.warningText} testID="storage-stale-rule-notice">
+            Idle window changed since the last scan. Re-scan before selecting or deleting worktrees.
+          </Text>
+        ) : null}
+
+        {removable.length > MAX_MANUAL_REMOVE_PATHS ? (
+          <Text style={settingsStyles.rowHint}>
+            Up to {MAX_MANUAL_REMOVE_PATHS} worktrees can be deleted per batch.
+          </Text>
+        ) : null}
+
         {removable.length === 0 ? (
           <Text style={settingsStyles.rowHint}>
             No worktrees currently meet every safety rule for deletion.
           </Text>
         ) : (
           <>
-            {removable.map((entry) => (
-              <RemovableWorktreeRow
-                key={entry.path}
-                entry={entry}
-                checked={selectedPaths.has(entry.path)}
-                disabled={busy}
-                onToggle={onTogglePath}
-              />
-            ))}
+            {removable.map((entry) => {
+              const checked = selectedPaths.has(entry.path);
+              return (
+                <RemovableWorktreeRow
+                  key={entry.path}
+                  entry={entry}
+                  checked={checked}
+                  disabled={selectionDisabled || (!checked && atBatchLimit)}
+                  onToggle={onTogglePath}
+                />
+              );
+            })}
             {confirmingDelete ? (
               <DeleteConfirmationBar
                 selectedCount={selectedPaths.size}
                 deleting={deleting}
-                busy={busy}
+                busy={selectionDisabled}
                 onConfirm={onConfirmDelete}
                 onCancel={onCancelDelete}
               />
@@ -308,7 +336,7 @@ function RemovableWorktreesCard({
                 <Button
                   variant="destructive"
                   leftIcon={Trash2}
-                  disabled={busy || selectedPaths.size === 0}
+                  disabled={selectionDisabled || selectedPaths.size === 0}
                   onPress={onRequestDelete}
                   testID="storage-delete-selected-button"
                 >
@@ -419,13 +447,38 @@ export function StorageCleanupSection() {
   const supported = useHostFeature(hostId, "worktreeStorage");
 
   const [idleDays, setIdleDays] = useState<number>(7);
-  const [report, setReport] = useState<WorktreeStorageReport | null>(null);
+  const [reportState, setReportState] = useState<{
+    hostId: string;
+    report: WorktreeStorageReport;
+  } | null>(null);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState<"scan" | "measure" | "delete" | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastRemoval, setLastRemoval] = useState<RemoveSummary | null>(null);
   const [expandedReasons, setExpandedReasons] = useState<Set<string>>(() => new Set());
+  const requestEpochRef = useRef(0);
+
+  // Bind every displayed report, selection, and confirmation strictly to the active Host.
+  useEffect(() => {
+    requestEpochRef.current += 1;
+    setReportState(null);
+    setSelectedPaths(new Set());
+    setConfirmingDelete(false);
+    setLastRemoval(null);
+    setError(null);
+    setLoading(null);
+    setExpandedReasons(new Set());
+  }, [hostId]);
+
+  const report = reportState && reportState.hostId === hostId ? reportState.report : null;
+  const reportCurrent = isStorageReportCurrent({
+    reportHostId: reportState?.hostId ?? null,
+    currentHostId: hostId ?? null,
+    reportIdleDays: report?.idleDays ?? null,
+    selectedIdleDays: idleDays,
+  });
+  const staleRule = report !== null && !reportCurrent;
 
   const partitioned = useMemo(
     () => (report ? partitionWorktrees(report.worktrees) : null),
@@ -433,30 +486,49 @@ export function StorageCleanupSection() {
   );
   const summary = useMemo(() => (report ? summarizeStorageReport(report) : null), [report]);
 
+  const handleSelectIdleDays = useCallback((nextIdleDays: number) => {
+    setIdleDays(nextIdleDays);
+    setSelectedPaths(new Set());
+    setConfirmingDelete(false);
+    setLastRemoval(null);
+  }, []);
+
   const runScan = useCallback(
     async (measure: boolean) => {
       if (!hostId) return;
-      const client = getHostRuntimeStore().getClient(hostId);
+      const targetHostId = hostId;
+      const targetIdleDays = idleDays;
+      const client = getHostRuntimeStore().getClient(targetHostId);
       if (!client) {
         setError("Reconnect this Host before scanning storage.");
         return;
       }
+      const epoch = requestEpochRef.current + 1;
+      requestEpochRef.current = epoch;
       setLoading(measure ? "measure" : "scan");
       setError(null);
       setConfirmingDelete(false);
       try {
-        const response = await client.getWorktreeStorageReport({ measure, idleDays });
+        const response = await client.getWorktreeStorageReport({
+          measure,
+          idleDays: targetIdleDays,
+        });
+        if (requestEpochRef.current !== epoch) return;
         if (response.code || response.error || !response.report) {
           setError(response.error ?? "The Host could not produce a storage report.");
           return;
         }
-        setReport(response.report);
-        const { removable } = partitionWorktrees(response.report.worktrees);
+        const nextReport = response.report;
+        setReportState({ hostId: targetHostId, report: nextReport });
+        const { removable } = partitionWorktrees(nextReport.worktrees);
         setSelectedPaths((current) => reconcileWorktreeSelection(current, removable));
       } catch (scanError) {
+        if (requestEpochRef.current !== epoch) return;
         setError(toErrorMessage(scanError));
       } finally {
-        setLoading(null);
+        if (requestEpochRef.current === epoch) {
+          setLoading(null);
+        }
       }
     },
     [hostId, idleDays],
@@ -464,18 +536,13 @@ export function StorageCleanupSection() {
 
   const togglePath = useCallback((path: string) => {
     setConfirmingDelete(false);
-    setSelectedPaths((current) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
+    setSelectedPaths((current) => toggleWorktreeSelection(current, path));
   }, []);
 
   const selectAllRemovable = useCallback(() => {
     if (!partitioned) return;
     setConfirmingDelete(false);
-    setSelectedPaths(new Set(partitioned.removable.map((entry) => entry.path)));
+    setSelectedPaths(selectRemovableBatch(partitioned.removable));
   }, [partitioned]);
 
   const clearSelection = useCallback(() => {
@@ -493,21 +560,29 @@ export function StorageCleanupSection() {
   }, []);
 
   const confirmDeleteSelected = useCallback(async () => {
-    if (!hostId || selectedPaths.size === 0) return;
-    const client = getHostRuntimeStore().getClient(hostId);
+    if (!hostId || !reportState || !reportCurrent || selectedPaths.size === 0) return;
+    const targetHostId = reportState.hostId;
+    if (targetHostId !== hostId) return;
+    const targetIdleDays = reportState.report.idleDays;
+    const shouldMeasure = Boolean(reportState.report.sizes);
+    const pathsToDelete = [...selectedPaths].slice(0, MAX_MANUAL_REMOVE_PATHS);
+    const client = getHostRuntimeStore().getClient(targetHostId);
     if (!client) {
       setError("Reconnect this Host before deleting selected worktrees.");
       return;
     }
+    const epoch = requestEpochRef.current + 1;
+    requestEpochRef.current = epoch;
     setLoading("delete");
     setError(null);
     setConfirmingDelete(false);
     try {
       const response = await client.removeWorktreeStorage({
-        paths: [...selectedPaths],
-        idleDays: report?.idleDays ?? idleDays,
+        paths: pathsToDelete,
+        idleDays: targetIdleDays,
         acknowledged: true,
       });
+      if (requestEpochRef.current !== epoch) return;
       if (response.code || response.error) {
         setError(response.error ?? "The Host refused to remove the selected worktrees.");
         return;
@@ -515,18 +590,22 @@ export function StorageCleanupSection() {
       setLastRemoval(summarizeRemoveResults(response.results));
       setSelectedPaths(new Set());
       const refreshed = await client.getWorktreeStorageReport({
-        measure: Boolean(report?.sizes),
-        idleDays: report?.idleDays ?? idleDays,
+        measure: shouldMeasure,
+        idleDays: targetIdleDays,
       });
+      if (requestEpochRef.current !== epoch) return;
       if (!refreshed.code && !refreshed.error && refreshed.report) {
-        setReport(refreshed.report);
+        setReportState({ hostId: targetHostId, report: refreshed.report });
       }
     } catch (deleteError) {
+      if (requestEpochRef.current !== epoch) return;
       setError(toErrorMessage(deleteError));
     } finally {
-      setLoading(null);
+      if (requestEpochRef.current === epoch) {
+        setLoading(null);
+      }
     }
-  }, [hostId, idleDays, report, selectedPaths]);
+  }, [hostId, reportCurrent, reportState, selectedPaths]);
 
   const handleQuickScan = useCallback(() => {
     void runScan(false);
@@ -597,7 +676,7 @@ export function StorageCleanupSection() {
                 preset={preset}
                 active={idleDays === preset}
                 disabled={busy}
-                onSelect={setIdleDays}
+                onSelect={handleSelectIdleDays}
               />
             ))}
           </View>
@@ -640,6 +719,7 @@ export function StorageCleanupSection() {
             removable={partitioned.removable}
             selectedPaths={selectedPaths}
             busy={busy}
+            staleRule={staleRule}
             deleting={loading === "delete"}
             confirmingDelete={confirmingDelete}
             onTogglePath={togglePath}

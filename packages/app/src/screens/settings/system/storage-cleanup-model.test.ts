@@ -4,12 +4,16 @@ import type {
 } from "@getpaseo/protocol/worktree-storage";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_MANUAL_REMOVE_PATHS,
   basenameOfPath,
   formatStorageBytes,
+  isStorageReportCurrent,
   partitionWorktrees,
   reconcileWorktreeSelection,
+  selectRemovableBatch,
   summarizeRemoveResults,
   summarizeStorageReport,
+  toggleWorktreeSelection,
 } from "./storage-cleanup-model";
 
 function entry(overrides: Partial<WorktreeStorageEntry> & { path: string }): WorktreeStorageEntry {
@@ -146,5 +150,50 @@ describe("storage-cleanup-model", () => {
         reason: "A terminal, the Host itself or another worktree is in it",
       },
     ]);
+  });
+
+  it("enforces the 200-path protocol batch limit and Host/idle-days binding", () => {
+    const manyRemovable = Array.from({ length: 215 }, (_, index) =>
+      entry({ path: `/wt/rem-${index}`, keptBecause: null, keptReasonText: null }),
+    );
+    const batch = selectRemovableBatch(manyRemovable);
+    expect(batch.size).toBe(MAX_MANUAL_REMOVE_PATHS);
+    expect(batch.has("/wt/rem-0")).toBe(true);
+    expect(batch.has("/wt/rem-199")).toBe(true);
+    expect(batch.has("/wt/rem-200")).toBe(false);
+
+    // Toggling an unselected 201st path is ignored, while deselecting an existing one works.
+    const unchanged = toggleWorktreeSelection(batch, "/wt/rem-200");
+    expect(unchanged.size).toBe(MAX_MANUAL_REMOVE_PATHS);
+    expect(unchanged.has("/wt/rem-200")).toBe(false);
+    const deselected = toggleWorktreeSelection(batch, "/wt/rem-0");
+    expect(deselected.size).toBe(MAX_MANUAL_REMOVE_PATHS - 1);
+    expect(deselected.has("/wt/rem-0")).toBe(false);
+
+    // Host switch or idle-days change marks the displayed report stale for deletion.
+    expect(
+      isStorageReportCurrent({
+        reportHostId: "srv_a",
+        currentHostId: "srv_a",
+        reportIdleDays: 7,
+        selectedIdleDays: 7,
+      }),
+    ).toBe(true);
+    expect(
+      isStorageReportCurrent({
+        reportHostId: "srv_a",
+        currentHostId: "srv_b",
+        reportIdleDays: 7,
+        selectedIdleDays: 7,
+      }),
+    ).toBe(false);
+    expect(
+      isStorageReportCurrent({
+        reportHostId: "srv_a",
+        currentHostId: "srv_a",
+        reportIdleDays: 7,
+        selectedIdleDays: 0,
+      }),
+    ).toBe(false);
   });
 });

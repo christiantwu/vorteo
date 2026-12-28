@@ -1695,7 +1695,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private offersWorktreeStorage(session: Session, socket: WebSocketLike): boolean {
-    return Boolean(this.worktreeStorage) && session.canUseGraphRuns(socket);
+    return Boolean(this.worktreeStorage) && session.canUseWorktreeStorage(socket);
   }
 
   private publishGraphRunChanged(run: GraphRunSummary): void {

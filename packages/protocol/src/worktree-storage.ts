@@ -119,8 +119,8 @@ export const WorktreeStorageRemoveRequestSchema = z.object({
   paths: z.array(z.string().min(1)).min(1).max(200),
   /** Idle threshold in days (0..3650). Defaults to 7 on the Host. */
   idleDays: z.number().min(0).max(3650).optional(),
-  /** Explicit owner confirmation required for every manual deletion request. */
-  acknowledged: z.literal(true),
+  /** Explicit owner confirmation required for every manual deletion request; false is refused by the Host. */
+  acknowledged: z.boolean(),
 });
 
 export const WorktreeStorageRemoveResponseSchema = z.object({

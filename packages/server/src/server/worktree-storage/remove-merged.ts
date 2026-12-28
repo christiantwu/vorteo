@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 
 import type { TerminalManager } from "../../terminal/terminal-manager.js";
-import { withTimeout } from "../../utils/promise-timeout.js";
+import { unlessStopped, withTimeout } from "../../utils/promise-timeout.js";
 import { samePaths } from "../../utils/worktree.js";
 import type { AgentManager } from "../agent/agent-manager.js";
 import type { AgentStorage } from "../agent/agent-storage.js";
@@ -110,6 +110,7 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
   const removals = openRemovals(paseoHome, logger);
   const stopped = new AbortController();
   const stop = stopped.signal;
+  let started = false;
   let timer: NodeJS.Timeout | null = null;
   let unsubscribe = () => {};
   let tail: Promise<void> = Promise.resolve();
@@ -297,22 +298,27 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
   }): Promise<StorageReport> {
     const measure = input?.measure === true;
     const targetIdleDays = normalizeIdleDays(input?.idleDays);
-    const unavailable = options.terminals.getUnavailableError?.();
-    if (unavailable) throw unavailable;
-    for (const list of [options.projects, options.workspaces]) {
-      if (!(await list.loadedCleanly())) {
-        throw new Error("The saved projects or workspaces could not be read");
-      }
-    }
-    const [stored, workspaces, projects] = await Promise.all([
-      options.agentStorage.list(),
-      options.workspaces.list(),
-      options.projects.list(),
-    ]);
     const timeoutSignal = AbortSignal.timeout(
       measure ? MEASURED_REPORT_TIMEOUT_MS : REPORT_TIMEOUT_MS,
     );
     const signals = input?.stop ? [stop, timeoutSignal, input.stop] : [stop, timeoutSignal];
+    const reportStop = AbortSignal.any(signals);
+    reportStop.throwIfAborted();
+    const unavailable = options.terminals.getUnavailableError?.();
+    if (unavailable) throw unavailable;
+    for (const list of [options.projects, options.workspaces]) {
+      if (!(await unlessStopped(list.loadedCleanly(), reportStop))) {
+        throw new Error("The saved projects or workspaces could not be read");
+      }
+    }
+    const [stored, workspaces, projects] = await unlessStopped(
+      Promise.all([
+        options.agentStorage.list(),
+        options.workspaces.list(),
+        options.projects.list(),
+      ]),
+      reportStop,
+    );
     return readStorageReport({
       paseoHome,
       hostId,
@@ -324,7 +330,7 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
       extraThreads: [...stored.map(placeOfThread), ...loaded()],
       idleDays: targetIdleDays,
       measure,
-      stop: AbortSignal.any(signals),
+      stop: reportStop,
       now: now(),
     });
   }
@@ -457,13 +463,13 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
     const seenMatchedPaths = new Set<string>();
 
     for (const rawPath of input.paths) {
-      const targetPath = rawPath.trim();
-      if (!targetPath || seenRequested.some((existing) => samePaths(existing, targetPath))) {
+      // Preserve exact path bytes (including significant leading/trailing whitespace).
+      if (!rawPath || seenRequested.some((existing) => samePaths(existing, rawPath))) {
         continue;
       }
-      seenRequested.push(targetPath);
+      seenRequested.push(rawPath);
       const result = await removeOneSelected(
-        targetPath,
+        rawPath,
         repositories,
         surroundings,
         targetIdleDays,
@@ -506,13 +512,15 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
     report: (reportOptions) => buildReport(reportOptions),
     removeSelected: (removeOptions) => enqueue(() => removeSelectedWorktrees(removeOptions)),
     start() {
-      if (stop.aborted || timer) return;
+      if (stop.aborted || started) return;
+      started = true;
       runQuietly(async () => {
         await removals.recover({ halfDeleted: enabled });
         return [];
       });
-      if (!enabled) return;
+      // Always track terminal usage so recently closed terminals stay protected in manual cleanup.
       unsubscribe = options.terminals.subscribeTerminalsChanged(({ cwd }) => void seeTerminal(cwd));
+      if (!enabled) return;
       timer = setInterval(() => runQuietly(lookAtAll), LOOK_EVERY_MS);
       timer.unref();
     },

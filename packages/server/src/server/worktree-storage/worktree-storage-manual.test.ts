@@ -327,4 +327,167 @@ describe("manual worktree storage report and owner-selected removal", () => {
       },
     ]);
   });
+
+  it("preserves exact trailing-whitespace paths without removing sibling worktrees", async () => {
+    const env = await setupRepo();
+    const plainWt = join(env.root, "wt-space");
+    const trailingWt = join(env.root, "wt-space ");
+    for (const [branch, target] of [
+      ["feat/space-plain", plainWt],
+      ["feat/space-trailing", trailingWt],
+    ] as const) {
+      git(env.main, "worktree", "add", "-b", branch, target, "origin/main");
+      await writePaseoWorktreeMetadata(target, { baseRefName: "main", madeBy: HOST_ID });
+      await lockVorteoWorktree(env.main, target);
+    }
+
+    const futureNow = Date.now() + 14 * DAY_MS;
+    const service = openMergedWorktrees({
+      idleDays: null,
+      paseoHome: env.paseoHome,
+      hostId: HOST_ID,
+      projects: {
+        list: async () => [
+          {
+            projectId: "proj-1",
+            kind: "git" as const,
+            rootPath: env.main,
+            name: "repo",
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+        loadedCleanly: async () => true,
+      },
+      workspaces: { list: async () => [], loadedCleanly: async () => true },
+      workspaceLock: createWorkspaceLifecycleLock(),
+      agentStorage: { list: async () => [] },
+      agentManager: { listAgents: () => [] as never, isRestartDraining: () => false },
+      terminals: {
+        listDirectories: () => [],
+        getUnavailableError: () => null,
+        subscribeTerminalsChanged: () => () => {},
+      },
+      onRemoved: () => {},
+      logger: pino({ level: "silent" }),
+      now: () => futureNow,
+    });
+
+    try {
+      const outcome = await service.removeSelected({ paths: [trailingWt], idleDays: 7 });
+      expect(outcome).toEqual({
+        kind: "done",
+        results: [{ path: trailingWt, removed: true, keptBecause: null, reason: null }],
+      });
+      expect(existsSync(trailingWt)).toBe(false);
+      expect(existsSync(plainWt)).toBe(true);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("tracks recently closed terminals even while automatic cleanup is disabled", async () => {
+    const env = await setupRepo();
+    let currentNow = Date.now() + 14 * DAY_MS;
+    let notifyTerminal: ((event: { cwd: string }) => void) | null = null;
+
+    const service = openMergedWorktrees({
+      idleDays: null,
+      paseoHome: env.paseoHome,
+      hostId: HOST_ID,
+      projects: {
+        list: async () => [
+          {
+            projectId: "proj-1",
+            kind: "git" as const,
+            rootPath: env.main,
+            name: "repo",
+            createdAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+        loadedCleanly: async () => true,
+      },
+      workspaces: { list: async () => [], loadedCleanly: async () => true },
+      workspaceLock: createWorkspaceLifecycleLock(),
+      agentStorage: { list: async () => [] },
+      agentManager: { listAgents: () => [] as never, isRestartDraining: () => false },
+      terminals: {
+        listDirectories: () => [],
+        getUnavailableError: () => null,
+        subscribeTerminalsChanged: (listener) => {
+          notifyTerminal = listener;
+          return () => {
+            notifyTerminal = null;
+          };
+        },
+      },
+      onRemoved: () => {},
+      logger: pino({ level: "silent" }),
+      now: () => currentNow,
+    });
+
+    try {
+      service.start();
+      expect(notifyTerminal).not.toBeNull();
+      // Simulate terminal activity 1 day ago (now closed, so listDirectories is empty).
+      currentNow -= DAY_MS;
+      notifyTerminal!({ cwd: env.mergedWt });
+      // Allow the fire-and-forget terminal-use timestamp write to flush.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      currentNow += DAY_MS;
+
+      const report = await service.report({ measure: false, idleDays: 7 });
+      expect(report.worktrees.find((w) => w.path === env.mergedWt)?.keptBecause).toBe(
+        "recently-used",
+      );
+      const outcome = await service.removeSelected({ paths: [env.mergedWt], idleDays: 7 });
+      expect(outcome).toEqual({
+        kind: "done",
+        results: [
+          {
+            path: env.mergedWt,
+            removed: false,
+            keptBecause: "recently-used",
+            reason: expect.any(String),
+          },
+        ],
+      });
+      expect(existsSync(env.mergedWt)).toBe(true);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("cancels report() immediately during initial registry and agent reads", async () => {
+    const env = await setupRepo();
+    const never = new Promise<never>(() => {});
+    const service = openMergedWorktrees({
+      idleDays: null,
+      paseoHome: env.paseoHome,
+      hostId: HOST_ID,
+      projects: { list: async () => [], loadedCleanly: async () => true },
+      workspaces: { list: async () => [], loadedCleanly: async () => true },
+      workspaceLock: createWorkspaceLifecycleLock(),
+      agentStorage: { list: () => never },
+      agentManager: { listAgents: () => [] as never, isRestartDraining: () => false },
+      terminals: {
+        listDirectories: () => [],
+        getUnavailableError: () => null,
+        subscribeTerminalsChanged: () => () => {},
+      },
+      onRemoved: () => {},
+      logger: pino({ level: "silent" }),
+    });
+
+    try {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new Error("cancelled by caller")), 20);
+      await expect(
+        service.report({ measure: false, idleDays: 7, stop: controller.signal }),
+      ).rejects.toThrow("Stopped");
+    } finally {
+      await service.stop();
+    }
+  });
 });

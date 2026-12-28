@@ -9532,32 +9532,41 @@ test("only the owner's own app may inspect or manually delete worktree storage",
     return (targetedMessages[0].message as { payload: unknown }).payload;
   };
 
-  const reportReq = {
+  const reportReq = SessionInboundMessageSchema.parse({
     type: "worktree.storage.report.request",
     requestId: "r-1",
     measure: false,
     idleDays: 7,
-  } as const;
-  const removeReq = {
+  });
+  const removeReq = SessionInboundMessageSchema.parse({
     type: "worktree.storage.remove.request",
     requestId: "r-2",
     paths: ["/tmp/wt-a"],
     idleDays: 7,
-    acknowledged: true as const,
-  };
+    acknowledged: true,
+  });
+  const unconfirmedRemoveReq = SessionInboundMessageSchema.parse({
+    type: "worktree.storage.remove.request",
+    requestId: "r-3",
+    paths: ["/tmp/wt-a"],
+    idleDays: 7,
+    acknowledged: false,
+  });
 
   expect(await ask(localProgram, reportReq)).toMatchObject({ code: "owner_only", report: null });
   expect(await ask(localProgram, removeReq)).toMatchObject({ code: "owner_only", results: [] });
-  expect(
-    await ask(localProgram, { ...removeReq, acknowledged: false as unknown as true }),
-  ).toMatchObject({ code: "owner_only", results: [] });
+  expect(await ask(localProgram, unconfirmedRemoveReq)).toMatchObject({
+    code: "owner_only",
+    results: [],
+  });
   expect(report).not.toHaveBeenCalled();
   expect(removeSelected).not.toHaveBeenCalled();
 
   expect(await ask(ownerApp, reportReq)).toMatchObject({ code: null, error: null });
-  expect(
-    await ask(ownerApp, { ...removeReq, acknowledged: false as unknown as true }),
-  ).toMatchObject({ code: "refused", results: [] });
+  expect(await ask(ownerApp, unconfirmedRemoveReq)).toMatchObject({
+    code: "refused",
+    results: [],
+  });
   expect(removeSelected).not.toHaveBeenCalled();
 
   expect(await ask(ownerApp, removeReq)).toMatchObject({

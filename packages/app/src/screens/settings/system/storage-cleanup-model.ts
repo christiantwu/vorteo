@@ -6,6 +6,8 @@ import type {
 } from "@getpaseo/protocol/worktree-storage";
 
 export const IDLE_DAY_PRESETS = [0, 3, 7, 30] as const;
+/** Matches the protocol ceiling on `worktree.storage.remove.request.paths`. */
+export const MAX_MANUAL_REMOVE_PATHS = 200;
 
 export interface KeptWorktreeGroup {
   reason: string;
@@ -158,9 +160,47 @@ export function reconcileWorktreeSelection(
   const allowed = new Set(removable.map((entry) => entry.path));
   const next = new Set<string>();
   for (const path of selected) {
-    if (allowed.has(path)) next.add(path);
+    if (allowed.has(path)) {
+      next.add(path);
+      if (next.size >= MAX_MANUAL_REMOVE_PATHS) break;
+    }
   }
   return next;
+}
+
+/** Selects up to the protocol batch limit (200) of removable worktrees. */
+export function selectRemovableBatch(removable: readonly WorktreeStorageEntry[]): Set<string> {
+  return new Set(removable.slice(0, MAX_MANUAL_REMOVE_PATHS).map((entry) => entry.path));
+}
+
+/** Toggles one path in the selection while enforcing the 200-path protocol batch limit. */
+export function toggleWorktreeSelection(selected: ReadonlySet<string>, path: string): Set<string> {
+  const next = new Set(selected);
+  if (next.has(path)) {
+    next.delete(path);
+    return next;
+  }
+  if (next.size >= MAX_MANUAL_REMOVE_PATHS) return next;
+  next.add(path);
+  return next;
+}
+
+/**
+ * Returns true only when the displayed report still belongs to the currently selected Host and
+ * matches the currently chosen idle-days rule.
+ */
+export function isStorageReportCurrent(input: {
+  reportHostId: string | null;
+  currentHostId: string | null;
+  reportIdleDays: number | null;
+  selectedIdleDays: number;
+}): boolean {
+  return (
+    input.reportHostId !== null &&
+    input.currentHostId !== null &&
+    input.reportHostId === input.currentHostId &&
+    input.reportIdleDays === input.selectedIdleDays
+  );
 }
 
 export function summarizeRemoveResults(

@@ -1660,7 +1660,7 @@ export class Session {
     this.worktreeStorageSession = new WorktreeStorageSession({
       storage: options.worktreeStorage,
       reply: (message) => this.delivery.reply(message),
-      isOwnerApp: () => this.canUseGraphRuns(this.delivery.currentSource),
+      isOwnerApp: () => this.canUseWorktreeStorage(this.delivery.currentSource),
       logger: this.sessionLogger,
     });
     this.agentConfigSession = new AgentConfigSession({
@@ -10192,6 +10192,14 @@ export class Session {
    * to a daemon without a password may not.
    */
   canUseGraphRuns(source: object | undefined): boolean {
+    return this.isOwnerApp(source);
+  }
+
+  /**
+   * Manual worktree storage inspection and deletion stays strictly on the password-authenticated
+   * owner app predicate, independent of graph-run access expansion.
+   */
+  canUseWorktreeStorage(source: object | undefined): boolean {
     return this.isOwnerApp(source);
   }
 
