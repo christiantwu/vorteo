@@ -45,12 +45,14 @@ import { clearQuestionFocusRequest, useQuestionFocusRequest } from "./focus-requ
 import { ApprovalItem } from "./approval-item";
 import {
   buildGlobalQuestionList,
+  collectGlobalAnsweredQuestions,
   collectGlobalOpenQuestions,
   collectThreadApprovals,
   collectThreadQuestions,
   globalListSummary,
   isPostponedMember,
   nextGlobalMember,
+  type GlobalAnsweredQuestions,
   type GlobalListItem,
   type GlobalOpenQuestion,
   type StandaloneQuestionItem,
@@ -694,6 +696,35 @@ function useGlobalQuestionList(
   return { list, views, entries, ...globalListSummary(list), next, overlay };
 }
 
+const EMPTY_GLOBAL_ANSWERED: GlobalAnsweredQuestions = {
+  answered: [],
+  origins: new Map(),
+  serverIds: new Map(),
+};
+
+/** Every thread's answered questions across connected hosts, collected only while the modal is open. */
+function useGlobalAnsweredQuestions(enabled: boolean): GlobalAnsweredQuestions {
+  const sources = useSessionStore(useShallow(selectQuestionSources));
+  const hosts = useHosts();
+  const pending = usePendingArchiveState();
+  return useMemo(() => {
+    if (!enabled) return EMPTY_GLOBAL_ANSWERED;
+    const labels = new Map(hosts.map((host) => [host.serverId, host.label]));
+    const inputs: QuestionHostInput[] = [];
+    for (let index = 0; index < sources.length; index += 3) {
+      const serverId = sources[index] as string;
+      inputs.push({
+        serverId,
+        hostLabel: labels.get(serverId) ?? serverId,
+        agents: (sources[index + 1] as HostSession["agents"]).values(),
+        workspaces: sources[index + 2] as HostSession["workspaces"],
+        pendingArchive: selectPendingArchiveAgentIds(pending, serverId),
+      });
+    }
+    return collectGlobalAnsweredQuestions(inputs);
+  }, [enabled, hosts, pending, sources]);
+}
+
 /** The All open questions modal over the global list, optionally opened on one question. */
 function GlobalOpenQuestionsModal({
   threads,
@@ -715,6 +746,7 @@ function GlobalOpenQuestionsModal({
     onBeforeNavigate?.();
   }, [onBeforeNavigate, onClose]);
   const { entries, overlay } = useGlobalQuestionList(threads, approvals, beforeModalNavigate);
+  const { answered, origins, serverIds } = useGlobalAnsweredQuestions(visible);
   return (
     <ExpandedOpenQuestionsModal
       visible={visible}
@@ -722,7 +754,11 @@ function GlobalOpenQuestionsModal({
       title="All open questions"
       compactTitle="All questions"
       entries={entries}
+      answered={answered}
+      answeredOrigins={origins}
+      answeredServerIds={serverIds}
       postponedOpen={false}
+      answeredOpen={false}
       leadingContent={overlay}
       initialFocusedKey={initialFocusedKey}
       testID="global-open-questions-modal"
@@ -837,6 +873,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
         actions={headerActions}
         onRowPress={openModal}
         modalOnly={!docked && (touch || isCompact)}
+        gridStackable
         gridState={gridState}
         testID="global-open-questions-card"
       >

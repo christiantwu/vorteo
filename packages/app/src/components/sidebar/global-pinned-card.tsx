@@ -11,7 +11,7 @@ import type { SidebarWorkspaceEntry } from "@/hooks/sidebar-workspaces-view-mode
 import { usePinnedSidebarThreads, type PinnedSidebarThread } from "@/hooks/use-sidebar-thread-pins";
 import { useSidebarFolderStore } from "@/sidebar-folders/store";
 import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
-import { GlobalCard } from "./global-card-shell";
+import { GlobalCard, useIsGlobalSectionExpanded } from "./global-card-shell";
 import { foldersBesideWorkspaces } from "./pinned-groups";
 import { PinnedGroups } from "./pinned-rows";
 import { useOptionalSidebarModel } from "./sidebar-model";
@@ -117,6 +117,8 @@ const PinnedCard = memo(function PinnedCard({
 }: PinnedCardProps) {
   const { t } = useTranslation();
   const sidebarInset = useContext(SidebarInsetContext);
+  const questionsExpanded = useIsGlobalSectionExpanded("globalQuestions");
+  const previewsExpanded = useIsGlobalSectionExpanded("globalPreviews");
   const listStyle = useMemo(
     () => [styles.list, inlineUnistylesStyle({ paddingHorizontal: sidebarInset })],
     [sidebarInset],
@@ -136,7 +138,7 @@ const PinnedCard = memo(function PinnedCard({
         count={count}
         countLabel={`${count} pinned ${count === 1 ? "item" : "items"}`}
         hideCount
-        gridStackable={!aboveList}
+        gridStackable={!aboveList && !questionsExpanded && !previewsExpanded}
         testID="global-pinned-card"
       >
         <View style={listStyle} testID="global-pinned-list">

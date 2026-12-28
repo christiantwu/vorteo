@@ -250,7 +250,9 @@ for (const [label, width, height] of [
       // The route reveals its agent once the workspace loads, which closes a sidebar opened earlier.
       await expectComposerVisible(page, { timeout: 30_000 });
       if (width < 768) await openMobileAgentSidebar(page);
-      const card = page.getByTestId("global-open-questions-card");
+      const card = page
+        .getByTestId("global-open-questions-card")
+        .or(page.getByTestId("global-open-questions-card-grid-row"));
       await expect(card).toBeVisible();
       await expect(page.getByTestId("global-open-questions-card-count")).toHaveText("2");
       // Quotas moved into the footer row, so they no longer compete for an open section.
@@ -265,7 +267,10 @@ for (const [label, width, height] of [
         }
         await page.screenshot({ path: info.outputPath(`global-open-questions-${label}.png`) });
 
-        await page.getByTestId("global-open-questions-card-open-all").click();
+        const openAll = page
+          .getByTestId("global-open-questions-card-open-all")
+          .or(page.getByTestId("global-open-questions-card-grid-row"));
+        await openAll.click();
         await page.getByTestId(`modal-open-question-send-${asks[1]!.id}`).click();
         await expect(
           page.getByTestId(`modal-open-question-send-${asks[1]!.id}`),
@@ -283,9 +288,9 @@ for (const [label, width, height] of [
           })
           .toBe(true);
 
-        await page.getByTestId("global-open-questions-card-open-all").click();
+        await openAll.click();
         await page.getByTestId(`modal-open-question-send-${asks[0]!.id}`).click();
-        await expect(page.getByTestId("global-open-questions-card")).not.toBeAttached();
+        await expect(card).not.toBeAttached();
       } else {
         // Each waiting question is one sidebar row.
         for (const ask of asks) {

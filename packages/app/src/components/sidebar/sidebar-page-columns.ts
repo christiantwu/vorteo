@@ -54,15 +54,15 @@ export function sidebarPageCountsFit({ width, inset, fontSize, titles }: PageLin
 
 /**
  * Chrome for a collapsed Questions tile: left inset + icon + tight gap (28px at `inset: 2`) plus
- * the two full-height inline buttons (32px chevron + 32px expand-all on desktop) with zero right
- * padding (`paddingRight: 0`).
+ * the single inline chevron on desktop (32px). On touch, collapsed Questions is modal-only and has
+ * no inline button; the zoom full-screen button is omitted on standard themes.
  */
 const QUESTIONS_CELL_CHROME = 28;
-const QUESTIONS_ACTIONS_DESKTOP = 64;
-const QUESTIONS_ACTIONS_TOUCH = 88;
+const QUESTIONS_ACTIONS_DESKTOP = 32;
+const QUESTIONS_ACTIONS_TOUCH = 0;
 
 /**
- * Whether a collapsed Questions cell fits its title and both inline buttons inside one column of
+ * Whether a collapsed Questions cell fits its title and inline control inside one column of
  * `columns`. When false, Questions takes a full row in the grid so its title is never clipped.
  */
 export function sidebarQuestionsFitsCell(input: {

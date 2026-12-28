@@ -34,7 +34,7 @@ import { CAN_HOVER, hoverGroup, hoverSurface } from "@/styles/hover";
 import { LIST_ROW_HEIGHT, LIST_ROW_TOUCH_HEIGHT } from "@/styles/list-row-metrics";
 import { useVortonTouch } from "@/vorton-touch";
 import { sidebarContainerRowStyles } from "./container-row";
-import { SIDEBAR_ROW_INSET } from "./indent";
+import { SIDEBAR_INDENT_UNIT, SIDEBAR_ROW_INSET } from "./indent";
 import { SidebarLeadingSlot } from "./leading-slot";
 import { SidebarInsetContext, SidebarSectionRule } from "./sidebar-separator";
 import { SidebarRowFullHeightActions } from "./trailing-actions";
@@ -75,10 +75,11 @@ export function questionsDefaultExpandHoverStyle(theme: {
   };
 }
 
-export type CollapsedGridCardKind = "globalPinned" | "globalQuestions";
+export type CollapsedGridCardKind = "globalQuestions" | "globalPreviews" | "globalPinned";
 export const COLLAPSED_GRID_CARD_ORDER: readonly CollapsedGridCardKind[] = [
-  "globalPinned",
   "globalQuestions",
+  "globalPreviews",
+  "globalPinned",
 ];
 
 export interface CollapsedGridCardEntry {
@@ -200,11 +201,23 @@ export type GlobalCardKind =
   | "globalQuota";
 export const GLOBAL_CARD_KINDS: readonly GlobalCardKind[] = [
   "globalSystem",
+  "globalQuestions",
+  "globalPreviews",
+  "globalPinned",
+  "globalQuota",
+];
+const DOCKED_GLOBAL_CARD_KINDS: readonly GlobalCardKind[] = [
+  "globalSystem",
   "globalPinned",
   "globalPreviews",
   "globalQuestions",
   "globalQuota",
 ];
+
+/** Visual section order: standard themes place Questions above Pinned; docked (Strata) keeps its order. */
+export function globalCardKinds(docked: boolean): readonly GlobalCardKind[] {
+  return docked ? DOCKED_GLOBAL_CARD_KINDS : GLOBAL_CARD_KINDS;
+}
 
 /** Below this height, one card opens at a time so the workspace list keeps its room. */
 const EXCLUSIVE_HEIGHT = 720;
@@ -261,6 +274,7 @@ export function isSectionExpanded(
   exclusive: boolean,
   shown: ReadonlySet<GlobalCardKind>,
   nonExpandable?: ReadonlySet<GlobalCardKind>,
+  order: readonly GlobalCardKind[] = GLOBAL_CARD_KINDS,
 ): boolean {
   if (nonExpandable?.has(kind)) return false;
   const open = (card: GlobalCardKind) =>
@@ -270,9 +284,7 @@ export function isSectionExpanded(
   // Choices saved on a taller screen may leave several open; the first in order wins here.
   return (
     !exclusive ||
-    GLOBAL_CARD_KINDS.slice(0, GLOBAL_CARD_KINDS.indexOf(kind)).every(
-      (card) => !shown.has(card) || !open(card),
-    )
+    order.slice(0, order.indexOf(kind)).every((card) => !shown.has(card) || !open(card))
   );
 }
 
@@ -307,15 +319,28 @@ export function reportGlobalCardsPresence(reporter: string, presence: GlobalCard
   useGlobalCardsPresence.setState([...presenceReports.values()].at(-1) ?? NOTHING_SHOWN);
 }
 
+/** Whether another sibling global section (such as Questions) is currently shown and expanded. */
+export function useIsGlobalSectionExpanded(kind: GlobalCardKind): boolean {
+  const docked = useIsDockedChrome();
+  const order = globalCardKinds(docked);
+  const { exclusive, shown, nonExpandable } = useContext(GlobalCardLayoutContext);
+  return usePanelStore(
+    (state) =>
+      shown.has(kind) && isSectionExpanded(state, kind, exclusive, shown, nonExpandable, order),
+  );
+}
+
 /** The device remembers each card's state; small screens close the others when one opens. */
 export function useGlobalCardDisclosure(kind: GlobalCardKind) {
+  const docked = useIsDockedChrome();
+  const order = globalCardKinds(docked);
   const { exclusive, shown, setShown, nonExpandable } = useContext(GlobalCardLayoutContext);
   useLayoutEffect(() => {
     setShown(kind, true);
     return () => setShown(kind, false);
   }, [kind, setShown]);
   const expanded = usePanelStore((state) =>
-    isSectionExpanded(state, kind, exclusive, shown, nonExpandable),
+    isSectionExpanded(state, kind, exclusive, shown, nonExpandable, order),
   );
   const toggle = useCallback(() => {
     if (expanded) usePanelStore.getState().setSupportingCardExpanded(kind, false, "sidebar");
@@ -381,7 +406,10 @@ function useCollapsedGridRegistration(input: {
     testID,
   } = input;
   const reporter = useId();
-  const gridKind = kind === "globalPinned" || kind === "globalQuestions" ? kind : null;
+  const gridKind =
+    kind === "globalPinned" || kind === "globalQuestions" || kind === "globalPreviews"
+      ? kind
+      : null;
   const stacked = Boolean(enabled && gridKind);
   useLayoutEffect(() => {
     if (!gridKind) return;
@@ -632,8 +660,9 @@ function hasScrollingPredecessor(
   kind: GlobalCardKind,
   shown: ReadonlySet<GlobalCardKind>,
   scrolling: ReadonlySet<GlobalCardKind>,
+  order: readonly GlobalCardKind[],
 ): boolean {
-  const shownOrdered = GLOBAL_CARD_KINDS.filter((candidate) => shown.has(candidate));
+  const shownOrdered = order.filter((candidate) => shown.has(candidate));
   const position = shownOrdered.indexOf(kind);
   const previousKind = position > 0 ? shownOrdered[position - 1] : undefined;
   return previousKind !== undefined && scrolling.has(previousKind);
@@ -825,7 +854,12 @@ export function GlobalCard({
   const layout = useContext(GlobalCardLayoutContext);
   const sidebarHeight = useContext(SidebarHeightContext);
   // Draw a top cut line only when the global section directly above this one is scrolling.
-  const showTopCutLine = hasScrollingPredecessor(kind, layout.shown, layout.scrolling);
+  const showTopCutLine = hasScrollingPredecessor(
+    kind,
+    layout.shown,
+    layout.scrolling,
+    globalCardKinds(docked),
+  );
   const { height: windowHeight } = useWindowDimensions();
   const dragged = useDraggedCardHeight(testID);
   const [bodyHeight, setBodyHeight] = useState(0);
@@ -993,6 +1027,7 @@ function SectionBody({
   children: ReactNode;
 }) {
   const sidebarInset = useContext(SidebarInsetContext);
+  const docked = useIsDockedChrome();
   const scrollStyle = useMemo(
     () => [style, styles.flushScroll, inlineUnistylesStyle({ marginHorizontal: -sidebarInset })],
     [sidebarInset, style],
@@ -1000,6 +1035,7 @@ function SectionBody({
   return (
     <ScrollView
       style={scrollStyle}
+      contentContainerStyle={!docked ? styles.bodyIndented : undefined}
       onLayout={onLayout}
       onContentSizeChange={onContentSizeChange}
       nestedScrollEnabled
@@ -1107,6 +1143,7 @@ const styles = StyleSheet.create((theme) => ({
     flexShrink: 0,
   },
   flushScroll: { flexShrink: 1, minHeight: 0 },
+  bodyIndented: { paddingLeft: SIDEBAR_INDENT_UNIT },
   // Room for the resize grip under the section it sizes.
   gripSlot: { height: 8, flexShrink: 0 },
 }));

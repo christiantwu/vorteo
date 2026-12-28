@@ -401,15 +401,44 @@ test("renders Pinned as a collapsible top section matching History, Schedules, a
     ),
   ).toBeLessThanOrEqual(1);
 
-  // Collapsing Pinned stacks it into the top page grid; clicking its grid cell re-expands it below.
+  // Questions sits above Pinned in the sidebar. While Questions is expanded, collapsing Pinned
+  // keeps it in place below Questions instead of jumping above it into the top grid.
+  const questionsCard = page.getByTestId("global-open-questions-card").element();
+  const pinnedCard = page.getByTestId("global-pinned-card").element();
+  expect(
+    Boolean(questionsCard.compareDocumentPosition(pinnedCard) & Node.DOCUMENT_POSITION_FOLLOWING),
+  ).toBe(true);
+
   const toggle = page.getByTestId("global-pinned-card-toggle");
   await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
   await toggle.click();
-  const gridRow = page.getByTestId("global-pinned-card-grid-row");
-  await expect.element(gridRow).toBeVisible();
-  await expect.element(gridRow).toHaveAttribute("aria-expanded", "false");
-  expect(page.getByTestId("global-pinned-card-body").query()).toBeNull();
-  await gridRow.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(page.getByTestId("global-pinned-card-grid-row").query()).toBeNull();
+  expect(
+    Boolean(
+      page
+        .getByTestId("global-open-questions-card")
+        .element()
+        .compareDocumentPosition(page.getByTestId("global-pinned-card").element()) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+  ).toBe(true);
+
+  // When Questions is also collapsed, both stack into the top grid with Questions before Pinned
+  // so Pinned can nest beside Questions when the grid has room.
+  await page.getByTestId("global-open-questions-card-toggle").click();
+  const questionsGridRow = page.getByTestId("global-open-questions-card-grid-row");
+  const pinnedGridRow = page.getByTestId("global-pinned-card-grid-row");
+  await expect.element(questionsGridRow).toBeVisible();
+  await expect.element(pinnedGridRow).toBeVisible();
+  expect(
+    Boolean(
+      questionsGridRow.element().compareDocumentPosition(pinnedGridRow.element()) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+  ).toBe(true);
+
+  await pinnedGridRow.click();
   await expect
     .element(page.getByTestId("global-pinned-card-toggle"))
     .toHaveAttribute("aria-expanded", "true");
