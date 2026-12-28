@@ -132,7 +132,7 @@ accept only reordering inside the source pane.
 
 Cmd+E shows or hides Explorer without changing its selected view. Checkout-bound Files/Changes
 retain their selection across visibility toggles; they do not create a compact workspace pane.
-Below 600 points, workspace detail tiles open Files, Changes and available pull requests as sheets; the top toolbar omits the Explorer button. The legacy overlay remains for checkout-only navigation without a workspace. At 600 points and above Explorer reserves width beside the workspace. Native docking keeps its touch resize handle. Full workspace splits
+Below 640 points, workspace detail tiles open Files, Changes and available pull requests as sheets; the top toolbar omits the Explorer button. The legacy overlay remains for checkout-only navigation without a workspace. At 640 points and above Explorer reserves width beside the workspace. Native docking keeps its touch resize handle. Full workspace splits
 remain a separate web-only capability.
 
 The dock reserves at least 240 points and the workspace 360. Upstream yields app navigation when

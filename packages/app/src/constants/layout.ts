@@ -17,7 +17,7 @@ export const HEADER_TOP_PADDING_MOBILE = 3;
 
 // Measured composer width; independent of the window's compact/wide breakpoint.
 export const COMPACT_CONTENT_WIDTH = 500;
-export const COMPACT_FORM_FACTOR_WIDTH = 500;
+export const COMPACT_FORM_FACTOR_WIDTH = 640;
 
 // Settings navigation keeps its own width, narrower than the workspace sidebar's default: its
 // labels are short. Both targets must fit before Settings shares width with app navigation.
@@ -39,7 +39,7 @@ export {
   getIsElectronMac as getIsElectronRuntimeMac,
 } from "./platform";
 
-/** Below md (600 points), sidebars overlay the workspace; wider layouts can dock them. */
+/** Below md (640 points), sidebars overlay the workspace; wider layouts can dock them. */
 export function isCompactBreakpoint(breakpoint: string | undefined): boolean {
   return breakpoint === "xs" || breakpoint === "sm";
 }

@@ -141,7 +141,7 @@ function isStyleFactory<T>(styles: T | StyleFactory<T>): styles is StyleFactory<
 const BREAKPOINTS: [string, number][] = [
   ["xl", 1200],
   ["lg", 992],
-  ["md", 600],
+  ["md", 640],
   ["sm", 576],
   ["xs", 0],
 ];

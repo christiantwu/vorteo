@@ -39,8 +39,8 @@ const successMapping = (theme: Theme) => ({ color: theme.colors.palette.green[50
  * A pointer aims; a thumb lands, so the row is sized by what is driving it. The split is on
  * breakpoint rather than on `presentation`, because the compact popover — what `compactMode`
  * defaults to — is worked with a thumb just as a sheet is, and would keep the desktop height if
- * the sheet were the thing being asked about. The rows turn over at `md`, 600 wide; the
- * popover/sheet choice is `useIsCompactFormFactor`'s and turns over at 500.
+ * the sheet were the thing being asked about. Both the rows (`md`) and the popover/sheet choice
+ * (`useIsCompactFormFactor`) turn over at 640 wide.
  *
  * On desktop the number is exactly the content: 18 line + 8 padding + 2 border. Leave the text's
  * `lineHeight` to the platform and the content outgrows `minHeight`, which then does nothing and
