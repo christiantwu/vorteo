@@ -31,7 +31,11 @@ import {
   type LabHostRestartState,
   type LabUpdatePorts,
 } from "./lab-self-update.js";
-import { createLabSelfUpdateRuntime, runLogged } from "./lab-self-update-runtime.js";
+import {
+  createLabSelfUpdateRuntime,
+  pruneLabReleases,
+  runLogged,
+} from "./lab-self-update-runtime.js";
 import { InstallationManagement } from "./management.js";
 import { changeMaintenanceDelegation, maintenanceDelegationStatus } from "./owner-delegation.js";
 import { InstallationRestarts, type RestartExecutor } from "./restarts.js";
@@ -1048,4 +1052,54 @@ test("refreshHostCompanions runs after hostServiceRestartedAt is persisted and n
   expect(hostStep?.detail).toContain("simulated companion refresh error");
   // Coordinator step proceeds cleanly without restarting the Host a second time.
   expect(current?.steps.find((step) => step.name === "coordinator")?.status).toBe("running");
+});
+
+test("pruneLabReleases keeps a live session host release and skips pruning if verification fails", async () => {
+  const releasesDir = path.join(directory, "releases");
+  mkdirSync(releasesDir, { recursive: true });
+  const hostLink = path.join(releasesDir, "host-current");
+  const names = [
+    "lab-20261228T010000Z-11111111",
+    "lab-20261228T020000Z-22222222",
+    "lab-20261228T030000Z-33333333",
+    "lab-20261228T040000Z-44444444",
+    "lab-20261228T050000Z-55555555",
+  ];
+  const created = names.map((name) => {
+    const dir = path.join(releasesDir, name);
+    mkdirSync(dir, { recursive: true });
+    return realpathSync(dir);
+  });
+  // Fail-closed: if the live session host release cannot be verified, nothing is removed.
+  const removedOnError: string[] = [];
+  await expect(
+    pruneLabReleases({
+      hostLink,
+      keep: [created[4]!],
+      sessionHostHome: "/fixture/home",
+      readSessionHost: async () => {
+        throw new Error("lock unreadable");
+      },
+      removeRelease: async (dir) => {
+        removedOnError.push(dir);
+      },
+    }),
+  ).resolves.toBe(false);
+  expect(removedOnError).toEqual([]);
+
+  // With a live session host on the oldest release, only the second-oldest release is pruned.
+  const removed: string[] = [];
+  await expect(
+    pruneLabReleases({
+      hostLink,
+      keep: [created[4]!],
+      sessionHostHome: "/fixture/home",
+      readSessionHost: async () => created[0]!,
+      removeRelease: async (dir) => {
+        removed.push(dir);
+      },
+    }),
+  ).resolves.toBe(true);
+  expect(removed).not.toContain(created[0]!);
+  expect(removed.length).toBe(1);
 });

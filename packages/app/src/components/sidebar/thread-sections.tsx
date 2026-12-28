@@ -173,7 +173,8 @@ export function ThreadSectionHeading({ inline = true }: { inline?: boolean } = {
           options={options}
           value={open}
           onValueChange={showThreadSection}
-          size={touch ? "md" : "sm"}
+          size="sm"
+          compactTouch={touch}
           accessibilityLabel="Threads"
           testID="thread-section-choice"
         />

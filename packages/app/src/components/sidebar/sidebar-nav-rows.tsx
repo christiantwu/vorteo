@@ -297,9 +297,11 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
       ) : null,
     [canExpandInline, chevronStyle, docked, entry.testID, entry.title, handleExpandInline],
   );
+  // Standard themes omit the zoom full-screen button on the sidebar Questions row because tapping
+  // the row itself opens the full-screen Questions modal; Strata (docked) keeps it.
   const expandAllButton = useMemo(
     () =>
-      isQuestions ? (
+      docked && isQuestions ? (
         <Tooltip enabledOnDesktop enabledOnMobile={false}>
           <TooltipTrigger asChild>
             <PressHighlight
@@ -310,11 +312,7 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
               testID={`${entry.testID}-expand-grid`}
             >
               {isWeb ? (
-                <Maximize2
-                  size={docked ? 14 : SIDEBAR_UNIFIED_TRAILING_SIZE}
-                  strokeWidth={docked ? undefined : SIDEBAR_UNIFIED_ICON_STROKE}
-                  color="currentColor"
-                />
+                <Maximize2 size={14} color="currentColor" />
               ) : (
                 <ThemedMaximize uniProps={expandIconProps} />
               )}
@@ -355,10 +353,11 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
       trailing={fullRowCounts}
       persistentTrailing={expandAllButton}
       cellTrailing={expandAllButton}
-      hoverGroupName={isQuestions ? QUESTIONS_ROW_HOVER_GROUP : undefined}
+      hoverGroupName={docked && isQuestions ? QUESTIONS_ROW_HOVER_GROUP : undefined}
       fullWidth={isQuestions && !questionsFitsCell}
       total={entry.count}
-      state={entry.state ?? null}
+      // Questions draws its own count bubble and status dot inside `entry.icon`.
+      state={isQuestions ? null : (entry.state ?? null)}
     />
   );
 }

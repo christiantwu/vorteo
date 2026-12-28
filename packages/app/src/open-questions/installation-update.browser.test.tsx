@@ -2,6 +2,7 @@ import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
+import { useCollapsedGridCards } from "@/components/sidebar/global-card-shell";
 import { SidebarStatusRows } from "@/components/sidebar/status-rows";
 import { registerSettingsJump } from "@/screens/settings/settings-jump";
 
@@ -118,9 +119,29 @@ vi.mock("@/execution-installation/use-installation-upgrades", () => ({
   useInstallationUpgradeActions: () => ({ decide: { mutate: mocks.decide } }),
 }));
 
-/** The sidebar shows the update as one row; its controls are in the full view the row opens. */
+/** Questions is a tile of the sidebar's top grid, which the navigation rows draw, not the cards. */
+function QuestionsTile() {
+  const entry = useCollapsedGridCards((state) => state.entries.globalQuestions);
+  return entry ? (
+    <button type="button" data-testid={`${entry.testID}-grid-row`} onClick={entry.onPress}>
+      {entry.title}
+    </button>
+  ) : null;
+}
+
+function Sidebar({ surface }: { surface?: "phone-settings" }) {
+  return (
+    <>
+      <QuestionsTile />
+      <SidebarStatusRows surface={surface} />
+    </>
+  );
+}
+
+/** The update's controls are in the full view that the Questions tile opens. */
 async function openUpdate(kind: "question" | "progress" | "notice") {
-  await page.getByTestId(`global-installation-update-row-${kind}`).click();
+  await page.getByTestId("global-open-questions-card-grid-row").click();
+  await expect.element(page.getByTestId(`global-installation-update-${kind}`)).toBeVisible();
 }
 
 beforeEach(() => {
@@ -142,7 +163,7 @@ beforeEach(() => {
   };
 });
 
-it("lists a running install as one row with no questions, and opens status and decisions from the full view", async () => {
+it("lists a running install with no questions, and opens status and decisions from the full view", async () => {
   await page.viewport(1280, 800);
   const node = document.createElement("div");
   document.body.append(node);
@@ -150,7 +171,7 @@ it("lists a running install as one row with no questions, and opens status and d
   const jump = vi.fn();
   const unregister = registerSettingsJump(jump);
   try {
-    act(() => root.render(<SidebarStatusRows />));
+    act(() => root.render(<Sidebar />));
     // Installing restarts the Host, so nothing in the sidebar row itself decides anything.
     await expect.element(page.getByRole("button", { name: "View status" })).not.toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Install now" })).not.toBeInTheDocument();
@@ -163,7 +184,7 @@ it("lists a running install as one row with no questions, and opens status and d
 
     const status = page.getByRole("button", { name: "View status" });
     await expect.element(status).toBeVisible();
-    act(() => root.render(<SidebarStatusRows surface="phone-settings" />));
+    act(() => root.render(<Sidebar surface="phone-settings" />));
     await status.click();
     expect(jump).toHaveBeenCalledWith({
       pane: "system.overview",
@@ -206,7 +227,7 @@ it("keeps View status and Dismiss usable without a spinner on failed automatic u
   const jump = vi.fn();
   const unregister = registerSettingsJump(jump);
   try {
-    act(() => root.render(<SidebarStatusRows />));
+    act(() => root.render(<Sidebar />));
     await openUpdate("notice");
     expect(node.querySelector('[data-testid="global-installation-update-notice"]')).not.toBeNull();
     expect(node.querySelector('[data-testid="global-installation-update-rule"]')).toBeNull();
@@ -256,7 +277,7 @@ it("keeps View status and all pending upgrade decisions accessible in a narrow s
   document.body.append(node);
   const root = createRoot(node);
   try {
-    act(() => root.render(<SidebarStatusRows />));
+    act(() => root.render(<Sidebar />));
     await openUpdate("question");
     const card = node.querySelector<HTMLElement>(
       '[data-testid="global-installation-update-question"]',
@@ -290,7 +311,7 @@ it("confirms cancellation and legacy container deferral separately in a narrow s
   document.body.append(node);
   const root = createRoot(node);
   try {
-    act(() => root.render(<SidebarStatusRows />));
+    act(() => root.render(<Sidebar />));
     await openUpdate("progress");
     const cancel = page.getByRole("button", { name: "Cancel remaining steps" });
     const defer = page.getByRole("button", { name: "Defer legacy container update" });
@@ -323,7 +344,7 @@ it("offers Cancel install on a running install only when the coordinator support
   const root = createRoot(node);
   const cancel = page.getByRole("button", { name: "Cancel install" });
   try {
-    act(() => root.render(<SidebarStatusRows />));
+    act(() => root.render(<Sidebar />));
     await openUpdate("progress");
     await expect.element(page.getByRole("button", { name: "View status" })).toBeVisible();
     await expect.element(cancel).not.toBeInTheDocument();
@@ -332,7 +353,7 @@ it("offers Cancel install on a running install only when the coordinator support
       .not.toBeInTheDocument();
 
     mocks.cancelsRunning = true;
-    act(() => root.render(<SidebarStatusRows surface="phone-settings" />));
+    act(() => root.render(<Sidebar surface="phone-settings" />));
     await cancel.click();
     expect(mocks.confirm).toHaveBeenCalledOnce();
     expect(mocks.decide).not.toHaveBeenCalled();
