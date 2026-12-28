@@ -41,7 +41,10 @@ import {
 import type { ReplicaRow, ReplicaRowStore } from "./replica-cache/row-store";
 
 import { subscriptionFixture } from "./subscription-fixture";
-import { readDesktopManagedLocalCredential } from "@/desktop/daemon/local-credential";
+import {
+  readDesktopManagedLocalCredential,
+  readDesktopManagedOwnerCredential,
+} from "@/desktop/daemon/local-credential";
 import type { HostConfirmationRequest } from "./host-confirmation";
 
 it("declares the app on ordinary connections and when probing through another host (#360)", async () => {
@@ -93,6 +96,31 @@ it("requests the managed connection credential through desktop main without a we
   token = "rotated-token";
   expect(await readDesktopManagedLocalCredential(connection, invoke)).toBe("rotated-token");
   expect(requests).toEqual(["localhost:6767", "localhost:6767"]);
+});
+
+it("falls back cleanly when an older Desktop bridge lacks desktop_owner_credential", async () => {
+  const connection: HostConnection = {
+    id: "direct:localhost:6767",
+    type: "directTcp",
+    endpoint: "localhost:6767",
+  };
+  expect(
+    await readDesktopManagedOwnerCredential(connection, async () => {
+      throw new Error(
+        "Error invoking remote method 'paseo:invoke': Error: Unknown desktop command: desktop_owner_credential",
+      );
+    }),
+  ).toBeUndefined();
+  expect(
+    await readDesktopManagedOwnerCredential(connection, async () => {
+      throw new Error("Unknown desktop command: desktop_owner_credential");
+    }),
+  ).toBeUndefined();
+  await expect(
+    readDesktopManagedOwnerCredential(connection, async () => {
+      throw new Error("Desktop commands require the trusted application window.");
+    }),
+  ).rejects.toThrow("Desktop commands require the trusted application window.");
 });
 
 class FakeDaemonClient {
