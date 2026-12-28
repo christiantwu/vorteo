@@ -551,7 +551,8 @@ test.describe("Mobile sidebar panelState transition", () => {
 });
 
 test.describe("Half-screen desktop layout", () => {
-  test.use({ viewport: { width: 751, height: 982 } });
+  // Compact/phone layout now applies below 800 raw px; test the narrowest desktop width just above it.
+  test.use({ viewport: { width: 808, height: 982 } });
 
   // Product regression, reported to Builds on 2026-10-24: since the icon rail (ab60c1e39),
   // collapsing the sidebar and expanding it again resets its project list scroll to the top.
@@ -600,7 +601,7 @@ test.describe("Half-screen desktop layout", () => {
     }
   });
 
-  test("keeps the pinned sidebar at half of a 14-inch Mac display", async ({ page }) => {
+  test("keeps the pinned sidebar just above the 800px compact threshold", async ({ page }) => {
     await gotoAppShell(page);
     // The expanded sidebar shows its collapse toggle; New workspace is in its More menu.
     await expect(page.locator('[data-testid="sidebar-collapse"]:visible')).toHaveCount(1);
@@ -633,7 +634,7 @@ test.describe("Half-screen desktop layout", () => {
     await gotoAppShell(page);
     await openSettings(page);
 
-    // At this width the section list folds behind Back.
+    // Settings replaces the app sidebar while open on desktop widths.
     await expect(page.getByTestId("settings-detail-pane")).toBeVisible();
     await expect(page.getByTestId("sidebar-footer-overflow")).not.toBeVisible();
   });
