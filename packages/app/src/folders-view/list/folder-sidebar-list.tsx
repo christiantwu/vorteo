@@ -249,6 +249,7 @@ const FolderListRow = memo(function FolderListRow({
   renderThreadContextMenu,
 }: FolderListRowProps) {
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const docked = useIsDockedChrome();
   if (row.kind === "folder") {
     const { space } = row;
     const { id } = row.folder;
@@ -325,7 +326,7 @@ const FolderListRow = memo(function FolderListRow({
     isDragging,
     open: row.open,
     indentLevel: row.level,
-    nested: row.level > 0,
+    nested: row.depth > 0 || (docked ? row.level > 0 : row.level > 1),
     placeKey: row.placeKey,
     placeName: row.placeName,
     workspace: row.workspace,
@@ -374,6 +375,9 @@ function FolderSidebarRows({
   treeDrop,
 }: FolderSidebarRowsProps) {
   const { levelOffset } = focus;
+  const docked = useIsDockedChrome();
+  // Indent top-level Threads rows one step under the Threads heading on standard themes.
+  const effectiveLevelOffset = levelOffset + (docked ? 0 : 1);
   const openedThreads = useFolderThreadFoldStore((state) => state.opened);
   const workspaceBySpaceKey = useMemo(() => {
     const map = new Map<string, SidebarWorkspaceEntry>();
@@ -389,7 +393,7 @@ function FolderSidebarRows({
       keepUnchangedRows(
         drawFolderRows({
           rows,
-          levelOffset,
+          levelOffset: effectiveLevelOffset,
           marks,
           rollups,
           summaries,
@@ -415,7 +419,7 @@ function FolderSidebarRows({
       starterTitleOf,
       keepUnchangedRows,
       rows,
-      levelOffset,
+      effectiveLevelOffset,
       marks,
       open,
       projectNames,
@@ -424,7 +428,6 @@ function FolderSidebarRows({
       workspaceBySpaceKey,
     ],
   );
-  const docked = useIsDockedChrome();
   useOpenFolderFrame(drawnRows, docked);
   const renderItem = useCallback(
     ({
@@ -731,13 +734,14 @@ export function FolderSidebarList({
     onBeforeNavigate,
   });
   const toast = useToast();
+  const docked = useIsDockedChrome();
   const treeDrop = useFolderTreeDrop({
     rows,
     tree: sidebar.tree,
     everyFolder: sidebar.everyFolder,
     topFolderId: focus.folder?.folder.id ?? null,
     actions: sidebar.actions,
-    baseLevel: focus.levelOffset,
+    baseLevel: focus.levelOffset + (docked ? 0 : 1),
     onRefused: (words) => archiveAwareToasts(toast).error(words),
     onHoldOver: dragOpen.holdOver,
     onDragEnd: dragOpen.closeAgain,

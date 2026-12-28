@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
+import { useIsDockedChrome } from "@/appearance/shape";
 import {
   focusedFolderId,
   focusedFolderRows,
@@ -24,7 +25,7 @@ import {
   sidebarFocusTrail,
   type SidebarFocusCrumb,
 } from "@/sidebar-focus/model";
-import { FOCUS_TOP_LEVEL } from "./words";
+import { FOCUS_TOP_LEVEL, FOCUS_TOP_LEVEL_DOCKED } from "./words";
 
 export interface FolderFocus<T extends FolderViewThread> {
   controller: SidebarFocusController;
@@ -56,6 +57,7 @@ export function useFolderFocus<T extends FolderViewThread>(input: {
 }): FolderFocus<T> {
   const { tree, projectNames, workspaceEntries, rows } = input;
   const { t } = useTranslation();
+  const docked = useIsDockedChrome();
   const projectFolders = useMemo(
     () =>
       sidebarProjectFolders(tree, {
@@ -84,14 +86,14 @@ export function useFolderFocus<T extends FolderViewThread>(input: {
             target: focus,
             world,
             labels: {
-              allProjects: FOCUS_TOP_LEVEL,
+              allProjects: docked ? FOCUS_TOP_LEVEL_DOCKED : FOCUS_TOP_LEVEL,
               factory: t("projectFactory.folder"),
               pinned: t("sidebar.pinned.title"),
               untitledThread: t("sidebar.threads.untitled"),
             },
           })
         : null,
-    [focus, world, t],
+    [docked, focus, world, t],
   );
   const folder = folderId === null ? null : (tree.folders.get(folderId) ?? null);
   return {

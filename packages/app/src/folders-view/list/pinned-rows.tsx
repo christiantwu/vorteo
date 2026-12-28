@@ -1,6 +1,8 @@
-import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { PinOff } from "lucide-react-native";
 import { withUnistyles } from "react-native-unistyles";
+import type { DraggableRenderItemInfo } from "@/components/draggable-list.types";
+import { SidebarDraggableList } from "@/components/sidebar/sidebar-draggable-list";
 import { useSidebarModel } from "@/components/sidebar/sidebar-model";
 import {
   ContextMenu,
@@ -9,7 +11,7 @@ import {
   ContextMenuTrigger,
   useContextMenu,
 } from "@/components/ui/context-menu";
-import { isWeb } from "@/constants/platform";
+import { isNative, isWeb } from "@/constants/platform";
 import type { FolderMenuState } from "@/folders-view/dialogs/folder-menu";
 import { UNPIN_LABEL } from "@/folders-view/dialogs/words";
 import type { FolderListRow, FolderTree } from "@/folders-view/model/rows";
@@ -19,12 +21,17 @@ import {
   treeThreadEntry,
   type TreeFolder,
 } from "@/folders-view/model/tree-wire";
-import type { SidebarWorkspaceEntry } from "@/hooks/sidebar-workspaces-view-model";
+import {
+  applyStoredOrdering,
+  type SidebarWorkspaceEntry,
+} from "@/hooks/sidebar-workspaces-view-model";
 import type { PinnedSidebarThread } from "@/hooks/use-sidebar-thread-pins";
 import { useSidebarWorkspacePinController } from "@/hooks/use-sidebar-workspace-pin";
 import { useSidebarFocusStore } from "@/sidebar-focus/store";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
+import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import type { Theme } from "@/styles/theme";
+import { hasVisibleOrderChanged, mergeWithRemainder } from "@/utils/sidebar-reorder";
 import { useFolderSidebar } from "../state/folder-sidebar-provider";
 import type { FolderSidebarThread } from "../state/folder-view-threads";
 import { unpinFolder } from "../state/unpin-folder";
@@ -171,11 +178,13 @@ function PinnedFolderLine({ row, onPress, ...line }: PinnedFolderLineProps) {
  */
 function PinnedFolderFrame({
   onUnpin,
+  disableHoverPreview = false,
   testID,
   menuTestID,
   ...line
 }: Omit<PinnedFolderLineProps, "onMenuOpenChange"> & {
   onUnpin: () => void;
+  disableHoverPreview?: boolean;
   testID: string;
   menuTestID: string;
 }) {
@@ -188,7 +197,7 @@ function PinnedFolderFrame({
           folderId={folder.id}
           name={folder.name}
           hasContents={hasChildren}
-          disabled={menuOpen}
+          disabled={menuOpen || disableHoverPreview}
         >
           <PinnedFolderLine {...line} onMenuOpenChange={setMenuOpen} />
         </FolderRowHoverCard>
@@ -206,19 +215,26 @@ type FolderControls = Pick<FolderRowControls, "renderFolderMenu" | "renderNewBut
 
 const PinnedFolder = memo(function PinnedFolder({
   row,
+  onBeforeNavigate,
+  disableHoverPreview,
   renderFolderMenu,
   renderNewButton,
-}: FolderControls & { row: DrawnFolderRow }) {
+}: FolderControls & {
+  row: DrawnFolderRow;
+  onBeforeNavigate?: () => void;
+  disableHoverPreview?: boolean;
+}) {
   const { id } = row.folder;
   const selected = useSidebarFocusStore(
     (state) => state.focus?.target.kind === "folder" && state.focus.target.folderId === id,
   );
   const show = useCallback(() => {
+    onBeforeNavigate?.();
     useSidebarFocusStore.getState().setFocus({
       target: { kind: "folder", folderId: id },
       ancestors: [],
     });
-  }, [id]);
+  }, [id, onBeforeNavigate]);
   const unpin = useCallback(() => {
     unpinFolder(id);
   }, [id]);
@@ -233,6 +249,7 @@ const PinnedFolder = memo(function PinnedFolder({
       selected={selected}
       onPress={show}
       onUnpin={unpin}
+      disableHoverPreview={disableHoverPreview}
       newButton={newButton}
       renderMenu={renderMenu}
       testID={`global-pinned-folder-${id}`}
@@ -246,6 +263,7 @@ const PinnedSpace = memo(function PinnedSpace({
   entry,
   hasFolder,
   onBeforeNavigate,
+  disableHoverPreview,
   renderFolderMenu,
   renderNewButton,
 }: FolderControls & {
@@ -254,6 +272,7 @@ const PinnedSpace = memo(function PinnedSpace({
   /** False before the Space has a folder: its menu and New button would act on nothing. */
   hasFolder: boolean;
   onBeforeNavigate?: () => void;
+  disableHoverPreview?: boolean;
 }) {
   const { serverId, workspaceId, workspaceKey } = entry;
   const open = useCallback(() => {
@@ -278,6 +297,7 @@ const PinnedSpace = memo(function PinnedSpace({
       selected={false}
       onPress={open}
       onUnpin={unpin}
+      disableHoverPreview={disableHoverPreview}
       newButton={newButton}
       renderMenu={hasFolder ? renderMenu : undefined}
       testID={`global-pinned-workspace-${workspaceKey}`}
@@ -396,10 +416,32 @@ function useDrawnRows(
   );
 }
 
+type PinnedListItem =
+  | { kind: "folder"; key: string; row: DrawnFolderRow }
+  | {
+      kind: "workspace";
+      key: string;
+      row: DrawnFolderRow;
+      entry: SidebarWorkspaceEntry;
+      hasFolder: boolean;
+    }
+  | { kind: "thread"; key: string; row: DrawnThreadRow };
+
+const pinnedItemKey = (item: PinnedListItem): string => item.key;
+
+function savePinnedItemOrder(items: readonly PinnedListItem[]): void {
+  const { pinnedWorkspaceOrder, setPinnedWorkspaceOrder } = useSidebarOrderStore.getState();
+  const change = {
+    currentOrder: pinnedWorkspaceOrder,
+    reorderedVisibleKeys: items.map(pinnedItemKey),
+  };
+  if (hasVisibleOrderChanged(change)) setPinnedWorkspaceOrder(mergeWithRemainder(change));
+}
+
 /**
  * The Pinned section's rows, drawn by the components, data and menus of the list below it, so a
- * pinned item looks and answers as its own row does. They differ only where they must: a pinned
- * row stands at the top level, folds nothing out and is not dragged.
+ * pinned item looks and answers as its own row does. Rows stand at the top level, fold nothing
+ * out, and reorder by drag-and-drop through `pinnedWorkspaceOrder`.
  */
 export function PinnedRows({
   folders,
@@ -414,6 +456,7 @@ export function PinnedRows({
 }) {
   const { treeState, tree, actions, marks, rollups } = useFolderSidebar();
   const { allProjects } = useSidebarModel();
+  const savedOrder = useSidebarOrderStore((state) => state.pinnedWorkspaceOrder);
   const controls = useFolderRowControls({
     treeState,
     tree,
@@ -437,7 +480,81 @@ export function PinnedRows({
     useMemo(() => threads.map((pin) => threadRowOf(tree, pin)), [threads, tree]),
     drawing,
   );
+  const orderedItems = useMemo(() => {
+    const items: PinnedListItem[] = [];
+    for (const row of folderRows) {
+      if (row.kind === "folder") items.push({ kind: "folder", key: row.key, row });
+    }
+    for (let index = 0; index < spaceRows.length; index += 1) {
+      const row = spaceRows[index];
+      const entry = workspaces[index];
+      if (row?.kind === "folder" && entry) {
+        items.push({
+          kind: "workspace",
+          key: entry.workspaceKey,
+          row,
+          entry,
+          hasFolder: tree.folders.has(row.folder.id),
+        });
+      }
+    }
+    for (const row of threadRows) {
+      if (row.kind === "thread") items.push({ kind: "thread", key: row.key, row });
+    }
+    return savedOrder.length > 0
+      ? applyStoredOrdering({ items, storedOrder: [...savedOrder], getKey: pinnedItemKey })
+      : items;
+  }, [folderRows, savedOrder, spaceRows, threadRows, tree.folders, workspaces]);
   const { renderFolderMenu, renderNewButton, renderThreadMenu, renderThreadContextMenu } = controls;
+  const renderPinnedItem = useCallback(
+    ({
+      item,
+      isActive,
+    }: Pick<DraggableRenderItemInfo<PinnedListItem>, "item" | "isActive">): ReactElement => {
+      if (item.kind === "folder") {
+        return (
+          <PinnedFolder
+            key={item.key}
+            row={item.row}
+            onBeforeNavigate={onBeforeNavigate}
+            disableHoverPreview={isActive}
+            renderFolderMenu={renderFolderMenu}
+            renderNewButton={renderNewButton}
+          />
+        );
+      }
+      if (item.kind === "workspace") {
+        return (
+          <PinnedSpace
+            key={item.key}
+            row={item.row}
+            entry={item.entry}
+            hasFolder={item.hasFolder}
+            onBeforeNavigate={onBeforeNavigate}
+            disableHoverPreview={isActive}
+            renderFolderMenu={renderFolderMenu}
+            renderNewButton={renderNewButton}
+          />
+        );
+      }
+      return (
+        <PinnedThread
+          key={item.key}
+          row={item.row}
+          onBeforeNavigate={onBeforeNavigate}
+          renderThreadMenu={renderThreadMenu}
+          renderThreadContextMenu={renderThreadContextMenu}
+        />
+      );
+    },
+    [
+      onBeforeNavigate,
+      renderFolderMenu,
+      renderNewButton,
+      renderThreadContextMenu,
+      renderThreadMenu,
+    ],
+  );
   return (
     <FolderPreviewProvider
       folders={tree.folders}
@@ -446,40 +563,17 @@ export function PinnedRows({
       workspaceEntries={workspaceEntriesByKey}
       placeNames={projectNames}
     >
-      {folderRows.map((row) =>
-        row.kind === "folder" ? (
-          <PinnedFolder
-            key={row.key}
-            row={row}
-            renderFolderMenu={renderFolderMenu}
-            renderNewButton={renderNewButton}
-          />
-        ) : null,
-      )}
-      {spaceRows.map((row, index) => {
-        const entry = workspaces[index];
-        return row.kind === "folder" && entry ? (
-          <PinnedSpace
-            key={entry.workspaceKey}
-            row={row}
-            entry={entry}
-            hasFolder={tree.folders.has(row.folder.id)}
-            onBeforeNavigate={onBeforeNavigate}
-            renderFolderMenu={renderFolderMenu}
-            renderNewButton={renderNewButton}
-          />
-        ) : null;
-      })}
-      {threadRows.map((row) =>
-        row.kind === "thread" ? (
-          <PinnedThread
-            key={row.key}
-            row={row}
-            onBeforeNavigate={onBeforeNavigate}
-            renderThreadMenu={renderThreadMenu}
-            renderThreadContextMenu={renderThreadContextMenu}
-          />
-        ) : null,
+      {!isNative && orderedItems.length > 1 ? (
+        <SidebarDraggableList
+          testID="global-pinned-draggable-list"
+          data={orderedItems}
+          keyExtractor={pinnedItemKey}
+          renderItem={renderPinnedItem}
+          onDragEnd={savePinnedItemOrder}
+          scrollEnabled={false}
+        />
+      ) : (
+        orderedItems.map((item) => renderPinnedItem({ item, isActive: false }))
       )}
     </FolderPreviewProvider>
   );

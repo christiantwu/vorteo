@@ -496,19 +496,30 @@ function AnsweredRailItem({
 }
 
 /** The Answered accordion at the foot of the desktop outline rail, matching Postponed above it. */
+const ANSWERED_RAIL_PAGE_SIZE = 50;
+
 function AnsweredRailList({
   answered,
   origins,
   open,
+  onToggle,
   activeQuestionId,
   onOpen,
 }: {
   answered: readonly AgentQuestion[];
   origins?: ReadonlyMap<string, string>;
   open: boolean;
+  onToggle?: () => void;
   activeQuestionId: string | null;
   onOpen: (questionId: string) => void;
 }) {
+  const [shownLimit, setShownLimit] = useState(ANSWERED_RAIL_PAGE_SIZE);
+  useEffect(() => {
+    if (!open) setShownLimit(ANSWERED_RAIL_PAGE_SIZE);
+  }, [open]);
+  const showMore = useCallback(() => setShownLimit((limit) => limit + ANSWERED_RAIL_PAGE_SIZE), []);
+  const visibleAnswered = answered.slice(0, shownLimit);
+  const remaining = Math.max(0, answered.length - visibleAnswered.length);
   return (
     <QuestionsRailSection
       title="Answered"
@@ -517,10 +528,11 @@ function AnsweredRailList({
         answered.length === 1 ? "question" : "questions"
       }`}
       open={open}
+      onToggle={onToggle}
       sectionTestID="questions-answered-rail-section"
       toggleTestID="questions-answered-rail-toggle"
     >
-      {answered.map((question) => (
+      {visibleAnswered.map((question) => (
         <AnsweredRailItem
           key={question.id}
           question={question}
@@ -529,6 +541,16 @@ function AnsweredRailList({
           onOpen={onOpen}
         />
       ))}
+      {remaining > 0 ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          onPress={showMore}
+          testID="questions-answered-rail-show-more"
+        >
+          {`Show ${Math.min(ANSWERED_RAIL_PAGE_SIZE, remaining)} more (${remaining} remaining)`}
+        </Button>
+      ) : null}
     </QuestionsRailSection>
   );
 }
@@ -929,6 +951,7 @@ function PostponedMainSection({
 /** The answered questions under the waiting and postponed ones in the main pane. */
 function AnsweredSection({
   serverId,
+  serverIds,
   answered,
   origins,
   visible,
@@ -938,6 +961,7 @@ function AnsweredSection({
   onLayoutRow,
 }: {
   serverId?: string;
+  serverIds?: ReadonlyMap<string, string>;
   answered: readonly AgentQuestion[];
   origins?: ReadonlyMap<string, string>;
   visible: boolean;
@@ -951,6 +975,7 @@ function AnsweredSection({
     <View style={styles.answeredSection}>
       <AnsweredQuestions
         serverId={serverId}
+        serverIds={serverIds}
         answered={answered}
         origins={origins}
         visible={visible}
@@ -1199,13 +1224,17 @@ function showsChipsInList(
   return headerShowsFilters === undefined ? singleColumn || !hasFilterProp : !headerShowsFilters;
 }
 
-function showsRail(
-  singleColumn: boolean,
-  queued: number,
-  postponed: number,
-  answered: number,
-): boolean {
-  return !singleColumn && (queued > 1 || postponed > 0 || answered > 0);
+function showsRail(input: {
+  singleColumn: boolean;
+  queued: number;
+  postponed: number;
+  postponedVisible: boolean;
+  answered: number;
+  answeredVisible: boolean;
+}): boolean {
+  const shownPostponed = input.postponedVisible ? input.postponed : 0;
+  const shownAnswered = input.answeredVisible ? input.answered : 0;
+  return !input.singleColumn && (input.queued > 0 || shownPostponed > 0 || shownAnswered > 0);
 }
 
 function resolveEmptyLayout(input: {
@@ -1325,28 +1354,30 @@ function QuestionsRail({
   postponed,
   postponedVisible,
   answered,
+  answeredVisible,
   answeredOrigins,
-  needle,
   resolvedActiveKey,
   activeAnsweredId,
   onJump,
   onOpenPostponed,
   onTogglePostponed,
   onOpenAnswered,
+  onToggleAnswered,
 }: {
   testID: string;
   filtered: readonly ExpandedQuestionEntry[];
   postponed: readonly ExpandedQuestionEntry[];
   postponedVisible: boolean;
   answered: readonly AgentQuestion[];
+  answeredVisible: boolean;
   answeredOrigins?: ReadonlyMap<string, string>;
-  needle: string;
   resolvedActiveKey: string | null;
   activeAnsweredId: string | null;
   onJump: (key: string) => void;
   onOpenPostponed: (key: string) => void;
   onTogglePostponed: () => void;
   onOpenAnswered: (questionId: string) => void;
+  onToggleAnswered: () => void;
 }) {
   return (
     <View style={styles.rail}>
@@ -1373,13 +1404,16 @@ function QuestionsRail({
             onOpen={onOpenPostponed}
           />
         ) : null}
-        <AnsweredRailList
-          answered={answered}
-          origins={answeredOrigins}
-          open={needle !== ""}
-          activeQuestionId={activeAnsweredId}
-          onOpen={onOpenAnswered}
-        />
+        {answeredVisible ? (
+          <AnsweredRailList
+            answered={answered}
+            origins={answeredOrigins}
+            open
+            onToggle={onToggleAnswered}
+            activeQuestionId={activeAnsweredId}
+            onOpen={onOpenAnswered}
+          />
+        ) : null}
       </ScrollView>
     </View>
   );
@@ -1469,6 +1503,7 @@ export function ExpandedOpenQuestionsWorkspace({
   postponedOpen,
   answeredOpen,
   answeredOrigins,
+  answeredServerIds,
   sendingScope,
   leadingContent,
   leadingCount = 0,
@@ -1490,6 +1525,8 @@ export function ExpandedOpenQuestionsWorkspace({
   answeredOpen?: boolean;
   /** The asking thread's title by question id, for answers that came from another thread. */
   answeredOrigins?: ReadonlyMap<string, string>;
+  /** Per-question host id for multi-host answered lists. */
+  answeredServerIds?: ReadonlyMap<string, string>;
   /** The threads whose unconfirmed answers this view mentions; every thread when absent. */
   sendingScope?: AnswerScope;
   leadingContent?: ReactNode;
@@ -1589,12 +1626,14 @@ export function ExpandedOpenQuestionsWorkspace({
       handleCardLayout(answeredJumpKey(questionId), y, height),
     [handleCardLayout],
   );
-  const showRail = showsRail(
+  const showRail = showsRail({
     singleColumn,
-    filtered.length,
-    postponedVisible ? postponed.length : 0,
-    filteredAnswered.length,
-  );
+    queued: filtered.length,
+    postponed: postponed.length,
+    postponedVisible,
+    answered: filteredAnswered.length,
+    answeredVisible,
+  });
   const activeRailKey = showRail ? resolvedActiveKey : null;
   const activeAnsweredId = parseAnsweredJumpKey(activeRailKey);
   const showPager = singleColumn && filtered.length > 1;
@@ -1624,14 +1663,15 @@ export function ExpandedOpenQuestionsWorkspace({
             postponed={postponed}
             postponedVisible={postponedVisible}
             answered={filteredAnswered}
+            answeredVisible={answeredVisible}
             answeredOrigins={answeredOrigins}
-            needle={needle}
             resolvedActiveKey={resolvedActiveKey}
             activeAnsweredId={activeAnsweredId}
             onJump={jumpToEntry}
             onOpenPostponed={openPostponed}
             onTogglePostponed={togglePostponed}
             onOpenAnswered={openAnswered}
+            onToggleAnswered={toggleAnswered}
           />
         ) : null}
 
@@ -1688,6 +1728,7 @@ export function ExpandedOpenQuestionsWorkspace({
             {sendingInEmpty ? null : <AnswersOnTheirWay scope={sendingScope} />}
             <AnsweredSection
               serverId={answeredServerId}
+              serverIds={answeredServerIds}
               answered={filteredAnswered}
               origins={answeredOrigins}
               visible={answeredVisible}
@@ -1760,6 +1801,7 @@ export function ExpandedOpenQuestionsModal({
   postponedOpen,
   answeredOpen,
   answeredOrigins,
+  answeredServerIds,
   sendingScope,
   leadingContent,
   leadingCount = 0,
@@ -1782,6 +1824,7 @@ export function ExpandedOpenQuestionsModal({
   postponedOpen?: boolean;
   answeredOpen?: boolean;
   answeredOrigins?: ReadonlyMap<string, string>;
+  answeredServerIds?: ReadonlyMap<string, string>;
   /** The threads whose unconfirmed answers this view mentions; every thread when absent. */
   sendingScope?: AnswerScope;
   /** Optional leading items rendered above questions (e.g. pending approvals in global mode). */
@@ -1965,6 +2008,7 @@ export function ExpandedOpenQuestionsModal({
         postponedOpen={postponedOpen}
         answeredOpen={answeredOpen}
         answeredOrigins={answeredOrigins}
+        answeredServerIds={answeredServerIds}
         sendingScope={sendingScope}
         leadingContent={leadingContent}
         leadingCount={leadingCount}

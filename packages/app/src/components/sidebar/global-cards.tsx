@@ -11,9 +11,9 @@ import { GlobalPinnedCard } from "./global-pinned-card";
 import { useReportSectionsEndRuleShown, useReportSectionsShown } from "./footer-rules";
 import { allocateGlobalCardHeights, computeGlobalCardBudget } from "./global-card-budget";
 import {
-  GLOBAL_CARD_KINDS,
   GlobalCardLayoutContext,
   SidebarHeightContext,
+  globalCardKinds,
   globalCardLayout,
   isSectionExpanded,
   reportGlobalCardsPresence,
@@ -101,27 +101,29 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
     setBodyShares((current) => updateHeightMap(current, kind, share));
   }, []);
 
+  const docked = useIsDockedChrome();
+  const cardOrder = globalCardKinds(docked);
   const baseLayout = useMemo(() => globalCardLayout(sidebarHeight), [sidebarHeight]);
   const maxBodyHeights = useMemo(() => {
     const caps: HeightByKind = {};
-    for (const kind of GLOBAL_CARD_KINDS) {
+    for (const kind of cardOrder) {
       const share = bodyShares[kind];
       if (share) caps[kind] = Math.max(baseLayout.maxBodyHeight, Math.round(sidebarHeight * share));
     }
     return caps;
-  }, [baseLayout.maxBodyHeight, bodyShares, sidebarHeight]);
+  }, [baseLayout.maxBodyHeight, bodyShares, cardOrder, sidebarHeight]);
   const expandedFlags = usePanelStore(
     useShallow((state) =>
-      GLOBAL_CARD_KINDS.map(
+      cardOrder.map(
         (kind) =>
           shown.has(kind) &&
-          isSectionExpanded(state, kind, baseLayout.exclusive, shown, nonExpandable),
+          isSectionExpanded(state, kind, baseLayout.exclusive, shown, nonExpandable, cardOrder),
       ),
     ),
   );
   const expandedKinds = useMemo(
-    () => GLOBAL_CARD_KINDS.filter((_kind, index) => expandedFlags[index]),
-    [expandedFlags],
+    () => cardOrder.filter((_kind, index) => expandedFlags[index]),
+    [cardOrder, expandedFlags],
   );
   // A row that opens a page takes the same room as a folded section's header.
   const shownCount = shown.size + Number(buildQueueShown);
@@ -184,8 +186,7 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
     reportGlobalCardsPresence(reporter, { shown, exclusive });
   }, [exclusive, reporter, shown]);
   useLayoutEffect(() => () => reportGlobalCardsPresence(reporter, null), [reporter]);
-  const docked = useIsDockedChrome();
-  const last = GLOBAL_CARD_KINDS.findLast((kind) => shown.has(kind));
+  const last = cardOrder.findLast((kind) => shown.has(kind));
   const endRuleShown = last ? scrolling.has(last) : false;
   const reportShown = useReportSectionsShown();
   const reportEndRuleShown = useReportSectionsEndRuleShown();
@@ -205,10 +206,11 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
           onBeforeNavigate={onBeforeNavigate}
           onShownChange={setBuildQueueShown}
         />
+        {docked ? null : <GlobalOpenQuestionsCard onBeforeNavigate={onBeforeNavigate} />}
+        <GlobalLivePreviewsCard onBeforeNavigate={onBeforeNavigate} />
         {/* A docked frame keeps pins with the list. */}
         {docked ? null : <GlobalPinnedCard onBeforeNavigate={onBeforeNavigate} />}
-        <GlobalLivePreviewsCard onBeforeNavigate={onBeforeNavigate} />
-        <GlobalOpenQuestionsCard onBeforeNavigate={onBeforeNavigate} />
+        {docked ? <GlobalOpenQuestionsCard onBeforeNavigate={onBeforeNavigate} /> : null}
         {endRuleShown ? <SidebarSectionRule testID="sidebar-global-cards-end-rule" /> : null}
       </View>
     </GlobalCardLayoutContext.Provider>
