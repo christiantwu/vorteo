@@ -3608,16 +3608,18 @@ export class Session {
       });
       return Promise.resolve();
     }
-    // An invitation lets someone outside read threads, so only the owner's own app may
-    // manage sharing: the same rule as graph runs. A local process holding the daemon's
-    // credential file is admitted as the owner but is not that app.
-    if (this.principalId === "owner" && !this.canUseGraphRuns(this.delivery.currentSource)) {
+    // An invitation lets someone outside read threads, so only the owner's own app, signed
+    // in with the daemon password, may manage sharing: the strict rule worktree storage
+    // uses. A local process holding the daemon's credential file is admitted as the owner
+    // but is not that app, and on a daemon with no password a local process could claim
+    // to be a browser, so a passwordless daemon cannot manage sharing at all.
+    if (this.principalId === "owner" && !this.isOwnerApp(this.delivery.currentSource)) {
       this.emit({
         type: "rpc_error",
         payload: {
           requestId: msg.requestId,
           requestType: msg.type,
-          error: "Only your own app can manage sharing",
+          error: "Only your own app, signed in with this Host's password, can manage sharing",
           code: "access_denied",
         },
       });

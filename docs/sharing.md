@@ -6,6 +6,8 @@ Status on 2026-12-28: read-only sharing is built and off by default. The policy 
 
 Sharing runs on macOS and Linux Hosts only: the daemon and gateway talk over a Unix socket file protected by its mode. On a Windows Host the configuration is refused and sharing stays off.
 
+Managing sharing needs the owner's app signed in with the Host's password. A Host with no daemon password cannot manage sharing, because any local process could claim to be the app.
+
 ## Decisions
 
 Owner decisions of 2026-12-22 and 2026-12-23:
