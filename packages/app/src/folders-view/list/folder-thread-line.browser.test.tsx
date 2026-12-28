@@ -141,6 +141,7 @@ const renderLifeMenu = () => (
 );
 const focusValue = { focus: null, focusOn: noop };
 const narrowHeadingBox = { width: 220 } as const;
+const veryNarrowHeadingBox = { width: 120 } as const;
 
 it("hides inline New and Focus buttons on touch sidebar rows, leaving only the â‹® menu", async () => {
   await page.viewport(390, 844);
@@ -187,9 +188,9 @@ it("hides inline New and Focus buttons on touch sidebar rows, leaving only the â
   expect(container.querySelector('[data-testid="folder-thread-focus-cabinet"]')).toBeNull();
 });
 
-it("centers the Active / All toggle when the sidebar is too narrow for the Threads heading", async () => {
+it("keeps the Threads heading fading beside Active / All at 220px and centers Active / All only when even icon + toggle cannot fit", async () => {
   await page.viewport(1280, 800);
-  const container = mount(
+  const narrow = mount(
     <QueryClientProvider client={new QueryClient()}>
       <SidebarModelProvider>
         <SidebarWidthContext.Provider value={236}>
@@ -202,9 +203,27 @@ it("centers the Active / All toggle when the sidebar is too narrow for the Threa
   );
 
   await vi.waitFor(() => {
-    const heading = container.querySelector('[data-testid="thread-section-heading"]')!;
+    const heading = narrow.querySelector('[data-testid="thread-section-heading"]')!;
+    expect(heading.textContent).toContain("Threads");
+    expect(narrow.querySelector('[data-testid="thread-section-choice"]')).not.toBeNull();
+  });
+
+  const veryNarrow = mount(
+    <QueryClientProvider client={new QueryClient()}>
+      <SidebarModelProvider>
+        <SidebarWidthContext.Provider value={140}>
+          <div style={veryNarrowHeadingBox}>
+            <ThreadSectionHeading />
+          </div>
+        </SidebarWidthContext.Provider>
+      </SidebarModelProvider>
+    </QueryClientProvider>,
+  );
+
+  await vi.waitFor(() => {
+    const heading = veryNarrow.querySelector('[data-testid="thread-section-heading"]')!;
     expect(heading.textContent).not.toContain("Threads");
-    expect(container.querySelector('[data-testid="thread-section-choice"]')).not.toBeNull();
+    expect(veryNarrow.querySelector('[data-testid="thread-section-choice"]')).not.toBeNull();
   });
 });
 

@@ -24,6 +24,7 @@ import { CardDisclosure, type DisclosureTitleTag } from "@/agent-stream/card-dis
 import { CardTriageStrip, type CardTriageTone } from "@/agent-stream/card-triage-strip";
 import { TaskCard, TaskCardHeader } from "@/agent-stream/task-card";
 import { CountBadge } from "@/components/ui/count-badge";
+import { FadingSingleLineText } from "@/components/ui/fading-single-line-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
 import { isWeb } from "@/constants/platform";
@@ -421,6 +422,33 @@ function useCollapsedGridRegistration(input: {
   return stacked;
 }
 
+function DiscreteSectionTitle({
+  docked,
+  title,
+  testID,
+}: {
+  docked: boolean;
+  title: string;
+  testID: string;
+}) {
+  if (docked) {
+    return (
+      <Text style={styles.discreteTitle} numberOfLines={1} testID={`${testID}-toggle-title`}>
+        {title}
+      </Text>
+    );
+  }
+  return (
+    <FadingSingleLineText
+      containerStyle={styles.discreteTitleClip}
+      style={styles.discreteTitle}
+      testID={`${testID}-toggle-title`}
+    >
+      {title}
+    </FadingSingleLineText>
+  );
+}
+
 /**
  * The one heading row of every foldable sidebar section: the disclosure, then whatever trails it,
  * inside one full-width hover fill. When `onRowPress` is set (Questions), clicking the row runs
@@ -483,9 +511,7 @@ export function GlobalSectionHeader({
           testID={`${testID}-open-all`}
         >
           <SidebarLeadingSlot chevron={null}>{disclosure.icon}</SidebarLeadingSlot>
-          <Text style={styles.discreteTitle} numberOfLines={1} testID={`${testID}-toggle-title`}>
-            {disclosure.title}
-          </Text>
+          <DiscreteSectionTitle docked={docked} title={disclosure.title} testID={testID} />
         </PressHighlight>
         {modalOnly ? null : (
           <PressHighlight
@@ -1026,6 +1052,10 @@ const styles = StyleSheet.create((theme) => ({
     flex: 1,
     alignSelf: "stretch",
     minWidth: 4,
+  },
+  discreteTitleClip: {
+    flexShrink: 1,
+    minWidth: 0,
   },
   discreteTitle: {
     color: theme.colors.foregroundExtraMuted,

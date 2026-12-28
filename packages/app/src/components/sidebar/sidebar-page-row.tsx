@@ -1,6 +1,8 @@
 import { useMemo, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
+import { FadingSingleLineText } from "@/components/ui/fading-single-line-text";
 import { MarkHint } from "@/components/ui/mark-hint";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import type { StatusBadgeVariant } from "@/components/ui/status-badge";
@@ -112,6 +114,7 @@ export function SidebarPageRow({
   state?: StatusBadgeVariant | null;
 }) {
   const density = useSidebarRowDensity();
+  const docked = useIsDockedChrome();
   const touch = useVortonTouch();
   const columns = useSidebarPageColumns();
   const countsFit = useSidebarPageCountsFit();
@@ -156,17 +159,25 @@ export function SidebarPageRow({
       icon={icon}
     />
   );
-  const titleNode = (
+  const growsBeforeTrailing = slots.hasEndContent && !slots.afterTitle;
+  const baseTitleStyle = [
+    sidebarContainerRowStyles.title,
+    selected ? styles.selectedTitle : sidebarContainerRowStyles.calmTitle,
+  ];
+  const titleNode = docked ? (
     <Text
-      style={[
-        sidebarContainerRowStyles.title,
-        selected ? styles.selectedTitle : sidebarContainerRowStyles.calmTitle,
-        slots.hasEndContent && !slots.afterTitle ? styles.titleBeforeTrailing : null,
-      ]}
+      style={[baseTitleStyle, growsBeforeTrailing && styles.titleBeforeTrailing]}
       numberOfLines={1}
     >
       {label}
     </Text>
+  ) : (
+    <FadingSingleLineText
+      containerStyle={[styles.titleClip, growsBeforeTrailing && styles.titleBeforeTrailing]}
+      style={[baseTitleStyle, !isWeb && growsBeforeTrailing && styles.titleBeforeTrailing]}
+    >
+      {label}
+    </FadingSingleLineText>
   );
   const currentProps = resolveCurrentProps(selected, accessibilityState);
   // Keep interactive controls as DOM siblings rather than nesting buttons inside buttons.
@@ -420,6 +431,10 @@ const styles = StyleSheet.create((theme) => ({
     height: theme.docked ? theme.iconSize.md : SIDEBAR_UNIFIED_LEADING_SLOT,
     alignItems: "center",
     justifyContent: "center",
+  },
+  titleClip: {
+    flexShrink: 1,
+    minWidth: 0,
   },
   // Shrink-to-fit wrapper so the state dot anchors to the count box's actual corner even for 99+.
   countWrap: {
