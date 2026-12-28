@@ -247,7 +247,8 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
     },
     [entry],
   );
-  const isQuestions = Boolean(entry.onExpandInline);
+  const isQuestions = entry.kind === "globalQuestions";
+  const canExpandInline = Boolean(entry.onExpandInline);
   const chevronStyle = useMemo(
     () => [
       gridCardStyles.chevronIconButton,
@@ -266,7 +267,7 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
   );
   const chevronButton = useMemo(
     () =>
-      isQuestions ? (
+      canExpandInline ? (
         <Tooltip enabledOnDesktop enabledOnMobile={false}>
           <TooltipTrigger asChild>
             <PressHighlight
@@ -294,7 +295,7 @@ function CollapsedGridCardRow({ entry }: { entry: CollapsedGridCardEntry }) {
           </TooltipContent>
         </Tooltip>
       ) : null,
-    [chevronStyle, docked, entry.testID, entry.title, handleExpandInline, isQuestions],
+    [canExpandInline, chevronStyle, docked, entry.testID, entry.title, handleExpandInline],
   );
   const expandAllButton = useMemo(
     () =>

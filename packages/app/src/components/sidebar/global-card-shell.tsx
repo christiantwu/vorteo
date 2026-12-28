@@ -214,6 +214,9 @@ interface GlobalCardLayout {
   /** Cards currently shown; a hidden card never closes a visible one. */
   shown: ReadonlySet<GlobalCardKind>;
   setShown: (kind: GlobalCardKind, shown: boolean) => void;
+  /** Cards whose header only opens a modal and cannot expand inline. */
+  nonExpandable: ReadonlySet<GlobalCardKind>;
+  reportModalOnly: (kind: GlobalCardKind, modalOnly: boolean) => void;
   /** Expanded cards whose body currently overflows and scrolls. */
   scrolling: ReadonlySet<GlobalCardKind>;
   setScrolling: (kind: GlobalCardKind, scrolling: boolean) => void;
@@ -229,6 +232,8 @@ export const GlobalCardLayoutContext = createContext<GlobalCardLayout>({
   maxBodyHeight: 240,
   shown: new Set(),
   setShown: () => {},
+  nonExpandable: new Set(),
+  reportModalOnly: () => {},
   scrolling: new Set(),
   setScrolling: () => {},
   reportBodyShare: () => {},
@@ -254,9 +259,12 @@ export function isSectionExpanded(
   kind: GlobalCardKind,
   exclusive: boolean,
   shown: ReadonlySet<GlobalCardKind>,
+  nonExpandable?: ReadonlySet<GlobalCardKind>,
 ): boolean {
+  if (nonExpandable?.has(kind)) return false;
   const open = (card: GlobalCardKind) =>
-    state.supportingCardExpanded[card] ?? SUPPORTING_CARD_DEFAULTS[card];
+    !nonExpandable?.has(card) &&
+    (state.supportingCardExpanded[card] ?? SUPPORTING_CARD_DEFAULTS[card]);
   if (!open(kind)) return false;
   // Choices saved on a taller screen may leave several open; the first in order wins here.
   return (
@@ -300,12 +308,14 @@ export function reportGlobalCardsPresence(reporter: string, presence: GlobalCard
 
 /** The device remembers each card's state; small screens close the others when one opens. */
 export function useGlobalCardDisclosure(kind: GlobalCardKind) {
-  const { exclusive, shown, setShown } = useContext(GlobalCardLayoutContext);
+  const { exclusive, shown, setShown, nonExpandable } = useContext(GlobalCardLayoutContext);
   useLayoutEffect(() => {
     setShown(kind, true);
     return () => setShown(kind, false);
   }, [kind, setShown]);
-  const expanded = usePanelStore((state) => isSectionExpanded(state, kind, exclusive, shown));
+  const expanded = usePanelStore((state) =>
+    isSectionExpanded(state, kind, exclusive, shown, nonExpandable),
+  );
   const toggle = useCallback(() => {
     if (expanded) usePanelStore.getState().setSupportingCardExpanded(kind, false, "sidebar");
     else expandGlobalCard(kind, exclusive);
@@ -349,6 +359,7 @@ function useCollapsedGridRegistration(input: {
   countLabel: string;
   state: StatusBadgeVariant | null;
   onRowPress: (() => void) | undefined;
+  allowInlineExpand?: boolean;
   toggle: () => void;
   fullRowActions: ReactNode;
   testID: string;
@@ -363,6 +374,7 @@ function useCollapsedGridRegistration(input: {
     countLabel,
     state,
     onRowPress,
+    allowInlineExpand = true,
     toggle,
     fullRowActions,
     testID,
@@ -385,12 +397,13 @@ function useCollapsedGridRegistration(input: {
       countLabel,
       state,
       onPress: onRowPress ?? toggle,
-      onExpandInline: onRowPress ? toggle : undefined,
+      onExpandInline: onRowPress && allowInlineExpand ? toggle : undefined,
       fullRowActions,
       testID,
     });
     return () => reportCollapsedGridCard(gridKind, reporter, null);
   }, [
+    allowInlineExpand,
     badge,
     count,
     countLabel,
@@ -419,6 +432,7 @@ export function GlobalSectionHeader({
   trailing,
   hasTrailingActions = false,
   onRowPress,
+  modalOnly = false,
   rowAccessibilityLabel,
   ...disclosure
 }: Pick<
@@ -431,6 +445,8 @@ export function GlobalSectionHeader({
   /** True when `trailing` ends with right-edge action buttons that should fill full row height. */
   hasTrailingActions?: boolean;
   onRowPress?: () => void;
+  /** When true, hide the inline expand/collapse chevron so the row only triggers `onRowPress`. */
+  modalOnly?: boolean;
   rowAccessibilityLabel?: string;
 }) {
   const touch = useVortonTouch();
@@ -471,24 +487,26 @@ export function GlobalSectionHeader({
             {disclosure.title}
           </Text>
         </PressHighlight>
-        <PressHighlight
-          onPress={handleChevronPress}
-          style={[
-            styles.discreteChevron,
-            touch ? styles.discreteChevronTouch : styles.discreteChevronDesktop,
-            styles.discreteChevronHoverable,
-          ]}
-          highlightStyle={sidebarContainerRowStyles.rowPressed}
-          accessibilityRole="button"
-          accessibilityLabel={
-            disclosure.expanded ? `Collapse ${disclosure.title}` : `Expand ${disclosure.title}`
-          }
-          aria-expanded={disclosure.expanded}
-          accessibilityState={disclosure.expanded ? EXPANDED_A11Y_STATE : COLLAPSED_A11Y_STATE}
-          testID={`${testID}-toggle`}
-        >
-          {isWeb ? <ChevronIcon size={15} color="currentColor" /> : <ThemedChevron size={15} />}
-        </PressHighlight>
+        {modalOnly ? null : (
+          <PressHighlight
+            onPress={handleChevronPress}
+            style={[
+              styles.discreteChevron,
+              touch ? styles.discreteChevronTouch : styles.discreteChevronDesktop,
+              styles.discreteChevronHoverable,
+            ]}
+            highlightStyle={sidebarContainerRowStyles.rowPressed}
+            accessibilityRole="button"
+            accessibilityLabel={
+              disclosure.expanded ? `Collapse ${disclosure.title}` : `Expand ${disclosure.title}`
+            }
+            aria-expanded={disclosure.expanded}
+            accessibilityState={disclosure.expanded ? EXPANDED_A11Y_STATE : COLLAPSED_A11Y_STATE}
+            testID={`${testID}-toggle`}
+          >
+            {isWeb ? <ChevronIcon size={15} color="currentColor" /> : <ThemedChevron size={15} />}
+          </PressHighlight>
+        )}
         <PressHighlight
           onPress={onRowPress}
           style={styles.discreteSpacerHit}
@@ -616,6 +634,85 @@ function computeSectionHeights(input: {
   return { ownMaxBodyHeight, effectiveMaxHeight, maxDraggableHeight, minBodyHeight };
 }
 
+function resolveRowAccessibilityLabel(input: {
+  hideCount: boolean;
+  onRowPress: (() => void) | undefined;
+  title: string;
+  countLabel: string;
+}): string | undefined {
+  return input.hideCount && input.onRowPress
+    ? `Expand all ${input.title.toLowerCase()}, ${input.countLabel}`
+    : undefined;
+}
+
+function useGlobalCardReporting(input: {
+  kind: GlobalCardKind;
+  gridState: StatusBadgeVariant | null;
+  countLabel: string;
+  count: number;
+  onRowPress: (() => void) | undefined;
+  modalOnly: boolean;
+  draggedHeight: number | undefined;
+  maxBodyShare: number | undefined;
+  bodyOverflows: boolean;
+  layout: Pick<
+    GlobalCardLayout,
+    | "reportModalOnly"
+    | "reportDraggedHeight"
+    | "reportContentHeight"
+    | "reportBodyShare"
+    | "setScrolling"
+  >;
+}) {
+  const {
+    kind,
+    gridState,
+    countLabel,
+    count,
+    onRowPress,
+    modalOnly,
+    draggedHeight,
+    maxBodyShare,
+    bodyOverflows,
+    layout,
+  } = input;
+  const {
+    reportModalOnly,
+    reportDraggedHeight,
+    reportContentHeight,
+    reportBodyShare,
+    setScrolling,
+  } = layout;
+  const stateReporter = useId();
+  useLayoutEffect(() => {
+    reportGlobalCardState(kind, stateReporter, { state: gridState, label: countLabel, count });
+    return () => reportGlobalCardState(kind, stateReporter, undefined);
+  }, [count, countLabel, gridState, kind, stateReporter]);
+  useLayoutEffect(() => {
+    reportGlobalCardModalOpener(kind, stateReporter, onRowPress);
+    return () => reportGlobalCardModalOpener(kind, stateReporter, undefined);
+  }, [kind, onRowPress, stateReporter]);
+  useLayoutEffect(() => {
+    reportModalOnly(kind, modalOnly);
+    return () => reportModalOnly(kind, false);
+  }, [kind, modalOnly, reportModalOnly]);
+  useLayoutEffect(() => {
+    reportDraggedHeight(kind, draggedHeight);
+    return () => reportDraggedHeight(kind, undefined);
+  }, [draggedHeight, kind, reportDraggedHeight]);
+  useLayoutEffect(() => {
+    return () => reportContentHeight(kind, undefined);
+  }, [kind, reportContentHeight]);
+  useLayoutEffect(() => {
+    reportBodyShare(kind, maxBodyShare);
+    return () => reportBodyShare(kind, undefined);
+  }, [kind, maxBodyShare, reportBodyShare]);
+  useLayoutEffect(() => {
+    setScrolling(kind, bodyOverflows);
+    return () => setScrolling(kind, false);
+  }, [bodyOverflows, kind, setScrolling]);
+}
+
 /**
  * A collapsible section of the sidebar footer block. It sits inside the navigation card without
  * its own card chrome, below a partial-width rule. While open, that rule is the section's resize
@@ -635,6 +732,7 @@ export function GlobalCard({
   foldedTag,
   maxBodyShare,
   onRowPress,
+  modalOnly = false,
   gridStackable = false,
   gridState = null,
   gridFullRowActions,
@@ -664,6 +762,8 @@ export function GlobalCard({
   maxBodyShare?: number;
   /** Default press action for the header row (outside discrete buttons); turns the chevron into a discrete icon button. */
   onRowPress?: () => void;
+  /** Disable inline expand/collapse so tapping the row always invokes `onRowPress` directly. */
+  modalOnly?: boolean;
   /** When collapsed in a floating sidebar, stack this section into the top page grid instead of below it. */
   gridStackable?: boolean;
   /** Optional status dot tone shown on the collapsed grid cell and sticky shortcut icon. */
@@ -674,22 +774,14 @@ export function GlobalCard({
   children: ReactNode;
 }) {
   const [expanded, toggle] = useGlobalCardDisclosure(kind);
+  const effectiveExpanded = modalOnly ? false : expanded;
   const docked = useIsDockedChrome();
-  const stateReporter = useId();
-  useLayoutEffect(() => {
-    reportGlobalCardState(kind, stateReporter, { state: gridState, label: countLabel, count });
-    return () => reportGlobalCardState(kind, stateReporter, undefined);
-  }, [count, countLabel, gridState, kind, stateReporter]);
-  useLayoutEffect(() => {
-    reportGlobalCardModalOpener(kind, stateReporter, onRowPress);
-    return () => reportGlobalCardModalOpener(kind, stateReporter, undefined);
-  }, [kind, onRowPress, stateReporter]);
   const badge = useMemo(
     () => (hideCount ? null : buildSectionBadge({ count, countLabel, countTone, testID })),
     [count, countLabel, countTone, hideCount, testID],
   );
   const stackedInGrid = useCollapsedGridRegistration({
-    enabled: gridStackable && !docked && !expanded,
+    enabled: gridStackable && !docked && !effectiveExpanded,
     kind,
     title,
     icon,
@@ -698,59 +790,45 @@ export function GlobalCard({
     countLabel,
     state: gridState,
     onRowPress,
+    allowInlineExpand: !modalOnly,
     toggle,
     fullRowActions: gridFullRowActions,
     testID,
   });
   const touch = useVortonTouch();
-  const {
-    maxBodyHeight,
-    shown,
-    scrolling,
-    setScrolling,
-    allocations,
-    reportDraggedHeight,
-    reportContentHeight,
-    reportBodyShare,
-  } = useContext(GlobalCardLayoutContext);
+  const layout = useContext(GlobalCardLayoutContext);
   const sidebarHeight = useContext(SidebarHeightContext);
   // Draw a top cut line only when the global section directly above this one is scrolling.
-  const showTopCutLine = hasScrollingPredecessor(kind, shown, scrolling);
+  const showTopCutLine = hasScrollingPredecessor(kind, layout.shown, layout.scrolling);
   const { height: windowHeight } = useWindowDimensions();
   const dragged = useDraggedCardHeight(testID);
   const [bodyHeight, setBodyHeight] = useState(0);
   const [bodyContentHeight, setBodyContentHeight] = useState(0);
+  const bodyOverflows = effectiveExpanded && bodyHeight > 0 && bodyContentHeight > bodyHeight + 1;
 
-  useLayoutEffect(() => {
-    reportDraggedHeight(kind, dragged.height);
-    return () => reportDraggedHeight(kind, undefined);
-  }, [dragged.height, kind, reportDraggedHeight]);
-
-  useLayoutEffect(() => {
-    return () => reportContentHeight(kind, undefined);
-  }, [kind, reportContentHeight]);
-
-  useLayoutEffect(() => {
-    reportBodyShare(kind, maxBodyShare);
-    return () => reportBodyShare(kind, undefined);
-  }, [kind, maxBodyShare, reportBodyShare]);
-
-  const bodyOverflows = expanded && bodyHeight > 0 && bodyContentHeight > bodyHeight + 1;
-  useLayoutEffect(() => {
-    setScrolling(kind, bodyOverflows);
-    return () => setScrolling(kind, false);
-  }, [bodyOverflows, kind, setScrolling]);
+  useGlobalCardReporting({
+    kind,
+    gridState,
+    countLabel,
+    count,
+    onRowPress,
+    modalOnly,
+    draggedHeight: dragged.height,
+    maxBodyShare,
+    bodyOverflows,
+    layout,
+  });
 
   const { ownMaxBodyHeight, effectiveMaxHeight, maxDraggableHeight, minBodyHeight } =
     computeSectionHeights({
       sidebarHeight: sidebarHeight ?? windowHeight,
-      shownCount: shown.size,
-      maxBodyHeight,
+      shownCount: layout.shown.size,
+      maxBodyHeight: layout.maxBodyHeight,
       maxBodyShare,
-      allocation: allocations[kind],
+      allocation: layout.allocations[kind],
       touch,
     });
-  const resizable = expanded && bodyContentHeight > minBodyHeight + 1;
+  const resizable = effectiveExpanded && bodyContentHeight > minBodyHeight + 1;
   // Shared clamping across all open global sections guarantees the top workspace list keeps >=25%.
   const bodyStyle = useMemo(
     () =>
@@ -774,6 +852,7 @@ export function GlobalCard({
   const onBodyLayout = useCallback((event: LayoutChangeEvent) => {
     setBodyHeight(event.nativeEvent.layout.height);
   }, []);
+  const { reportContentHeight } = layout;
   const onBodyContentSizeChange = useCallback(
     (_width: number, height: number) => {
       setBodyContentHeight(height);
@@ -781,7 +860,7 @@ export function GlobalCard({
     },
     [kind, reportContentHeight],
   );
-  const showActions = Boolean(actions && (!actionsOnlyWhenExpanded || expanded));
+  const showActions = Boolean(actions && (!actionsOnlyWhenExpanded || effectiveExpanded));
   const countBeforeArrow = countPlacement === "beforeArrow";
   const header = headerParts({
     showActions,
@@ -799,23 +878,25 @@ export function GlobalCard({
             <GlobalSectionHeader
               icon={icon}
               title={title}
-              expanded={expanded}
+              expanded={effectiveExpanded}
               onPress={toggle}
               onRowPress={onRowPress}
-              rowAccessibilityLabel={
-                hideCount && onRowPress
-                  ? `Expand all ${title.toLowerCase()}, ${countLabel}`
-                  : undefined
-              }
+              modalOnly={modalOnly}
+              rowAccessibilityLabel={resolveRowAccessibilityLabel({
+                hideCount,
+                onRowPress,
+                title,
+                countLabel,
+              })}
               count={header.disclosureCount}
               countPlacement={countPlacement}
-              titleTag={expanded ? undefined : foldedTag}
+              titleTag={effectiveExpanded ? undefined : foldedTag}
               trailing={header.trailing}
               hasTrailingActions={showActions}
               testID={testID}
             />
           </TaskCardHeader>
-          <SidebarDisclosureBody expanded={expanded} immediate={dragged.dragging}>
+          <SidebarDisclosureBody expanded={effectiveExpanded} immediate={dragged.dragging}>
             <SectionBody
               style={bodyStyle}
               onLayout={onBodyLayout}

@@ -5,7 +5,11 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page } from "vitest/browser";
 import { AnsweredOptionMediaStrip } from "./answer-media-strip";
-import { ExpandedOpenQuestionsWorkspace, type ExpandedQuestionEntry } from "./expanded-modal";
+import {
+  ExpandedOpenQuestionsModal,
+  ExpandedOpenQuestionsWorkspace,
+  type ExpandedQuestionEntry,
+} from "./expanded-modal";
 
 vi.mock("expo-router", () => ({
   usePathname: () => "/",
@@ -255,7 +259,7 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
     }
   });
 
-  it("unfolds Postponed by default when no waiting questions exist", () => {
+  it("keeps Postponed collapsed by default even when no waiting questions exist", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -274,6 +278,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
+      ).toBeNull();
+      const mainToggle = container.querySelector(
+        '[data-testid="open-questions-postponed-main-toggle"]',
+      ) as HTMLElement | null;
+      expect(mainToggle).not.toBeNull();
+      act(() => {
+        mainToggle!.click();
+      });
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-postponed-1"]'),
       ).not.toBeNull();
@@ -610,6 +624,62 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       expect(
         container.querySelector('[data-testid="open-questions-modal-item-q-waiting-2"]'),
       ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("distinguishes thread-specific modals with the thread name from compact global modals", async () => {
+    // 700px triggers compactHeader (< 1080px) while staying above the phone bottom-sheet stub.
+    await page.viewport(700, 844);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsModal
+              visible
+              onClose={NOOP}
+              serverId="srv-1"
+              threadTitle="Mira :: Pico Factory"
+              entries={[makeEntry(WAITING_QUESTION)]}
+              testID="thread-questions-modal"
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        const threadTitleEl = document.body.querySelector(
+          '[data-testid="thread-questions-modal-thread-title"]',
+        );
+        expect(threadTitleEl?.textContent).toBe("Mira :: Pico Factory");
+      });
+
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsModal
+              visible
+              onClose={NOOP}
+              title="All open questions"
+              compactTitle="All questions"
+              entries={[makeEntry(WAITING_QUESTION)]}
+              testID="global-questions-modal"
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-testid="global-questions-modal-thread-title"]'),
+        ).toBeNull();
+        expect(document.body.textContent).toContain("All questions");
+      });
     } finally {
       act(() => root.unmount());
     }

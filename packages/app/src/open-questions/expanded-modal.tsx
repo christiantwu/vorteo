@@ -1372,7 +1372,6 @@ function useWorkspaceLists({
   initialFocusedKey,
   postponedOpen,
   answeredOpen,
-  leadingCount,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   answered: readonly AgentQuestion[];
@@ -1383,7 +1382,6 @@ function useWorkspaceLists({
   initialFocusedKey?: string | null;
   postponedOpen?: boolean;
   answeredOpen: boolean;
-  leadingCount: number;
 }) {
   const filtered = useMemo(
     () =>
@@ -1404,8 +1402,9 @@ function useWorkspaceLists({
       ),
     [answered, answeredOrigins, needle],
   );
-  const defaultPostponedOpen =
-    postponedOpen ?? (waitingCount(entries) === 0 && leadingCount === 0 && postponed.length > 0);
+  // Keep postponed questions collapsed by default even when zero waiting questions remain;
+  // explicit clicks, search matches, and postponed deep links still unfold them.
+  const defaultPostponedOpen = postponedOpen ?? false;
   const accordions = useSectionAccordions({
     active,
     initialFocusedKey,
@@ -1516,7 +1515,6 @@ export function ExpandedOpenQuestionsWorkspace({
     initialFocusedKey,
     postponedOpen,
     answeredOpen: answeredOpen === true,
-    leadingCount,
   });
 
   const resetBucket = filter.reset;
@@ -1698,6 +1696,8 @@ export function ExpandedOpenQuestionsModal({
   visible,
   onClose,
   title = "Questions",
+  compactTitle,
+  threadTitle,
   serverId,
   entries,
   answered = EMPTY_ANSWERED,
@@ -1714,6 +1714,10 @@ export function ExpandedOpenQuestionsModal({
   visible: boolean;
   onClose: () => void;
   title?: string;
+  /** Short title used on narrow/compact modal headers instead of `title`. */
+  compactTitle?: string;
+  /** Thread title when opened for a single thread, distinguishing it from global All questions. */
+  threadTitle?: string;
   /** Extra header buttons, such as opening the full-page view. */
   headerActions?: ReactNode;
   serverId?: string;
@@ -1758,13 +1762,61 @@ export function ExpandedOpenQuestionsModal({
   const compactSubtitle = computeCompactSubtitle(entries, leadingCount);
   const inlineChips = !compactHeader && filter.hasFilters ? filter.strip() : null;
   const docked = useIsDockedChrome();
+  const resolvedSubtitle = compactHeader ? compactSubtitle : subtitleText;
+  const resolvedTitle = compactHeader ? (compactTitle ?? title) : title;
+  const hasInlineChips = Boolean(inlineChips);
+  const modalTitleContent = useMemo(() => {
+    if (threadTitle) {
+      return (
+        <View
+          style={[
+            styles.modalThreadTitleStack,
+            hasInlineChips && styles.modalThreadTitleStackWithChips,
+          ]}
+        >
+          <View style={styles.modalThreadTitleRow}>
+            <Text style={styles.modalHeaderTitle} numberOfLines={1}>
+              {title}
+            </Text>
+            {resolvedSubtitle ? (
+              <Text style={styles.modalHeaderSubtitle} numberOfLines={1}>
+                {resolvedSubtitle}
+              </Text>
+            ) : null}
+          </View>
+          <Text
+            style={styles.modalHeaderThreadName}
+            numberOfLines={1}
+            testID={`${testID}-thread-title`}
+          >
+            {threadTitle}
+          </Text>
+        </View>
+      );
+    }
+    if (!compactHeader) return undefined;
+    // Keep the compact global title ("All questions") intact and let only the count shrink.
+    return (
+      <View style={styles.modalThreadTitleRow}>
+        <Text style={styles.modalHeaderTitle} numberOfLines={1}>
+          {resolvedTitle}
+        </Text>
+        {resolvedSubtitle ? (
+          <Text style={styles.modalHeaderSubtitle} numberOfLines={1}>
+            {resolvedSubtitle}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }, [compactHeader, hasInlineChips, resolvedSubtitle, resolvedTitle, testID, threadTitle, title]);
   const header = useMemo(
     () => ({
       layout: "compact" as const,
       leading: docked ? MODAL_ICON_DOCKED : MODAL_ICON_STANDARD,
-      // Narrow headers keep the title and one count; the cards carry the rest.
-      title: compactHeader ? "Questions" : title,
-      subtitle: compactHeader ? compactSubtitle : subtitleText,
+      // Thread modals show the thread name under Questions; global modals keep "All questions"
+      // on narrow headers so thread-specific and global views are always distinct.
+      title: threadTitle ? `${title} · ${threadTitle}` : resolvedTitle,
+      ...(modalTitleContent ? { titleContent: modalTitleContent } : { subtitle: resolvedSubtitle }),
       ...(inlineChips ? { inline: inlineChips } : {}),
       ...(headerActions ? { actions: headerActions } : {}),
       ...(searchable
@@ -1779,15 +1831,16 @@ export function ExpandedOpenQuestionsModal({
         : {}),
     }),
     [
-      compactHeader,
-      compactSubtitle,
       docked,
       filterResetKey,
       headerActions,
       inlineChips,
+      modalTitleContent,
+      resolvedSubtitle,
+      resolvedTitle,
       searchable,
-      subtitleText,
       testID,
+      threadTitle,
       title,
     ],
   );
@@ -1850,6 +1903,38 @@ const styles = StyleSheet.create((theme) => ({
     gap: 0,
     flex: 1,
     minHeight: 0,
+  },
+  modalThreadTitleStack: {
+    flexShrink: 1,
+    minWidth: 0,
+    justifyContent: "center",
+  },
+  // Cap the title column when inline filter chips share the row so long thread names never hide them.
+  modalThreadTitleStackWithChips: {
+    maxWidth: 360,
+  },
+  modalThreadTitleRow: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: theme.spacing[2],
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  modalHeaderTitle: {
+    fontSize: theme.fontSize.base,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+    flexShrink: 0,
+  },
+  modalHeaderSubtitle: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+    flexShrink: 1,
+  },
+  modalHeaderThreadName: {
+    fontSize: theme.fontSize.sm,
+    color: theme.colors.foregroundMuted,
+    marginTop: 1,
   },
   root: {
     flex: 1,

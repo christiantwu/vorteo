@@ -739,11 +739,7 @@ function GlobalOpenQuestionsModal({
     onClose();
     onBeforeNavigate?.();
   }, [onBeforeNavigate, onClose]);
-  const { entries, count, postponed, overlay } = useGlobalQuestionList(
-    threads,
-    approvals,
-    beforeModalNavigate,
-  );
+  const { entries, overlay } = useGlobalQuestionList(threads, approvals, beforeModalNavigate);
   const openFullPage = useCallback(() => {
     beforeModalNavigate();
     router.navigate("/questions");
@@ -757,8 +753,9 @@ function GlobalOpenQuestionsModal({
       visible={visible}
       onClose={onClose}
       title="All open questions"
+      compactTitle="All questions"
       entries={entries}
-      postponedOpen={count === 0 && postponed > 0}
+      postponedOpen={false}
       leadingContent={overlay}
       initialFocusedKey={initialFocusedKey}
       headerActions={headerActions}
@@ -879,6 +876,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
         hideCount={!docked}
         actions={headerActions}
         onRowPress={openModal}
+        modalOnly={!docked && (touch || isCompact)}
         gridState={gridState}
         testID="global-open-questions-card"
       >

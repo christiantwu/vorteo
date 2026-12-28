@@ -14,6 +14,7 @@ import { useConversationHighlight, useConversationTargetStore } from "./conversa
 import { type LayoutChangeEvent, Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { useShallow } from "zustand/shallow";
+import { resolveAgentLabel } from "@/agent-presentation";
 import { CardColumnContext } from "@/agent-stream/columns/card-column";
 import { CardDisclosure } from "@/agent-stream/card-disclosure";
 import { CardTriageStrip, type CardHeaderSummary } from "@/agent-stream/card-triage-strip";
@@ -270,10 +271,12 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
   }
   const hiddenInline =
     visibleTriage.length < triageQuestions.length || open.length < waiting.length;
+  const threadTitle = resolveAgentLabel(agent?.title) ?? undefined;
   return (
     <OpenQuestionsContent
       serverId={serverId}
       agentId={agentId}
+      threadTitle={threadTitle}
       surface={layout === "inline" ? "dock" : "sidebar"}
       expanded={expanded}
       setExpanded={setExpanded}
@@ -509,6 +512,7 @@ function useQuestionDeepLink({
 function OpenQuestionsContent({
   serverId,
   agentId,
+  threadTitle,
   surface,
   expanded,
   setExpanded,
@@ -528,6 +532,7 @@ function OpenQuestionsContent({
 }: {
   serverId: string;
   agentId: string;
+  threadTitle?: string;
   surface: "dock" | "sidebar";
   expanded: boolean;
   setExpanded: (update: SupportingCardUpdate) => void;
@@ -837,10 +842,11 @@ function OpenQuestionsContent({
         visible={modalOpen}
         onClose={closeModal}
         serverId={serverId}
+        threadTitle={threadTitle}
         entries={modalEntries}
         answered={allAnswered}
         answeredOrigins={lent.origins}
-        postponedOpen={!hasUnanswered && postponedCount > 0}
+        postponedOpen={false}
         answeredOpen={!hasUnanswered && postponedCount === 0}
         sendingScope={scope}
         initialFocusedKey={modalFocusedKey}
