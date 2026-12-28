@@ -1514,8 +1514,8 @@ function useWorkspaceLists({
 }
 
 /**
- * Shared full-width Open Questions workspace body (filter pills, desktop outline rail, wide
- * decision cards, approvals, and calm empty state) rendered inside both `ExpandedOpenQuestionsModal`
+ * Shared full-width Open Questions workspace body (desktop outline rail, wide decision cards,
+ * approvals, and calm empty state) rendered inside both `ExpandedOpenQuestionsModal`
  * (the thread's expanded view) and the full-page `/questions` screen.
  */
 export function ExpandedOpenQuestionsWorkspace({
@@ -1800,7 +1800,7 @@ function ModalFilterField({
 
 /**
  * Large floating focus modal for working through many or complex Open Questions without
- * sidebar crowding. Pairs a compact header filter field and capability filter pills with a desktop
+ * sidebar crowding. Pairs a compact header filter field and one filter menu button with a desktop
  * jump-index rail and spacious decision cards.
  */
 export function ExpandedOpenQuestionsModal({
