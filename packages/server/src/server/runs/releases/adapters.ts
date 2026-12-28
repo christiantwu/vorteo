@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import type { CheckoutPort } from "../../factory/lean/delivery/adapters.js";
 import {
   RELEASE_ENV,
   type ArtifactEvidenceRequest,
@@ -32,8 +33,9 @@ import type {
  */
 
 const SHA_40 = /^[0-9a-f]{40}$/u;
-const LEGACY_PLACEHOLDER = /\{(?:version|commit|artifact|number|target)\}/u;
-const SAFE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/u;
+const LEGACY_PLACEHOLDER =
+  /\{(?:version|commit|artifact|previousVersion|targetVersion|number|target)\}/u;
+const SAFE_TAG_SEGMENT_RE = /^[A-Za-z0-9._-]+$/u;
 
 const VerifyReportSchema = z.strictObject({
   version: z.string().min(1),
@@ -77,6 +79,12 @@ export interface ReleaseDeployVerifyAdapterOptions {
 
 export interface ReleaseTagPublisherAdapterOptions {
   checkout: Pick<DeliveryCheckoutPort, "prepare" | "tag" | "tags" | "pushTags">;
+  /**
+   * Optional verified checkout reader (e.g. `createVerifiedCheckout`) checked before falling back
+   * to `checkout.prepare`, so pending append-only release record rows in a shared checkout are
+   * preserved across deploy -> tag -> records.
+   */
+  verifiedCheckout?: CheckoutPort;
   records: readonly string[];
   importTags?: readonly string[];
   /** Maps release version to exact immutable Git tag name (e.g. `release-26.12.2701-beta`). */
@@ -117,9 +125,14 @@ function normalizeSha40(value: unknown): string | null {
 }
 
 function isSafeTagName(name: string): boolean {
-  if (!SAFE_TAG_RE.test(name)) return false;
-  if (name.includes("..") || name.includes("//") || name.endsWith("/") || name.endsWith(".lock")) {
-    return false;
+  if (!name || name === "@" || name.startsWith("/") || name.endsWith("/")) return false;
+  if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
+  const segments = name.split("/");
+  for (const segment of segments) {
+    if (!segment || !SAFE_TAG_SEGMENT_RE.test(segment)) return false;
+    if (segment.startsWith(".") || segment.endsWith(".") || segment.endsWith(".lock")) {
+      return false;
+    }
   }
   return true;
 }
@@ -141,6 +154,33 @@ function parseVerifyReport(stdout: string): z.infer<typeof VerifyReportSchema> |
   return validated.success ? validated.data : null;
 }
 
+async function raceWithAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal.aborted) {
+    void work.catch(() => undefined);
+    return { aborted: true };
+  }
+  let onAbort = () => {};
+  const aborted = new Promise<{ aborted: true }>((resolve) => {
+    onAbort = () => resolve({ aborted: true });
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const result = await Promise.race([
+      work.then((value) => ({ aborted: false as const, value })),
+      aborted,
+    ]);
+    if (result.aborted) {
+      void work.catch(() => undefined);
+    }
+    return result;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Read-only guard checking whether the default branch still points at `expectedCommit`. */
 export function createReleaseMainGuardAdapter(
   options: ReleaseMainGuardAdapterOptions,
@@ -153,15 +193,15 @@ export function createReleaseMainGuardAdapter(
     if (signal.aborted) {
       return { kind: "failed", reason: "Main-branch check was cancelled." };
     }
-    const rawHead = await options.branch.head();
-    if (signal.aborted) {
+    const raced = await raceWithAbort(options.branch.head(), signal);
+    if (raced.aborted || signal.aborted) {
       return { kind: "failed", reason: "Main-branch check was cancelled." };
     }
-    const currentHead = normalizeSha40(rawHead);
+    const currentHead = normalizeSha40(raced.value);
     if (!currentHead) {
       return {
         kind: "failed",
-        reason: `Branch evidence returned invalid head commit "${rawHead}".`,
+        reason: `Branch evidence returned invalid head commit "${raced.value}".`,
       };
     }
     if (currentHead !== expectedCommit) {
@@ -342,6 +382,12 @@ export function createReleaseDeployVerifyAdapter(
       verifyArtifact: report.artifact ?? null,
     });
     if (artifactReq) {
+      if (!report.artifact || artifactReq.artifact !== report.artifact) {
+        return {
+          kind: "failed",
+          reason: `Artifact custody request "${artifactReq.artifact}" does not match verified artifact "${report.artifact ?? ""}".`,
+        };
+      }
       const evidence = await options.checkout.artifactEvidence(artifactReq);
       if ("notStarted" in evidence) {
         return { kind: "failed", reason: evidence.notStarted };
@@ -366,12 +412,39 @@ export function createReleaseDeployVerifyAdapter(
   };
 }
 
-/**
- * Adapts `DeliveryCheckoutPort` atomic tag creation and push to `ReleaseActionPorts["publishTag"]`.
- * Never moves an existing tag and converts unconfirmed pushes to `{ kind: "unknown" }`.
- */
-export function createReleaseTagPublisherAdapter(
+async function ensureCheckoutReadyForTag(
   options: ReleaseTagPublisherAdapterOptions,
+  commit: string,
+  importTags: readonly string[],
+  isPreparedAtCommit?: (commit: string) => boolean,
+): Promise<string | null> {
+  if (options.verifiedCheckout) {
+    const verified = await options.verifiedCheckout.at({
+      commit,
+      records: [...options.records],
+    });
+    if ("head" in verified && normalizeSha40(verified.head) === commit) {
+      return null;
+    }
+  } else if (isPreparedAtCommit?.(commit)) {
+    return null;
+  }
+
+  const prepared = await options.checkout.prepare({
+    commit,
+    records: [...options.records],
+    importTags,
+  });
+  if ("notStarted" in prepared) return prepared.notStarted;
+  if (normalizeSha40(prepared.head) !== commit) {
+    return `Prepared release checkout is at ${prepared.head}, not ${commit}.`;
+  }
+  return null;
+}
+
+function createTagPublisherWithPreparedTracker(
+  options: ReleaseTagPublisherAdapterOptions,
+  isPreparedAtCommit?: (commit: string) => boolean,
 ): ReleaseActionPorts["publishTag"] {
   const importTags = options.importTags ?? [];
 
@@ -385,34 +458,33 @@ export function createReleaseTagPublisherAdapter(
     if (!commit || !version) {
       return { kind: "failed", reason: "Tag publication requires a 40-char commit and version." };
     }
-    const tagName = options.tagNameFor(version).trim();
+    const tagName = options.tagNameFor(version);
     if (!isSafeTagName(tagName)) {
       return { kind: "failed", reason: `Invalid release tag name "${tagName}".` };
     }
-    const prepared = await options.checkout.prepare({
+
+    const prepProblem = await ensureCheckoutReadyForTag(
+      options,
       commit,
-      records: [...options.records],
       importTags,
-    });
-    if ("notStarted" in prepared) {
-      return { kind: "failed", reason: prepared.notStarted };
-    }
-    if (normalizeSha40(prepared.head) !== commit) {
-      return {
-        kind: "failed",
-        reason: `Prepared release checkout is at ${prepared.head}, not ${commit}.`,
-      };
-    }
+      isPreparedAtCommit,
+    );
+    if (prepProblem) return { kind: "failed", reason: prepProblem };
+
     const tagged = await options.checkout.tag(tagName);
     if ("notStarted" in tagged) {
       return { kind: "failed", reason: tagged.notStarted };
     }
     const pushed = await options.checkout.pushTags({
       names: [tagName],
-      authorizePush: async (tags) =>
-        options.authorizeTagPush
+      authorizePush: async (tags) => {
+        if (tags.length !== 1 || tags[0]!.name !== tagName || !normalizeSha40(tags[0]!.object)) {
+          return false;
+        }
+        return options.authorizeTagPush
           ? options.authorizeTagPush({ idempotencyKey, commit, version, tags })
-          : true,
+          : true;
+      },
     });
     if ("unknown" in pushed) {
       return { kind: "unknown", reason: pushed.unknown };
@@ -439,6 +511,17 @@ export function createReleaseTagPublisherAdapter(
       summary: `Published immutable tag ${tagName} (${tagObject.slice(0, 12)}).`,
     };
   };
+}
+
+/**
+ * Adapts `DeliveryCheckoutPort` atomic tag creation and push to `ReleaseActionPorts["publishTag"]`.
+ * Preserves pending append-only release record rows when the shared checkout is already verified
+ * at `commit`, never moves an existing tag, and converts unconfirmed pushes to `{ kind: "unknown" }`.
+ */
+export function createReleaseTagPublisherAdapter(
+  options: ReleaseTagPublisherAdapterOptions,
+): ReleaseActionPorts["publishTag"] {
+  return createTagPublisherWithPreparedTracker(options);
 }
 
 /**
@@ -512,10 +595,31 @@ export function createReleaseRecordsAdapter(
 
 /** Composes all four disconnected release action adapters into one `ReleaseActionPorts`. */
 export function createReleaseActionPorts(options: ReleaseActionPortsOptions): ReleaseActionPorts {
+  let sharedPreparedCommit: string | null = null;
+  const sharesCheckout = options.deployVerify.checkout === options.tagPublisher.checkout;
+  const deployVerify = createReleaseDeployVerifyAdapter({
+    ...options.deployVerify,
+    checkout: {
+      artifactEvidence: options.deployVerify.checkout.artifactEvidence.bind(
+        options.deployVerify.checkout,
+      ),
+      prepare: async (input) => {
+        sharedPreparedCommit = null;
+        const result = await options.deployVerify.checkout.prepare(input);
+        if ("head" in result) {
+          sharedPreparedCommit = normalizeSha40(result.head);
+        }
+        return result;
+      },
+    },
+  });
   return {
     checkMainUnmoved: createReleaseMainGuardAdapter(options.mainGuard),
-    deployAndVerify: createReleaseDeployVerifyAdapter(options.deployVerify),
-    publishTag: createReleaseTagPublisherAdapter(options.tagPublisher),
+    deployAndVerify: deployVerify,
+    publishTag: createTagPublisherWithPreparedTracker(
+      options.tagPublisher,
+      sharesCheckout ? (commit) => sharedPreparedCommit === commit : undefined,
+    ),
     writeRecords: createReleaseRecordsAdapter(options.records),
   };
 }

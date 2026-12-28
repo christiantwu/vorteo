@@ -1,10 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  createDeliveryCheckout,
+  createGitRunner,
+  createVerifiedCheckout,
+} from "../../factory/lean/delivery/adapters.js";
 import type {
   DeliveryCheckoutPort,
   DeliveryStepAdapter,
   DeliveryStepRequest,
 } from "../../factory/lean/delivery/executor.js";
+import { createRunRecordStore } from "../record/store.js";
+import { createReleaseActions } from "./actions.js";
 import {
   createReleaseActionPorts,
   createReleaseDeployVerifyAdapter,
@@ -12,6 +23,15 @@ import {
   createReleaseRecordsAdapter,
   createReleaseTagPublisherAdapter,
 } from "./adapters.js";
+import { buildReleaseGraph, RELEASE_STEP_NAMES } from "./graphs.js";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  for (const dir of tempDirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 const COMMIT_1 = "1111111111111111111111111111111111111111";
 const COMMIT_2 = "2222222222222222222222222222222222222222";
@@ -324,5 +344,289 @@ describe("Milestone 8 Slice 8B release action adapters", () => {
     expect(typeof ports.deployAndVerify).toBe("function");
     expect(typeof ports.publishTag).toBe("function");
     expect(typeof ports.writeRecords).toBe("function");
+  });
+
+  it("preserves pending append-only records on shared createDeliveryCheckout across deploy -> tag -> records, rejects artifact mismatches, bad Git ref tags, legacy placeholders, and hanging branch cancellations", async () => {
+    // 1) Shared production createDeliveryCheckout across deploy -> tag -> records in sequence.
+    const root = await realpath(await mkdtemp(join(tmpdir(), "vorteo-m8b-shared-")));
+    tempDirs.push(root);
+    const originBare = join(root, "origin.git");
+    const seedDir = join(root, "seed");
+    const poolDir = join(root, "pool.git");
+    const checkoutDir = join(root, "checkout");
+    execFileSync("git", ["init", "--bare", "--initial-branch=main", originBare]);
+    execFileSync("git", ["clone", originBare, seedDir]);
+    execFileSync("git", ["-C", seedDir, "config", "user.name", "Test User"]);
+    execFileSync("git", ["-C", seedDir, "config", "user.email", "test@example.com"]);
+    await writeFile(join(seedDir, "RELEASES.csv"), "version,commit\n", "utf8");
+    execFileSync("git", ["-C", seedDir, "add", "RELEASES.csv"]);
+    execFileSync("git", ["-C", seedDir, "commit", "-m", "init"]);
+    execFileSync("git", ["-C", seedDir, "push", "origin", "main"]);
+    const baseCommit = execFileSync("git", ["-C", seedDir, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    const gitBinary = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const git = createGitRunner(gitBinary);
+    const checkout = createDeliveryCheckout({
+      pool: poolDir,
+      path: checkoutDir,
+      links: [],
+      remoteUrl: originBare,
+      git,
+      authorizeGitPush: async () => "",
+      defaultBranch: "main",
+      identity: { name: "Test Bot", email: "bot@example.com" },
+    });
+    const verifiedCheckout = createVerifiedCheckout({
+      gitPath: checkoutDir,
+      cwd: checkoutDir,
+      git,
+    });
+
+    const stepAdapter: DeliveryStepAdapter = {
+      run: async (req) => {
+        if (req.command === "scripts/deploy.sh") {
+          // Deploy appends a new release row into RELEASES.csv in the shared checkout.
+          await appendFile(
+            join(checkoutDir, "RELEASES.csv"),
+            `${req.env.VORTEO_RELEASE_VERSION},${req.env.VORTEO_RELEASE_COMMIT}\n`,
+            "utf8",
+          );
+          return { exitCode: 0, stdout: "deployed\n" };
+        }
+        return {
+          exitCode: 0,
+          stdout: `${JSON.stringify({ version: req.env.VORTEO_RELEASE_VERSION, commit: req.env.VORTEO_RELEASE_COMMIT, artifact: "sha256:verified-beta" })}\n`,
+        };
+      },
+    };
+
+    const sharedPorts = createReleaseActionPorts({
+      mainGuard: { branch: { head: async () => baseCommit } },
+      deployVerify: {
+        checkout,
+        stepAdapter,
+        records: ["RELEASES.csv"],
+        deployCommand: "scripts/deploy.sh",
+        verifyCommand: "scripts/verify.sh",
+        timeoutMs: 30_000,
+        outputPathFor: ({ phase }) => join(root, `${phase}.log`),
+      },
+      tagPublisher: {
+        checkout,
+        verifiedCheckout,
+        records: ["RELEASES.csv"],
+        tagNameFor: (v) => `release-${v}`,
+      },
+      records: {
+        checkout,
+        branch: { head: async () => baseCommit },
+        records: ["RELEASES.csv"],
+      },
+    });
+
+    const controller = new AbortController();
+    const deployed = await sharedPorts.deployAndVerify({
+      idempotencyKey: "shared-deploy",
+      runId: "r-shared",
+      commit: baseCommit,
+      version: "26.12.2702-beta",
+      signal: controller.signal,
+    });
+    expect(deployed).toMatchObject({ kind: "verified", artifactDigest: "sha256:verified-beta" });
+
+    const tagged = await sharedPorts.publishTag({
+      idempotencyKey: "shared-tag",
+      runId: "r-shared",
+      commit: baseCommit,
+      version: "26.12.2702-beta",
+      artifactDigest: "sha256:verified-beta",
+      signal: controller.signal,
+    });
+    expect(tagged).toMatchObject({
+      kind: "published",
+      tagName: "release-26.12.2702-beta",
+      tagObject: baseCommit,
+    });
+
+    const recorded = await sharedPorts.writeRecords({
+      idempotencyKey: "shared-rec",
+      runId: "r-shared",
+      commit: baseCommit,
+      version: "26.12.2702-beta",
+      tagName: "release-26.12.2702-beta",
+      artifactDigest: "sha256:verified-beta",
+      signal: controller.signal,
+    });
+    expect(recorded.kind).toBe("recorded");
+    const remoteCsv = execFileSync("git", ["--git-dir", originBare, "show", "main:RELEASES.csv"], {
+      encoding: "utf8",
+    });
+    expect(remoteCsv).toContain(`26.12.2702-beta,${baseCommit}`);
+
+    // 2) Artifact identity mismatch between verify report and artifactRequestFor fails closed.
+    const stubCheckout = makeCheckoutStub();
+    const mismatchArtifactAdapter = createReleaseDeployVerifyAdapter({
+      checkout: stubCheckout,
+      stepAdapter: {
+        run: async (req) => ({
+          exitCode: 0,
+          stdout:
+            req.command === "scripts/deploy.sh"
+              ? "ok\n"
+              : `${JSON.stringify({ version: "26.12.2701-beta", commit: COMMIT_1, artifact: "beta-actual" })}\n`,
+        }),
+      },
+      records: ["RELEASES.csv"],
+      deployCommand: "scripts/deploy.sh",
+      verifyCommand: "scripts/verify.sh",
+      timeoutMs: 30_000,
+      outputPathFor: ({ phase }) => join(root, `mismatch-${phase}.log`),
+      artifactRequestFor: () => ({
+        link: "releases",
+        artifact: "beta-different",
+        exclude: [],
+        dependencies: null,
+      }),
+    });
+    const mismatchRes = await mismatchArtifactAdapter({
+      idempotencyKey: "art-mismatch",
+      runId: "r-art",
+      commit: COMMIT_1,
+      version: "26.12.2701-beta",
+      signal: controller.signal,
+    });
+    expect(mismatchRes.kind).toBe("failed");
+    expect(stubCheckout.artifactEvidence).not.toHaveBeenCalled();
+
+    // 3) Invalid Git ref component tags (rel/.beta, rel.lock/test, release.) fail before touching checkout.
+    for (const badTag of ["rel/.beta", "rel.lock/test", "release."]) {
+      const freshCheckout = makeCheckoutStub();
+      const badTagger = createReleaseTagPublisherAdapter({
+        checkout: freshCheckout,
+        records: ["RELEASES.csv"],
+        tagNameFor: () => badTag,
+      });
+      const res = await badTagger({
+        idempotencyKey: `bad-${badTag}`,
+        runId: "r-bad-tag",
+        commit: COMMIT_1,
+        version: "26.12.2701-beta",
+        artifactDigest: null,
+        signal: controller.signal,
+      });
+      expect(res.kind).toBe("failed");
+      expect(freshCheckout.prepare).not.toHaveBeenCalled();
+      expect(freshCheckout.tag).not.toHaveBeenCalled();
+    }
+
+    // 4) Legacy {previousVersion} and {targetVersion} placeholders refused in both deploy and verify.
+    for (const placeholder of ["{previousVersion}", "{targetVersion}"]) {
+      expect(() =>
+        createReleaseDeployVerifyAdapter({
+          checkout: stubCheckout,
+          stepAdapter: { run: async () => ({ exitCode: 0, stdout: "" }) },
+          records: ["RELEASES.csv"],
+          deployCommand: `scripts/deploy.sh ${placeholder}`,
+          verifyCommand: "scripts/verify.sh",
+          timeoutMs: 30_000,
+          outputPathFor: ({ phase }) => join(root, `${phase}.log`),
+        }),
+      ).toThrow(/placeholder/i);
+      expect(() =>
+        createReleaseDeployVerifyAdapter({
+          checkout: stubCheckout,
+          stepAdapter: { run: async () => ({ exitCode: 0, stdout: "" }) },
+          records: ["RELEASES.csv"],
+          deployCommand: "scripts/deploy.sh",
+          verifyCommand: `scripts/verify.sh ${placeholder}`,
+          timeoutMs: 30_000,
+          outputPathFor: ({ phase }) => join(root, `${phase}.log`),
+        }),
+      ).toThrow(/placeholder/i);
+    }
+
+    // 5) Cancellation settles promptly under both stop() and close() even when branch.head() never resolves.
+    const hangingPorts: ReturnType<typeof createReleaseActionPorts> = {
+      checkMainUnmoved: createReleaseMainGuardAdapter({
+        branch: { head: () => new Promise<string>(() => {}) },
+      }),
+      deployAndVerify: async () => ({ kind: "failed", reason: "unused" }),
+      publishTag: async () => ({ kind: "failed", reason: "unused" }),
+      writeRecords: async () => ({ kind: "failed", reason: "unused" }),
+    };
+    const storeHome = join(root, "runs-home");
+    await mkdir(storeHome, { recursive: true });
+    const store = createRunRecordStore({ home: storeHome });
+    const betaGraph = buildReleaseGraph({
+      kind: "beta",
+      preparer: { by: "existing-thread", thread: "builds-1" },
+    });
+    const checkStep = betaGraph.items.find(
+      (item) => item.kind === "step" && item.name === RELEASE_STEP_NAMES.checkMain,
+    );
+    if (!checkStep || checkStep.kind !== "step") throw new Error("missing checkMain step");
+    const runStart = {
+      runId: "run-cancel-guard",
+      request: "cancel guard",
+      directory: root,
+      startedBy: { agentId: "c1" },
+      inner: null,
+      graph: { id: betaGraph.id, version: betaGraph.version },
+      spendingLimitTokens: null,
+    };
+    const actionsStop = createReleaseActions({
+      ports: hangingPorts,
+      stepDirectory: store.stepDirectory,
+      report: {
+        finish: async () => ({ kind: "accepted", body: {} as never }),
+        trouble: async () => {},
+      },
+      onProblem: () => {},
+    });
+    const ticket1 = { place: "2", try: 1, attempt: 1 };
+    actionsStop.start({
+      run: runStart,
+      ticket: ticket1,
+      step: checkStep,
+      given: { values: { commit: COMMIT_1 }, lastResults: [] },
+    });
+    await Promise.race([
+      actionsStop.stop({
+        run: runStart,
+        ticket: ticket1,
+        step: checkStep,
+        link: { kind: "command" },
+        why: "stop",
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("stop() hung on pending branch.head()")), 2000),
+      ),
+    ]);
+    await actionsStop.close();
+
+    const actionsClose = createReleaseActions({
+      ports: hangingPorts,
+      stepDirectory: store.stepDirectory,
+      report: {
+        finish: async () => ({ kind: "accepted", body: {} as never }),
+        trouble: async () => {},
+      },
+      onProblem: () => {},
+    });
+    const ticket2 = { place: "2", try: 1, attempt: 2 };
+    actionsClose.start({
+      run: { ...runStart, runId: "run-close-guard" },
+      ticket: ticket2,
+      step: checkStep,
+      given: { values: { commit: COMMIT_1 }, lastResults: [] },
+    });
+    await Promise.race([
+      actionsClose.close(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("close() hung on pending branch.head()")), 2000),
+      ),
+    ]);
   });
 });
