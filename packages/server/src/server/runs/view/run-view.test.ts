@@ -126,4 +126,51 @@ describe("run-view and run-feed for service-owned threadless runs", () => {
       vi.useRealTimers();
     }
   });
+
+  it("populates optional questionAgentId for routed service runs while omitting startedByAgentId", () => {
+    const routedStart: RunStart = {
+      ...SERVICE_START,
+      runId: "run-service-routed",
+      startedBy: { kind: "service", service: "lean-factory", questionAgentId: "lead-thread-1" },
+    };
+    const summary = summaryOfRun({
+      graph: GRAPH,
+      start: routedStart,
+      moves: [],
+      live: NOTHING_LIVE,
+    });
+    expect(GraphRunSummarySchema.parse(summary)).toEqual(summary);
+    expect(summary.startedByAgentId).toBeUndefined();
+    expect(summary.questionAgentId).toBe("lead-thread-1");
+
+    const detail = detailOfRun({
+      graph: GRAPH,
+      start: routedStart,
+      moves: [],
+      live: NOTHING_LIVE,
+    });
+    expect(GraphRunDetailSchema.parse(detail)).toEqual(detail);
+    expect(detail.startedByAgentId).toBeUndefined();
+    expect(detail.questionAgentId).toBe("lead-thread-1");
+
+    const damaged = damagedRun({ runId: routedStart.runId, start: routedStart }, "bad-line");
+    expect(GraphRunSummarySchema.parse(damaged)).toEqual(damaged);
+    expect(damaged.startedByAgentId).toBeUndefined();
+    expect(damaged.questionAgentId).toBe("lead-thread-1");
+
+    // Thread-started runs keep startedByAgentId and omit redundant questionAgentId.
+    const threadStart: RunStart = {
+      ...SERVICE_START,
+      runId: "run-thread-1",
+      startedBy: { agentId: "starter-1" },
+    };
+    const threadSummary = summaryOfRun({
+      graph: GRAPH,
+      start: threadStart,
+      moves: [],
+      live: NOTHING_LIVE,
+    });
+    expect(threadSummary.startedByAgentId).toBe("starter-1");
+    expect(threadSummary.questionAgentId).toBeUndefined();
+  });
 });

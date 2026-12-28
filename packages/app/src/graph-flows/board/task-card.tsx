@@ -140,7 +140,7 @@ function reasonWords({ reason, at }: FlowTask, t: TFunction): string | null {
 /** The question a run asks, once this app has loaded the thread it is asked in. */
 function useRunQuestion({ reason, run }: FlowTask, serverId: string): string | null {
   const questionId = reason?.kind === "asks" ? reason.questionId : null;
-  const agentId = run?.startedByAgentId;
+  const agentId = run?.questionAgentId ?? run?.startedByAgentId;
   return useSessionStore((state) => {
     if (!questionId || !agentId) return null;
     const questions = state.sessions[serverId]?.agents.get(agentId)?.questions;

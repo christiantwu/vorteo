@@ -2,7 +2,7 @@ import { openConversationTarget } from "@/open-questions/conversation-target";
 import { useSessionStore } from "@/stores/session-store";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
 
-/** Opens a question of a run where it is asked: in the thread that started the run. */
+/** Opens a question of a run where it is asked: its question thread, or the starting thread. */
 export function openRunQuestion(input: {
   serverId: string;
   agentId: string;

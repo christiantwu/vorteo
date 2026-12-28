@@ -552,6 +552,7 @@ const SourceSchema = z.object({
       runId: "run-1",
       name: "Build one piece",
       startedByAgentId: "agent-1",
+      questionAgentId: "agent-q",
       state: "resting",
       restingUntil: "2027-01-01T00:00:00.000Z",
     };

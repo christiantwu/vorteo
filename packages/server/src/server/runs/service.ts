@@ -17,6 +17,7 @@ import {
   createRunDriver,
   stopsOwed,
   type PauseVerdict,
+  type ResumeCondition,
   type RunDriver,
   type StepToStart,
 } from "./engine/driver.js";
@@ -96,6 +97,8 @@ export type RunReport = Pick<RunDriver, "finish" | "trouble" | "briefReceived" |
 /** What a port may ask about a run. */
 export interface RunFacts {
   loadGraph(id: string, version: number): Promise<SavedGraph>;
+  readRunRecord: RunRecordStore["read"];
+  listRunStarts: RunRecordStore["listStarts"];
   isOpen(runId: string, ticket: Ticket): Promise<boolean>;
   /** The thread that last did the step of that name. Null when none did. */
   threadOfStep(runId: string, stepName: string): Promise<string | null>;
@@ -109,10 +112,16 @@ export interface RunFacts {
   limitEnd(runId: string, since: number, limitMs: number): Promise<number>;
   /** Resolves once no other open step of any run has the turn this step needs. */
   waitForTurn(start: StepToStart, signal: AbortSignal): Promise<void>;
+  /** Triggers due next-step dispatch for one run without blocking the caller. */
+  advanceRun(runId: string): void;
+  /** Recovers only the specified run IDs without scanning or touching unrelated runs. */
+  recoverRuns(runIds: readonly string[]): Promise<void>;
 }
 
 export interface RunOutside {
   doers: Record<DoerName, DoerPort>;
+  /** Optional built-in action doer. Omitted by `openGraphRuns`, so ordinary runs refuse actions. */
+  action?: DoerPort;
   questions: RunQuestions;
   /** Left out, a run shows what its record says and no more. */
   live?: RunLive;
@@ -156,6 +165,8 @@ export interface RunServiceOptions {
    * names a work item and its planned files takes its lock. Left out, nothing is known to overlap.
    */
   overlap?: OverlapCheck;
+  /** Optional additional gate on whether a run may begin or check steps. */
+  mayWork?: (run: RunStart) => boolean;
   /** Something went wrong that no caller is waiting to hear about. */
   onProblem(problem: RunProblem): void;
   /** Runs `work` after the delay. Returns a way to call it off. */
@@ -221,6 +232,11 @@ export interface StartServiceRunInput {
   allowedRootDirectory?: string;
   /** Explicit authority to run check/wait commands. Defaults to false. */
   runsCommandsFreely?: boolean;
+  /**
+   * Explicit authority to run built-in actions when the service has an action doer wired.
+   * Defaults to false; ordinary daemon runs omit the action doer and always refuse actions.
+   */
+  allowBuiltInActions?: boolean;
   /** Optional existing thread on this Host where owner questions for this run are asked. */
   questionAgentId?: string;
   workItem?: WorkItem;
@@ -310,7 +326,7 @@ export interface RunService {
    * started. Whoever passes "owner" must already know that the owner asked for it.
    */
   pauseRun(runId: string, by: PressedBy): Promise<PauseVerdict>;
-  resumeRun(runId: string, by: PressedBy): Promise<PauseVerdict>;
+  resumeRun(runId: string, by: PressedBy, condition?: ResumeCondition): Promise<PauseVerdict>;
   finishStep(thread: StepThread, finish: StepFinish): Promise<StepFinishVerdict>;
   /**
    * Serializes turning Lean Factory on for a repository against graph runs taking or holding
@@ -350,6 +366,7 @@ interface StartAuthority {
   hasStarterThread: boolean;
   runsCommandsFreely: boolean;
   maySendMessages: boolean;
+  allowBuiltInActions?: boolean;
   workItem?: WorkItem;
   expectedFiles?: string[];
 }
@@ -381,7 +398,9 @@ function whyNotStart(graph: SavedGraph, input: StartAuthority): string | null {
       return `An existing thread does these steps, and this thread may not send messages to other threads: ${borrowing.join(", ")}.`;
     }
   }
-  const undoable = stepsWithoutDoer(graph);
+  const undoable = stepsWithoutDoer(graph, {
+    hasActionDoer: input.allowBuiltInActions === true,
+  });
   if (undoable.length) return `This Vorteo cannot yet do these steps: ${undoable.join(", ")}.`;
   return null;
 }
@@ -563,6 +582,8 @@ export function createRunService(options: RunServiceOptions): RunService {
   };
   const facts: RunFacts = {
     loadGraph: (id, version) => graphs.load(id, version),
+    readRunRecord: (runId) => records.read(runId),
+    listRunStarts: () => records.listStarts(),
     async isOpen(runId, ticket) {
       const { start, moves } = await records.read(runId);
       const { open } = decide(await graphs.load(start.graph.id, start.graph.version), moves);
@@ -589,6 +610,13 @@ export function createRunService(options: RunServiceOptions): RunService {
       const request = { key, turn, isPaused: () => clock.isPaused(run.runId) };
       await queue.waitForTurn(request, signal);
     },
+    advanceRun(runId) {
+      if (closed) return;
+      void built()
+        .advance(runId)
+        .catch((error: unknown) => failed(runId, error));
+    },
+    recoverRuns: (runIds) => recoverRunsList(runIds),
   };
   const outside = options.outside(report, records.stepDirectory, facts);
   async function recordedIssueItems(): Promise<WorkItem[]> {
@@ -649,6 +677,7 @@ export function createRunService(options: RunServiceOptions): RunService {
   const ports = createRunPorts({
     loadGraph: (id, version) => graphs.load(id, version),
     doers: outside.doers,
+    action: outside.action,
     questions: outside.questions,
   });
   driver = createRunDriver({
@@ -673,6 +702,7 @@ export function createRunService(options: RunServiceOptions): RunService {
     },
     onError: (runId, error) => failed(runId, error),
     mayWork(run) {
+      if (options.mayWork && !options.mayWork(run)) return false;
       const claim = claimOf(run);
       return !claim || (holding.has(run.runId) && locks.isSure(claim));
     },
@@ -837,6 +867,18 @@ export function createRunService(options: RunServiceOptions): RunService {
       if (error instanceof RunNotFoundError) return null;
       throw error;
     }
+  }
+
+  async function recoverRunsList(runIds: readonly string[]): Promise<void> {
+    await Promise.all(
+      runIds.map(async (runId) => {
+        try {
+          await recoverRun(runId);
+        } catch (error) {
+          failed(runId, error);
+        }
+      }),
+    );
   }
 
   async function recoverRun(runId: string): Promise<void> {
@@ -1121,6 +1163,7 @@ export function createRunService(options: RunServiceOptions): RunService {
         hasStarterThread: false,
         runsCommandsFreely: input.runsCommandsFreely === true,
         maySendMessages: false,
+        allowBuiltInActions: input.allowBuiltInActions === true && outside.action !== undefined,
         workItem,
         expectedFiles,
       });
@@ -1232,9 +1275,9 @@ export function createRunService(options: RunServiceOptions): RunService {
       return reason ? { kind: "refused", reason } : runs.pause(runId, by);
     },
 
-    async resumeRun(runId, by) {
+    async resumeRun(runId, by, condition) {
       const reason = await whyNotControl(runId, by, "pause or resume");
-      return reason ? { kind: "refused", reason } : runs.resume(runId, by);
+      return reason ? { kind: "refused", reason } : runs.resume(runId, by, condition);
     },
 
     async finishStep(thread, finish) {
@@ -1275,15 +1318,7 @@ export function createRunService(options: RunServiceOptions): RunService {
         const { runs: runIds, damaged } = await records.list();
         for (const { runId, problem } of damaged)
           onProblem({ kind: "run-damaged", runId, problem });
-        await Promise.all(
-          runIds.map(async (runId) => {
-            try {
-              await recoverRun(runId);
-            } catch (error) {
-              failed(runId, error);
-            }
-          }),
-        );
+        await recoverRunsList(runIds);
       } catch (error) {
         onProblem({ kind: "run-failed", runId: "", error });
       }

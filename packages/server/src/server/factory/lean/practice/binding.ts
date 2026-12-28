@@ -10,7 +10,20 @@ import { z } from "zod";
 import { withTimeout } from "../../../../utils/promise-timeout.js";
 import { writeFileAtomic } from "../../../atomic-file.js";
 import { readBoundedRegularFile } from "../../../bounded-file-read.js";
+import { advance, follow } from "../../../runs/practice/follow.js";
+import { createPracticeLog } from "../../../runs/practice/log.js";
+import {
+  emptyHistory,
+  isAbout,
+  MATCHES_NEEDED,
+  reportOf,
+  takeEntry,
+  type PracticeReport,
+  type PracticeRun,
+  type PracticeSubject,
+} from "../../../runs/practice/report.js";
 import { TOLD } from "./evidence.js";
+import { FACTORY_RULES } from "./rules.js";
 
 /**
  * Which saved graph a project's issues are followed through. The file is this Host's own, apart
@@ -42,11 +55,142 @@ export interface BoundProject {
   repository: string;
 }
 
-/** Practice is on only as asked for in every word. Anything else leaves it off, with the reason. */
+/** Practice or qualified live mode is on only when verified in full. Anything else refuses. */
 export type BindingVerdict =
   | { kind: "none" }
   | { kind: "practice"; binding: GraphBinding }
+  | { kind: "live"; binding: GraphBinding }
   | { kind: "refused"; reason: string; binding?: GraphBinding };
+
+export type PracticeReportSummary = Pick<
+  PracticeReport,
+  "subject" | "matchedInARow" | "matchesNeeded"
+> & {
+  /** Number of concluded runs claiming a match whose recorded deeds contradict graph replay. */
+  replayContradictions?: number;
+};
+
+export interface VerifiedPracticeReport extends PracticeReport {
+  /** Always 0 on returned reports; any contradiction throws fail-closed during replay. */
+  replayContradictions: 0;
+  verifiedFromReplay: true;
+}
+
+export interface LiveQualificationInput {
+  graph: SavedGraph;
+  /** Persisted practice report verified for this project. Null fails closed. */
+  report: PracticeReportSummary | null;
+  /** Rules version required for the report. Defaults to `FACTORY_RULES.version`. */
+  expectedRulesVersion?: number;
+  /** Caller must explicitly request live mode. */
+  explicitLiveRequest: boolean;
+}
+
+export type LiveQualificationVerdict = { ok: true } | { ok: false; reason: string };
+
+/** Why a graph may not run live for a project. Null only when every 20-match gate holds. */
+export function whyNotLive({
+  graph,
+  report,
+  expectedRulesVersion = FACTORY_RULES.version,
+  explicitLiveRequest,
+}: LiveQualificationInput): string | null {
+  if (!explicitLiveRequest) {
+    return "Live mode must be requested explicitly.";
+  }
+  const graphProblem = whyNotFollowable(graph);
+  if (graphProblem !== null) return graphProblem;
+  if (!report?.subject) {
+    return "No verified practice report exists for this graph.";
+  }
+  if ((report.replayContradictions ?? 0) > 0) {
+    return "The practice log contains a claimed match whose steps contradict graph replay.";
+  }
+  const { subject, matchedInARow, matchesNeeded } = report;
+  if (subject.graph.id !== graph.id || subject.graph.version !== graph.version) {
+    return `The practice report is for "${subject.graph.id}" version ${subject.graph.version}, not "${graph.id}" version ${graph.version}.`;
+  }
+  if (subject.rules !== expectedRulesVersion) {
+    return `The practice report used rules version ${subject.rules}, not ${expectedRulesVersion}.`;
+  }
+  if (
+    !Number.isSafeInteger(matchedInARow) ||
+    !Number.isSafeInteger(matchesNeeded) ||
+    matchesNeeded < MATCHES_NEEDED
+  ) {
+    return "The practice report could not be verified.";
+  }
+  if (matchedInARow < matchesNeeded) {
+    return `Live mode requires ${matchesNeeded} consecutive matched issues in practice mode; "${graph.id}" version ${graph.version} has ${matchedInARow}.`;
+  }
+  return null;
+}
+
+export function canBindLive(input: LiveQualificationInput): LiveQualificationVerdict {
+  const reason = whyNotLive(input);
+  return reason === null ? { ok: true } : { ok: false, reason };
+}
+
+function replayMatched(graph: SavedGraph, run: PracticeRun): boolean {
+  let state = advance(graph, [], run.began.at);
+  for (const { deed, at } of run.deeds) {
+    const next = follow(graph, state, { deed, cutShort: FACTORY_RULES.cutShort, at });
+    if (next.kind === "different") return false;
+    state = next;
+  }
+  return state.standing.kind === "ended" && run.deeds.some(({ deed }) => deed.basis === "seen");
+}
+
+/**
+ * Re-reads and replays a project's persisted `comparisons.jsonl` for one exact `(graphId, version)`
+ * to compute its verified practice report. Throws fail-closed on damaged logs, symlinks, invalid
+ * project ids, or any claimed match whose recorded deeds contradict graph replay.
+ */
+export async function readVerifiedPracticeReport({
+  home,
+  project,
+  graph,
+  loadGraph,
+  rulesVersion = FACTORY_RULES.version,
+}: {
+  home: string;
+  project: BoundProject;
+  graph: GraphBinding["graph"];
+  loadGraph(id: string, version: number): Promise<SavedGraph>;
+  rulesVersion?: number;
+}): Promise<VerifiedPracticeReport> {
+  if (!/^\w[\w.-]*$/u.test(project.projectId)) throw new Error("Invalid project identifier.");
+  const directory = path.join(home, "graph-practice", project.projectId);
+  const log = createPracticeLog(directory);
+  const told = await log.load((entries) => {
+    const history = emptyHistory();
+    for (const entry of entries) takeEntry(history, entry);
+    return history;
+  });
+  const isOurs = ({ began }: PracticeRun) =>
+    began.repository.toLowerCase() === project.repository.toLowerCase();
+  const ours = {
+    runs: new Map([...told.runs].filter(([, run]) => isOurs(run))),
+    concluded: told.concluded.filter(isOurs),
+  };
+  const savedGraph = await loadGraph(graph.id, graph.version);
+  const subject: PracticeSubject = { graph, rules: rulesVersion };
+  const proven = new Set<string>();
+  for (const run of ours.concluded) {
+    if (run.result?.result.kind !== "matched" || !isAbout(run, subject)) continue;
+    if (!replayMatched(savedGraph, run)) {
+      throw new Error(
+        `The practice log contains a claimed match (${run.began.runId}) whose recorded steps contradict replay against "${graph.id}" version ${graph.version}.`,
+      );
+    }
+    proven.add(run.began.runId);
+  }
+  return {
+    ...reportOf(ours, { subject, paths: FACTORY_RULES.paths, proven }),
+    replayContradictions: 0,
+    verifiedFromReplay: true,
+  };
+}
 
 const UNREADABLE_FILE = "The file of graph bindings cannot be read.";
 
@@ -74,9 +218,17 @@ export function whyNotFollowable(graph: SavedGraph): string | null {
 export function createGraphBindings({
   home,
   loadGraph,
+  allowLiveMode = false,
+  expectedRulesVersion = FACTORY_RULES.version,
 }: {
   home: string;
   loadGraph(id: string, version: number): Promise<SavedGraph>;
+  /**
+   * Enables `mode: "live"` verification by freshly replaying the persisted practice log on disk on
+   * every `bindLive()` and `read()`. Defaults to false so practice-only callers fail closed.
+   */
+  allowLiveMode?: boolean;
+  expectedRulesVersion?: number;
 }) {
   const file = path.join(home, "factory", "graph-bindings.json");
 
@@ -107,17 +259,34 @@ export function createGraphBindings({
     return graph instanceof Error ? graph.message : whyNotFollowable(graph);
   }
 
-  async function whyRefused(
-    { graph, mode, repository: boundTo }: z.infer<typeof bindingSchema>,
-    repository: string,
+  async function whyLiveRefused(
+    project: BoundProject,
+    graphRef: GraphBinding["graph"],
+    explicitLiveRequest: boolean,
   ): Promise<string | null> {
-    if (mode !== "practice") return whyNotMode(mode);
-    if (boundTo.toLowerCase() !== repository.toLowerCase())
-      return `The graph was chosen while the project was ${boundTo}.`;
-    return whyNotUsable(graph);
+    if (!explicitLiveRequest) return "Live mode must be requested explicitly.";
+    if (!allowLiveMode) return whyNotMode("live");
+    const graph = await loadGraph(graphRef.id, graphRef.version).catch((error: unknown) =>
+      error instanceof Error ? error : new Error(String(error)),
+    );
+    if (graph instanceof Error) return graph.message;
+    let report: VerifiedPracticeReport;
+    try {
+      report = await readVerifiedPracticeReport({
+        home,
+        project,
+        graph: graphRef,
+        loadGraph,
+        rulesVersion: expectedRulesVersion,
+      });
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    return whyNotLive({ graph, report, expectedRulesVersion, explicitLiveRequest });
   }
 
-  async function verdictOn({ projectId, repository }: BoundProject): Promise<BindingVerdict> {
+  async function verdictOn(project: BoundProject): Promise<BindingVerdict> {
+    const { projectId, repository } = project;
     const saved = await readAll();
     if (saved === "missing") return { kind: "none" };
     if (saved === "unreadable") return { kind: "refused", reason: UNREADABLE_FILE };
@@ -125,10 +294,24 @@ export function createGraphBindings({
     const entry = bindingSchema.safeParse(saved.projects[projectId]);
     if (!entry.success)
       return { kind: "refused", reason: "The project's graph binding cannot be read." };
-    const { graph, setAt } = entry.data;
+    const { graph, mode, repository: boundTo, setAt } = entry.data;
     const binding = { graph, setAt };
-    const reason = await whyRefused(entry.data, repository);
-    return reason === null ? { kind: "practice", binding } : { kind: "refused", reason, binding };
+    if (mode !== "practice" && mode !== "live") {
+      return { kind: "refused", reason: whyNotMode(mode), binding };
+    }
+    if (boundTo.toLowerCase() !== repository.toLowerCase()) {
+      return {
+        kind: "refused",
+        reason: `The graph was chosen while the project was ${boundTo}.`,
+        binding,
+      };
+    }
+    if (mode === "practice") {
+      const reason = await whyNotUsable(graph);
+      return reason === null ? { kind: "practice", binding } : { kind: "refused", reason, binding };
+    }
+    const reason = await whyLiveRefused(project, graph, true);
+    return reason === null ? { kind: "live", binding } : { kind: "refused", reason, binding };
   }
 
   /**
@@ -159,6 +342,36 @@ export function createGraphBindings({
     /** Written for practice and nothing else. Whether the graph can be used is asked before. */
     practice: ({ projectId, repository }: BoundProject, { graph, setAt }: GraphBinding) =>
       change(projectId, { repository, graph, mode: "practice", setAt }),
+    /**
+     * Switches a project to `mode: "live"` only after verifying followability, explicit live
+     * request, and 20 consecutive distinct matched issues on the exact `(graphId, version)` from a
+     * fresh replay of the persisted practice log.
+     */
+    async bindLive(
+      project: BoundProject,
+      binding: GraphBinding,
+      options: { explicitLiveRequest: boolean },
+    ): Promise<BindingVerdict> {
+      const reason = await inTime(
+        whyLiveRefused(project, binding.graph, options.explicitLiveRequest),
+      );
+      if (reason !== null) return { kind: "refused", reason, binding };
+      try {
+        await change(project.projectId, {
+          repository: project.repository,
+          graph: binding.graph,
+          mode: "live",
+          setAt: binding.setAt,
+        });
+      } catch (error) {
+        return {
+          kind: "refused",
+          reason: error instanceof Error ? error.message : String(error),
+          binding,
+        };
+      }
+      return { kind: "live", binding };
+    },
     remove: (projectId: string) => change(projectId, null),
   };
 }

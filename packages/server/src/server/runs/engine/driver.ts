@@ -100,6 +100,15 @@ export type PauseVerdict =
   | { kind: "refused"; reason: string };
 
 /**
+ * Optional guard evaluated atomically inside the run driver's mutation turn before appending
+ * `resumed`, so a caller only unpauses the exact durable pause move it owns.
+ */
+export interface ResumeCondition {
+  expectedPauseMoveN?: number;
+  expectedPauseBy?: PressedBy;
+}
+
+/**
  * `start`, `finish`, `trouble`, `answer`, `pause`, `resume` and `stop` return once their own move
  * is on disk. What follows from the move is made afterwards, and `settled` waits for it. A caller is
  * often the step that just finished, and the next step may need the room that caller still holds,
@@ -126,7 +135,7 @@ export interface RunDriver {
    * what they and You answer is written down.
    */
   pause(runId: string, by: PressedBy): Promise<PauseVerdict>;
-  resume(runId: string, by: PressedBy): Promise<PauseVerdict>;
+  resume(runId: string, by: PressedBy, condition?: ResumeCondition): Promise<PauseVerdict>;
   /** `by` is left out when no one pressed Stop and Vorteo itself gives the run up. */
   stop(runId: string, by?: PressedBy): Promise<void>;
   /** The run no longer holds its lock: its steps are stopped and it ends. */
@@ -531,7 +540,40 @@ export function createRunDriver({
     return true;
   }
 
-  function setPaused(runId: string, paused: boolean, by: PressedBy): Promise<PauseVerdict> {
+  function samePressedBy(left: PressedBy, right: PressedBy): boolean {
+    if (left.kind !== right.kind) return false;
+    if (left.kind === "owner") return true;
+    if (left.kind === "thread" && right.kind === "thread") return left.agentId === right.agentId;
+    return left.kind === "service" && right.kind === "service" && left.service === right.service;
+  }
+
+  function checkResumeCondition(
+    moves: readonly Move[],
+    condition: ResumeCondition,
+  ): PauseVerdict | null {
+    const active = moves.findLast((move) => move.move === "paused" || move.move === "resumed");
+    if (active?.move !== "paused") return { kind: "already" };
+    if (condition.expectedPauseMoveN !== undefined && active.n !== condition.expectedPauseMoveN) {
+      return {
+        kind: "refused",
+        reason: "The run's active pause no longer matches the expected pause.",
+      };
+    }
+    if (
+      condition.expectedPauseBy !== undefined &&
+      !samePressedBy(active.by, condition.expectedPauseBy)
+    ) {
+      return { kind: "refused", reason: "The run's active pause belongs to a different actor." };
+    }
+    return null;
+  }
+
+  function setPaused(
+    runId: string,
+    paused: boolean,
+    by: PressedBy,
+    condition?: ResumeCondition,
+  ): Promise<PauseVerdict> {
     return inTurn(runId, async () => {
       const { moves } = await store.read(runId);
       if (moves.some(({ move }) => move === "ended")) {
@@ -539,6 +581,10 @@ export function createRunDriver({
       }
       if (isStopping(moves)) return { kind: "refused", reason: "This run is being stopped." };
       if (isPaused(moves) === paused) return { kind: "already" };
+      if (!paused && condition) {
+        const blocked = checkResumeCondition(moves, condition);
+        if (blocked) return blocked;
+      }
       await store.append(runId, { move: paused ? "paused" : "resumed", by });
       onPauseChange(runId, paused);
       return { kind: "done" };
@@ -696,8 +742,8 @@ export function createRunDriver({
       return verdict;
     },
     pause: (runId, by) => setPaused(runId, true, by),
-    async resume(runId, by) {
-      const verdict = await setPaused(runId, false, by);
+    async resume(runId, by, condition) {
+      const verdict = await setPaused(runId, false, by, condition);
       if (verdict.kind === "done") {
         follow(runId, async () => {
           // The starts written before the pause and held back by it.
