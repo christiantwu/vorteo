@@ -439,13 +439,31 @@ export function TooltipTrigger({
     if (!ctx.open) touchPressedRef.current = false;
   }, [ctx.open]);
   // A press puts the label away until the mouse leaves. When the press swaps the icon under the
-  // mouse, the browser reports the mouse as entering again, which would bring the label back.
-  const dismissedUntilLeaveRef = useRef(false);
+  // mouse, the browser reports the mouse as entering again, which would bring the label back. It
+  // may then report no leaving at all, so a mouse move elsewhere on the page ends this too.
+  const stopDismissalRef = useRef<(() => void) | null>(null);
+  const endDismissal = useCallback(() => {
+    stopDismissalRef.current?.();
+    stopDismissalRef.current = null;
+  }, []);
+  const dismissUntilLeave = useCallback(() => {
+    endDismissal();
+    if (!isWeb) return;
+    const handleMove = (event: PointerEvent) => {
+      const trigger: unknown = ctx.triggerRef.current;
+      const inside =
+        trigger instanceof Node && event.target instanceof Node && trigger.contains(event.target);
+      if (!inside) endDismissal();
+    };
+    document.addEventListener("pointermove", handleMove, true);
+    stopDismissalRef.current = () => document.removeEventListener("pointermove", handleMove, true);
+  }, [ctx.triggerRef, endDismissal]);
+  useEffect(() => endDismissal, [endDismissal]);
   const handleHoverIn = useCallback(
     (e?: unknown) => {
       if (isCallable(onHoverIn)) onHoverIn(e);
       const hovering = ctx.interactive ? !ctx.touch || isHoverPointer(e) : isMousePointer(e);
-      if (hovering && !dismissedUntilLeaveRef.current) {
+      if (hovering && !stopDismissalRef.current) {
         openedByHoverRef.current = true;
         scheduleOpen();
       }
@@ -457,11 +475,11 @@ export function TooltipTrigger({
     (e?: unknown) => {
       if (isCallable(onHoverOut)) onHoverOut(e);
       openedByHoverRef.current = false;
-      dismissedUntilLeaveRef.current = false;
+      endDismissal();
       const left = touchPressedRef.current ? isMousePointer(e) : isHoverPointer(e);
       if (!ctx.touch || left) close();
     },
-    [onHoverOut, close, ctx.touch],
+    [onHoverOut, close, ctx.touch, endDismissal],
   );
 
   const handleFocus = useCallback(
@@ -487,7 +505,7 @@ export function TooltipTrigger({
     (e: unknown) => {
       if (isCallable(onPress)) onPress(e);
       const dismisses = !ctx.interactive || disabled || !ctx.openOnPress;
-      if (dismisses) dismissedUntilLeaveRef.current = openedByHoverRef.current;
+      if (dismisses && openedByHoverRef.current) dismissUntilLeave();
       if (!ctx.interactive || disabled) {
         // A press dismisses the label even if the hover delay hasn't elapsed.
         if (ctx.open) close();
@@ -508,7 +526,7 @@ export function TooltipTrigger({
       }
       close();
     },
-    [clearOpenTimer, close, ctx, disabled, onPress],
+    [clearOpenTimer, close, ctx, disabled, dismissUntilLeave, onPress],
   );
 
   const triggerProps = {
