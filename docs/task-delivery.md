@@ -228,3 +228,5 @@ If the Host stops in between, it brings the worktree back when it starts again, 
 The Host's log names each removed worktree with its branch, commit and what was checked. To bring one back, run `git worktree add <dir> <branch>`.
 
 An older daemon does not start with this setting in its configuration, so remove it before going back to an earlier version. If a `.vorteo-removing` folder is left then, move it back and run `git worktree repair <folder>`.
+
+When automatic removal stays off, the owner can still inspect storage and delete selected safe worktrees manually from **Settings → Host & Updates → Storage** (gated on `features.worktreeStorage` and restricted to the owner's own app). Scanning runs only when pressed, includes the Host's live loaded threads and open terminals, and removal deletes only the exact registered worktree paths the owner selects and explicitly confirms, using the same workspace-locked double-checked set-aside pipeline. Git branches, threads, and workspace records stay untouched.

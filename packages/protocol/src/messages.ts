@@ -218,6 +218,12 @@ import {
   GraphPracticeSetResponseSchema,
 } from "./graph-practice.js";
 import {
+  WorktreeStorageRemoveRequestSchema,
+  WorktreeStorageRemoveResponseSchema,
+  WorktreeStorageReportRequestSchema,
+  WorktreeStorageReportResponseSchema,
+} from "./worktree-storage.js";
+import {
   GraphRunChangedMessageSchema,
   GraphRunGetRequestSchema,
   GraphRunGetResponseSchema,
@@ -5138,6 +5144,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   GraphGetStatisticsRequestSchema,
   GraphPracticeGetRequestSchema,
   GraphPracticeSetRequestSchema,
+  WorktreeStorageReportRequestSchema,
+  WorktreeStorageRemoveRequestSchema,
   AgentUsageLimitSetResumeRequestSchema,
   CoordinatorBootstrapListRequestSchema,
   BootstrapPreclaimRecoveryListRequestSchema,
@@ -5929,6 +5937,8 @@ export const ServerInfoStatusPayloadSchema = z
         savedGraphs: z.boolean().optional(),
         // COMPAT(graphPractice): added 2026-12-25; gates the graph.practice messages and the graph.practice.changed event.
         graphPractice: z.boolean().optional(),
+        // COMPAT(worktreeStorage): added 2026-12-27; gates worktree.storage.report and worktree.storage.remove requests.
+        worktreeStorage: z.boolean().optional(),
         // COMPAT(projectedSubagentTimeline): added after v0.8.0, remove gates after 2027-03-14; retain wire field.
         projectedSubagentTimeline: z.boolean().optional(),
         wholeTurnTimeline: z.boolean().optional(),
@@ -10214,6 +10224,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   GraphPracticeGetResponseSchema,
   GraphPracticeSetResponseSchema,
   GraphPracticeChangedMessageSchema,
+  WorktreeStorageReportResponseSchema,
+  WorktreeStorageRemoveResponseSchema,
   AgentUsageLimitSetResumeResponseSchema,
   CoordinatorBootstrapListResponseSchema,
   BootstrapPreclaimRecoveryListResponseSchema,

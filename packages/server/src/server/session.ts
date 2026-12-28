@@ -116,6 +116,10 @@ import {
   SavedGraphSession,
   type SessionSavedGraphs,
 } from "./session/graph-runs/saved-graph-session.js";
+import {
+  WorktreeStorageSession,
+  type SessionWorktreeStorage,
+} from "./session/worktree-storage-session.js";
 import { v4 as uuidv4 } from "uuid";
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat } from "node:fs/promises";
 import { basename, join, resolve, sep } from "path";
@@ -833,6 +837,8 @@ export interface SessionOptions {
   savedGraphs?: SessionSavedGraphs | null;
   /** Practice mode of Factory's projects, and null at the same time. */
   graphPractice?: SessionGraphPractice | null;
+  /** Manual worktree storage inspection and owner-selected cleanup. */
+  worktreeStorage?: SessionWorktreeStorage | null;
   checkoutDiffManager: CheckoutDiffManager;
   github?: ForgeService;
   createAgentMcpTransport?: AgentMcpTransportFactory;
@@ -1305,6 +1311,7 @@ export class Session {
   private readonly graphRunSession: GraphRunSession;
   private readonly savedGraphSession: SavedGraphSession;
   private readonly graphPracticeSession: GraphPracticeSession;
+  private readonly worktreeStorageSession: WorktreeStorageSession;
   private readonly projectConfigSession: ProjectConfigSession;
   private readonly daemonSession: DaemonSession;
   private readonly hubExecutionController: HubExecutionController | null;
@@ -1646,6 +1653,12 @@ export class Session {
     });
     this.graphPracticeSession = new GraphPracticeSession({
       practice: options.graphPractice,
+      reply: (message) => this.delivery.reply(message),
+      isOwnerApp: () => this.canUseGraphRuns(this.delivery.currentSource),
+      logger: this.sessionLogger,
+    });
+    this.worktreeStorageSession = new WorktreeStorageSession({
+      storage: options.worktreeStorage,
       reply: (message) => this.delivery.reply(message),
       isOwnerApp: () => this.canUseGraphRuns(this.delivery.currentSource),
       logger: this.sessionLogger,
@@ -5142,6 +5155,9 @@ export class Session {
       case "graph.practice.get.request":
       case "graph.practice.set.request":
         return this.graphPracticeSession.handle(msg);
+      case "worktree.storage.report.request":
+      case "worktree.storage.remove.request":
+        return this.worktreeStorageSession.handle(msg);
       default:
         return undefined;
     }

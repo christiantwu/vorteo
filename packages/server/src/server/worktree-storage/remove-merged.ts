@@ -1,3 +1,4 @@
+import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { Logger } from "pino";
 
@@ -14,14 +15,17 @@ import type {
 import {
   examinePlace,
   examineWorktree,
+  KEEP_REASON_TEXT,
   readRepository,
   readSurroundings,
   type Examined,
+  type KeepReason,
   type KeepRules,
   type RepositoryWorktrees,
   type Surroundings,
   type WorktreeFacts,
 } from "./examine.js";
+import { readStorageReport, type StorageReport } from "./report.js";
 import { openRemovals } from "./set-aside.js";
 import { noteTerminalUse } from "./terminal-use.js";
 import { placeOfThread, readSavedThreads, type ThreadPlace } from "./threads.js";
@@ -36,6 +40,29 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
 const LOOK_EVERY_MS = 60 * MINUTE_MS;
 /** A shutdown does not wait longer than this for a removal that had already begun. */
 const STOP_TIMEOUT_MS = 5_000;
+const DEFAULT_MANUAL_IDLE_DAYS = 7;
+const MAX_IDLE_DAYS = 3_650;
+const REPORT_TIMEOUT_MS = 30_000;
+const MEASURED_REPORT_TIMEOUT_MS = 90_000;
+
+export interface ManualWorktreeRemoveResult {
+  path: string;
+  removed: boolean;
+  keptBecause: KeepReason | null;
+  reason: string | null;
+}
+
+export type ManualWorktreeRemoveOutcome =
+  | { kind: "done"; results: ManualWorktreeRemoveResult[] }
+  | { kind: "refused"; reason: string };
+
+function normalizeIdleDays(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_MANUAL_IDLE_DAYS;
+  if (!Number.isFinite(value) || value < 0 || value > MAX_IDLE_DAYS) {
+    throw new Error(`idleDays must be a finite number between 0 and ${MAX_IDLE_DAYS}`);
+  }
+  return value;
+}
 
 export interface MergedWorktreesOptions {
   /** Null or absent turns this off. */
@@ -62,6 +89,17 @@ export interface MergedWorktrees {
   start(): void;
   /** One look at every worktree. Returns the paths it removed. */
   look(): Promise<string[]>;
+  /** On-demand read-only storage report using this Host's live threads and terminals. */
+  report(options?: {
+    measure?: boolean;
+    idleDays?: number;
+    stop?: AbortSignal;
+  }): Promise<StorageReport>;
+  /** Explicitly removes only the owner-selected paths that still pass every safety check. */
+  removeSelected(options: {
+    paths: readonly string[];
+    idleDays?: number;
+  }): Promise<ManualWorktreeRemoveOutcome>;
   /** Begins no removal from here on, and waits a moment for one already under way. */
   stop(): Promise<void>;
 }
@@ -74,16 +112,18 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
   const stop = stopped.signal;
   let timer: NodeJS.Timeout | null = null;
   let unsubscribe = () => {};
-  let running: Promise<string[]> | null = null;
+  let tail: Promise<void> = Promise.resolve();
+  let lookRunning: Promise<string[]> | null = null;
 
   const mayRemove = () => !stop.aborted && !agentManager.isRestartDraining();
   const isFree = (examined: Examined | null) => examined?.reason === null && mayRemove();
-  const rules = (): KeepRules => ({
+  const rulesFor = (days: number | null | undefined, onlyIfItCouldGo = true): KeepRules => ({
     now: now(),
-    idleMs: (idleDays ?? Infinity) * DAY_MS,
-    onlyIfItCouldGo: true,
+    idleMs: (days ?? Infinity) * DAY_MS,
+    onlyIfItCouldGo,
     stop,
   });
+  const rules = (): KeepRules => rulesFor(idleDays, true);
 
   /** Everybody a worktree could belong to, at this moment. */
   async function readNow(): Promise<Surroundings> {
@@ -136,12 +176,13 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
     how: typeof examinePlace,
     root: string,
     path: string,
+    activeRules: () => KeepRules,
     movedFrom?: string,
   ): Promise<Examined | null> {
     const repository = await readRepository(root, stop);
     const worktree = repository.worktrees.find((candidate) => samePaths(candidate.path, path));
     if (!worktree) return null;
-    return how({ ...worktree, movedFrom }, repository, await readNow(), rules());
+    return how({ ...worktree, movedFrom }, repository, await readNow(), activeRules());
   }
 
   /**
@@ -151,13 +192,16 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
   async function removeIfStillFree(
     { primary, remoteMain }: RepositoryWorktrees,
     { path, workspaces }: WorktreeFacts,
+    activeRules: () => KeepRules = rules,
+    effectiveIdleDays: number | null | undefined = idleDays,
+    manual = false,
   ): Promise<boolean> {
     const workspaceIds = workspaces.map((workspace) => workspace.workspaceId);
     return withWorkspaceLocks(options.workspaceLock, workspaceIds, async () => {
       // Somebody may have come while this read the files or waited for the locks.
-      if (!isFree(await lookAgain(examinePlace, primary, path))) return false;
+      if (!isFree(await lookAgain(examinePlace, primary, path, activeRules))) return false;
       const removal = await removals.setAside(primary, path);
-      const lookAside = () => lookAgain(examineWorktree, primary, removal.aside, path);
+      const lookAside = () => lookAgain(examineWorktree, primary, removal.aside, activeRules, path);
       let free: WorktreeFacts | null = null;
       try {
         // All of it twice. A process that still has the folder open may write while the first one
@@ -169,13 +213,19 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
       }
       if (!free) return false;
       await removals.finish(removal);
-      logRemoval(path, free, remoteMain);
+      logRemoval(path, free, remoteMain, effectiveIdleDays, manual);
       options.onRemoved(path);
       return true;
     });
   }
 
-  function logRemoval(path: string, facts: WorktreeFacts, mergedInto: string | null) {
+  function logRemoval(
+    path: string,
+    facts: WorktreeFacts,
+    mergedInto: string | null,
+    effectiveIdleDays: number | null | undefined,
+    manual: boolean,
+  ) {
     logger.info(
       {
         path,
@@ -183,12 +233,15 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
         head: facts.head,
         mergedInto,
         lastUsedAt: facts.lastUsedAt === null ? null : new Date(facts.lastUsedAt).toISOString(),
-        idleDays,
+        idleDays: effectiveIdleDays,
+        manual,
         archivedThreads: [...new Set(facts.threads.map((thread) => thread.id))],
         archivedWorkspaces: facts.workspaces.map((workspace) => workspace.workspaceId),
         checked: "made by Vorteo, every commit merged, nothing unsaved, nobody in it, idle",
       },
-      "Removed a merged worktree and kept its branch",
+      manual
+        ? "Removed an owner-selected merged worktree and kept its branch"
+        : "Removed a merged worktree and kept its branch",
     );
   }
 
@@ -237,22 +290,221 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
     );
   }
 
-  /** One piece of work at a time. */
-  function run(work: () => Promise<string[]>): Promise<string[]> {
-    running ??= work().finally(() => {
-      running = null;
+  async function buildReport(input?: {
+    measure?: boolean;
+    idleDays?: number;
+    stop?: AbortSignal;
+  }): Promise<StorageReport> {
+    const measure = input?.measure === true;
+    const targetIdleDays = normalizeIdleDays(input?.idleDays);
+    const unavailable = options.terminals.getUnavailableError?.();
+    if (unavailable) throw unavailable;
+    for (const list of [options.projects, options.workspaces]) {
+      if (!(await list.loadedCleanly())) {
+        throw new Error("The saved projects or workspaces could not be read");
+      }
+    }
+    const [stored, workspaces, projects] = await Promise.all([
+      options.agentStorage.list(),
+      options.workspaces.list(),
+      options.projects.list(),
+    ]);
+    const timeoutSignal = AbortSignal.timeout(
+      measure ? MEASURED_REPORT_TIMEOUT_MS : REPORT_TIMEOUT_MS,
+    );
+    const signals = input?.stop ? [stop, timeoutSignal, input.stop] : [stop, timeoutSignal];
+    return readStorageReport({
+      paseoHome,
+      hostId,
+      projectRoots: projects
+        .filter((project) => project.kind === "git" && !project.archivedAt)
+        .map((project) => project.rootPath),
+      workspaces,
+      foldersInUse: [...options.terminals.listDirectories(), process.cwd(), import.meta.dirname],
+      extraThreads: [...stored.map(placeOfThread), ...loaded()],
+      idleDays: targetIdleDays,
+      measure,
+      stop: AbortSignal.any(signals),
+      now: now(),
     });
-    return running;
+  }
+
+  async function removeOneSelected(
+    targetPath: string,
+    repositories: readonly RepositoryWorktrees[],
+    surroundings: Surroundings,
+    targetIdleDays: number,
+    manualRules: () => KeepRules,
+    manualRemovalRules: () => KeepRules,
+    seenMatchedPaths: Set<string>,
+  ): Promise<ManualWorktreeRemoveResult | null> {
+    if (!mayRemove()) {
+      return {
+        path: targetPath,
+        removed: false,
+        keptBecause: "in-use",
+        reason: "The Host began restarting or shutting down before this worktree was removed.",
+      };
+    }
+
+    const resolvedTarget = await realpath(targetPath).catch(() => null);
+    let matched: {
+      repository: RepositoryWorktrees;
+      worktree: RepositoryWorktrees["worktrees"][number];
+    } | null = null;
+    for (const repository of repositories) {
+      const found = repository.worktrees.find(
+        (candidate) =>
+          samePaths(candidate.path, targetPath) ||
+          (resolvedTarget !== null && samePaths(candidate.path, resolvedTarget)),
+      );
+      if (found) {
+        matched = { repository, worktree: found };
+        break;
+      }
+    }
+    if (!matched) {
+      return {
+        path: targetPath,
+        removed: false,
+        keptBecause: "not-vorteo-made",
+        reason: "This path is not a registered project worktree on this Host.",
+      };
+    }
+    if (seenMatchedPaths.has(matched.worktree.path)) return null;
+    seenMatchedPaths.add(matched.worktree.path);
+
+    try {
+      const examined = await examineWorktree(
+        matched.worktree,
+        matched.repository,
+        surroundings,
+        manualRules(),
+      );
+      if (examined.reason !== null) {
+        return {
+          path: targetPath,
+          removed: false,
+          keptBecause: examined.reason,
+          reason: KEEP_REASON_TEXT[examined.reason],
+        };
+      }
+      const removed = await removeIfStillFree(
+        matched.repository,
+        examined.facts,
+        manualRemovalRules,
+        targetIdleDays,
+        true,
+      );
+      if (removed) {
+        return { path: targetPath, removed: true, keptBecause: null, reason: null };
+      }
+      const rechecked = await lookAgain(
+        examineWorktree,
+        matched.repository.primary,
+        matched.worktree.path,
+        manualRules,
+      ).catch(() => null);
+      const keptBecause = rechecked?.reason ?? "in-use";
+      return {
+        path: targetPath,
+        removed: false,
+        keptBecause,
+        reason: rechecked?.reason
+          ? KEEP_REASON_TEXT[rechecked.reason]
+          : "This worktree changed or became active before it could be removed.",
+      };
+    } catch (error) {
+      logger.warn({ err: error, path: targetPath }, "A selected worktree was not removed");
+      return {
+        path: targetPath,
+        removed: false,
+        keptBecause: "unknown",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async function removeSelectedWorktrees(input: {
+    paths: readonly string[];
+    idleDays?: number;
+  }): Promise<ManualWorktreeRemoveOutcome> {
+    const targetIdleDays = normalizeIdleDays(input.idleDays);
+    if (!mayRemove()) {
+      return {
+        kind: "refused",
+        reason: "Cannot remove worktrees while the Host is restarting or shutting down.",
+      };
+    }
+    await removals.recover({ halfDeleted: false });
+    const surroundings = await readNow();
+    const repositories: RepositoryWorktrees[] = [];
+    const seenCommon = new Set<string>();
+    for (const root of surroundings.projectRoots) {
+      const repository = await readRepository(root, stop).catch((error: unknown) => {
+        logger.warn({ err: error, root }, "A project's worktrees could not be read");
+        return null;
+      });
+      if (!repository || seenCommon.has(repository.commonDir)) continue;
+      seenCommon.add(repository.commonDir);
+      repositories.push(repository);
+    }
+
+    const manualRules = () => rulesFor(targetIdleDays, false);
+    const manualRemovalRules = () => rulesFor(targetIdleDays, true);
+    const results: ManualWorktreeRemoveResult[] = [];
+    const seenRequested: string[] = [];
+    const seenMatchedPaths = new Set<string>();
+
+    for (const rawPath of input.paths) {
+      const targetPath = rawPath.trim();
+      if (!targetPath || seenRequested.some((existing) => samePaths(existing, targetPath))) {
+        continue;
+      }
+      seenRequested.push(targetPath);
+      const result = await removeOneSelected(
+        targetPath,
+        repositories,
+        surroundings,
+        targetIdleDays,
+        manualRules,
+        manualRemovalRules,
+        seenMatchedPaths,
+      );
+      if (result) results.push(result);
+    }
+
+    return { kind: "done", results };
+  }
+
+  /** Serializes destructive worktree operations so background looks and manual removals never race. */
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const next = tail.then(work, work);
+    tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /** One background look at a time, serialized with manual removals. */
+  function runLook(work: () => Promise<string[]>): Promise<string[]> {
+    lookRunning ??= enqueue(work).finally(() => {
+      lookRunning = null;
+    });
+    return lookRunning;
   }
 
   function runQuietly(work: () => Promise<string[]>): void {
-    run(work).catch((error: unknown) =>
+    runLook(work).catch((error: unknown) =>
       logger.warn({ err: error }, "Could not look for merged worktrees"),
     );
   }
 
   return {
-    look: () => run(lookAtAll),
+    look: () => runLook(lookAtAll),
+    report: (reportOptions) => buildReport(reportOptions),
+    removeSelected: (removeOptions) => enqueue(() => removeSelectedWorktrees(removeOptions)),
     start() {
       if (stop.aborted || timer) return;
       runQuietly(async () => {
@@ -268,9 +520,8 @@ export function openMergedWorktrees(options: MergedWorktreesOptions): MergedWork
       stopped.abort();
       unsubscribe();
       if (timer) clearInterval(timer);
-      if (!running) return;
       const message = "A look for merged worktrees was still under way";
-      await withTimeout(running, STOP_TIMEOUT_MS, message).catch((error: unknown) =>
+      await withTimeout(tail, STOP_TIMEOUT_MS, message).catch((error: unknown) =>
         logger.warn({ err: error }, "Stopped without waiting for merged worktrees"),
       );
     },
