@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { AgentQuestion } from "@getpaseo/protocol/agent-questions";
-import React, { act } from "react";
+import React, { act, useLayoutEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
+import { useInterfaceZoom } from "@/appearance/interface-zoom";
 import { AnsweredOptionMediaStrip } from "./answer-media-strip";
 import {
   ExpandedOpenQuestionsModal,
@@ -629,9 +630,19 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
     }
   });
 
+  function ZoomScope({ zoom, children }: { zoom: number; children: ReactNode }) {
+    const [, setZoom] = useInterfaceZoom();
+    useLayoutEffect(() => {
+      setZoom(zoom);
+      return () => setZoom(100);
+    }, [setZoom, zoom]);
+    return children;
+  }
+
   it("distinguishes thread-specific modals with the thread name from compact global modals", async () => {
-    // 700px triggers compactHeader (< 1080px) while staying above the phone bottom-sheet stub.
-    await page.viewport(700, 844);
+    // 840px raw stays above the 800px phone bottom-sheet stub while 110% zoom (~764px layout)
+    // triggers compactHeader (< 800px) so compactTitle ("All questions") is exercised.
+    await page.viewport(840, 844);
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -640,14 +651,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       act(() => {
         root.render(
           <QueryClientProvider client={new QueryClient()}>
-            <ExpandedOpenQuestionsModal
-              visible
-              onClose={NOOP}
-              serverId="srv-1"
-              threadTitle="Mira :: Pico Factory"
-              entries={[makeEntry(WAITING_QUESTION)]}
-              testID="thread-questions-modal"
-            />
+            <ZoomScope zoom={110}>
+              <ExpandedOpenQuestionsModal
+                visible
+                onClose={NOOP}
+                serverId="srv-1"
+                threadTitle="Mira :: Pico Factory"
+                entries={[makeEntry(WAITING_QUESTION)]}
+                testID="thread-questions-modal"
+              />
+            </ZoomScope>
           </QueryClientProvider>,
         );
       });
@@ -663,14 +676,16 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
       act(() => {
         root.render(
           <QueryClientProvider client={new QueryClient()}>
-            <ExpandedOpenQuestionsModal
-              visible
-              onClose={onClose}
-              title="All open questions"
-              compactTitle="All questions"
-              entries={[makeEntry(WAITING_QUESTION), makeEntry(POSTPONED_QUESTION)]}
-              testID="global-questions-modal"
-            />
+            <ZoomScope zoom={110}>
+              <ExpandedOpenQuestionsModal
+                visible
+                onClose={onClose}
+                title="All open questions"
+                compactTitle="All questions"
+                entries={[makeEntry(WAITING_QUESTION), makeEntry(POSTPONED_QUESTION)]}
+                testID="global-questions-modal"
+              />
+            </ZoomScope>
           </QueryClientProvider>,
         );
       });

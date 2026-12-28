@@ -67,7 +67,7 @@ test("retired focus mode cannot hide workspace controls or split panes", async (
     .poll(() =>
       page.evaluate(() => JSON.parse(sessionStorage.getItem("vorteo:demo:panel-state")!).version),
     )
-    .toBe(21);
+    .toBe(22);
   const stored = await page.evaluate(
     () => JSON.parse(sessionStorage.getItem("vorteo:demo:panel-state")!).state,
   );

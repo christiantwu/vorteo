@@ -91,7 +91,7 @@ function WorkspaceDetailTile({
 }) {
   const host = useSheetPaneHostIfAny();
   const disclosure = kind === "files" ? "files" : "changes";
-  const open = usePanelStore((state) => state.inlineCardExpanded[disclosure] ?? false);
+  const open = usePanelStore((state) => state.supportingCardExpanded[disclosure] ?? false);
   const expanded = open && (kind === "files" || kind === changesKind);
   const collapse = useCallback(() => {
     usePanelStore.getState().setSupportingCardExpanded(disclosure, false, "inline");

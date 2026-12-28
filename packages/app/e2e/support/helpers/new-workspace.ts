@@ -191,7 +191,7 @@ export async function openNewWorkspaceComposer(
 
   // Touch screens and narrow windows keep only the menu on a project row; New thread is in it.
   const inMenu = await page.evaluate(
-    () => window.matchMedia("(any-pointer: coarse)").matches || window.innerWidth < 640,
+    () => window.matchMedia("(any-pointer: coarse)").matches || window.innerWidth < 800,
   );
   if (inMenu) {
     await page.getByTestId(`sidebar-project-kebab-${projectViewKey}`).first().click();

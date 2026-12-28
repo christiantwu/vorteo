@@ -281,15 +281,15 @@ test("restores responsive sidebars without replacing manual preferences", async 
   await expect(cards).toBeVisible();
   await resizeAndSettle(page, { width: 1290, height: 1000 });
   await expect(cards).toBeHidden();
-  await resizeAndSettle(page, { width: 800, height: 1000 });
+  await resizeAndSettle(page, { width: 810, height: 1000 });
   await expect(rail).toBeVisible();
   await expect.poll(async () => (await sidebar.boundingBox())!.width).toBe(50);
   await expect(cards).toBeHidden();
   await rail.getByRole("button", { name: "Expand sidebar", exact: true }).click();
   await expect.poll(async () => (await sidebar.boundingBox())!.width).toBe(expandedWidth);
-  await resizeAndSettle(page, { width: 790, height: 1000 });
+  await resizeAndSettle(page, { width: 800, height: 1000 });
   await expect(rail).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(790);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(800);
   await resizeAndSettle(page, { width: 390, height: 844 });
   await expect(sidebar).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
@@ -693,7 +693,7 @@ test("desktop composer aligns with sidebar with nonzero safe areas", async ({ pa
     [1133, 744],
     [1024, 768],
     [1180, 820],
-    [744, 1133],
+    [820, 1133],
     [1366, 1024],
     [1133, 500],
     [1600, 500],

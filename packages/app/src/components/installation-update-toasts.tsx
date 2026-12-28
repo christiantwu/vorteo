@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { View } from "react-native";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { useWindowDimensions } from "@/appearance/interface-geometry";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StyleSheet } from "react-native-unistyles";
 import { InstallationRestartBanner } from "@/execution-installation/panel";
@@ -32,14 +33,15 @@ export function InstallationUpdateToasts() {
 
 function OperationalNotices() {
   const { width, height } = useWindowDimensions();
+  const isCompact = useIsCompactFormFactor();
   const insets = useSafeAreaInsets();
   const composerClearance = useFloatingNoticeBottomClearance();
   const keyboardShift = useSettledKeyboardShift();
   const liveDevButtonShown = useLiveDevButton((button) => button.shown);
   const bottom = Math.max(
-    width < 640 ? composerClearance + keyboardShift + 8 : 16,
+    isCompact ? composerClearance + keyboardShift + 8 : 16,
     insets.bottom + 16,
-    width < 640 && composerClearance === 0 ? 80 : 0,
+    isCompact && composerClearance === 0 ? 80 : 0,
     liveDevButtonShown ? LIVE_DEV_BUTTON_CLEARANCE : 0,
   );
   const position = useMemo(

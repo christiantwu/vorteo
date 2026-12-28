@@ -48,12 +48,22 @@ function subscribeToWindow(callback: () => void) {
   };
 }
 
-/** Whether the window is narrower than `width`. Redraws only when the answer changes. */
+/** Whether the zoomed layout window is narrower than `width`. Redraws only when the answer changes. */
 export function useIsWindowNarrowerThan(width: number): boolean {
   const [zoom] = useInterfaceZoom();
   const isNarrower = useCallback(
     () => (Dimensions.get("window").width * 100) / zoom < width,
     [width, zoom],
   );
+  return useSyncExternalStore(subscribeToWindow, isNarrower, isNarrower);
+}
+
+/**
+ * Whether the raw (unzoomed) viewport is narrower than `width`. Used for form-factor shell
+ * decisions so zooming out on a phone or portrait foldable gives more horizontal canvas instead
+ * of tripping the desktop layout.
+ */
+export function useIsRawWindowNarrowerThan(width: number): boolean {
+  const isNarrower = useCallback(() => Dimensions.get("window").width < width, [width]);
   return useSyncExternalStore(subscribeToWindow, isNarrower, isNarrower);
 }

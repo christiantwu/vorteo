@@ -1,4 +1,7 @@
-import { useIsWindowNarrowerThan } from "@/appearance/interface-geometry";
+import {
+  useIsRawWindowNarrowerThan,
+  useIsWindowNarrowerThan,
+} from "@/appearance/interface-geometry";
 import { isWeb } from "@/constants/platform";
 
 export const FOOTER_HEIGHT = 75;
@@ -17,7 +20,7 @@ export const HEADER_TOP_PADDING_MOBILE = 3;
 
 // Measured composer width; independent of the window's compact/wide breakpoint.
 export const COMPACT_CONTENT_WIDTH = 500;
-export const COMPACT_FORM_FACTOR_WIDTH = 640;
+export const COMPACT_FORM_FACTOR_WIDTH = 800;
 
 // Settings navigation keeps its own width, narrower than the workspace sidebar's default: its
 // labels are short. Both targets must fit before Settings shares width with app navigation.
@@ -39,17 +42,24 @@ export {
   getIsElectronMac as getIsElectronRuntimeMac,
 } from "./platform";
 
-/** Below md (640 points), sidebars overlay the workspace; wider layouts can dock them. */
+/** Below md (800 raw points), sidebars overlay the workspace; wider layouts can dock them. */
 export function isCompactBreakpoint(breakpoint: string | undefined): boolean {
   return breakpoint === "xs" || breakpoint === "sm";
 }
 
+/** Zoomed-in layout cutoff: zooming in to 200% on a desktop still enters compact mode. */
+const COMPACT_ZOOMED_FALLBACK_WIDTH = 640;
+
 /**
  * Reactive hook — re-renders the component when the breakpoint changes.
  * Always use this instead of reading UnistylesRuntime.breakpoint directly.
+ * Uses the raw viewport width at 800 so zooming out never flips a compact device into desktop mode,
+ * while still allowing heavy zoom-in (under 640 zoomed points) to switch to compact layout.
  */
 export function useIsCompactFormFactor(): boolean {
-  return useIsWindowNarrowerThan(COMPACT_FORM_FACTOR_WIDTH);
+  const rawCompact = useIsRawWindowNarrowerThan(COMPACT_FORM_FACTOR_WIDTH);
+  const zoomedCompact = useIsWindowNarrowerThan(COMPACT_ZOOMED_FALLBACK_WIDTH);
+  return rawCompact || zoomedCompact;
 }
 
 // SplitContainer relies on dnd-kit and DOM-backed accessibility helpers.

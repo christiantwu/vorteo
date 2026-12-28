@@ -40,7 +40,7 @@ const successMapping = (theme: Theme) => ({ color: theme.colors.palette.green[50
  * breakpoint rather than on `presentation`, because the compact popover — what `compactMode`
  * defaults to — is worked with a thumb just as a sheet is, and would keep the desktop height if
  * the sheet were the thing being asked about. Both the rows (`md`) and the popover/sheet choice
- * (`useIsCompactFormFactor`) turn over at 640 wide.
+ * (`useIsCompactFormFactor`) turn over at 800 raw wide (or 640 zoomed).
  *
  * On desktop the number is exactly the content: 18 line + 8 padding + 2 border. Leave the text's
  * `lineHeight` to the platform and the content outgrows `minHeight`, which then does nothing and

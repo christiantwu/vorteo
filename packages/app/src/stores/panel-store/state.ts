@@ -294,9 +294,15 @@ function migrateTreeRailWidth(state: MigratablePanelState, version: number): voi
 }
 
 function migrateCardLayouts(state: MigratablePanelState, version: number) {
-  // Seed both layouts from the existing device choice once, then keep them independent.
-  if (version < 19 && state.inlineCardExpanded === undefined) {
-    state.inlineCardExpanded = { ...state.supportingCardExpanded };
+  // v22 unifies sidebar and inline card disclosure into one shared map so resizing or rotating
+  // between desktop and portrait never reopens closed cards.
+  if (
+    version < 22 &&
+    (state.supportingCardExpanded !== undefined || state.inlineCardExpanded !== undefined)
+  ) {
+    const merged = { ...state.inlineCardExpanded, ...state.supportingCardExpanded };
+    state.supportingCardExpanded = merged;
+    state.inlineCardExpanded = { ...merged };
   }
 }
 
