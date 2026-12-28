@@ -789,26 +789,18 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
   const hasMembers = list.length > 0;
   const active = list.filter((member) => !isPostponedMember(member));
   const openNext = next?.open;
-  // Standard themes omit the Next pill so the Questions row stays clean; Strata (docked) keeps it.
-  const fullRowActions = useMemo(
-    () => (
-      <>
-        <PostponedCount count={postponed} />
-        {docked && next && openNext ? (
-          <SidebarNextQuestionPill target={next} onPress={openNext} />
-        ) : null}
-      </>
-    ),
-    [docked, next, openNext, postponed],
-  );
+  // Standard themes keep the sidebar Questions row clean: tapping the row opens the full-screen
+  // modal directly, so the zoom button, postponed counter, and Next pill stay on Strata only.
   const headerActions = useMemo(
-    () => (
-      <>
-        {fullRowActions}
-        {hasMembers ? <SidebarExpandQuestionsButton onPress={openModal} /> : null}
-      </>
-    ),
-    [fullRowActions, hasMembers, openModal],
+    () =>
+      docked ? (
+        <>
+          <PostponedCount count={postponed} />
+          {next && openNext ? <SidebarNextQuestionPill target={next} onPress={openNext} /> : null}
+          {hasMembers ? <SidebarExpandQuestionsButton onPress={openModal} /> : null}
+        </>
+      ) : null,
+    [docked, hasMembers, next, openModal, openNext, postponed],
   );
   // The last item leaving takes the full view with it; without this it would open again by itself
   // when something else is asked.
