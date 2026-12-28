@@ -333,8 +333,11 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         );
       });
 
-      const pager = container.querySelector('[data-testid="open-questions-modal-pager"]');
-      expect(pager?.textContent).toContain("1 / 2");
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+        ).toContain("1 / 2");
+      });
 
       const mainPostponedToggle = container.querySelector(
         '[data-testid="open-questions-postponed-main-toggle"]',
@@ -381,7 +384,9 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
         list!.dispatchEvent(new Event("scroll", { bubbles: true }));
       });
 
-      expect(pager?.textContent).toContain("2 / 2");
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+      ).toContain("2 / 2");
       expect(nextBtn?.getAttribute("aria-disabled")).toBe("true");
       const prevBtn = container.querySelector(
         '[data-testid="open-questions-modal-pager-previous"]',
@@ -468,6 +473,99 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
 
       const empty = container.querySelector('[data-testid="open-questions-empty"]');
       expect(empty?.textContent).toContain("No matching questions");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("eliminates the left rail on mobile-class widths above 500px so all questions scroll in one column", async () => {
+    await page.viewport(560, 844);
+    const secondWaiting: AgentQuestion = {
+      ...WAITING_QUESTION,
+      id: "q-waiting-2",
+      question: "Which sidebar density should be default?",
+    };
+    const container = document.createElement("div");
+    container.style.width = "560px";
+    container.style.height = "700px";
+    container.style.display = "flex";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsWorkspace
+              serverId="srv-1"
+              entries={[
+                makeEntry(WAITING_QUESTION),
+                makeEntry(secondWaiting),
+                makeEntry(POSTPONED_QUESTION),
+              ]}
+              answered={[ANSWERED_WITH_MEDIA]}
+              active
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+        expect(
+          container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+        ).toContain("1 / 2");
+      });
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-2"]'),
+      ).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("eliminates the left rail when the workspace container is narrowed beside a sidebar on a wider window", async () => {
+    await page.viewport(1280, 900);
+    const secondWaiting: AgentQuestion = {
+      ...WAITING_QUESTION,
+      id: "q-waiting-2",
+      question: "Which sidebar density should be default?",
+    };
+    const container = document.createElement("div");
+    container.style.width = "640px";
+    container.style.height = "700px";
+    container.style.display = "flex";
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsWorkspace
+              serverId="srv-1"
+              entries={[makeEntry(WAITING_QUESTION), makeEntry(secondWaiting)]}
+              active
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('[data-testid="open-questions-modal-rail"]')).toBeNull();
+        expect(
+          container.querySelector('[data-testid="open-questions-modal-pager"]')?.textContent,
+        ).toContain("1 / 2");
+      });
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-1"]'),
+      ).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="open-questions-modal-item-q-waiting-2"]'),
+      ).not.toBeNull();
     } finally {
       act(() => root.unmount());
     }

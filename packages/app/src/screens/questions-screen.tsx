@@ -12,6 +12,7 @@ import { EditingTextInput, type EditingTextInputHandle } from "@/components/ui/t
 import {
   computeExpandedQuestionsSubtitle,
   ExpandedOpenQuestionsWorkspace,
+  useWorkspaceSingleColumn,
 } from "@/open-questions/expanded-modal";
 import { useQuestionFocusRequest } from "@/open-questions/focus-request";
 import { useGlobalOpenQuestionsFeed } from "@/open-questions/global-card";
@@ -50,13 +51,15 @@ function QuestionsScreenContent(): ReactElement {
     else router.replace("/");
   }, []);
 
+  const { singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
   const subtitleText = useMemo(
     () =>
       computeExpandedQuestionsSubtitle({
         entries,
         leadingCount,
+        compact: singleColumn,
       }),
-    [entries, leadingCount],
+    [entries, leadingCount, singleColumn],
   );
 
   // Back to the window over the page the owner came from, opened on the first waiting question.
@@ -119,7 +122,7 @@ function QuestionsScreenContent(): ReactElement {
   );
 
   return (
-    <View style={styles.container} testID="questions-screen">
+    <View style={styles.container} onLayout={handleRootLayout} testID="questions-screen">
       <MenuHeader title="Questions" rightContent={headerRight} />
       {entries.length > 1 ? (
         <View style={styles.searchBarRow}>

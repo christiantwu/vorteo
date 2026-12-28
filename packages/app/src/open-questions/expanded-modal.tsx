@@ -24,7 +24,8 @@ import { Button } from "@/components/ui/button";
 import { FadeText } from "@/components/ui/fade-text";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
-import { useIsCompactFormFactor } from "@/constants/layout";
+import { useIsWindowNarrowerThan, useWindowDimensions } from "@/appearance/interface-geometry";
+import { COMPACT_CONTENT_WIDTH, useIsCompactFormFactor } from "@/constants/layout";
 import { isWeb } from "@/constants/platform";
 import { i18n } from "@/i18n/i18next";
 import { ArtifactLinkContext, useArtifactLinkOpener } from "@/previews/artifact-link-context";
@@ -56,6 +57,10 @@ import {
   questionKindLabel,
   questionMediaCount,
 } from "./question-meta";
+
+/** Width of the desktop outline rail, and the minimum workspace width before showing it. */
+const RAIL_WIDTH = 300;
+export const QUESTIONS_RAIL_MIN_WIDTH = RAIL_WIDTH + COMPACT_CONTENT_WIDTH;
 
 const MODAL_ICON = <TaskCardIcon kind="question" />;
 const ThemedImageIcon = withUnistyles(ImageIcon);
@@ -719,13 +724,17 @@ export function computeExpandedQuestionsSubtitle({
   entries,
   leadingCount = 0,
   answeredCount = 0,
+  compact = false,
 }: {
   entries: readonly ExpandedQuestionEntry[];
   leadingCount?: number;
   answeredCount?: number;
+  compact?: boolean;
 }): string {
+  const base = computeCompactSubtitle(entries, leadingCount);
+  if (compact) return base;
   const bucketCounts = computeBucketCounts(entries);
-  const parts = [computeCompactSubtitle(entries, leadingCount)];
+  const parts = [base];
   if (bucketCounts.media > 0) parts.push(`${bucketCounts.media} with previews`);
   if (bucketCounts.timed > 0) parts.push(`${bucketCounts.timed} timed`);
   if (answeredCount > 0) parts.push(`${answeredCount} answered`);
@@ -1127,8 +1136,38 @@ function PostponedList({
   );
 }
 
-function showsRail(compact: boolean, queued: number, postponed: number, answered: number): boolean {
-  return !compact && (queued > 1 || postponed > 0 || answered > 0);
+export function useWorkspaceSingleColumn(): {
+  singleColumn: boolean;
+  handleRootLayout: (event: LayoutChangeEvent) => void;
+} {
+  const compact = useIsCompactFormFactor();
+  const { width: windowWidth } = useWindowDimensions();
+  const [workspaceWidth, setWorkspaceWidth] = useState<number | null>(null);
+  const handleRootLayout = useCallback((event: LayoutChangeEvent) => {
+    const next = Math.round(event.nativeEvent.layout.width);
+    if (next > 0) setWorkspaceWidth((current) => (current === next ? current : next));
+  }, []);
+  return {
+    singleColumn: compact || (workspaceWidth ?? windowWidth) < QUESTIONS_RAIL_MIN_WIDTH,
+    handleRootLayout,
+  };
+}
+
+function showsChipsInList(
+  headerShowsFilters: boolean | undefined,
+  singleColumn: boolean,
+  hasFilterProp: boolean,
+): boolean {
+  return headerShowsFilters === undefined ? singleColumn || !hasFilterProp : !headerShowsFilters;
+}
+
+function showsRail(
+  singleColumn: boolean,
+  queued: number,
+  postponed: number,
+  answered: number,
+): boolean {
+  return !singleColumn && (queued > 1 || postponed > 0 || answered > 0);
 }
 
 function resolveEmptyLayout(input: {
@@ -1395,6 +1434,7 @@ export function ExpandedOpenQuestionsWorkspace({
   onResetFilterText,
   emptyAction,
   filter: filterProp,
+  headerShowsFilters,
   testID = "open-questions-modal",
 }: {
   serverId?: string;
@@ -1420,16 +1460,18 @@ export function ExpandedOpenQuestionsWorkspace({
    * workspace owns the filter and draws the chips at the top of its list.
    */
   filter?: QuestionFilter;
+  /** Explicit override from a modal header so filter chips are neither duplicated nor dropped. */
+  headerShowsFilters?: boolean;
   testID?: string;
 }) {
   const answeredServerId = serverId ?? entries[0]?.serverId;
-  const compact = useIsCompactFormFactor();
+  const { singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
   const fullScreenSheet = useIsInsideFullScreenSheet();
   const ownFilter = useQuestionFilter(entries);
   const filter = filterProp ?? ownFilter;
   // Wide layouts with a header put the chips there; otherwise they lead the list and scroll
   // away with it, so they never hold a fixed band above the first question.
-  const chipsInList = compact || !filterProp;
+  const chipsInList = showsChipsInList(headerShowsFilters, singleColumn, Boolean(filterProp));
   const needle = filterText.trim().toLowerCase();
   const {
     filtered,
@@ -1503,10 +1545,15 @@ export function ExpandedOpenQuestionsWorkspace({
       handleCardLayout(answeredJumpKey(questionId), y, height),
     [handleCardLayout],
   );
-  const showRail = showsRail(compact, filtered.length, postponed.length, filteredAnswered.length);
+  const showRail = showsRail(
+    singleColumn,
+    filtered.length,
+    postponed.length,
+    filteredAnswered.length,
+  );
   const activeRailKey = showRail ? resolvedActiveKey : null;
   const activeAnsweredId = parseAnsweredJumpKey(activeRailKey);
-  const showPager = compact && filtered.length > 1;
+  const showPager = singleColumn && filtered.length > 1;
   const { hasWaitingEntries, showEmpty, centerEmpty, sendingInEmpty } = resolveEmptyLayout({
     entries,
     filteredCount: filtered.length,
@@ -1524,7 +1571,7 @@ export function ExpandedOpenQuestionsWorkspace({
     [centerEmpty, showPager],
   );
   return (
-    <View style={styles.root}>
+    <View style={styles.root} onLayout={handleRootLayout}>
       <View style={styles.workspace}>
         {showRail ? (
           <QuestionsRail
@@ -1662,6 +1709,8 @@ export function ExpandedOpenQuestionsModal({
   const [filterText, setFilterText] = useState("");
   const [filterResetKey, setFilterResetKey] = useState(0);
   const compact = useIsCompactFormFactor();
+  const narrow = useIsWindowNarrowerThan(QUESTIONS_RAIL_MIN_WIDTH);
+  const compactHeader = compact || narrow;
   const filter = useQuestionFilter(entries);
 
   const resetFilterText = useCallback(() => {
@@ -1683,14 +1732,14 @@ export function ExpandedOpenQuestionsModal({
   // search is an icon until it is wanted. With one question there is nothing to search or filter.
   const searchable = entries.length + answered.length > 1;
   const compactSubtitle = computeCompactSubtitle(entries, leadingCount);
-  const inlineChips = !compact && filter.hasFilters ? filter.strip() : null;
+  const inlineChips = !compactHeader && filter.hasFilters ? filter.strip() : null;
   const header = useMemo(
     () => ({
       layout: "compact" as const,
       leading: MODAL_ICON,
-      // A phone's row has room for the name and one count; the cards carry the rest.
-      title: compact ? "Questions" : title,
-      subtitle: compact ? compactSubtitle : subtitleText,
+      // Narrow headers keep the title and one count; the cards carry the rest.
+      title: compactHeader ? "Questions" : title,
+      subtitle: compactHeader ? compactSubtitle : subtitleText,
       ...(inlineChips ? { inline: inlineChips } : {}),
       ...(headerActions ? { actions: headerActions } : {}),
       ...(searchable
@@ -1705,7 +1754,7 @@ export function ExpandedOpenQuestionsModal({
         : {}),
     }),
     [
-      compact,
+      compactHeader,
       compactSubtitle,
       filterResetKey,
       headerActions,
@@ -1760,6 +1809,7 @@ export function ExpandedOpenQuestionsModal({
         filterText={filterText}
         onResetFilterText={resetFilterText}
         filter={filter}
+        headerShowsFilters={Boolean(inlineChips)}
         testID={testID}
       />
     </AdaptiveModalSheet>
@@ -1826,7 +1876,7 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
   },
   rail: {
-    width: 300,
+    width: RAIL_WIDTH,
     flexShrink: 0,
     borderRightWidth: theme.docked ? 1 : 0,
     borderRightColor: theme.colors.divider,
