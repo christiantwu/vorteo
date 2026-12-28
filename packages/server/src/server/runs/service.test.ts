@@ -1011,3 +1011,107 @@ it("refuses empty allowedRootDirectory and permits valid descendants under root 
   }
   await daemon.service.close();
 });
+
+it("drains in-flight driver turns on close() so immediate teardown produces zero run-failed errors", async () => {
+  for (let i = 0; i < 25; i += 1) {
+    const runHome = await mkdtemp(path.join(os.tmpdir(), `paseo-close-drain-${i}-`));
+    const problems: RunProblem[] = [];
+    let markEnded = () => {};
+    const endedDone = new Promise<void>((resolve) => {
+      markEnded = resolve;
+    });
+    const service = createRunService({
+      home: runHome,
+      now: () => new Date("2026-12-28T16:00:00.000Z"),
+      actions: new Set(),
+      onProblem: (problem) => problems.push(problem),
+      outside: (report) => ({
+        doers: {
+          agent: {
+            start: async () => ({ kind: "thread", agentId: "unused" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          borrowed: {
+            start: async (start) => {
+              queueMicrotask(() => {
+                void report.finish(start.run.runId, {
+                  ticket: start.ticket,
+                  outcome: "done",
+                  result: { values: {}, summary: "", attachments: [], commit: null },
+                });
+              });
+              return { kind: "queue", agentId: "worker-1" };
+            },
+            stop: async () => {},
+            check: async () => {},
+          },
+          check: {
+            start: async () => ({ kind: "command" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          wait: {
+            start: async () => ({ kind: "command" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+          you: {
+            start: async () => ({ kind: "question", questionId: "unused" }),
+            stop: async () => {},
+            check: async () => {},
+          },
+        },
+        questions: {
+          askYou: async () => {},
+          runEnded: async () => {
+            markEnded();
+          },
+        },
+        hasBegun: async () => false,
+        noticeBriefs: async () => {},
+        close: async () => {},
+      }),
+    });
+
+    const saved = await service.saveGraph({
+      format: 1,
+      id: "quick-drain",
+      name: "Quick drain",
+      changesFiles: false,
+      spendingLimitTokens: null,
+      items: [
+        {
+          kind: "step",
+          name: "Do",
+          brief: "Finish immediately",
+          doer: { by: "existing-thread", thread: "worker-1" },
+          outcomes: ["done"],
+          again: [],
+          timeLimitMinutes: null,
+          gives: [],
+        },
+      ],
+    });
+    expect(saved.kind).toBe("saved");
+    if (saved.kind !== "saved") throw new Error("expected saved");
+
+    const runStart = await service.startRun({
+      graphId: saved.graph.id,
+      graphVersion: saved.graph.version,
+      request: "Drain check",
+      runKey: `drain-${i}`,
+      callerAgentId: "coord-1",
+      directory: runHome,
+      callerDirectory: runHome,
+      callerRunsCommandsFreely: true,
+      callerMaySendMessages: true,
+    });
+    expect(runStart.kind).toBe("started");
+    await endedDone;
+    await service.close();
+    await rm(runHome, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(problems).toEqual([]);
+  }
+});

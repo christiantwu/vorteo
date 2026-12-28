@@ -702,6 +702,7 @@ export function createRunService(options: RunServiceOptions): RunService {
     },
     onError: (runId, error) => failed(runId, error),
     mayWork(run) {
+      if (closed) return false;
       if (options.mayWork && !options.mayWork(run)) return false;
       const claim = claimOf(run);
       return !claim || (holding.has(run.runId) && locks.isSure(claim));
@@ -1331,6 +1332,9 @@ export function createRunService(options: RunServiceOptions): RunService {
       waiting.clear();
       unsure.clear();
       await outside.close();
+      // Stop further background advance rounds and drain in-flight store reads/turns before
+      // shutdown completes without waiting on hung external ports.
+      await runs.close();
       // Stops renewing and gives nothing back, so the next daemon finds the locks still held.
       // It waits for calls under way, and a remote that never answers must not hold up a shutdown.
       await Promise.race([locks.close(), shutdownLimit()]);
