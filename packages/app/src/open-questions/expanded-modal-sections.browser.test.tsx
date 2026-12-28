@@ -478,15 +478,15 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
     }
   });
 
-  it("eliminates the left rail on mobile-class widths above 500px so all questions scroll in one column", async () => {
-    await page.viewport(560, 844);
+  it("eliminates the left rail on unfolded foldable and tablet widths below laptop size so all questions scroll in one column", async () => {
+    await page.viewport(933, 704);
     const secondWaiting: AgentQuestion = {
       ...WAITING_QUESTION,
       id: "q-waiting-2",
       question: "Which sidebar density should be default?",
     };
     const container = document.createElement("div");
-    container.style.width = "560px";
+    container.style.width = "933px";
     container.style.height = "700px";
     container.style.display = "flex";
     document.body.appendChild(container);

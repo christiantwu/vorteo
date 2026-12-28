@@ -163,8 +163,8 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
     [agent, workspaces],
   );
   const groups = useMemo(() => groupQuestions(questions), [questions]);
-  // Postponed questions stay out of cards and live in the expanded modal only. Also suppress
-  // questions already visible inline when this card sits in the bottom-of-conversation dock.
+  // Waiting questions render in the main list; postponed questions fold into the Postponed
+  // accordion below. Also suppress questions already visible inline when docked below chat.
   const waiting = useMemo(() => groups.open.filter(isWaitingQuestion), [groups.open]);
   const open = useMemo(
     () =>
@@ -372,23 +372,86 @@ function buildQuestionsHeadingAction(input: {
   return null;
 }
 
-/** Postponed questions stay in the full-screen modal; inside the card a single line opens it. */
-function PostponedSummaryLine({ count, onPress }: { count: number; onPress: () => void }) {
+/** Inline Postponed accordion inside the Questions card, matching AnsweredQuestions below it. */
+function PostponedQuestionsSection({
+  serverId,
+  agentId,
+  readOnly,
+  ownPostponed,
+  postponedSubApprovals,
+  postponedSubThreads,
+  tasks,
+  canAnswer,
+  onAnswer,
+  canDismiss,
+  onDismiss,
+  forgeContext,
+  count,
+  visible,
+  onToggle,
+}: {
+  serverId: string;
+  agentId: string;
+  readOnly: boolean;
+  ownPostponed: readonly AgentQuestion[];
+  postponedSubApprovals: readonly ThreadApproval[];
+  postponedSubThreads: readonly SubThreadQuestions[];
+  tasks: readonly TodoEntry[];
+  canAnswer: boolean;
+  onAnswer: (input: AnswerInput) => void;
+  canDismiss: boolean;
+  onDismiss?: (questionId: string) => void;
+  forgeContext?: QuestionForgeContext | null;
+  count: number;
+  visible: boolean;
+  onToggle: () => void;
+}) {
   return (
-    <View style={styles.answered}>
+    <View style={styles.answered} testID="open-questions-postponed-section">
       <Button
         variant="ghost"
         size="md"
-        leftIcon={Maximize2}
-        onPress={onPress}
+        leftIcon={visible ? ChevronDown : ChevronRight}
+        onPress={onToggle}
         style={styles.answeredToggle}
-        accessibilityLabel={`Open full view for ${count} postponed ${
-          count === 1 ? "question" : "questions"
-        }`}
-        testID="open-questions-postponed-summary"
+        aria-expanded={visible}
+        testID="open-questions-postponed-toggle"
       >
-        {`${count} postponed · Open full view`}
+        {`Postponed (${count})`}
       </Button>
+      {visible ? (
+        <View style={styles.postponedList}>
+          {ownPostponed.map((question, index) => (
+            <OpenQuestion
+              key={question.id}
+              serverId={serverId}
+              agentId={readOnly ? undefined : agentId}
+              question={question}
+              tasks={tasks}
+              first={index === 0}
+              canAnswer={canAnswer}
+              onAnswer={onAnswer}
+              canDismiss={canDismiss}
+              onDismiss={onDismiss}
+              forgeContext={forgeContext}
+            />
+          ))}
+          <SubThreadOpenApprovals
+            approvals={postponedSubApprovals}
+            postponed
+            first={ownPostponed.length === 0}
+          />
+          {postponedSubThreads.map((thread, index) => (
+            <SubThreadOpenQuestions
+              key={thread.agentId}
+              serverId={serverId}
+              thread={thread}
+              postponedOnly
+              first={index === 0 && ownPostponed.length + postponedSubApprovals.length === 0}
+            />
+          ))}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -515,6 +578,7 @@ function OpenQuestionsContent({
     setModalOpen(false);
     setModalFocusedKey(null);
   }, [agentId, modalFocusedKey, serverId]);
+  const [postponedOverride, setPostponedOverride] = useState<boolean | null>(null);
   const [answeredOverride, setAnsweredOverride] = useState<boolean | null>(null);
   const [openedWhileHiddenInline, setOpenedWhileHiddenInline] = useState(false);
   const lastCollapseNonceRef = useRef(autoCollapseNonce);
@@ -523,6 +587,7 @@ function OpenQuestionsContent({
     lastCollapseNonceRef.current = autoCollapseNonce;
     setModalOpen(false);
     setModalFocusedKey(null);
+    setPostponedOverride(null);
     setAnsweredOverride(null);
     setOpenedWhileHiddenInline(false);
   }, [autoCollapseNonce]);
@@ -591,11 +656,20 @@ function OpenQuestionsContent({
         : answered,
     [answered, lent.answered],
   );
+  const ownPostponed = useMemo(() => allOpen.filter(isPostponed), [allOpen]);
+  const postponedSubApprovals = useMemo(
+    () => subApprovals.filter((approval) => isPostponedRequest(approval.request)),
+    [subApprovals],
+  );
+  const postponedSubThreads = useMemo(
+    () => subThreads.filter((thread) => thread.open.some(isPostponed)),
+    [subThreads],
+  );
   const ownerCount = open.length + subOpenCount + subWaitingApprovals.length;
   const postponedCount =
-    allOpen.filter(isPostponed).length +
+    ownPostponed.length +
     subThreads.reduce((count, thread) => count + thread.open.filter(isPostponed).length, 0) +
-    (subApprovals.length - subWaitingApprovals.length);
+    postponedSubApprovals.length;
   const unansweredCount =
     open.length + triageQuestions.length + subOpenCount + subWaitingApprovals.length;
   const waitingSubThreads = useMemo(
@@ -639,7 +713,12 @@ function OpenQuestionsContent({
     if (hiddenInlineOnly) setOpenedWhileHiddenInline((value) => !value);
     else setExpanded(!expanded);
   }, [expanded, hiddenInlineOnly, setExpanded]);
-  const defaultAnsweredOpen = !hasUnanswered;
+  const showPostponed = postponedOverride ?? false;
+  const togglePostponed = useCallback(
+    () => setPostponedOverride((current) => !(current ?? false)),
+    [],
+  );
+  const defaultAnsweredOpen = !hasUnanswered && postponedCount === 0;
   const showAnswered = answeredOverride ?? defaultAnsweredOpen;
   const toggleAnswered = useCallback(
     () => setAnsweredOverride((current) => !(current ?? defaultAnsweredOpen)),
@@ -722,7 +801,23 @@ function OpenQuestionsContent({
                 />
               ))}
               {postponedCount > 0 ? (
-                <PostponedSummaryLine count={postponedCount} onPress={openModal} />
+                <PostponedQuestionsSection
+                  serverId={serverId}
+                  agentId={agentId}
+                  readOnly={readOnly}
+                  ownPostponed={ownPostponed}
+                  postponedSubApprovals={postponedSubApprovals}
+                  postponedSubThreads={postponedSubThreads}
+                  tasks={tasks}
+                  canAnswer={canAnswer}
+                  onAnswer={answer}
+                  canDismiss={canDismiss}
+                  onDismiss={dismissSupported && !readOnly ? dismiss : undefined}
+                  forgeContext={forgeContext}
+                  count={postponedCount}
+                  visible={showPostponed}
+                  onToggle={togglePostponed}
+                />
               ) : null}
               <AnswersOnTheirWay scope={scope} />
               {allAnswered.length > 0 ? (
@@ -1440,6 +1535,7 @@ const styles = StyleSheet.create((theme) => ({
   wrappingTaskText: { flexShrink: 1 },
   answered: { paddingTop: theme.spacing[1], alignItems: "flex-start" },
   answeredToggle: { marginLeft: theme.spacing[1] },
+  postponedList: { width: "100%" },
   answeredRow: {
     width: "100%",
     borderRadius: theme.borderRadius.md,

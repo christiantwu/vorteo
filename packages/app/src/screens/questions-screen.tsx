@@ -5,10 +5,12 @@ import { useCallback, useMemo, useRef, useState, type ReactElement } from "react
 import { Text, View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { MenuHeader } from "@/components/headers/menu-header";
+import { ScreenTitle } from "@/components/headers/screen-title";
 import { Button } from "@/components/ui/button";
 import { PressHighlight } from "@/components/ui/press-highlight";
 import { Tooltip, TooltipContent, TooltipText, TooltipTrigger } from "@/components/ui/tooltip";
 import { EditingTextInput, type EditingTextInputHandle } from "@/components/ui/text-input";
+import { useIsCompactFormFactor } from "@/constants/layout";
 import {
   computeExpandedQuestionsSubtitle,
   ExpandedOpenQuestionsWorkspace,
@@ -17,6 +19,7 @@ import {
 import { useQuestionFocusRequest } from "@/open-questions/focus-request";
 import { useGlobalOpenQuestionsFeed } from "@/open-questions/global-card";
 import type { Theme } from "@/styles/theme";
+import { useVortonTouch, VORTON_INLINE_PILL } from "@/vorton-touch";
 
 const ThemedSearchIcon = withUnistyles(Search);
 const ThemedClearIcon = withUnistyles(X);
@@ -25,10 +28,14 @@ const ThemedSearchInput = withUnistyles(EditingTextInput, (theme) => ({
 }));
 const mutedIcon = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
 
+/** Minimum workspace widths before the single-row header also keeps the counter text beside the filter field. */
+const SUBTITLE_WITH_SEARCH_MIN_WIDTH = 860;
+const SUBTITLE_ONLY_MIN_WIDTH = 460;
+
 /**
  * Full-page `/questions` screen mounted directly in the primary content canvas on Desktop
  * (beside the live Home sidebar) and full-screen on Mobile, powered by the same FIFO queue,
- * filter pills, desktop outline rail, approvals, and photo replies as the expanded modal.
+ * filter pills, laptop outline rail, approvals, and photo replies as the expanded modal.
  */
 export function QuestionsScreen(): ReactElement {
   const isFocused = useIsFocused();
@@ -51,7 +58,14 @@ function QuestionsScreenContent(): ReactElement {
     else router.replace("/");
   }, []);
 
-  const { singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
+  const isCompact = useIsCompactFormFactor();
+  const touch = useVortonTouch();
+  const { width, singleColumn, handleRootLayout } = useWorkspaceSingleColumn();
+  const showSearch = entries.length > 1 || filterText !== "";
+  const showSubtitle = showSearch
+    ? width >= SUBTITLE_WITH_SEARCH_MIN_WIDTH
+    : width >= SUBTITLE_ONLY_MIN_WIDTH;
+
   const subtitleText = useMemo(
     () =>
       computeExpandedQuestionsSubtitle({
@@ -69,12 +83,61 @@ function QuestionsScreenContent(): ReactElement {
     if (firstKey) useQuestionFocusRequest.setState({ requestedKey: firstKey });
   }, [firstKey, goBack]);
 
+  const titleContent = useMemo(
+    () => (
+      <View style={styles.headerTitleRow}>
+        {isCompact ? (
+          <Text style={styles.compactTitle} numberOfLines={1}>
+            Questions
+          </Text>
+        ) : (
+          <ScreenTitle style={styles.title}>Questions</ScreenTitle>
+        )}
+        {showSearch ? (
+          <View style={[styles.searchInputWrap, touch && styles.searchInputWrapTouch]}>
+            <ThemedSearchIcon size={14} uniProps={mutedIcon} />
+            <ThemedSearchInput
+              ref={searchInputRef}
+              initialValue={filterText}
+              onChangeText={setFilterText}
+              placeholder={
+                width >= SUBTITLE_WITH_SEARCH_MIN_WIDTH
+                  ? "Filter questions, descriptions, or options..."
+                  : "Filter questions..."
+              }
+              style={styles.searchInput}
+              returnKeyType="search"
+              autoCapitalize="none"
+              autoCorrect={false}
+              testID="questions-screen-search"
+            />
+            {filterText.length > 0 ? (
+              <PressHighlight
+                onPress={resetFilterText}
+                style={styles.clearButton}
+                accessibilityRole="button"
+                accessibilityLabel="Clear filter"
+                dataSet={VORTON_INLINE_PILL}
+                testID="questions-screen-search-clear"
+              >
+                <ThemedClearIcon size={13} uniProps={mutedIcon} />
+              </PressHighlight>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    ),
+    [filterText, isCompact, resetFilterText, showSearch, touch, width],
+  );
+
   const headerRight = useMemo(
     () => (
       <View style={styles.headerRight}>
-        <Text style={styles.subtitleBadge} numberOfLines={1} testID="questions-screen-subtitle">
-          {subtitleText}
-        </Text>
+        {showSubtitle ? (
+          <Text style={styles.subtitleBadge} numberOfLines={1} testID="questions-screen-subtitle">
+            {subtitleText}
+          </Text>
+        ) : null}
         {firstKey ? (
           <Tooltip enabledOnDesktop enabledOnMobile={false}>
             <TooltipTrigger asChild>
@@ -109,7 +172,7 @@ function QuestionsScreenContent(): ReactElement {
         </Tooltip>
       </View>
     ),
-    [firstKey, goBack, returnToWindow, subtitleText],
+    [firstKey, goBack, returnToWindow, showSubtitle, subtitleText],
   );
 
   const emptyAction = useMemo(
@@ -123,35 +186,7 @@ function QuestionsScreenContent(): ReactElement {
 
   return (
     <View style={styles.container} onLayout={handleRootLayout} testID="questions-screen">
-      <MenuHeader title="Questions" rightContent={headerRight} />
-      {entries.length > 1 ? (
-        <View style={styles.searchBarRow}>
-          <View style={styles.searchInputWrap}>
-            <ThemedSearchIcon size={14} uniProps={mutedIcon} />
-            <ThemedSearchInput
-              ref={searchInputRef}
-              onChangeText={setFilterText}
-              placeholder="Filter questions, descriptions, or options..."
-              style={styles.searchInput}
-              returnKeyType="search"
-              autoCapitalize="none"
-              autoCorrect={false}
-              testID="questions-screen-search"
-            />
-            {filterText.length > 0 ? (
-              <PressHighlight
-                onPress={resetFilterText}
-                style={styles.clearButton}
-                accessibilityRole="button"
-                accessibilityLabel="Clear filter"
-                testID="questions-screen-search-clear"
-              >
-                <ThemedClearIcon size={13} uniProps={mutedIcon} />
-              </PressHighlight>
-            ) : null}
-          </View>
-        </View>
-      ) : null}
+      <MenuHeader titleContent={titleContent} rightContent={headerRight} />
       <ExpandedOpenQuestionsWorkspace
         entries={entries}
         leadingContent={leadingContent}
@@ -172,6 +207,24 @@ const styles = StyleSheet.create((theme) => ({
     minHeight: 0,
     backgroundColor: theme.colors.surface0,
   },
+  headerTitleRow: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: theme.spacing[2],
+    marginRight: theme.spacing[2],
+  },
+  title: {
+    flexShrink: 0,
+  },
+  compactTitle: {
+    flexShrink: 0,
+    fontSize: theme.fontSize.lg,
+    fontWeight: theme.fontWeight.medium,
+    color: theme.colors.foreground,
+    textAlign: "left",
+  },
   headerRight: {
     flexDirection: "row",
     alignItems: "center",
@@ -183,34 +236,33 @@ const styles = StyleSheet.create((theme) => ({
     fontSize: theme.fontSize.sm,
     fontWeight: theme.fontWeight.medium,
   },
-  searchBarRow: {
-    paddingHorizontal: theme.spacing[6],
-    paddingVertical: theme.spacing[2],
-    borderBottomWidth: theme.docked ? theme.borderWidth[1] : 0,
-    borderBottomColor: theme.colors.divider,
-    backgroundColor: theme.colors.surface0,
-  },
   searchInputWrap: {
+    flex: 1,
+    minWidth: 64,
+    maxWidth: 360,
     flexDirection: "row",
     alignItems: "center",
-    gap: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    minHeight: 36,
+    gap: theme.spacing[1.5],
+    paddingHorizontal: theme.spacing[2],
+    height: 30,
     borderRadius: theme.borderRadius.md,
     borderWidth: theme.borderWidth[1],
     borderColor: theme.colors.border,
     backgroundColor: theme.colors.surface1,
+  },
+  searchInputWrapTouch: {
+    height: 34,
   },
   searchInput: {
     flex: 1,
     minWidth: 0,
     color: theme.colors.foreground,
     fontSize: theme.fontSize.sm,
-    paddingVertical: theme.spacing[1.5],
+    paddingVertical: 0,
   },
   clearButton: {
-    width: 24,
-    height: 24,
+    width: 22,
+    height: 22,
     borderRadius: theme.borderRadius.full,
     alignItems: "center",
     justifyContent: "center",

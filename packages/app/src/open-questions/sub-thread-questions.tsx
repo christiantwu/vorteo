@@ -21,7 +21,7 @@ import {
   type SubThreadQuestions,
   type ThreadApproval,
 } from "./global-model";
-import { isWaitingQuestion } from "./model";
+import { isPostponed, isWaitingQuestion } from "./model";
 import { setApprovalPostponed } from "./postpone";
 import { isPostponedRequest } from "./postponed-store";
 import { PostponeButton } from "./postponed-ui";
@@ -298,21 +298,27 @@ export function SubThreadOpenQuestions({
   serverId,
   thread,
   first,
+  postponedOnly = false,
 }: {
   serverId: string;
   thread: SubThreadQuestions;
   /** Nothing is listed above this thread's first question. */
   first: boolean;
+  /** When true, lists only postponed questions (for the inline Postponed accordion). */
+  postponedOnly?: boolean;
 }) {
   const { agentId } = thread;
   const answering = useQuestionAnswer(serverId, agentId, false);
   const dismissal = useQuestionDismiss(serverId, agentId, false);
   const showTasks = useCallback(() => navigateToAgent({ serverId, agentId }), [agentId, serverId]);
-  const waiting = useMemo(() => thread.open.filter(isWaitingQuestion), [thread.open]);
-  if (waiting.length === 0) return null;
+  const items = useMemo(
+    () => thread.open.filter(postponedOnly ? isPostponed : isWaitingQuestion),
+    [postponedOnly, thread.open],
+  );
+  if (items.length === 0) return null;
   return (
     <ArtifactLinkProvider serverId={serverId} agentId={agentId} lazy>
-      {waiting.map((question, index) => (
+      {items.map((question, index) => (
         <SubThreadQuestion
           key={question.id}
           serverId={serverId}
@@ -362,11 +368,19 @@ export function subThreadModalEntries(
   );
 }
 
-function SubThreadApprovalRow({ approval, first }: { approval: ThreadApproval; first: boolean }) {
+function SubThreadApprovalRow({
+  approval,
+  first,
+  postponed = false,
+}: {
+  approval: ThreadApproval;
+  first: boolean;
+  postponed?: boolean;
+}) {
   const itemKey = `approval:${approval.key}`;
-  const postpone = useCallback(
-    () => setApprovalPostponed(itemKey, approval, true),
-    [approval, itemKey],
+  const togglePostpone = useCallback(
+    () => setApprovalPostponed(itemKey, approval, !postponed),
+    [approval, itemKey, postponed],
   );
   return (
     <View>
@@ -374,26 +388,33 @@ function SubThreadApprovalRow({ approval, first }: { approval: ThreadApproval; f
         <ApprovalItem approval={approval} first={first} testIDPrefix="sub-thread-approval" />
       </ArtifactLinkProvider>
       <View style={styles.approvalPostpone}>
-        <PostponeButton postponed={false} onPress={postpone} />
+        <PostponeButton postponed={postponed} onPress={togglePostpone} />
       </View>
     </View>
   );
 }
 
-/** Waiting sub-thread approvals (including bypass safety checks) inside an ancestor's Questions card. */
+/** Waiting or postponed sub-thread approvals (including bypass safety checks) inside a Questions card. */
 export function SubThreadOpenApprovals({
   approvals,
   first,
+  postponed = false,
 }: {
   approvals: readonly ThreadApproval[];
   /** Nothing is listed above the first approval. */
   first: boolean;
+  postponed?: boolean;
 }) {
   if (approvals.length === 0) return null;
   return (
     <>
       {approvals.map((approval, index) => (
-        <SubThreadApprovalRow key={approval.key} approval={approval} first={first && index === 0} />
+        <SubThreadApprovalRow
+          key={approval.key}
+          approval={approval}
+          first={first && index === 0}
+          postponed={postponed}
+        />
       ))}
     </>
   );
