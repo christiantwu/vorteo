@@ -22,13 +22,13 @@ export const DELIVERY_ACTIONS = [DELIVERY_MERGE_ACTION, DELIVERY_INSTALL_ACTION]
 export type DeliveryAction = (typeof DELIVERY_ACTIONS)[number];
 export type DeliveryStage = 1 | 2 | 3 | 4;
 
+/** Matches the required status checks in `.github/rulesets/main.json`. */
 export const DEFAULT_DELIVERY_REQUIRED_CHECKS = [
   "changes",
   "format",
   "lint",
   "typecheck",
-  "server-tests",
-  "app-tests",
+  "scan",
 ] as const;
 
 export const DELIVERY_STEP_NAMES = {
@@ -254,7 +254,7 @@ export function buildVorteoDeliveryGraph(options: DeliveryGraphOptions): SavedGr
           },
           {
             outcomes: ["installed", "rejected", "superseded"],
-            gives: ["installed_commit", "served_interface"],
+            gives: ["installed_commit", "served_interface", "install_request_id"],
           },
         ),
         {

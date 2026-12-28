@@ -42,9 +42,11 @@ export interface RunDeliveryEvidence {
   prMergeWaitPassed: boolean;
   mergeActionPassed: boolean;
   installActionPassed: boolean;
+  verifyDeliveryPassed: boolean;
   mergeCommit: string | null;
   installedCommit: string | null;
   servedInterface: string | null;
+  installRequestId: string | null;
 }
 
 export interface DeliveryParityComparison {
@@ -52,16 +54,21 @@ export interface DeliveryParityComparison {
   differences: string[];
 }
 
-export const DeliveryParityEntrySchema = z.strictObject({
-  recordedAt: z.string().min(1),
-  stage: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
-  graphId: z.string().min(1),
-  graphVersion: z.number().int().positive(),
-  runId: z.string().min(1),
-  deliveryKey: z.string().min(1),
-  matched: z.boolean(),
-  differences: z.array(z.string()),
-});
+export const DeliveryParityEntrySchema = z
+  .strictObject({
+    recordedAt: z.string().trim().min(1),
+    stage: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+    graphId: z.string().trim().min(1),
+    graphVersion: z.number().int().positive(),
+    runId: z.string().trim().min(1),
+    deliveryKey: z.string().trim().min(1),
+    matched: z.boolean(),
+    differences: z.array(z.string().trim().min(1)),
+  })
+  .refine(
+    (entry) => (entry.matched ? entry.differences.length === 0 : entry.differences.length > 0),
+    { message: "matched=true requires empty differences; matched=false requires at least one." },
+  );
 export type DeliveryParityEntry = z.infer<typeof DeliveryParityEntrySchema>;
 
 export interface DeliveryStageQualification {
@@ -94,81 +101,113 @@ function asPositiveInt(value: unknown): number | null {
   return null;
 }
 
+function applyAuthoritativeStepMove(
+  stepName: string,
+  outcome: string,
+  values: Readonly<Record<string, unknown>>,
+  state: RunDeliveryEvidence,
+): void {
+  if (
+    (stepName === DELIVERY_STEP_NAMES.prepareStage1 ||
+      stepName === DELIVERY_STEP_NAMES.preparePr) &&
+    outcome === "ready"
+  ) {
+    state.branch = asNonEmptyString(values.branch);
+    state.head = asSha40(values.head);
+    state.pr = asPositiveInt(values.pr);
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.deliverStage1 && outcome === "delivered") {
+    state.mergeCommit = asSha40(values.merge_commit);
+    state.installedCommit = asSha40(values.installed_commit);
+    state.servedInterface = asNonEmptyString(values.served_interface);
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.waitChecks && outcome === "passed") {
+    state.checksPassed = true;
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.mergeAndInstall && outcome === "merged") {
+    state.mergeCommit = asSha40(values.merge_commit);
+    state.installedCommit = asSha40(values.installed_commit);
+    state.servedInterface = asNonEmptyString(values.served_interface);
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.waitMerged && outcome === "passed") {
+    state.prMergeWaitPassed = true;
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.mergeAction && outcome === "merged") {
+    state.mergeActionPassed = true;
+    state.mergeCommit = asSha40(values.merge_commit);
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.installAndVerify && outcome === "installed") {
+    state.installedCommit = asSha40(values.installed_commit);
+    state.servedInterface = asNonEmptyString(values.served_interface);
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.installAction && outcome === "installed") {
+    state.installActionPassed = true;
+    state.installedCommit = asSha40(values.installed_commit);
+    state.servedInterface = asNonEmptyString(values.served_interface);
+    state.installRequestId = asNonEmptyString(values.install_request_id);
+    return;
+  }
+  if (stepName === DELIVERY_STEP_NAMES.verifyDelivery && outcome === "verified") {
+    state.verifyDeliveryPassed = true;
+  }
+}
+
 /**
  * Extracts structured delivery evidence from a completed or in-progress run's append-only moves.
- * Reads values only from authoritative `finished` moves matched against the run's saved graph.
+ * Reads each field exclusively from its authoritative step and success outcome, and resets
+ * superseded preparation/check/merge evidence across Repeat `again` boundaries.
  */
 export function extractRunDeliveryEvidence(
   graph: SavedGraph,
   moves: readonly Move[],
 ): RunDeliveryEvidence {
-  let ended = false;
-  let endName: string | null = null;
-  let branch: string | null = null;
-  let head: string | null = null;
-  let pr: number | null = null;
-  let checksPassed = false;
-  let prMergeWaitPassed = false;
-  let mergeActionPassed = false;
-  let installActionPassed = false;
-  let mergeCommit: string | null = null;
-  let installedCommit: string | null = null;
-  let servedInterface: string | null = null;
+  const state: RunDeliveryEvidence = {
+    ended: false,
+    endName: null,
+    branch: null,
+    head: null,
+    pr: null,
+    checksPassed: false,
+    prMergeWaitPassed: false,
+    mergeActionPassed: false,
+    installActionPassed: false,
+    verifyDeliveryPassed: false,
+    mergeCommit: null,
+    installedCommit: null,
+    servedInterface: null,
+    installRequestId: null,
+  };
 
   for (const move of moves) {
     if (move.move === "ended") {
-      ended = true;
-      endName = move.end;
+      state.ended = true;
+      state.endName = move.end;
       continue;
     }
     if (move.move === "again") {
-      // A new try of the preparation/checks repeat supersedes earlier head/checks/merge attempts.
-      checksPassed = false;
-      mergeActionPassed = false;
-      mergeCommit = null;
+      // A new Repeat try supersedes earlier preparation, checks, and merge outcomes.
+      state.branch = null;
+      state.head = null;
+      state.pr = null;
+      state.checksPassed = false;
+      state.mergeActionPassed = false;
+      state.mergeCommit = null;
       continue;
     }
     if (move.move !== "finished") continue;
     const step = stepAt(graph, move.ticket.place);
     if (!step) continue;
-    const values = move.result.values;
-    if (values.branch !== undefined) branch = asNonEmptyString(values.branch);
-    if (values.head !== undefined) head = asSha40(values.head);
-    if (values.pr !== undefined) pr = asPositiveInt(values.pr);
-    if (values.merge_commit !== undefined) mergeCommit = asSha40(values.merge_commit);
-    if (values.installed_commit !== undefined) installedCommit = asSha40(values.installed_commit);
-    if (values.served_interface !== undefined) {
-      servedInterface = asNonEmptyString(values.served_interface);
-    }
-
-    if (step.name === DELIVERY_STEP_NAMES.waitChecks && move.outcome === "passed") {
-      checksPassed = true;
-    }
-    if (step.name === DELIVERY_STEP_NAMES.waitMerged && move.outcome === "passed") {
-      prMergeWaitPassed = true;
-    }
-    if (step.name === DELIVERY_STEP_NAMES.mergeAction && move.outcome === "merged") {
-      mergeActionPassed = true;
-    }
-    if (step.name === DELIVERY_STEP_NAMES.installAction && move.outcome === "installed") {
-      installActionPassed = true;
-    }
+    applyAuthoritativeStepMove(step.name, move.outcome, move.result.values, state);
   }
 
-  return {
-    ended,
-    endName,
-    branch,
-    head,
-    pr,
-    checksPassed,
-    prMergeWaitPassed,
-    mergeActionPassed,
-    installActionPassed,
-    mergeCommit,
-    installedCommit,
-    servedInterface,
-  };
+  return state;
 }
 
 function compareCoreDeliveryFields(
@@ -220,7 +259,7 @@ function compareStageRequirements(
   stage: DeliveryStage,
   differences: string[],
 ): void {
-  if (stage >= 2 && expected.checksPassed && !observed.checksPassed) {
+  if (stage >= 2 && (!expected.checksPassed || !observed.checksPassed)) {
     differences.push("Stage 2+ requires the engine's required-checks wait to pass.");
   }
   if (stage === 2 && !observed.prMergeWaitPassed) {
@@ -229,11 +268,29 @@ function compareStageRequirements(
   if (stage >= 3 && !observed.mergeActionPassed) {
     differences.push("Stage 3+ requires the built-in merge action to confirm the merge.");
   }
-  if (stage === 4 && !observed.installActionPassed) {
+  if (stage === 4) {
+    compareStage4Requirements(expected, observed, differences);
+  }
+}
+
+function compareStage4Requirements(
+  expected: DeliveryEvidence,
+  observed: RunDeliveryEvidence,
+  differences: string[],
+): void {
+  if (!observed.installActionPassed) {
     differences.push("Stage 4 requires the tracked delivery-install-request action to complete.");
   }
-  if (stage === 4 && !expected.installRequestId) {
-    differences.push("Stage 4 requires a tracked installation coordinator request ID.");
+  if (!observed.verifyDeliveryPassed) {
+    differences.push('Stage 4 requires Verify delivery to finish with outcome "verified".');
+  }
+  const expectedRequestId = asNonEmptyString(expected.installRequestId);
+  if (!expectedRequestId) {
+    differences.push("Stage 4 requires a non-empty tracked installation coordinator request ID.");
+  } else if (observed.installRequestId !== expectedRequestId) {
+    differences.push(
+      `Install request ID mismatch: expected "${expectedRequestId}", got "${observed.installRequestId ?? ""}".`,
+    );
   }
 }
 
@@ -267,13 +324,18 @@ export function evaluateDeliveryStageQualification(
   let lastMismatch: DeliveryStageQualification["lastMismatch"] = null;
 
   for (const entry of relevant) {
-    if (entry.matched) {
-      seenKeysInStreak.add(entry.deliveryKey);
+    const key = entry.deliveryKey.trim();
+    const semanticallyMatched = entry.matched && entry.differences.length === 0 && key.length > 0;
+    if (semanticallyMatched) {
+      seenKeysInStreak.add(key);
     } else {
       seenKeysInStreak.clear();
       lastMismatch = {
-        deliveryKey: entry.deliveryKey,
-        differences: entry.differences,
+        deliveryKey: key || entry.deliveryKey,
+        differences:
+          entry.differences.length > 0
+            ? entry.differences
+            : ["Contradictory or malformed parity entry."],
         recordedAt: entry.recordedAt,
       };
     }
@@ -328,11 +390,17 @@ export async function readDeliveryParityLog(
     throw error;
   }
 
+  if (raw.length > 0 && !raw.endsWith("\n")) {
+    throw new Error(`Damaged delivery parity log (missing trailing newline) in ${filePath}.`);
+  }
+
   const entries: DeliveryParityEntry[] = [];
-  const lines = raw.split("\n");
+  const lines = raw.slice(0, -1).split("\n");
   for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!.trim();
-    if (!line) continue;
+    const line = lines[index]!;
+    if (!line.trim()) {
+      throw new Error(`Damaged delivery parity log (blank line ${index + 1}) in ${filePath}.`);
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -348,18 +416,43 @@ export async function readDeliveryParityLog(
   return entries;
 }
 
-/** Appends one validated parity entry after verifying the existing log is intact and non-symlinked. */
+const ledgerWriteTails = new Map<string, Promise<void>>();
+
+/** Serializes ledger read-validate-append transactions per `(paseoHome, stage)` file. */
+async function withLedgerTurn<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const prev = ledgerWriteTails.get(key) ?? Promise.resolve();
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => gate,
+    () => gate,
+  );
+  ledgerWriteTails.set(key, tail);
+  await prev;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (ledgerWriteTails.get(key) === tail) ledgerWriteTails.delete(key);
+  }
+}
+
+/** Appends one validated parity entry inside a serialized transaction after validating the log. */
 export async function appendDeliveryParityEntry(
   paseoHome: string,
   entry: DeliveryParityEntry,
 ): Promise<DeliveryParityEntry[]> {
   const validated = DeliveryParityEntrySchema.parse(entry);
-  const existing = await readDeliveryParityLog(paseoHome, validated.stage);
   const filePath = deliveryParityLogPath(paseoHome, validated.stage);
-  await mkdir(dirname(filePath), { recursive: true });
-  await assertNotSymlinkIfPresent(join(paseoHome, "delivery-graph"));
-  await assertNotSymlinkIfPresent(dirname(filePath));
-  await assertNotSymlinkIfPresent(filePath);
-  await appendFile(filePath, `${JSON.stringify(validated)}\n`, "utf8");
-  return [...existing, validated];
+  return withLedgerTurn(filePath, async () => {
+    const existing = await readDeliveryParityLog(paseoHome, validated.stage);
+    await mkdir(dirname(filePath), { recursive: true });
+    await assertNotSymlinkIfPresent(join(paseoHome, "delivery-graph"));
+    await assertNotSymlinkIfPresent(dirname(filePath));
+    await assertNotSymlinkIfPresent(filePath);
+    await appendFile(filePath, `${JSON.stringify(validated)}\n`, "utf8");
+    return [...existing, validated];
+  });
 }

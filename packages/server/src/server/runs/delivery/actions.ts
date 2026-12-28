@@ -77,7 +77,10 @@ interface ActiveWork {
   action: DeliveryAction;
   stopped: boolean;
   cancelTimer: () => void;
-  abort: AbortController;
+  /** Passed only to uninterrupted side-effect calls (merge / submit); never aborted mid-call. */
+  sideEffectAbort: AbortController;
+  /** Passed only to read-only inspection calls; aborted promptly on stop() / close(). */
+  inspectAbort: AbortController | null;
   inFlight: Promise<void> | null;
   installRequestId: string | null;
 }
@@ -134,7 +137,7 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
     summary?: string,
   ): Promise<void> {
     if (work.stopped || closed) return;
-    drop(work);
+    work.cancelTimer();
     try {
       const verdict = await report.finish(work.input.run.runId, {
         ticket: work.input.ticket,
@@ -154,16 +157,22 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
       }
     } catch (error) {
       onProblem(work.input.run.runId, error);
+    } finally {
+      // Keep ticket ownership in `active` until report settlement finishes so concurrent check()
+      // calls cannot trigger duplicate side-effect submissions.
+      drop(work);
     }
   }
 
   async function reportTrouble(work: ActiveWork, reason: string): Promise<void> {
     if (work.stopped || closed) return;
-    drop(work);
+    work.cancelTimer();
     try {
       await report.trouble(work.input.run.runId, work.input.ticket, "failed", reason);
     } catch (error) {
       onProblem(work.input.run.runId, error);
+    } finally {
+      drop(work);
     }
   }
 
@@ -182,7 +191,7 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
       runId: work.input.run.runId,
       pr,
       expectedHead,
-      signal: work.abort.signal,
+      signal: work.sideEffectAbort.signal,
     });
     if (work.stopped || closed) return;
     switch (verdict.kind) {
@@ -224,7 +233,7 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
         idempotencyKey: work.key,
         runId: work.input.run.runId,
         commit,
-        signal: work.abort.signal,
+        signal: work.sideEffectAbort.signal,
       });
       if (!submitted.requestId.trim()) {
         await reportTrouble(work, "Installation coordinator returned an empty requestId.");
@@ -233,10 +242,17 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
       work.installRequestId = submitted.requestId.trim();
       if (work.stopped || closed) return;
     }
-    const status = await ports.inspectInstallRequest({
-      requestId: work.installRequestId,
-      signal: work.abort.signal,
-    });
+    const inspectAbort = new AbortController();
+    work.inspectAbort = inspectAbort;
+    let status: DeliveryInstallStatus;
+    try {
+      status = await ports.inspectInstallRequest({
+        requestId: work.installRequestId,
+        signal: inspectAbort.signal,
+      });
+    } finally {
+      if (work.inspectAbort === inspectAbort) work.inspectAbort = null;
+    }
     if (work.stopped || closed) return;
     switch (status.kind) {
       case "pending":
@@ -252,10 +268,21 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
           );
           return;
         }
+        if (installedCommit !== commit) {
+          await reportTrouble(
+            work,
+            `Installed commit ${installedCommit} does not match requested merge commit ${commit}.`,
+          );
+          return;
+        }
         await reportFinish(
           work,
           "installed",
-          { installed_commit: installedCommit, served_interface: servedInterface },
+          {
+            installed_commit: installedCommit,
+            served_interface: servedInterface,
+            install_request_id: work.installRequestId,
+          },
           status.summary,
         );
         return;
@@ -264,7 +291,11 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
         await reportFinish(
           work,
           "rejected",
-          { installed_commit: "", served_interface: "" },
+          {
+            installed_commit: "",
+            served_interface: "",
+            install_request_id: work.installRequestId,
+          },
           status.reason,
         );
         return;
@@ -272,7 +303,11 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
         await reportFinish(
           work,
           "superseded",
-          { installed_commit: "", served_interface: "" },
+          {
+            installed_commit: "",
+            served_interface: "",
+            install_request_id: work.installRequestId,
+          },
           status.reason,
         );
         return;
@@ -292,7 +327,7 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
           await lookInstall(work);
         }
       } catch (error) {
-        if (work.stopped || closed || work.abort.signal.aborted) return;
+        if (work.stopped || closed || work.inspectAbort?.signal.aborted) return;
         await reportTrouble(work, errorMessage(error));
       }
     })();
@@ -317,7 +352,8 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
       action,
       stopped: false,
       cancelTimer: () => {},
-      abort: new AbortController(),
+      sideEffectAbort: new AbortController(),
+      inspectAbort: null,
       inFlight: null,
       installRequestId: null,
     };
@@ -329,11 +365,13 @@ export function createDeliveryActions(options: DeliveryActionsOptions): Delivery
   async function stopWork(work: ActiveWork): Promise<void> {
     work.stopped = true;
     work.cancelTimer();
-    // Never abort a merge or install submission half-way; let an in-flight call settle first.
+    // Abort read-only inspection promptly so shutdown never deadlocks, while letting an in-flight
+    // merge or install submission settle uninterrupted before cleaning up.
+    work.inspectAbort?.abort();
     if (work.inFlight) {
       await work.inFlight.catch(() => undefined);
     }
-    work.abort.abort();
+    work.sideEffectAbort.abort();
     drop(work);
   }
 

@@ -1,6 +1,7 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createRunDriver, type StepToStart } from "../engine/driver.js";
@@ -12,6 +13,7 @@ import { createDeliveryActions, type DeliveryActionPorts } from "./actions.js";
 import {
   actionsRequiredForStage,
   buildVorteoDeliveryGraph,
+  DEFAULT_DELIVERY_REQUIRED_CHECKS,
   DELIVERY_ACTIONS,
   DELIVERY_STEP_NAMES,
   type DeliveryStage,
@@ -600,9 +602,336 @@ describe("Milestone 7 delivery graphs, actions, and parity qualification", () =>
     await symlink(targetFile, symPath);
     await expect(readDeliveryParityLog(symHome, 1)).rejects.toThrow(/symlinked/i);
   });
+
+  it("matches .github/rulesets/main.json required checks by default", async () => {
+    const repoRoot = resolvePath(dirname(fileURLToPath(import.meta.url)), "../../../../../..");
+    const ruleset = JSON.parse(
+      await readFile(join(repoRoot, ".github/rulesets/main.json"), "utf8"),
+    ) as {
+      rules: Array<{
+        type: string;
+        parameters?: { required_status_checks?: Array<{ context: string }> };
+      }>;
+    };
+    const contexts =
+      ruleset.rules
+        .find((rule) => rule.type === "required_status_checks")
+        ?.parameters?.required_status_checks?.map((c) => c.context) ?? [];
+    expect([...DEFAULT_DELIVERY_REQUIRED_CHECKS]).toEqual(contexts);
+    const defaultStage2 = buildVorteoDeliveryGraph({ buildsAgentId: BUILDS_AGENT_ID, stage: 2 });
+    expect(checkGraph(defaultStage2, { lookupGraph: () => undefined, actions: new Set() })).toEqual(
+      [],
+    );
+  });
+
+  it("rejects mismatched installed commits, aborts inspection promptly on close, and prevents duplicate submissions during delayed finish", async () => {
+    // 1) Mismatched installedCommit fails instead of reporting "installed"
+    const troubles: string[] = [];
+    const finishes: string[] = [];
+    const mismatchActions = createDeliveryActions({
+      ports: {
+        mergeThroughGate: async () => ({ kind: "merged", mergeCommit: MERGE_SHA }),
+        submitInstallRequest: async () => ({ requestId: "req-mismatch" }),
+        inspectInstallRequest: async () => ({
+          kind: "installed",
+          installedCommit: SHA_1,
+          servedInterface: "26.12.2702",
+        }),
+      },
+      report: {
+        finish: async (_runId, call) => {
+          finishes.push(call.outcome);
+          return { kind: "accepted", body: {} as never };
+        },
+        trouble: async (_runId, _ticket, _kind, summary) => {
+          troubles.push(summary);
+        },
+      },
+      onProblem: () => {},
+    });
+    const stage4Graph = buildVorteoDeliveryGraph({ buildsAgentId: BUILDS_AGENT_ID, stage: 4 });
+    const installStep = stage4Graph.items[1]!;
+    if (installStep.kind !== "step") throw new Error("expected install step");
+    const runStart = {
+      format: 1 as const,
+      runId: "run-install-guard",
+      startedAt: "2026-12-27T18:40:00.000Z",
+      request: "Test install binding",
+      directory: "/tmp",
+      fromCommit: null,
+      startedBy: { agentId: "c1" },
+      inner: null,
+      graph: { id: stage4Graph.id, version: stage4Graph.version },
+      spendingLimitTokens: null,
+    };
+    const ticket = { place: "1", try: 1, attempt: 1 };
+    mismatchActions.start({
+      run: runStart,
+      ticket,
+      step: installStep,
+      given: { values: { merge_commit: MERGE_SHA }, lastResults: [] },
+    });
+    await waitFor(
+      () => troubles.length,
+      (len) => len > 0,
+    );
+    expect(finishes).toEqual([]);
+    expect(troubles[0]).toContain("does not match requested merge commit");
+    await mismatchActions.close();
+
+    // 2) Read-only inspectInstallRequest aborts promptly on close() without deadlocking
+    let inspectAborted = false;
+    const abortActions = createDeliveryActions({
+      ports: {
+        mergeThroughGate: async () => ({ kind: "merged", mergeCommit: MERGE_SHA }),
+        submitInstallRequest: async () => ({ requestId: "req-hang" }),
+        inspectInstallRequest: ({ signal }) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              inspectAborted = true;
+              reject(new Error("aborted"));
+            });
+          }),
+      },
+      report: {
+        finish: async () => ({ kind: "accepted", body: {} as never }),
+        trouble: async () => {},
+      },
+      onProblem: () => {},
+    });
+    abortActions.start({
+      run: runStart,
+      ticket,
+      step: installStep,
+      given: { values: { merge_commit: MERGE_SHA }, lastResults: [] },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await abortActions.close();
+    expect(inspectAborted).toBe(true);
+
+    // 3) Concurrent check() during delayed report.finish settlement does not submit twice
+    let submitCount = 0;
+    let releaseFinish = () => {};
+    let finishEntered = () => {};
+    const finishEnteredDone = new Promise<void>((resolve) => {
+      finishEntered = resolve;
+    });
+    const delayedFinishGate = new Promise<void>((resolve) => {
+      releaseFinish = resolve;
+    });
+    const dedupActions = createDeliveryActions({
+      ports: {
+        mergeThroughGate: async () => ({ kind: "merged", mergeCommit: MERGE_SHA }),
+        submitInstallRequest: async () => {
+          submitCount += 1;
+          return { requestId: `req-${submitCount}` };
+        },
+        inspectInstallRequest: async () => ({
+          kind: "installed",
+          installedCommit: MERGE_SHA,
+          servedInterface: "26.12.2702",
+        }),
+      },
+      report: {
+        finish: async () => {
+          finishEntered();
+          await delayedFinishGate;
+          return { kind: "accepted", body: {} as never };
+        },
+        trouble: async () => {},
+      },
+      onProblem: () => {},
+    });
+    const startInput = {
+      run: runStart,
+      ticket,
+      step: installStep,
+      given: { values: { merge_commit: MERGE_SHA }, lastResults: [] },
+    };
+    dedupActions.start(startInput);
+    await finishEnteredDone;
+    // Recovery calls check() while report.finish is still settling.
+    await dedupActions.check({ ...startInput, link: { kind: "command" } });
+    releaseFinish();
+    await dedupActions.close();
+    expect(submitCount).toBe(1);
+  });
+
+  it("rejects spoofed Verify values, missing checks pass, skipped Verify, and malformed/racy ledger entries", async () => {
+    const graph4 = buildVorteoDeliveryGraph({ buildsAgentId: BUILDS_AGENT_ID, stage: 4 });
+    const spoofedMoves = [
+      {
+        n: 1,
+        at: "2026-12-27T18:00:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.0", try: 1, attempt: 1 },
+        outcome: "ready",
+        result: {
+          summary: "",
+          values: { branch: "feat/real", head: SHA_1, pr: "100" },
+          commit: null,
+          attachments: [],
+        },
+      },
+      {
+        n: 2,
+        at: "2026-12-27T18:01:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "0.3", try: 1, attempt: 1 },
+        outcome: "merged",
+        result: { summary: "", values: { merge_commit: MERGE_SHA }, commit: null, attachments: [] },
+      },
+      {
+        n: 3,
+        at: "2026-12-27T18:02:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "1", try: 1, attempt: 1 },
+        outcome: "installed",
+        result: {
+          summary: "",
+          values: {
+            installed_commit: MERGE_SHA,
+            served_interface: "26.12.2702",
+            install_request_id: "req-real",
+          },
+          commit: null,
+          attachments: [],
+        },
+      },
+      {
+        n: 4,
+        at: "2026-12-27T18:03:00.000Z",
+        move: "finished" as const,
+        ticket: { place: "3", try: 1, attempt: 1 },
+        outcome: "failed",
+        result: {
+          summary: "Verify failed, owner carried on",
+          values: { branch: "feat/spoofed", head: SHA_2, pr: "999" },
+          commit: null,
+          attachments: [],
+        },
+      },
+      { n: 5, at: "2026-12-27T18:04:00.000Z", move: "ended" as const, end: "Done" },
+    ];
+    const extracted = extractRunDeliveryEvidence(graph4, spoofedMoves);
+    // Verify delivery cannot overwrite Prepare's branch/head/pr, and failed Verify is not verified.
+    expect(extracted.branch).toBe("feat/real");
+    expect(extracted.head).toBe(SHA_1);
+    expect(extracted.pr).toBe(100);
+    expect(extracted.checksPassed).toBe(false);
+    expect(extracted.verifyDeliveryPassed).toBe(false);
+
+    const cmp = compareDeliveryStageEvidence(
+      {
+        deliveryKey: "pr-100",
+        branch: "feat/real",
+        head: SHA_1,
+        pr: 100,
+        checksPassed: false,
+        mergeCommit: MERGE_SHA,
+        installedCommit: MERGE_SHA,
+        servedInterface: "26.12.2702",
+        installRequestId: "   ",
+      },
+      extracted,
+      4,
+    );
+    expect(cmp.matched).toBe(false);
+    expect(cmp.differences.some((d) => d.includes("required-checks"))).toBe(true);
+    expect(cmp.differences.some((d) => d.includes("Verify delivery"))).toBe(true);
+    expect(cmp.differences.some((d) => d.includes("non-empty tracked installation"))).toBe(true);
+
+    // Ledger hardening: reject semantic contradiction, canonicalize whitespace keys, reject missing
+    // trailing newline, and serialize concurrent mismatch + match appends.
+    const home = await mkdtemp(join(tmpdir(), "vorteo-delivery-ledger-r2-"));
+    tempDirs.push(home);
+    await expect(
+      appendDeliveryParityEntry(home, {
+        recordedAt: "2026-12-27T18:00:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: "r-bad",
+        deliveryKey: "pr-1",
+        matched: true,
+        differences: ["contradictory diff"],
+      }),
+    ).rejects.toThrow();
+
+    // Whitespace variants of one delivery key count only once.
+    for (const key of ["pr-same", " pr-same", "pr-same ", "  pr-same  ", "\tpr-same\t"]) {
+      await appendDeliveryParityEntry(home, {
+        recordedAt: "2026-12-27T18:00:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: `r-${key.length}`,
+        deliveryKey: key,
+        matched: true,
+        differences: [],
+      });
+    }
+    const dedupQ = evaluateDeliveryStageQualification(await readDeliveryParityLog(home, 2), {
+      stage: 2,
+      graphId: "vorteo-delivery",
+      graphVersion: 2,
+    });
+    expect(dedupQ.consecutiveDistinctMatches).toBe(1);
+    expect(dedupQ.qualified).toBe(false);
+
+    // Concurrent mismatch + match appends serialize cleanly so returned entries match disk.
+    const [afterFirst, afterSecond] = await Promise.all([
+      appendDeliveryParityEntry(home, {
+        recordedAt: "2026-12-27T18:01:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: "r-mis",
+        deliveryKey: "pr-mis",
+        matched: false,
+        differences: ["head mismatch"],
+      }),
+      appendDeliveryParityEntry(home, {
+        recordedAt: "2026-12-27T18:02:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: "r-ok2",
+        deliveryKey: "pr-ok2",
+        matched: true,
+        differences: [],
+      }),
+    ]);
+    const onDisk = await readDeliveryParityLog(home, 2);
+    expect(afterSecond).toEqual(onDisk);
+    expect(afterFirst.length).toBe(onDisk.length - 1);
+    expect(
+      evaluateDeliveryStageQualification(afterSecond, {
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+      }).consecutiveDistinctMatches,
+    ).toBe(1);
+
+    // Missing trailing newline fails closed before any append.
+    const logPath = deliveryParityLogPath(home, 2);
+    const current = await readFile(logPath, "utf8");
+    await writeFile(logPath, current.slice(0, -1), "utf8");
+    await expect(
+      appendDeliveryParityEntry(home, {
+        recordedAt: "2026-12-27T18:03:00.000Z",
+        stage: 2,
+        graphId: "vorteo-delivery",
+        graphVersion: 2,
+        runId: "r-after-trunc",
+        deliveryKey: "pr-after-trunc",
+        matched: true,
+        differences: [],
+      }),
+    ).rejects.toThrow(/missing trailing newline/i);
+  });
 });
 
 async function readFileRaw(path: string): Promise<string> {
-  const { readFile } = await import("node:fs/promises");
   return readFile(path, "utf8");
 }
