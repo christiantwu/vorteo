@@ -472,6 +472,11 @@ describe("GlobalLivePreviewsCard batch cleanup menu", () => {
       .toBeVisible();
     await expect.element(page.getByTestId("global-live-previews-cleanup-stop-stale")).toBeVisible();
 
+    // An open menu's backdrop covers the page, so a tap outside closes it before anything else.
+    const backdrop = page.getByTestId("global-live-previews-cleanup-menu-backdrop");
+    await backdrop.click({ position: { x: 4, y: 4 } });
+    await expect.element(backdrop).not.toBeInTheDocument();
+
     const filterTrigger = page.getByTestId("global-live-previews-filter-trigger");
     await expect.element(filterTrigger).toBeVisible();
     await filterTrigger.click();
