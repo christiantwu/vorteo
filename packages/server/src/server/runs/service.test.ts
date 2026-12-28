@@ -1453,6 +1453,111 @@ it("refuses delayed claimed startRun after close(), drains step-queue reads, and
   await issueServiceB.close();
   await rm(issueHome, { recursive: true, force: true });
 
+  // 1c) Service A paused inside its initial isLeanOn() check when close() completes must make
+  //     ZERO remote base.take() calls, leaving the issue claim free for Service B under a new runKey.
+  const preTakeHome = await mkdtemp(path.join(os.tmpdir(), "paseo-pretake-close-"));
+  const leanCheckEntered = Promise.withResolvers<void>();
+  const leanCheckGate = Promise.withResolvers<void>();
+  let preTakeRemoteTakes = 0;
+  let preTakeHolder: string | null = null;
+  const preTakeClaims: WorkClaims = {
+    async take(_item, generation) {
+      preTakeRemoteTakes += 1;
+      if (preTakeHolder && preTakeHolder !== generation) {
+        return { kind: "elsewhere", installation: null };
+      }
+      preTakeHolder = generation;
+      return { kind: "taken", expiresAtMs: Date.now() + 7_200_000, continueFrom: null };
+    },
+    async renew(_item, generation) {
+      return preTakeHolder === generation
+        ? { kind: "held", expiresAtMs: Date.now() + 7_200_000 }
+        : { kind: "lost" };
+    },
+    async release(_item, generation) {
+      if (preTakeHolder === generation) preTakeHolder = null;
+    },
+    async check(_item, generation) {
+      return preTakeHolder === generation
+        ? { kind: "held", expiresAtMs: Date.now() + 7_200_000 }
+        : { kind: "lost" };
+    },
+    async push() {
+      return "landed";
+    },
+  };
+  const preTakeServiceA = createRunService({
+    home: preTakeHome,
+    now: () => new Date("2026-12-28T16:00:00.000Z"),
+    actions: new Set(),
+    claimsFor: () => preTakeClaims,
+    isLeanOn: async () => {
+      leanCheckEntered.resolve();
+      await leanCheckGate.promise;
+      return false;
+    },
+    onProblem: () => {},
+    outside: () => ({
+      doers: idleDoers,
+      questions: { askYou: async () => {}, runEnded: async () => {} },
+      hasBegun: async () => false,
+      noticeBriefs: async () => {},
+      close: async () => {},
+    }),
+  });
+  const savedPreTake = await preTakeServiceA.saveGraph(DRAFT);
+  if (savedPreTake.kind !== "saved") throw new Error("expected saved");
+  const preTakeStartA = preTakeServiceA.startRun({
+    graphId: savedPreTake.graph.id,
+    graphVersion: savedPreTake.graph.version,
+    request: "Pre-take close race A",
+    runKey: "pre-take-a",
+    callerAgentId: "coord-1",
+    directory: preTakeHome,
+    callerDirectory: preTakeHome,
+    callerRunsCommandsFreely: true,
+    callerMaySendMessages: true,
+    workItem: { kind: "issue", repository: "o/r", number: 88 },
+  });
+  await leanCheckEntered.promise;
+  await preTakeServiceA.close();
+  leanCheckGate.resolve();
+  expect((await preTakeStartA).kind).toBe("refused");
+  expect(preTakeRemoteTakes).toBe(0);
+  expect(preTakeHolder).toBeNull();
+
+  const preTakeServiceB = createRunService({
+    home: preTakeHome,
+    now: () => new Date("2026-12-28T16:00:01.000Z"),
+    actions: new Set(),
+    claimsFor: () => preTakeClaims,
+    isLeanOn: () => false,
+    onProblem: () => {},
+    outside: () => ({
+      doers: idleDoers,
+      questions: { askYou: async () => {}, runEnded: async () => {} },
+      hasBegun: async () => false,
+      noticeBriefs: async () => {},
+      close: async () => {},
+    }),
+  });
+  const preTakeVerdictB = await preTakeServiceB.startRun({
+    graphId: savedPreTake.graph.id,
+    graphVersion: savedPreTake.graph.version,
+    request: "Pre-take close race B",
+    runKey: "pre-take-b",
+    callerAgentId: "coord-1",
+    directory: preTakeHome,
+    callerDirectory: preTakeHome,
+    callerRunsCommandsFreely: true,
+    callerMaySendMessages: true,
+    workItem: { kind: "issue", repository: "o/r", number: 88 },
+  });
+  expect(preTakeVerdictB.kind).toBe("started");
+  expect(preTakeRemoteTakes).toBe(1);
+  await preTakeServiceB.close();
+  await rm(preTakeHome, { recursive: true, force: true });
+
   // 2) Borrowed-thread step-queue lookup racing with close() and deleted storage emits zero run-failed.
   const queueHome = await mkdtemp(path.join(os.tmpdir(), "paseo-queue-close-"));
   const queueProblems: RunProblem[] = [];

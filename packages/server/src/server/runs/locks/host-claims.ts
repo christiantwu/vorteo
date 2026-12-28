@@ -129,11 +129,18 @@ export function createHostWorkClaims(options: HostWorkClaimsOptions): HostWorkCl
           if (closing()) return "Vorteo is shutting down.";
           const whyNot = await checkIssueAllowed(item);
           if (whyNot !== null) return whyNot;
+          if (closing()) return "Vorteo is shutting down.";
           // Tracked independently of TTL expiry until base.take settles.
           inFlight.set(token, item);
           return null;
         });
         if (refusal !== null) return { kind: "refused", reason: refusal };
+        if (closing()) {
+          await inGuardTurn(async () => {
+            inFlight.delete(token);
+          });
+          return { kind: "refused", reason: "Vorteo is shutting down." };
+        }
 
         let verdict: TakeVerdict;
         try {
