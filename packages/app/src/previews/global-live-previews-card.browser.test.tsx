@@ -622,4 +622,16 @@ describe("GlobalLivePreviewsCard batch cleanup menu", () => {
       .toHaveAttribute("aria-disabled", "true");
     expect(mocks.restartPreview).not.toHaveBeenCalled();
   });
+
+  it("exposes an invisible height resize handle when expanded without any resting grab pill", async () => {
+    seedSession();
+    mountCard();
+
+    const handle = page.getByTestId("global-live-previews-card-height-handle");
+    await expect.element(handle).toBeVisible();
+    const visibleChildren = [...handle.element().children].filter(
+      (child) => Number.parseFloat(getComputedStyle(child).opacity) > 0,
+    );
+    expect(visibleChildren).toHaveLength(0);
+  });
 });
