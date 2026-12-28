@@ -1709,6 +1709,9 @@ test("a starter's seen and handled times follow its turns and clear when the sub
         type: "turn_failed",
         error: `Ordinary failure ${i}`,
       });
+      if ((i + 1) % 20 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
     }
     const openMap = (manager as unknown as { openStopNoticeTokens: Map<string, Set<unknown>> })
       .openStopNoticeTokens;
@@ -1717,6 +1720,81 @@ test("a starter's seen and handled times follow its turns and clear when the sub
     ).turnStopNoticeTokens;
     expect(openMap.get(starter.id)?.size ?? 0).toBe(0);
     expect(turnMap.get(starter.id)?.size ?? 0).toBeLessThanOrEqual(64);
+
+    // Round 6: delayed acknowledgment for a retired failed-turn token still observes the first
+    // intervening Turn B outcome (unproductive rejection, cancellation, or normal completion).
+    const retiredCases: Array<{
+      name: string;
+      turnB:
+        | "turn_completed"
+        | "turn_canceled"
+        | {
+            type: "turn_failed";
+            code: string;
+            error: string;
+            usageLimit: { unproductive: true };
+          };
+      turnC?: "turn_completed" | "turn_canceled";
+      expectSeen: boolean;
+      expectHandled: boolean;
+    }> = [
+      {
+        name: "retired-then-unproductive-quota-then-complete",
+        turnB: {
+          type: "turn_failed",
+          code: "quota_exhausted",
+          error: "Turn B limit",
+          usageLimit: { unproductive: true },
+        },
+        turnC: "turn_completed",
+        expectSeen: false,
+        expectHandled: false,
+      },
+      {
+        name: "retired-then-cancel-then-complete",
+        turnB: "turn_canceled",
+        turnC: "turn_completed",
+        expectSeen: false,
+        expectHandled: false,
+      },
+      {
+        name: "retired-then-complete-then-cancel",
+        turnB: "turn_completed",
+        turnC: "turn_canceled",
+        expectSeen: true,
+        expectHandled: true,
+      },
+    ];
+    for (const retiredCase of retiredCases) {
+      const target = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+        labels: { [PARENT_AGENT_ID_LABEL]: starter.id },
+      });
+      const targetStop = observedNow(target.id);
+      // Turn A starts, captures its token, and fails ordinarily (retiring the token while
+      // Turn A's queued settlement is still delayed).
+      const runA = drain(starter.id);
+      await manager.waitForAgentRunStart(starter.id);
+      const turnA = `active-turn-${starterSession.startCount}`;
+      const retiredToken = manager.captureStopNoticeToken(starter.id, turnA);
+      starterSession.pushEvent({
+        type: "turn_failed",
+        provider: "codex",
+        turnId: turnA,
+        error: "Ordinary Turn A failure",
+      });
+      await runA;
+      // Intervening Turn B (and optional Turn C) occur before Turn A's acceptance commits.
+      await turn(starter.id, starterSession, retiredCase.turnB);
+      if (retiredCase.turnC) {
+        await turn(starter.id, starterSession, retiredCase.turnC);
+      }
+      await manager.noteStopNoticeTaken(target.id, starter.id, targetStop, retiredToken);
+      expect(await stored(target.id), retiredCase.name).toMatchObject({
+        seen: retiredCase.expectSeen ? expect.any(String) : undefined,
+        handled: retiredCase.expectHandled ? expect.any(String) : undefined,
+      });
+    }
 
     // A turn that fails to start is a new stop nobody has been told of.
     childSession.refuseNextStart = true;
