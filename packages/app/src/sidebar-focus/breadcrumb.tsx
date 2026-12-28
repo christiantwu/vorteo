@@ -109,6 +109,7 @@ export function SidebarFocusBreadcrumb({
       style={[
         styles.container,
         density,
+        !docked && styles.containerUnderThreadsHeading,
         !docked && sidebarIndentStyle(headerLevel),
         fillActions && styles.containerFlushRight,
       ]}
@@ -174,6 +175,12 @@ const styles = StyleSheet.create((theme) => ({
     paddingRight: theme.spacing[2],
     borderRadius: theme.borderRadius.lg,
     marginBottom: theme.spacing[1],
+  },
+  // Pulls the breadcrumb up to pair tightly with the Threads Active / All heading as one dual-row
+  // group while leaving normal All/Active lists with full breathing room below that heading.
+  containerUnderThreadsHeading: {
+    marginTop: -theme.spacing[1.5],
+    marginBottom: theme.spacing[1.5],
   },
   containerFlushRight: {
     paddingRight: 0,
