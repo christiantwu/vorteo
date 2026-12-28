@@ -1777,7 +1777,7 @@ function ActiveAgentComposer({
         onComposerHeightChange={onComposerHeightChange}
         onMessageSent={onMessageSent}
         onClientSlashCommand={handleClientSlashCommand}
-        isCompactLayout={isCompactComposerLayout}
+        isCompactLayout={isCompactFormFactor || isCompactComposerLayout}
       />
     </View>
   );

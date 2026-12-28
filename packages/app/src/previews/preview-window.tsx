@@ -14,6 +14,8 @@ import { PressHighlight } from "@/components/ui/press-highlight";
 import { ScrollView } from "@/components/ui/scroll-view";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { StyleSheet } from "react-native-unistyles";
+import { useIsDockedChrome } from "@/appearance/shape";
+import { ModalCloseGlyph } from "@/components/adaptive-modal-sheet";
 import { Modal } from "@/components/ui/modal";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,6 +39,7 @@ const corners = [
 type Corner = (typeof corners)[number][0];
 
 const NO_KEYS: readonly string[] = [];
+const renderModalCloseIcon = (color: string) => <ModalCloseGlyph color={color} />;
 // The modal itself closes on Escape; the registration only claims focus.
 const ignoreKey = () => false;
 
@@ -133,6 +136,7 @@ function FloatingControls({
 }: Omit<PreviewWindowProps, "review" | "stageRef"> & { more: boolean; toggle: () => void }) {
   const [corner, setCorner] = useState<Corner>("top right");
   const insets = useSafeAreaInsets();
+  const docked = useIsDockedChrome();
   const left = corner.endsWith("left");
   const bottom = corner.startsWith("bottom");
   const chrome = useOwnedWindowChromeObstruction(left ? "top-left" : "top-right");
@@ -197,7 +201,7 @@ function FloatingControls({
           <Button
             variant="ghost"
             style={styles.button}
-            leftIcon={X}
+            leftIcon={docked ? X : renderModalCloseIcon}
             accessibilityLabel="Close preview"
             onPress={onClose}
             testID="preview-close"

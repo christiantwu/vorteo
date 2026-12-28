@@ -245,32 +245,6 @@ async function captureSchemes(page: Page, info: TestInfo, name: string, subject:
   await page.emulateMedia({ colorScheme: "light" });
 }
 
-async function expectHeaderTextTruncated(page: Page) {
-  const title = page.getByTestId("workspace-header-title");
-  const subtitle = page.getByTestId("workspace-header-subtitle");
-  await expect(title).toHaveCSS("text-overflow", "ellipsis");
-  await expect(subtitle).toHaveCSS("text-overflow", "ellipsis");
-  // The text itself must overflow its box, rather than being clipped by an ancestor.
-  await expect
-    .poll(() => title.evaluate((element) => element.scrollWidth > element.clientWidth))
-    .toBe(true);
-  await expect
-    .poll(() => subtitle.evaluate((element) => element.scrollWidth > element.clientWidth))
-    .toBe(true);
-  const titleBox = await title.boundingBox();
-  const subtitleBox = await subtitle.boundingBox();
-  const actionsBox = await page
-    .getByRole("button", { name: "Thread actions", exact: true })
-    .boundingBox();
-  expect(titleBox).not.toBeNull();
-  expect(subtitleBox).not.toBeNull();
-  expect(actionsBox).not.toBeNull();
-  expect(titleBox!.x + titleBox!.width).toBeLessThanOrEqual(actionsBox!.x);
-  expect(subtitleBox!.x + subtitleBox!.width).toBeLessThanOrEqual(actionsBox!.x);
-  const hostIcon = page.getByLabel("localhost", { exact: true }).locator("svg");
-  await expect.poll(async () => (await hostIcon.boundingBox())?.width).toBe(12);
-}
-
 export async function withButtonShowcase(
   page: Page,
   info: TestInfo,
@@ -486,14 +460,9 @@ export async function withButtonShowcase(
             workspace.projectId,
             "Plugin buttons with a long project name",
           );
-          await expect(page.getByTestId("workspace-header-subtitle")).toHaveText(
-            "Plugin buttons with a long project name",
-          );
+          await expect(page.getByTestId("workspace-header-subtitle")).toHaveCount(0);
           await showcase.setTitle("Button showcase with a long workspace title");
-          await expect(page.getByTestId("workspace-header-title")).toHaveText(
-            "Button showcase with a long workspace title",
-          );
-          await expectHeaderTextTruncated(page);
+          await expect(page.getByTestId("workspace-header-open-tab")).toHaveText("Button showcase");
           const headerActions = page.getByRole("toolbar", {
             name: "Thread actions",
             exact: true,

@@ -40,6 +40,7 @@ vi.mock("@/components/toast-host", () => ({
 vi.mock("./expanded-modal", () => ({
   ExpandedOpenQuestionsModal: (props: {
     visible: boolean;
+    threadTitle?: string;
     postponedOpen?: boolean;
     answeredOpen?: boolean;
     initialFocusedKey?: string | null;
@@ -47,6 +48,7 @@ vi.mock("./expanded-modal", () => ({
     props.visible ? (
       <div
         data-testid="mock-expanded-questions-modal"
+        data-thread-title={props.threadTitle ?? ""}
         data-postponed-open={String(Boolean(props.postponedOpen))}
         data-answered-open={String(Boolean(props.answeredOpen))}
         data-focused-key={props.initialFocusedKey ?? ""}
@@ -598,7 +600,7 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       });
       const modal = container.querySelector('[data-testid="mock-expanded-questions-modal"]');
       expect(modal).not.toBeNull();
-      expect(modal?.getAttribute("data-postponed-open")).toBe("true");
+      expect(modal?.getAttribute("data-postponed-open")).toBe("false");
       expect(modal?.getAttribute("data-focused-key")).toBe(postponed.id);
 
       // Highlight expiring after 30s must not close the manually opened modal or drop its focus.
@@ -783,7 +785,7 @@ describe("OpenQuestionsCard postponed deep links and answered option previews", 
       });
       const inlineModal = container2.querySelector('[data-testid="mock-expanded-questions-modal"]');
       expect(inlineModal).not.toBeNull();
-      expect(inlineModal?.getAttribute("data-postponed-open")).toBe("true");
+      expect(inlineModal?.getAttribute("data-postponed-open")).toBe("false");
       expect(inlineModal?.getAttribute("data-focused-key")).toBe(postponed.id);
     } finally {
       act(() => root2.unmount());

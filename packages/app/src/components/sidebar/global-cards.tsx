@@ -50,6 +50,9 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   const measuredSidebarHeight = useContext(SidebarHeightContext);
   const sidebarHeight = measuredSidebarHeight ?? windowHeight;
   const [shown, setShownState] = useState<ReadonlySet<GlobalCardKind>>(() => new Set());
+  const [nonExpandable, setNonExpandableState] = useState<ReadonlySet<GlobalCardKind>>(
+    () => new Set(),
+  );
   const [scrolling, setScrollingState] = useState<ReadonlySet<GlobalCardKind>>(() => new Set());
   const [buildQueueShown, setBuildQueueShown] = useState(false);
   const [draggedHeights, setDraggedHeights] = useState<HeightByKind>({});
@@ -61,6 +64,16 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
       if (current.has(kind) === visible) return current;
       const next = new Set(current);
       if (visible) next.add(kind);
+      else next.delete(kind);
+      return next;
+    });
+  }, []);
+
+  const reportModalOnly = useCallback((kind: GlobalCardKind, modalOnly: boolean) => {
+    setNonExpandableState((current) => {
+      if (current.has(kind) === modalOnly) return current;
+      const next = new Set(current);
+      if (modalOnly) next.add(kind);
       else next.delete(kind);
       return next;
     });
@@ -100,7 +113,9 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
   const expandedFlags = usePanelStore(
     useShallow((state) =>
       GLOBAL_CARD_KINDS.map(
-        (kind) => shown.has(kind) && isSectionExpanded(state, kind, baseLayout.exclusive, shown),
+        (kind) =>
+          shown.has(kind) &&
+          isSectionExpanded(state, kind, baseLayout.exclusive, shown, nonExpandable),
       ),
     ),
   );
@@ -139,6 +154,8 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
       ...baseLayout,
       shown,
       setShown,
+      nonExpandable,
+      reportModalOnly,
       scrolling,
       setScrolling,
       reportBodyShare,
@@ -149,9 +166,11 @@ export function SidebarGlobalCards({ onBeforeNavigate }: { onBeforeNavigate?: ()
     [
       allocations,
       baseLayout,
+      nonExpandable,
       reportBodyShare,
       reportContentHeight,
       reportDraggedHeight,
+      reportModalOnly,
       scrolling,
       setScrolling,
       setShown,

@@ -8,6 +8,7 @@ import type { AttachmentMetadata } from "@/attachments/types";
 import { useAttachmentPreviewUrl } from "@/attachments/use-attachment-preview-url";
 import { hoverGroup, revealOnGroupHover } from "@/styles/hover";
 import type { Theme } from "@/styles/theme";
+import { VORTON_INLINE_PILL } from "@/vorton-touch";
 
 // Every attachment pill body — image thumbnail or labelled — renders at this
 // height so mixed attachment trays line up.
@@ -35,8 +36,8 @@ export function AttachmentPill({
   const isCompact = useIsCompactFormFactor();
   // Desktop reveals the remove button with CSS hover on the pill; touch and compact always show it.
   const alwaysShow = isNative || isCompact;
-  const closeButtonStyle = useMemo(
-    () => [styles.closeButton, !alwaysShow && styles.closeButtonReveal],
+  const closeSlotStyle = useMemo(
+    () => [styles.closeSlot, !alwaysShow && styles.closeButtonReveal],
     [alwaysShow],
   );
   return (
@@ -51,16 +52,21 @@ export function AttachmentPill({
       >
         {children}
       </Pressable>
-      <Pressable
-        onPress={onRemove}
-        disabled={disabled}
-        hitSlop={8}
-        accessibilityRole="button"
-        accessibilityLabel={removeAccessibilityLabel}
-        style={closeButtonStyle}
-      >
-        <ThemedX size={12} uniProps={iconForegroundMutedMapping} />
-      </Pressable>
+      {/* Keep absolute corner placement on the wrapper so VORTON_INLINE_PILL's relative
+          positioning keeps the touch remove badge 24px visually with a 44px hit target. */}
+      <View style={closeSlotStyle}>
+        <Pressable
+          onPress={onRemove}
+          disabled={disabled}
+          hitSlop={8}
+          dataSet={VORTON_INLINE_PILL}
+          accessibilityRole="button"
+          accessibilityLabel={removeAccessibilityLabel}
+          style={styles.closeButton}
+        >
+          <ThemedX size={12} uniProps={iconForegroundMutedMapping} />
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -181,10 +187,13 @@ const styles = StyleSheet.create((theme) => ({
     height: ATTACHMENT_CONTENT_HEIGHT,
     backgroundColor: theme.appearance ? theme.colors.statusBadgeBackground : theme.colors.surface1,
   },
-  closeButton: {
+  closeSlot: {
     position: "absolute",
     top: -8,
     left: -8,
+    zIndex: 1,
+  },
+  closeButton: {
     width: 24,
     height: 24,
     borderRadius: 12,
@@ -193,7 +202,6 @@ const styles = StyleSheet.create((theme) => ({
     borderColor: theme.colors.controlBorder,
     alignItems: "center",
     justifyContent: "center",
-    zIndex: 1,
   },
   closeButtonReveal: revealOnGroupHover("attachment-pill"),
 }));

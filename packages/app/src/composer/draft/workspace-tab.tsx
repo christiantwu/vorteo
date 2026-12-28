@@ -885,7 +885,7 @@ export function WorkspaceDraftAgentTab({
         onFocusInput={handleFocusInputCallback}
         commandDraft={composerState.commandDraft}
         agentControls={composerAgentControls}
-        isCompactLayout={isCompactComposerLayout}
+        isCompactLayout={isCompactFormFactor || isCompactComposerLayout}
       />
     </InputArea>
   );

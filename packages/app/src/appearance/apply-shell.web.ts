@@ -25,9 +25,13 @@ const CSS = `
 let shellTheme: Theme | null = null;
 let compactTopChrome = false;
 let topChromeCovers: { surface: ShellCoverSurface }[] = [];
+let bottomEdgeCovers: { surface: ShellBottomEdgeSurface }[] = [];
 
 /** The surface a view that covers the whole phone screen shows at its top edge. */
 export type ShellCoverSurface = "surface0" | "surface2";
+
+/** The surface a full-bleed bottom bar paints beneath the root viewport (Android gesture chin). */
+export type ShellBottomEdgeSurface = "accent";
 
 /**
  * Compact layouts put the toolbar surface at the top edge, so the status bar region above it
@@ -49,6 +53,28 @@ export function coverShellTopChrome(surface: ShellCoverSurface): () => void {
   return () => {
     topChromeCovers = topChromeCovers.filter((other) => other !== cover);
     if (shellTheme) applyTopChrome(shellTheme);
+  };
+}
+
+function applyBottomEdge(theme: Theme): void {
+  if (typeof document === "undefined") return;
+  const cover = bottomEdgeCovers.at(-1);
+  const color = cover ? theme.colors[cover.surface] : theme.colors.surface0;
+  document.documentElement.style.backgroundColor = color;
+  document.body.style.backgroundColor = color;
+}
+
+/**
+ * Matches the browser document backdrop below `#root` (such as Android's edge-to-edge bottom
+ * gesture inset) to a full-bleed bottom bar while leaving the top `theme-color` intact.
+ */
+export function coverShellBottomEdge(surface: ShellBottomEdgeSurface): () => void {
+  const cover = { surface };
+  bottomEdgeCovers = [...bottomEdgeCovers, cover];
+  if (shellTheme) applyBottomEdge(shellTheme);
+  return () => {
+    bottomEdgeCovers = bottomEdgeCovers.filter((other) => other !== cover);
+    if (shellTheme) applyBottomEdge(shellTheme);
   };
 }
 
@@ -155,8 +181,7 @@ export function applyShellAppearance(theme: Theme, persist = true): void {
     theme.appearance?.background?.textures.map((texture) => texture.repeat).join(", ") ||
       "no-repeat",
   );
-  root.style.backgroundColor = theme.colors.surface0;
-  document.body.style.backgroundColor = theme.colors.surface0;
+  applyBottomEdge(theme);
   const appRoot = document.getElementById("root");
   if (appRoot) appRoot.style.backgroundColor = theme.colors.surface0;
   applyTopChrome(theme);

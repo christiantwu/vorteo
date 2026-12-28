@@ -20,7 +20,6 @@ import { QuotaNotice, useLegacyQuotaRecovery } from "@/profile-switch/quota-noti
 import { updateUsageLimitExpansion } from "@/usage-limit/model";
 import { QueueDragScrollContext, useQueueDragScroll } from "@/message-queue/drag-scroll";
 import { AgentTaskCards, AgentQueueCards } from "./task-cards";
-import { ThreadsStrip } from "@/subagents/threads-strip";
 import { usePhoneThreadCardRoute } from "@/phone-layout/hooks";
 import { JumpToLatest } from "./jump-to-latest";
 
@@ -290,14 +289,12 @@ function renderLiveAuxiliaryNode(input: {
   pendingPermissions: ReactNode;
   turnFooter: ReactNode;
   bottomOverlayInset: number;
-  threadsStrip: ReactNode;
   taskCards: ReactNode;
   queueCards: ReactNode;
 }): ReactNode {
   if (
     !input.pendingPermissions &&
     !input.turnFooter &&
-    !input.threadsStrip &&
     !input.taskCards &&
     !input.queueCards &&
     input.bottomOverlayInset === 0
@@ -308,7 +305,6 @@ function renderLiveAuxiliaryNode(input: {
     <>
       {input.turnFooter}
       <BottomCardStack testID={input.taskCards ? "agent-history-task-cards" : undefined}>
-        {input.threadsStrip}
         <CardGrid>{input.taskCards}</CardGrid>
         {input.queueCards}
         {/* A jump to the live end must reach the approval actions even with a full queue. */}
@@ -1759,11 +1755,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
         // An approval stops the thread, so it stays with the conversation in every layout.
         pendingPermissions: auxiliary.pendingPermissions,
         turnFooter: auxiliary.turnFooter,
-        // The phone's sidebar is a closed drawer. The strip stays here when the cards open in a sheet.
-        threadsStrip:
-          isMobile && shouldRenderTaskCards(showTaskCards, serverId) && !trailingCards ? (
-            <ThreadsStrip serverId={serverId!} agentId={agentId} />
-          ) : null,
         taskCards: splitColumns ? inlineCards : inlineTaskCards,
         queueCards:
           shouldRenderTaskCards(showTaskCards, serverId) && !trailingCards ? (
@@ -1787,7 +1778,6 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       inlineCardsHost,
       inlineCards,
       inlineTaskCards,
-      isMobile,
       showTaskCards,
       serverId,
       trailingCards,
@@ -2544,6 +2534,11 @@ const stylesheet = StyleSheet.create((theme) => ({
   },
   bottomCardStack: {
     gap: CARD_GAP,
+    // Keep inline thread cards, Queue, and approval cards anchored right above the composer
+    // when the loaded transcript is shorter than the viewport height (native FlatList is inverted).
+    _web: {
+      marginTop: "auto",
+    },
   },
   syncingIndicator: {
     flexDirection: "row",

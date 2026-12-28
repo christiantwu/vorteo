@@ -3602,6 +3602,7 @@ function WorkspaceScreenContent({
     ],
   );
 
+  const showDockedPhoneTools = !commitInToolbar;
   const { activeTool: activePhoneTool, selectTool: handleSelectPhoneTool } = usePhoneTools({
     workspaceKey: persistenceKey,
     tabs: uiTabs,
@@ -3643,14 +3644,16 @@ function WorkspaceScreenContent({
             onCloseTabsBelow={handleCloseTabsToRight}
             onCloseOtherTabs={handleCloseOtherTabs}
           />
-          <PhoneToolsButton
-            serverId={normalizedServerId}
-            workspaceId={normalizedWorkspaceId}
-            activeTool={activePhoneTool}
-            showChanges={isGitCheckout}
-            createTerminalDisabled={createTerminalDisabled}
-            onSelectTool={handleSelectPhoneTool}
-          />
+          {showDockedPhoneTools ? (
+            <PhoneToolsButton
+              serverId={normalizedServerId}
+              workspaceId={normalizedWorkspaceId}
+              activeTool={activePhoneTool}
+              showChanges={isGitCheckout}
+              createTerminalDisabled={createTerminalDisabled}
+              onSelectTool={handleSelectPhoneTool}
+            />
+          ) : null}
           <WorkspaceHeaderMenuMobile
             normalizedServerId={normalizedServerId}
             normalizedWorkspaceId={normalizedWorkspaceId}
@@ -3693,6 +3696,7 @@ function WorkspaceScreenContent({
       normalizedServerId,
       normalizedWorkspaceId,
       showCreateBrowserTab,
+      showDockedPhoneTools,
       tabs,
       workspaceHeaderSubtitle,
       workspaceHeaderTitle,

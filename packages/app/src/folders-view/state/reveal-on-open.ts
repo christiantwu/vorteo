@@ -60,7 +60,7 @@ export function noteOpenAtStart(state: RevealState, open: FolderViewThreadKey | 
 /**
  * What opening a thread does: the folders above it are held open and its row is to be shown. The
  * same thread changes nothing again until something asks for it by name, as "Open" and "Next" do, or
- * for the threads it started, as the phone's threads strip does.
+ * for the threads it started, as the phone composer's sub-agent count does.
  */
 export function openThread(
   state: RevealState,
