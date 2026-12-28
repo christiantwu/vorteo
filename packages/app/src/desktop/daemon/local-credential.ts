@@ -16,6 +16,20 @@ function connectionListen(connection: HostConnection): string | null {
   }
 }
 
+// Desktop main checks that this target matches the live desktop-managed daemon it spawned
+// and returns the memory-only spawn credential (never written to disk or process.env).
+// A plain browser has no bridge and falls back to its saved host password.
+export async function readDesktopManagedOwnerCredential(
+  connection: HostConnection,
+  invoke: (listen: string) => Promise<unknown> = async (listen) =>
+    getDesktopHost()?.invoke?.("desktop_owner_credential", { listen }),
+): Promise<string | undefined> {
+  const listen = connectionListen(connection);
+  if (!listen) return undefined;
+  const credential = await invoke(listen);
+  return typeof credential === "string" ? credential : undefined;
+}
+
 // Desktop main checks that this target matches the live desktop-managed daemon.
 // A plain browser has no bridge and falls back to its saved host password.
 export async function readDesktopManagedLocalCredential(

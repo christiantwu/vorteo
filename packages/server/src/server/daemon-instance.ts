@@ -20,7 +20,11 @@ import { killProcessTree } from "../utils/tree-kill.js";
 export { resolvePaseoHome } from "./paseo-home.js";
 export { ensurePrivateDirectory } from "./private-files.js";
 export { daemonLaunchEnvironment } from "./config-environment.js";
-export { readLocalCredentialForTarget } from "./local-credential.js";
+export {
+  generateDesktopCredential,
+  matchesListenTarget,
+  readLocalCredentialForTarget,
+} from "./local-credential.js";
 export {
   TerminalCleanupNotConfirmedError,
   retryUnconfirmedTerminalCleanup,
@@ -237,6 +241,33 @@ async function closeLeftoverTerminals(
   await reapTerminalWorkers({ paseoHome: home, gracefulMs: options.forced ? 0 : undefined });
 }
 
+function spawnDaemonProcess(input: {
+  home: string;
+  command: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  mode: "managed" | "deployment";
+  desktopManaged?: boolean;
+  desktopOwnerCredential?: string;
+  foreground: boolean;
+}) {
+  const pipeDesktopCredential = !input.foreground && Boolean(input.desktopOwnerCredential);
+  let stdio: "inherit" | "ignore" | ["pipe", "ignore", "ignore"] = "ignore";
+  if (input.foreground) stdio = "inherit";
+  else if (pipeDesktopCredential) stdio = ["pipe", "ignore", "ignore"];
+  const child = spawn(input.command, input.args, {
+    env: daemonLaunchEnvironment(input),
+    detached: !input.foreground,
+    stdio,
+    windowsHide: true,
+  });
+  if (pipeDesktopCredential && child.stdin) {
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(`${input.desktopOwnerCredential}\n`);
+  }
+  return child;
+}
+
 export async function startDaemonInstance(input: {
   home: string;
   command: string;
@@ -244,6 +275,11 @@ export async function startDaemonInstance(input: {
   env: NodeJS.ProcessEnv;
   mode: "managed" | "deployment";
   desktopManaged?: boolean;
+  /**
+   * Memory-only owner credential piped over stdin to a desktop-managed supervisor.
+   * Never written to disk, argv, or process.env.
+   */
+  desktopOwnerCredential?: string;
   foreground?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -260,12 +296,7 @@ export async function startDaemonInstance(input: {
     onAcquired = () => {},
     onReady = () => {},
   } = input;
-  const child = spawn(input.command, input.args, {
-    env: daemonLaunchEnvironment(input),
-    detached: !foreground,
-    stdio: foreground ? "inherit" : "ignore",
-    windowsHide: true,
-  });
+  const child = spawnDaemonProcess({ ...input, foreground });
   let exit: { code: number; error?: Error } | undefined;
   const exited = new Promise<number>((resolve) => {
     child.once("error", (error) => {

@@ -10972,6 +10972,8 @@ export const WSHelloMessageSchema = z.object({
   auth: z
     .discriminatedUnion("kind", [
       z.object({ kind: z.literal("password"), password: z.string() }),
+      // COMPAT(desktopCredential): added 2026-12-27, memory-only spawn credential for desktop-managed daemons.
+      z.object({ kind: z.literal("desktopCredential"), token: z.string() }),
       z.object({ kind: z.literal("localCredential"), token: z.string() }),
       z.object({ kind: z.literal("serviceCredential"), token: z.string() }),
     ])

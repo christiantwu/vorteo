@@ -80,6 +80,11 @@ interface SupervisorOptions {
    * Native worker custody and settlement remain separate requirements.
    */
   controllerLifetimeFd?: number;
+  /**
+   * Memory-only owner credential piped from Desktop main. Retained only in supervisor memory
+   * and written over stdin to each spawned worker so crash restarts keep it off disk and env.
+   */
+  desktopOwnerCredential?: string | null;
   /** Injection only. The installed entrypoint never supplies this option. */
   workerLaunch?: SupervisorWorkerLaunchOptions;
   /** Installed native descriptor only. Absence exposes no preparation capability. */
@@ -276,6 +281,7 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
   const workerEnv = options.workerEnv ?? process.env;
   const workerExecArgv = options.workerExecArgv ?? ["--import", "tsx"];
   const resolveWorkerSpawnSpec = options.resolveWorkerSpawnSpec;
+  const desktopOwnerCredential = options.desktopOwnerCredential ?? null;
 
   let child: ChildProcess | null = null;
   let restarting = false;
@@ -422,7 +428,12 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     }
 
     const spawnSpec = resolveWorkerSpawnSpec?.(workerEntry) ?? null;
-    const stdio: StdioOptions = ["inherit", "pipe", "pipe", "ipc"];
+    const stdio: StdioOptions = [
+      desktopOwnerCredential ? "pipe" : "inherit",
+      "pipe",
+      "pipe",
+      "ipc",
+    ];
     const environment = { ...(spawnSpec?.env ?? workerEnv) };
     // Both trusted processes retain the same open-file description until exit.
     // Never unlock it here; ordinary descendants do not inherit extra stdio.
@@ -444,6 +455,10 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
         env: environment,
         execArgv: workerExecArgv,
       });
+    }
+    if (desktopOwnerCredential && child.stdin) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(`${desktopOwnerCredential}\n`);
     }
 
     const currentChild = child;

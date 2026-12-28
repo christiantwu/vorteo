@@ -1267,6 +1267,30 @@ test("uses a local credential over a saved password when the desktop bridge prov
   });
 });
 
+test("prefers desktopCredential over localCredential and saved password when provided", async () => {
+  const mock = createMockTransport();
+  const transportFactory = vi.fn(() => mock.transport);
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "desktop-owned",
+    password: "stale-password",
+    desktopCredential: async () => "desktop-spawn-token",
+    localCredential: async () => "disk-local-token",
+    reconnect: { enabled: false },
+    transportFactory,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  await vi.waitFor(() => expect(transportFactory).toHaveBeenCalled());
+  mock.triggerOpen({ preserveSent: true });
+  await connected;
+  expect(transportFactory).toHaveBeenCalledWith({ url: "ws://test", headers: {} });
+  expect(JSON.parse(assertStr(mock.sent[0]))).toMatchObject({
+    type: "hello",
+    auth: { kind: "desktopCredential", token: "desktop-spawn-token" },
+  });
+});
+
 test("uses the saved host password when the desktop bridge has no credential for the target", async () => {
   const mock = createMockTransport();
   const transportFactory = vi.fn(() => mock.transport);

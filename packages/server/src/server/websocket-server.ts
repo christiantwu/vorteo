@@ -260,6 +260,8 @@ interface WebSocketConnectionIdentity {
   connectionId: string;
   transport: "direct" | "relay" | "hub";
   peer: "loopback" | "local_ipc" | "external";
+  /** True only for a real direct loopback/IPC HTTP upgrade with no proxy forwarding headers. */
+  directLocal: boolean;
   browserOrigin: boolean;
   host?: string;
   origin?: string;
@@ -2404,6 +2406,7 @@ export class VoiceAssistantWebSocketServer {
     lifecycle: { kind: "reconnectable" } | { kind: "ephemeral-plugin"; pluginId: string };
     admission: SessionAdmission;
     clientType: WSHelloMessage["clientType"];
+    directLocal: boolean;
   }): SessionConnection {
     const { ws, clientId, appVersion, clientCapabilities, connectionLogger, lifecycle, admission } =
       params;
@@ -2478,6 +2481,7 @@ export class VoiceAssistantWebSocketServer {
       principalLabel: admission.principalLabel,
     });
     session.setSourceCredential(ws, admission.credential ?? null);
+    session.setSourceDirectLocal(ws, params.directLocal);
     session.setSourceClientType(ws, params.clientType);
 
     const base: SessionConnectionBase = {
@@ -2800,6 +2804,7 @@ export class VoiceAssistantWebSocketServer {
       lifecycle: pluginId ? { kind: "ephemeral-plugin", pluginId } : { kind: "reconnectable" },
       admission: admitted,
       clientType: message.clientType,
+      directLocal: pending.identity.directLocal,
     });
     connection.permissionCeiling = message.sessionPermissions;
     connection.session.setRouted(message.routed === true);
@@ -2858,6 +2863,8 @@ export class VoiceAssistantWebSocketServer {
         credential: message.auth,
         passwordHash: this.passwordHash,
         localCredential: this.credentialSource?.localCredential?.() ?? null,
+        desktopCredential: this.credentialSource?.desktopCredential?.() ?? null,
+        directLocal: pending.identity.directLocal,
         servicePrincipals: this.servicePrincipals,
       });
       if (this.pendingConnections.get(ws) !== pending) return false;
@@ -2941,6 +2948,7 @@ export class VoiceAssistantWebSocketServer {
     existing.session.setAgentGrants(pending.admission!.agentGrants);
     // Per socket: sockets already on the session keep the kind their own hello proved.
     existing.session.setSourceCredential(ws, pending.admission!.credential ?? null);
+    existing.session.setSourceDirectLocal(ws, pending.identity.directLocal);
     // The resuming socket's own declared type, not the type of the socket that opened the session.
     existing.session.setSourceClientType(ws, message.clientType);
     existing.session.setSourceRouted(ws, message.routed === true);
@@ -4641,11 +4649,54 @@ export class VoiceAssistantWebSocketServer {
   }
 }
 
-interface SocketRequestMetadata {
+export interface SocketRequestMetadata {
   host?: string;
   origin?: string;
   userAgent?: string;
   remoteAddress?: string;
+  hasRequest?: boolean;
+  hasProxyHeaders?: boolean;
+}
+
+const PROXY_FORWARDING_HEADERS = new Set([
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-real-ip",
+  "forwarded",
+  "cf-connecting-ip",
+  "tailscale-user-login",
+]);
+
+function isLoopbackHostHeader(host: string): boolean {
+  const trimmed = host.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]");
+    if (close === -1) return false;
+    const inside = trimmed.slice(1, close);
+    const rest = trimmed.slice(close + 1);
+    return (rest === "" || /^:\d+$/.test(rest)) && isLoopbackAddress(inside);
+  }
+  const hostname = trimmed.replace(/:\d+$/, "");
+  return hostname === "localhost" || hostname.endsWith(".localhost") || isLoopbackAddress(hostname);
+}
+
+/**
+ * True only when the connection arrived on a real direct local socket (Unix socket, Windows
+ * named pipe, or TCP loopback with a loopback Host header) and carries neither relay/external
+ * metadata nor reverse-proxy forwarding headers.
+ */
+export function isDirectLocalPeer(
+  requestMetadata: SocketRequestMetadata,
+  metadata: ExternalSocketMetadata | undefined,
+): boolean {
+  if (metadata !== undefined || !requestMetadata.hasRequest || requestMetadata.hasProxyHeaders) {
+    return false;
+  }
+  if (!requestMetadata.remoteAddress) return true;
+  if (!isLoopbackAddress(requestMetadata.remoteAddress)) return false;
+  if (requestMetadata.host && !isLoopbackHostHeader(requestMetadata.host)) return false;
+  return true;
 }
 
 function createWebSocketConnectionIdentity(
@@ -4656,6 +4707,7 @@ function createWebSocketConnectionIdentity(
     connectionId: `conn_${randomUUID().replaceAll("-", "")}`,
     transport: metadata?.transport ?? "direct",
     peer: resolveConnectionPeer(requestMetadata, metadata),
+    directLocal: isDirectLocalPeer(requestMetadata, metadata),
     browserOrigin: requestMetadata.origin !== undefined,
     ...(requestMetadata.host ? { host: requestMetadata.host } : {}),
     ...(requestMetadata.origin ? { origin: requestMetadata.origin } : {}),
@@ -4729,31 +4781,35 @@ function isLoopbackAddress(address: string): boolean {
   return ipv4.startsWith("127.");
 }
 
-function extractSocketRequestMetadata(request: unknown): SocketRequestMetadata {
+export function extractSocketRequestMetadata(request: unknown): SocketRequestMetadata {
   if (!request || typeof request !== "object") {
     return {};
   }
 
   const record = request as {
-    headers?: {
-      host?: unknown;
-      origin?: unknown;
-      "user-agent"?: unknown;
-    };
+    headers?: Record<string, unknown>;
     url?: unknown;
     socket?: {
       remoteAddress?: unknown;
     };
   };
 
-  const host = typeof record.headers?.host === "string" ? record.headers.host : undefined;
-  const origin = typeof record.headers?.origin === "string" ? record.headers.origin : undefined;
-  const userAgent =
-    typeof record.headers?.["user-agent"] === "string" ? record.headers["user-agent"] : undefined;
+  const headers = record.headers;
+  const host = typeof headers?.host === "string" ? headers.host : undefined;
+  const origin = typeof headers?.origin === "string" ? headers.origin : undefined;
+  const userAgent = typeof headers?.["user-agent"] === "string" ? headers["user-agent"] : undefined;
+  const hasProxyHeaders =
+    headers !== undefined &&
+    typeof headers === "object" &&
+    Object.entries(headers).some(
+      ([key, value]) => value !== undefined && PROXY_FORWARDING_HEADERS.has(key.toLowerCase()),
+    );
   const remoteAddress =
     typeof record.socket?.remoteAddress === "string" ? record.socket.remoteAddress : undefined;
 
   return {
+    hasRequest: true,
+    ...(hasProxyHeaders ? { hasProxyHeaders: true } : {}),
     ...(host ? { host } : {}),
     ...(origin ? { origin } : {}),
     ...(userAgent ? { userAgent } : {}),

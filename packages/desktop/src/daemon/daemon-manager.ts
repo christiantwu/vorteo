@@ -10,6 +10,8 @@ import {
   stopDaemonInstance,
   readDaemonInstance,
   isSameDaemonInstance,
+  generateDesktopCredential,
+  matchesListenTarget,
   readLocalCredentialForTarget,
   type DaemonInstance,
 } from "@getpaseo/server/daemon-control";
@@ -61,7 +63,11 @@ import {
 import { tailFile } from "../diagnostics/tail-file.js";
 
 const DAEMON_LOG_FILENAME = "daemon.log";
-let ownedLaunch: { home: string; instance: DaemonInstance } | null = null;
+let ownedLaunch: {
+  home: string;
+  instance: DaemonInstance;
+  desktopOwnerCredential: string;
+} | null = null;
 
 type DesktopDaemonState = "starting" | "running" | "stopped" | "errored";
 const DESKTOP_DAEMON_STOP_REASON_VALUES = [
@@ -313,6 +319,7 @@ async function startDaemon(): Promise<DesktopDaemonStatus> {
     args: [],
     baseEnv: process.env,
   });
+  const desktopOwnerCredential = generateDesktopCredential();
   try {
     await startDaemonInstance({
       home,
@@ -321,8 +328,9 @@ async function startDaemon(): Promise<DesktopDaemonStatus> {
       env: { ...invocation.env, PASEO_CLI: getBundledCliShimPath() },
       mode: "managed",
       desktopManaged: true,
+      desktopOwnerCredential,
       onAcquired: (instance) => {
-        ownedLaunch = { home, instance };
+        ownedLaunch = { home, instance, desktopOwnerCredential };
       },
     });
   } catch (error) {
@@ -482,6 +490,22 @@ export function createDaemonCommandHandlers(): Record<string, DesktopCommandHand
       const instance = await readDaemonInstance(getPaseoHome());
       if (!instance?.desktopManaged || typeof args?.listen !== "string") return null;
       return readLocalCredentialForTarget(getPaseoHome(), args.listen);
+    },
+    desktop_owner_credential: async (args) => {
+      const home = getPaseoHome();
+      const instance = await readDaemonInstance(home);
+      if (
+        !instance?.desktopManaged ||
+        typeof instance.listen !== "string" ||
+        typeof args?.listen !== "string" ||
+        !ownedLaunch ||
+        ownedLaunch.home !== home ||
+        !isSameDaemonInstance(instance, ownedLaunch.instance) ||
+        !matchesListenTarget(instance.listen, args.listen)
+      ) {
+        return null;
+      }
+      return ownedLaunch.desktopOwnerCredential;
     },
     start_desktop_daemon: () => startDaemon(),
     stop_desktop_daemon: (args) =>

@@ -102,7 +102,11 @@ A paused run stays where it is until Resume. `control_graph_run` pauses, resumes
 
 A run is shown from its graph and its record, worked out each time with the walk `decide` uses. Nothing is stored for it, and nothing is decided from it.
 
-- **Only your own app may ask.** That is a browser or mobile app signed in with the Host's password, on any network and through the relay. Everything else is refused, and is not told that the Host has graph runs: the command-line tool, a connection on the Host's local credential (which the desktop app uses for a daemon it manages), a service, a plugin, a connection passed on by another Host, and every connection to a daemon without a password. Threads use their own `get_graph_run`.
+- **Only your own app may ask.** That is:
+  - A browser or mobile app signed in with the Host's password, on any network and through the relay.
+  - The desktop app on a daemon it spawned, authenticated with the memory-only spawn credential piped from Desktop main over a direct local connection (never written to disk or `process.env`).
+  - A browser or mobile app on a passwordless Host over a direct local connection (`loopback` with a loopback `Host` header or local IPC, with no proxy forwarding headers).
+    Everything else is refused, and is not told that the Host has graph runs: the command-line tool, a connection on the Host's on-disk `local-credential` file, a service, a plugin, a connection passed on by another Host, and any remote, proxied, or relayed connection to a daemon without a password. Threads use their own `get_graph_run`.
 - **Settling a run's question takes the same connection as Stop**, because an answer can stop the run and the record says you decided. This covers answering and deleting it. Other questions are answered as before.
 - **`graph.run.list.request`** returns the newest runs first, 100 unless asked for another number and never more than 200. Runs cannot be archived yet, so every run counts. A damaged run is listed as damaged, with what is wrong.
 - **`graph.run.get.request`** returns one run with its items in the order they are drawn. Each item names the group that holds it, so the shapes come through as a tree: the path a Choose took, which try a Repeat is on, the sides of a Together and the entries of a For each.
@@ -114,7 +118,7 @@ A run is shown from its graph and its record, worked out each time with the walk
 
 ### Saved graphs
 
-An app lists, checks and saves graphs with requests of their own. They need `features.savedGraphs`, which the daemon advertises whenever it advertises `features.graphRuns`. Every one of them is answered only for a connection that may see graph runs: your own app, signed in with the Host's password. Any other gets the code `owner_only`, is not told of the capability and does not hear the event.
+An app lists, checks and saves graphs with requests of their own. They need `features.savedGraphs`, which the daemon advertises whenever it advertises `features.graphRuns`. Every one of them is answered only for a connection that may see graph runs: your own app signed in with the Host's password, the desktop app on its memory-only spawn credential, or a direct local app connection to a passwordless Host. Any other gets the code `owner_only`, is not told of the capability and does not hear the event.
 
 - **`graph.list.request`** returns the newest version of every graph, with its name and when it was saved. "When saved" is the time of its file. A graph that cannot be read is listed as damaged and does not spoil the list. Its version is 0 when not even its versions can be read, for example because a link stands in place of its directory.
 - **`graph.get.request`** returns one version, or the newest, and the numbers of all versions.

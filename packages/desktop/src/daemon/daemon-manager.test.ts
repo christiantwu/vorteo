@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
     env: {},
   })),
   spawnProcess: vi.fn(),
+  startDaemonInstance: vi.fn(),
   logInfo: vi.fn(),
   logError: vi.fn(),
   appLogPath: "",
@@ -61,6 +62,7 @@ vi.mock("@getpaseo/server/daemon-control", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   resolvePaseoHome: () => mocks.paseoHome,
   spawnProcess: mocks.spawnProcess,
+  startDaemonInstance: (...args: unknown[]) => mocks.startDaemonInstance(...args),
 }));
 
 vi.mock("../settings/desktop-settings-electron.js", () => ({
@@ -98,6 +100,7 @@ describe("daemon-manager commands", () => {
     mocks.createNodeEntrypointInvocation.mockReset();
     mocks.createNodeEntrypointInvocation.mockReturnValue({ command: "node", args: [], env: {} });
     mocks.spawnProcess.mockReset();
+    mocks.startDaemonInstance.mockReset();
     mocks.logInfo.mockReset();
     mocks.logError.mockReset();
     mocks.getElectronLogFile.mockReset();
@@ -181,6 +184,60 @@ describe("daemon-manager commands", () => {
     expect(await handler({ listen: "remote:6799" })).toBeNull();
     writeFileSync(lockPath, JSON.stringify({ ...lock, desktopManaged: false }));
     expect(await handler({ listen: "localhost:6799" })).toBeNull();
+  });
+
+  it("returns the memory-only desktop_owner_credential only for the live owned launch", async () => {
+    mkdirSync(mocks.paseoHome);
+    const lock = {
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      hostname: hostname(),
+      uid: process.getuid?.() ?? 0,
+      listen: "127.0.0.1:6801",
+      desktopManaged: true,
+    };
+    const lockPath = path.join(mocks.paseoHome, "paseo.pid");
+    writeFileSync(lockPath, JSON.stringify(lock));
+    const handlers = createDaemonCommandHandlers();
+
+    // Before this Desktop process spawned the daemon, desktop_owner_credential refuses.
+    expect(await handlers.desktop_owner_credential({ listen: "localhost:6801" })).toBeNull();
+
+    // Starting the managed daemon pipes a fresh memory-only token and binds ownedLaunch.
+    rmSync(lockPath);
+    let pipedToken: string | undefined;
+    mocks.startDaemonInstance.mockImplementationOnce(
+      async (input: {
+        desktopOwnerCredential?: string;
+        onAcquired?: (instance: typeof lock) => void;
+      }) => {
+        pipedToken = input.desktopOwnerCredential;
+        writeFileSync(lockPath, JSON.stringify(lock));
+        input.onAcquired?.(lock);
+        return { instance: lock, spawned: true };
+      },
+    );
+    mocks.runExternalCliJsonCommand.mockResolvedValue({
+      localDaemon: "running",
+      serverId: "srv_test",
+      listen: lock.listen,
+      hostname: "localhost",
+      pid: lock.pid,
+      daemonVersion: "1.2.3",
+      desktopManaged: true,
+      startedAt: lock.startedAt,
+    });
+    await handlers.start_desktop_daemon();
+    expect(pipedToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(await handlers.desktop_owner_credential({ listen: "localhost:6801" })).toBe(pipedToken);
+    expect(await handlers.desktop_owner_credential({ listen: "remote:6801" })).toBeNull();
+
+    // A replaced daemon or unmanaged lock invalidates the owned credential.
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ ...lock, startedAt: new Date(Date.now() + 1000).toISOString() }),
+    );
+    expect(await handlers.desktop_owner_credential({ listen: "localhost:6801" })).toBeNull();
   });
 });
 

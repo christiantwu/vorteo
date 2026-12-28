@@ -3195,6 +3195,20 @@ export class Session {
   }
 
   /**
+   * Whether the socket connected directly over local loopback or local IPC without proxy
+   * forwarding headers, relay metadata, or host-link routing. Fail-closed (false) when absent.
+   */
+  private readonly sourceDirectLocal = new WeakMap<object, boolean>();
+
+  public setSourceDirectLocal(source: object, directLocal: boolean): void {
+    this.sourceDirectLocal.set(source, directLocal);
+  }
+
+  isDirectLocalFor(source: object | undefined): boolean {
+    return source ? this.sourceDirectLocal.get(source) === true : false;
+  }
+
+  /**
    * The client type the socket that sent a request declared in its own hello. Kept per socket for
    * the reason credentialFor is: a resume adds a socket to a session that another client type
    * opened, so the session-wide type would let a command-line socket pass as the owner's app, or
@@ -9476,7 +9490,7 @@ export class Session {
     const questions = await this.agentManager.readQuestions(msg.agentId);
     if (!isRunQuestion(questions.find(({ id }) => id === msg.questionId))) return;
     throw new Error(
-      "Only your own app, signed in with this Host's password, can answer a run's question.",
+      "Only your own app (signed in with this Host's password, or connected directly on this machine to a desktop-managed or passwordless Host) can answer a run's question.",
     );
   }
 
@@ -10170,13 +10184,33 @@ export class Session {
   }
 
   /**
-   * Who may see runs of graphs, stop one and settle its questions: the owner's own app, signed in
-   * with the daemon password, on any network and through the relay. A command-line tool, a local
-   * credential, a service, a plugin, a connection passed on by another daemon, and any connection
-   * to a daemon without a password may not.
+   * Who may see runs of graphs, stop one, manage saved graphs and practice, and settle a run's
+   * questions:
+   * 1. The owner's own app signed in with the daemon password, on any network and through the
+   *    relay (`isOwnerApp`).
+   * 2. The owner's desktop app on a daemon it manages, authenticated with the memory-only spawn
+   *    credential (`credential === "desktop"`) over a direct local connection.
+   * 3. The owner's own app on a passwordless daemon (`credential === "open"`) over a direct local
+   *    connection (loopback or local IPC with no proxy headers).
+   *
+   * Strictly refused: command-line, MCP, and hub clients, the on-disk local credential file
+   * (`credential === "local"`), service principals, plugins, routed or host-linked connections,
+   * remote/proxied/relay connections without a password, and calls without a verified socket.
    */
   canUseGraphRuns(source: object | undefined): boolean {
-    return this.isOwnerApp(source);
+    if (this.isOwnerApp(source)) return true;
+    if (!source) return false;
+    if (
+      !isOwnerAppClient(this.clientTypeFor(source)) ||
+      this.principalId !== "owner" ||
+      this.hostLinkFor(source) !== null ||
+      this.routedFor(source) ||
+      !this.isDirectLocalFor(source)
+    ) {
+      return false;
+    }
+    const credential = this.credentialFor(source);
+    return credential === "desktop" || credential === "open";
   }
 
   /**
