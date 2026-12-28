@@ -196,8 +196,11 @@ function workspaceMenuRow(page: Page, title: string): Locator {
 
 async function expectWorkspaceMenuRows(page: Page, titles: readonly string[]) {
   const rows = compactWorkspaceMenu(page).getByRole("menuitem");
+  const firstRow = await workspaceMenuRow(page, titles[0]).elementHandle();
+  // New thread, New terminal and the open tabs come first; the plugin's rows stay together below.
+  const start = await rows.evaluateAll((all, first) => all.indexOf(first as Element), firstRow);
   for (const [index, title] of titles.entries()) {
-    await expect(rows.nth(index)).toHaveAccessibleName(title);
+    await expect(rows.nth(start + index)).toHaveAccessibleName(title);
   }
 }
 
