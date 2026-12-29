@@ -1063,10 +1063,38 @@ PWA install metadata lives in `packages/app/public/manifest.json` and is linked
 from `packages/app/public/index.html`. Keep the install icons in `public/` so
 Cloudflare serves them from stable root URLs after `expo export`.
 
-Do not add service-worker caching casually. Vorteo is a live control surface for
-agents, and an aggressive service worker can strand installed users on stale web
-code. If offline behavior becomes a product requirement, add it deliberately
-with an update strategy and test the installed-app upgrade path.
+Published web builds register the content-hashed worker in
+`packages/app/public/push-worker-<hash>.js` (`WEB_PUSH_WORKER_URL` in
+`packages/app/src/web-push/browser.ts`) for Web Push and atomic PWA app-shell
+caching. Any edit to the worker requires renaming it to match its 16-hex
+SHA-256 prefix (verified by `packages/app/src/web-push/browser.test.ts`) and
+preserving these upgrade invariants (verified in real Chromium by
+`packages/app/src/web-push/app-shell-worker.upgrade.test.ts`):
+
+1. **Atomic shell and script commits.** A refreshed HTML shell is stored only
+   after every `/_expo/static/` script and stylesheet it references is fetched
+   and cached. Before serving a cached shell, the worker verifies every
+   referenced asset is still present so a Host install that deletes older
+   release files never leaves the app blank.
+2. **Strict MIME checks on static assets.** Responses under `/_expo/static/`
+   are cached only when `response.ok` and their `content-type` matches
+   JavaScript or CSS (never `text/html` SPA fallbacks).
+3. **Network-first reloads and manual redirects.** Browser reloads
+   (`cache: "reload"` or `"no-cache"`), `StaleInterfaceNotice` reloads, and
+   `?interface=` switches bypass the cached shell. All navigation fetches
+   forward the `Accept` header (so coordinator `wantsPage` detects HTML
+   requests) and use `redirect: "manual"`, returning 3xx responses to the
+   browser without ever caching a redirected response.
+4. **Live Dev eviction.** When the server returns any page carrying
+   `vorteo-live-dev-marker` or `vorteo-live-revision`, the worker deletes the
+   cached static shell and declines to cache it so the next open loads Live Dev
+   or the requested safe-mode fallback cleanly. Localhost origins bypass
+   caching entirely.
+5. **On-demand chunk retention and stale-chunk recovery.** Cached lazy chunks
+   are retained up to a bounded cap instead of being pruned on every refresh.
+   If an uncached `/_expo/static/` script or stylesheet fails MIME validation
+   (e.g., removed by a newer Host install), the worker clears the cached shell
+   and triggers a single-shot cooldown-guarded reload onto the live version.
 
 ## Expo troubleshooting
 

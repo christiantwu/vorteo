@@ -2,7 +2,7 @@ import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getIsElectron, isWeb } from "@/constants/platform";
 
 /** Served from `public/`; the name is a hash of the file, checked by browser.test.ts. */
-export const WEB_PUSH_WORKER_URL = "/push-worker-e3cc1acd83f85f93.js";
+export const WEB_PUSH_WORKER_URL = "/push-worker-1ad68553ff0e1489.js";
 const QUESTION_TAG_PREFIX = "question:";
 
 /**
@@ -153,5 +153,45 @@ export async function clearQuestionNotifications(): Promise<void> {
   const notifications = (await registration?.getNotifications()) ?? [];
   for (const notification of notifications) {
     if (notification.tag.startsWith(QUESTION_TAG_PREFIX)) notification.close();
+  }
+}
+
+function isLocalDevOrigin(): boolean {
+  const hostname = globalThis.location?.hostname;
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]" ||
+    Boolean(hostname?.endsWith(".localhost"))
+  );
+}
+
+function isRunningLiveDevDocument(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(
+    document.querySelector('meta[name="vorteo-live-revision"]') ||
+    document.querySelector('#vorteo-live-dev-marker[data-state="live"]'),
+  );
+}
+
+/**
+ * Registers the published PWA app-shell + Web Push service worker on non-localhost static
+ * deployments so Android PWA resumes paint immediately even after Chrome evicts the tab.
+ * Skips localhost and Live Dev pages so local development never serves a cached static shell.
+ */
+export async function registerAppShellServiceWorker(): Promise<void> {
+  if (
+    !isWeb ||
+    getIsElectron() ||
+    typeof navigator === "undefined" ||
+    !("serviceWorker" in navigator)
+  )
+    return;
+  if (isLocalDevOrigin() || isRunningLiveDevDocument()) return;
+  try {
+    await navigator.serviceWorker.register(WEB_PUSH_WORKER_URL, { scope: "/" });
+  } catch {
+    // Best-effort: older coordinators or restricted browsers may reject worker registration.
   }
 }
