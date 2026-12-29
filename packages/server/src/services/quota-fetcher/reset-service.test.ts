@@ -534,7 +534,7 @@ test("a read started after confirm/prepare entry but before the outcome settles 
   await new Promise((resolve) => setTimeout(resolve, 10));
   expect(releaseMidRead).not.toBeNull();
 
-  // Let confirm spend the credit and write the post-confirm view (0 credits) with settled generation.
+  // Let confirm spend the credit and invalidate the cache on settlement.
   releaseConsume!();
   await confirmPromise;
 
@@ -544,4 +544,40 @@ test("a read started after confirm/prepare entry but before the outcome settles 
 
   const cachedAfter = await service.read("codex");
   expect(cachedAfter.snapshot).toMatchObject({ availableCount: 0 });
+});
+
+test("a read right after confirm queries the provider freshly rather than serving a cached confirm view", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-reset-post-confirm-read-"));
+  directories.push(directory);
+  let failRead = false;
+
+  const service = new ProviderResetService({
+    store: new ResetCreditStore(directory),
+    logger: pino({ level: "silent" }),
+    refreshUsage: async () => {},
+    getClient: () => ({
+      openResetCreditSession: async () => ({
+        canRedeem: true,
+        canSelectCredit: false,
+        read: async () => {
+          if (failRead) throw new Error("provider-down");
+          return {
+            status: "available",
+            accountId: "acc",
+            accountLabel: null,
+            availableCount: 1,
+            credits: null,
+          };
+        },
+        consume: async () => "reset",
+        dispose: async () => {},
+      }),
+    }),
+  });
+
+  const prepared = await service.prepare("codex", "acc");
+  await service.confirm("codex", "acc", prepared.operation!.operationId);
+
+  failRead = true;
+  await expect(service.read("codex")).rejects.toThrow("provider-down");
 });

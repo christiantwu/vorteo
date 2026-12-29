@@ -17,6 +17,7 @@ import {
   readSync,
   renameSync,
   statSync,
+  truncateSync,
   writeSync,
 } from "node:fs";
 import path from "node:path";
@@ -71,13 +72,13 @@ function copyFileTailSync(
 }
 
 function resolveMatchingLogPath(
-  fdStat: { dev: number; ino: number },
+  fdStat: { dev: bigint; ino: bigint },
   candidates: readonly string[],
 ): string | null {
   for (const candidate of candidates) {
     if (!candidate) continue;
     try {
-      const candidateStat = statSync(candidate);
+      const candidateStat = statSync(candidate, { bigint: true });
       if (candidateStat.dev === fdStat.dev && candidateStat.ino === fdStat.ino) {
         return candidate;
       }
@@ -86,6 +87,24 @@ function resolveMatchingLogPath(
     }
   }
   return null;
+}
+
+function defaultTruncateMatchedLogFile(
+  fd: number,
+  matchedPath: string,
+  info: { dev: bigint; ino: bigint },
+): void {
+  try {
+    ftruncateSync(fd, 0);
+  } catch (fdError) {
+    // On Windows, O_APPEND descriptors lack FILE_WRITE_DATA for ftruncate; fall back to
+    // path truncation only after confirming the path still points to the same file.
+    const current = statSync(matchedPath, { bigint: true });
+    if (current.dev !== info.dev || current.ino !== info.ino) {
+      throw fdError;
+    }
+    truncateSync(matchedPath, 0);
+  }
 }
 
 function rotateBackupFiles(logPath: string, maxBackups: number): void {
@@ -129,6 +148,8 @@ export function createStdioLogRotator(options: {
   fds?: readonly number[];
   maxBytes?: number;
   maxBackups?: number;
+  onWarning?: (message: string) => void;
+  truncateFile?: (fd: number, matchedPath: string, info: { dev: bigint; ino: bigint }) => void;
 }): { observeBytes: (count: number) => void; checkNow: () => void } {
   const env = options.env ?? process.env;
   const maxBytes =
@@ -140,6 +161,12 @@ export function createStdioLogRotator(options: {
     return { observeBytes: () => {}, checkNow: () => {} };
   }
   const fds = options.fds ?? [1, 2];
+  const onWarning =
+    options.onWarning ??
+    ((message: string) => {
+      process.stderr.write(`${message}\n`);
+    });
+  const truncateFile = options.truncateFile ?? defaultTruncateMatchedLogFile;
   const candidatePaths: string[] = [];
   if (env.VORTEO_HOST_LOG_PATH?.trim()) candidatePaths.push(env.VORTEO_HOST_LOG_PATH.trim());
   if (options.logFile?.path) {
@@ -154,31 +181,47 @@ export function createStdioLogRotator(options: {
   }
   const checkThreshold = Math.min(1024 * 1024, Math.max(1024, Math.floor(maxBytes / 4)));
   let bytesSinceCheck = 0;
+  let disabled = false;
 
   const checkNow = (): void => {
+    if (disabled) return;
     bytesSinceCheck = 0;
     const seen = new Set<string>();
     for (const fd of fds) {
+      let info: { dev: bigint; ino: bigint; size: bigint; isFile: () => boolean };
       try {
-        const info = fstatSync(fd);
-        if (!info.isFile()) continue;
-        const identity = `${info.dev}:${info.ino}`;
-        if (seen.has(identity)) continue;
-        seen.add(identity);
-        if (info.size < maxBytes) continue;
-        const matchedPath = resolveMatchingLogPath(info, candidatePaths);
-        if (!matchedPath) continue;
-        if (maxBackups > 0 && !rotateMatchedLogFile(matchedPath, info.size, maxBytes, maxBackups)) {
-          continue;
-        }
-        ftruncateSync(fd, 0);
+        info = fstatSync(fd, { bigint: true });
       } catch {
-        // Ignore closed or non-truncatable descriptors (pipes, sockets, /dev/null).
+        // Ignore closed or non-stat-able descriptors (pipes, sockets, /dev/null).
+        continue;
+      }
+      if (!info.isFile()) continue;
+      const identity = `${info.dev}:${info.ino}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      const fileSize = Number(info.size);
+      if (fileSize < maxBytes) continue;
+      const matchedPath = resolveMatchingLogPath(info, candidatePaths);
+      if (!matchedPath) continue;
+      if (maxBackups > 0 && !rotateMatchedLogFile(matchedPath, fileSize, maxBytes, maxBackups)) {
+        continue;
+      }
+      try {
+        truncateFile(fd, matchedPath, info);
+      } catch (error) {
+        // Never keep copying up to maxBytes on every future check if truncation fails.
+        disabled = true;
+        const detail = error instanceof Error ? error.message : String(error);
+        onWarning(
+          `Disabling host.log rotation for this process after truncating ${matchedPath} failed: ${detail}`,
+        );
+        return;
       }
     }
   };
 
   const observeBytes = (count: number): void => {
+    if (disabled) return;
     bytesSinceCheck += count;
     if (bytesSinceCheck >= checkThreshold) {
       checkNow();
@@ -465,11 +508,6 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
   const durableLog = createDurableLog(options.logFile, (message) => {
     process.stderr.write(`[${options.name}] ${message}\n`);
   });
-  const stdioLogRotator = createStdioLogRotator({
-    logFile: options.logFile,
-    env: workerEnv,
-  });
-  stdioLogRotator.checkNow();
 
   const writeDurableChunk = (chunk: string | Buffer): void => {
     durableLog.write(chunk);
@@ -492,6 +530,16 @@ export function runSupervisor(options: SupervisorOptions): SupervisorController 
     process.stderr.write(`[${options.name}] ${message}\n`);
     writeLifecycleLog(message);
   };
+
+  const stdioLogRotator = createStdioLogRotator({
+    logFile: options.logFile,
+    env: workerEnv,
+    onWarning: (message) => {
+      process.stderr.write(`[${options.name}] ${message}\n`);
+      writeLifecycleLog(message, { level: "warn" });
+    },
+  });
+  stdioLogRotator.checkNow();
 
   // Resolves once the most recent worker's stdout and stderr have closed.
   let workerOutputClosed: Promise<void> = Promise.resolve();

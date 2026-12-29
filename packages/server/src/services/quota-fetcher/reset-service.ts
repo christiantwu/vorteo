@@ -180,40 +180,41 @@ export class ProviderResetService {
   prepare(providerId: string, accountId: string, creditId?: string): Promise<ProviderResetView> {
     this.invalidateReadCache(providerId);
     return this.withSession(providerId, async (session) => {
-      const snapshot = await this.requireAccount(session, accountId);
-      const existing = await this.options.store.read(accountId);
-      if (snapshot.availableCount === 0 && existing?.state !== "pending") {
-        throw new ProviderResetServiceError(
-          "no_credit",
-          "This account has no available reset credits.",
-        );
-      }
-      // An uncertain attempt must keep its original credit and idempotency key.
-      if (existing?.state !== "pending") {
-        if (creditId && !session.canSelectCredit) {
-          throw new ProviderResetServiceError(
-            "unavailable",
-            "This provider cannot select a reset credit.",
-          );
-        }
-        const credit = creditId
-          ? snapshot.credits?.find((entry) => entry.id === creditId)
-          : undefined;
-        if (creditId && !canBeSpent(credit)) {
+      try {
+        const snapshot = await this.requireAccount(session, accountId);
+        const existing = await this.options.store.read(accountId);
+        if (snapshot.availableCount === 0 && existing?.state !== "pending") {
           throw new ProviderResetServiceError(
             "no_credit",
-            "The selected credit is no longer available. Go back and review the current credits.",
+            "This account has no available reset credits.",
           );
         }
-        await this.options.store.prepare({ accountId, providerId, creditId, credit });
+        // An uncertain attempt must keep its original credit and idempotency key.
+        if (existing?.state !== "pending") {
+          if (creditId && !session.canSelectCredit) {
+            throw new ProviderResetServiceError(
+              "unavailable",
+              "This provider cannot select a reset credit.",
+            );
+          }
+          const credit = creditId
+            ? snapshot.credits?.find((entry) => entry.id === creditId)
+            : undefined;
+          if (creditId && !canBeSpent(credit)) {
+            throw new ProviderResetServiceError(
+              "no_credit",
+              "The selected credit is no longer available. Go back and review the current credits.",
+            );
+          }
+          await this.options.store.prepare({ accountId, providerId, creditId, credit });
+        }
+        return await this.view(providerId, session, snapshot);
+      } finally {
+        // Invalidate again once prepare settles (whether it succeeded or threw) so any read
+        // started mid-prepare carries an older generation and cannot repopulate stale state,
+        // and the next explicit read queries the provider freshly.
+        this.invalidateReadCache(providerId);
       }
-      // Invalidate again once prepare has settled so any read that started mid-prepare
-      // carries an older generation and cannot overwrite the post-prepare view.
-      this.invalidateReadCache(providerId);
-      const settledGeneration = this.generationFor(providerId);
-      const view = await this.view(providerId, session, snapshot);
-      this.writeCachedRead(providerId, view, settledGeneration);
-      return view;
     });
   }
 
@@ -224,52 +225,53 @@ export class ProviderResetService {
   ): Promise<ProviderResetResult> {
     this.invalidateReadCache(providerId);
     return this.withSession(providerId, async (session) => {
-      const snapshot = await this.requireAccount(session, accountId);
-      const operation = await this.options.store.read(accountId);
-      if (operation?.state === "prepared" && operation.creditId) {
-        const credit = snapshot.credits?.find((entry) => entry.id === operation.creditId);
-        if (!session.canSelectCredit || !canBeSpent(credit)) {
-          throw new ProviderResetServiceError(
-            "no_credit",
-            "The selected credit is no longer available. Go back and review the current credits.",
-          );
+      try {
+        const snapshot = await this.requireAccount(session, accountId);
+        const operation = await this.options.store.read(accountId);
+        if (operation?.state === "prepared" && operation.creditId) {
+          const credit = snapshot.credits?.find((entry) => entry.id === operation.creditId);
+          if (!session.canSelectCredit || !canBeSpent(credit)) {
+            throw new ProviderResetServiceError(
+              "no_credit",
+              "The selected credit is no longer available. Go back and review the current credits.",
+            );
+          }
         }
-      }
-      let claimed = false;
-      const outcome = await this.options.store.confirm({ accountId, operationId }, (attempt) => {
-        claimed = true;
-        return session.consume(attempt);
-      });
-      const applied = outcome === "reset" || outcome === "alreadyRedeemed";
-      // Only a reset made just now says what the balances are. A repeated confirmation, or one the
-      // provider had already honored, may be long past.
-      const credited = session.clears?.(operation?.credit ?? null) ?? null;
-      const clears = claimed && outcome === "reset" ? credited : null;
-      // The outcome is settled. Failing to read the account afterwards is not a failed reset, so
-      // the account as read before it stands in. This comes before unlocking threads, which
-      // consults the usage it updates. A claim that reset nothing leaves the usage as it was read.
-      if (claimed && applied) {
-        await this.options.refreshUsage(providerId, clears).catch(() => {
-          this.options.logger.warn("usage could not be read after a provider reset");
+        let claimed = false;
+        const outcome = await this.options.store.confirm({ accountId, operationId }, (attempt) => {
+          claimed = true;
+          return session.consume(attempt);
         });
+        const applied = outcome === "reset" || outcome === "alreadyRedeemed";
+        // Only a reset made just now says what the balances are. A repeated confirmation, or one the
+        // provider had already honored, may be long past.
+        const credited = session.clears?.(operation?.credit ?? null) ?? null;
+        const clears = claimed && outcome === "reset" ? credited : null;
+        // The outcome is settled. Failing to read the account afterwards is not a failed reset, so
+        // the account as read before it stands in. This comes before unlocking threads, which
+        // consults the usage it updates. A claim that reset nothing leaves the usage as it was read.
+        if (claimed && applied) {
+          await this.options.refreshUsage(providerId, clears).catch(() => {
+            this.options.logger.warn("usage could not be read after a provider reset");
+          });
+        }
+        const view = await this.view(providerId, session).catch(() =>
+          this.view(
+            providerId,
+            session,
+            claimed && applied ? withoutSpentCredit(snapshot, operation?.creditId) : snapshot,
+          ).catch(() => null),
+        );
+        const unlocked = applied
+          ? await this.unlockThreads(providerId, accountId, credited)
+          : { refreshError: null };
+        return { outcome, view, ...unlocked, ...(clears ? { balancesPending: true } : {}) };
+      } finally {
+        // Invalidate again once confirm settles (whether it succeeded or threw) so any read
+        // started after confirm entry cannot write pre-reset credits back into the cache, and
+        // never cache a potentially synthetic post-confirm fallback view.
+        this.invalidateReadCache(providerId);
       }
-      // Invalidate again once the consume outcome is known so any read that started after
-      // confirm entry but before the credit was spent carries an older generation and cannot
-      // write the pre-reset credit back into the cache.
-      this.invalidateReadCache(providerId);
-      const settledGeneration = this.generationFor(providerId);
-      const view = await this.view(providerId, session).catch(() =>
-        this.view(
-          providerId,
-          session,
-          claimed && applied ? withoutSpentCredit(snapshot, operation?.creditId) : snapshot,
-        ).catch(() => null),
-      );
-      this.writeCachedRead(providerId, view, settledGeneration);
-      const unlocked = applied
-        ? await this.unlockThreads(providerId, accountId, credited)
-        : { refreshError: null };
-      return { outcome, view, ...unlocked, ...(clears ? { balancesPending: true } : {}) };
     });
   }
 

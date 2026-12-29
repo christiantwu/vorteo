@@ -600,4 +600,45 @@ describe("supervisor durable logging", () => {
       closeSync(blockedFd);
     }
   });
+
+  test("disables further rotation with one warning when truncating host.log fails", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "paseo-truncate-fail-"));
+    const hostLog = path.join(root, "host.log");
+    const fd = openSync(hostLog, "a", 0o600);
+    const warnings: string[] = [];
+    let truncateAttempts = 0;
+    try {
+      const rotator = createStdioLogRotator({
+        env: { VORTEO_HOST_LOG_PATH: hostLog },
+        fds: [fd],
+        maxBytes: 4_096,
+        maxBackups: 2,
+        onWarning: (message) => warnings.push(message),
+        truncateFile: () => {
+          truncateAttempts += 1;
+          throw new Error("EACCES: truncate denied");
+        },
+      });
+
+      writeSync(fd, Buffer.from("A".repeat(5_000)));
+      rotator.checkNow();
+      expect(truncateAttempts).toBe(1);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("Disabling host.log rotation");
+      expect(await readFile(`${hostLog}.1`, "utf8")).toBe("A".repeat(4_096));
+
+      // Overwrite the backup sentinel and append more log data; later checks must not
+      // retry rotation, rewrite the backup, or emit duplicate warnings.
+      await writeFile(`${hostLog}.1`, "sentinel");
+      writeSync(fd, Buffer.from("B".repeat(5_000)));
+      rotator.observeBytes(5_000);
+      rotator.checkNow();
+
+      expect(truncateAttempts).toBe(1);
+      expect(warnings).toHaveLength(1);
+      expect(await readFile(`${hostLog}.1`, "utf8")).toBe("sentinel");
+    } finally {
+      closeSync(fd);
+    }
+  });
 });
