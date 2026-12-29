@@ -59,7 +59,9 @@ export class AgentStoreProjection {
     const merged = new Map(agents);
     for (const [agentId, agent] of this.snapshot()) merged.set(agentId, agent);
     for (const agent of merged.values()) this.publishActivity(agent);
-    useSessionStore.getState().setAgents(this.serverId, merged);
+    const store = useSessionStore.getState();
+    store.setAgents(this.serverId, merged);
+    if (merged.size > 0) store.setHasAgentDirectorySnapshot(this.serverId, true);
     return merged;
   }
 

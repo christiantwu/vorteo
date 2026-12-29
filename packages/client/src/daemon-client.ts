@@ -1462,6 +1462,9 @@ function toTimeoutError(error: unknown, label: string, timeoutMs: number): Error
 
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 1500;
 const DEFAULT_RECONNECT_MAX_DELAY_MS = 30000;
+const DEFAULT_VERIFY_TIMEOUT_MS = 3_000;
+const FOREGROUND_VERIFY_TIMEOUT_MS = 750;
+const FOREGROUND_STALE_CONNECT_MS = 1_000;
 // A daemon that announced its shutdown is usually a worker swap that returns within seconds, so
 // the client polls briefly instead of backing off past the moment the replacement listens.
 const RESTART_RECONNECT_INTERVAL_MS = 500;
@@ -1844,6 +1847,9 @@ export class DaemonClient {
   private runtimeMetrics: DaemonClientRuntimeMetrics | null = null;
   private pingProbe: PingProbe | null = null;
   private connectionVerification: DaemonTransport | null = null;
+  private connectionVerificationMode: "default" | "foreground" | null = null;
+  private connectAttemptStartedAt: number | null = null;
+  private staleConnectOnForeground = false;
   private inboundFrameCount = 0;
   private livenessHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastLivenessRttMs: number | null = null;
@@ -1921,7 +1927,11 @@ export class DaemonClient {
     return this.connectPromise;
   }
 
-  private async attemptConnect(): Promise<void> {
+  private isConnectingAttemptBlocked(force: boolean): boolean {
+    return this.connectionState.status === "connecting" && !force;
+  }
+
+  private async attemptConnect(options?: { force?: boolean }): Promise<void> {
     if (this.connectionState.status === "disposed") {
       this.rejectConnect(new Error("Daemon client is disposed"));
       return;
@@ -1931,7 +1941,7 @@ export class DaemonClient {
       return;
     }
 
-    if (this.connectionState.status === "connecting") {
+    if (this.isConnectingAttemptBlocked(options?.force === true)) {
       return;
     }
     // This attempt supersedes any retry the last disconnect scheduled. Left
@@ -1949,6 +1959,8 @@ export class DaemonClient {
       // Reconnect can overlap with browser close/error delivery ordering.
       // Always dispose previous transport before constructing the next one.
       this.disposeTransport();
+      this.connectAttemptStartedAt = Date.now();
+      this.staleConnectOnForeground = false;
       const baseTransportFactory =
         this.config.transportFactory ??
         createWebSocketTransportFactory(this.config.webSocketFactory ?? defaultWebSocketFactory);
@@ -2194,20 +2206,49 @@ export class DaemonClient {
     );
   }
 
-  ensureConnected(options?: { verify?: boolean }): void {
+  notifyBackgrounded(): void {
+    if (this.connectionState.status === "connecting") {
+      this.staleConnectOnForeground = true;
+    }
+  }
+
+  ensureConnected(options?: { verify?: boolean; foreground?: boolean }): void {
     if (this.connectionState.status === "disposed") {
       return;
     }
     if (!this.shouldReconnect) {
       this.shouldReconnect = true;
     }
+    const foreground = options?.foreground === true;
     if (this.connectionState.status === "connected") {
-      if (options?.verify) this.verifyConnection();
+      if (options?.verify) this.verifyConnection({ foreground });
       return;
     }
-    if (this.connectionState.status === "connecting") return;
+    if (this.connectionState.status === "connecting") {
+      if (!foreground) return;
+      const elapsed =
+        this.connectAttemptStartedAt === null
+          ? Infinity
+          : Date.now() - this.connectAttemptStartedAt;
+      if (!this.staleConnectOnForeground && elapsed < FOREGROUND_STALE_CONNECT_MS) {
+        return;
+      }
+      // Abort frozen pre-background or stalled half-open sockets instead of waiting 15s.
+      this.resetConnectTimeout();
+      this.disposeTransport(1001, "Foreground reconnect");
+      this.reconnectAttempt = 0;
+      void this.attemptConnect({ force: true });
+      return;
+    }
+    if (foreground) {
+      this.reconnectAttempt = 0;
+      if (this.reconnectTimeout) {
+        clearTimeout(this.reconnectTimeout);
+        this.reconnectTimeout = null;
+      }
+    }
     if (this.connectPromise) {
-      this.attemptConnect();
+      void this.attemptConnect();
       return;
     }
     void this.connect().catch((error: unknown) =>
@@ -2215,29 +2256,42 @@ export class DaemonClient {
     );
   }
 
-  private verifyConnection(): void {
+  private verifyConnection(options?: { foreground?: boolean }): void {
     const transport = this.transport;
-    if (!transport || this.connectionVerification === transport) return;
+    if (!transport) return;
+    const foreground = options?.foreground === true;
+    const mode: "default" | "foreground" = foreground ? "foreground" : "default";
+    if (this.connectionVerification === transport) {
+      // Allow a foreground wake to run a fast probe even if a slower 3s check was in flight.
+      if (!foreground || this.connectionVerificationMode === "foreground") return;
+    }
     this.connectionVerification = transport;
+    this.connectionVerificationMode = mode;
     const inboundFramesAtSend = this.inboundFrameCount;
+    const timeoutMs = foreground ? FOREGROUND_VERIFY_TIMEOUT_MS : DEFAULT_VERIFY_TIMEOUT_MS;
     // A session probe has its own deadline, independent of a heartbeat that the OS
     // may have suspended. A successful response also proves the session can serve RPCs.
-    void this.ping({ timeoutMs: 3_000 })
+    void this.ping({ timeoutMs })
       .catch((error: unknown) => {
         if (this.transport !== transport || this.connectionState.status !== "connected") return;
         // A busy page can process its pong seconds late. Frames that arrived on this transport
         // since the probe was sent show the socket is alive, so the check is inconclusive.
         if (isWaiterTimeoutError(error) && this.inboundFrameCount !== inboundFramesAtSend) return;
         this.disposeTransport(1001, "Connection verification failed");
+        if (foreground) this.reconnectAttempt = 0;
         this.scheduleReconnect({
           reason: error instanceof Error ? error.message : String(error),
           event: "CONNECTION_VERIFICATION_FAILED",
           reasonCode: "liveness_timeout",
+          immediate: foreground,
         });
-        this.ensureConnected();
+        this.ensureConnected({ foreground });
       })
       .finally(() => {
-        if (this.connectionVerification === transport) this.connectionVerification = null;
+        if (this.connectionVerification === transport && this.connectionVerificationMode === mode) {
+          this.connectionVerification = null;
+          this.connectionVerificationMode = null;
+        }
       });
   }
 
@@ -10728,6 +10782,7 @@ export class DaemonClient {
     reason?: string;
     event?: string;
     reasonCode?: string;
+    immediate?: boolean;
   }): void {
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
@@ -10776,7 +10831,7 @@ export class DaemonClient {
       return;
     }
 
-    this.armReconnectTimer();
+    this.armReconnectTimer({ immediate: input?.immediate === true });
   }
 
   private emitDisconnectedStateForReconnect(
@@ -10811,14 +10866,16 @@ export class DaemonClient {
     );
   }
 
-  private armReconnectTimer(): void {
+  private armReconnectTimer(options?: { immediate?: boolean }): void {
     const attempt = this.reconnectAttempt;
     const baseDelay = this.config.reconnect?.baseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
     const maxDelay = this.config.reconnect?.maxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS;
     const restarting =
       this.restartReconnectUntil !== null && Date.now() < this.restartReconnectUntil;
     let delay: number;
-    if (restarting) {
+    if (options?.immediate) {
+      delay = 0;
+    } else if (restarting) {
       delay = Math.min(baseDelay, RESTART_RECONNECT_INTERVAL_MS);
     } else {
       delay = Math.min(baseDelay * 2 ** attempt, maxDelay);

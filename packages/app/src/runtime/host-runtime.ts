@@ -1,3 +1,4 @@
+import { removeCachedHostFeatures } from "@/runtime/host-feature-cache";
 import { observeOpenWorkspaceAgentIds } from "@/stores/workspace-layout-store";
 import { storeFetchedAgentDetail } from "@/utils/fetched-agent-detail";
 import {
@@ -786,6 +787,7 @@ export class HostRuntimeController {
   private started = false;
   private connectionFirstSeenAt = new Map<string, number>();
   private connectionLastProbedAt = new Map<string, number>();
+  private lastGoodConnectionId: string | null = null;
   private switchCandidateConnectionId: string | null = null;
   private switchCandidateHitCount = 0;
   private clientIdPromise: Promise<string> | null = null;
@@ -928,7 +930,39 @@ export class HostRuntimeController {
     await this.runProbeCycleNow();
   }
 
-  ensureConnected(options?: { verify?: boolean }): void {
+  notifyBackgrounded(): void {
+    this.activeClient?.notifyBackgrounded?.();
+  }
+
+  ensureConnected(options?: { verify?: boolean; foreground?: boolean }): void {
+    if (options?.foreground) {
+      // Clear probe backoff so returning to the app never waits on a 30s probe cooldown.
+      this.connectionLastProbedAt.clear();
+      if (this.activeClient) {
+        this.activeClient.ensureConnected(options);
+        return;
+      }
+      const preferredId = this.lastGoodConnectionId;
+      if (
+        preferredId &&
+        !this.authRejectedConnectionIds.has(preferredId) &&
+        findConnectionById(this.host, preferredId)
+      ) {
+        void this.switchToConnection({ connectionId: preferredId });
+        return;
+      }
+      if (
+        this.host.connections.length === 1 &&
+        !this.authRejectedConnectionIds.has(this.host.connections[0]!.id)
+      ) {
+        void this.switchToConnection({ connectionId: this.host.connections[0]!.id });
+        return;
+      }
+      if (this.host.connections.length > 0) {
+        void this.runProbeCycleNow();
+      }
+      return;
+    }
     this.activeClient?.ensureConnected(options);
   }
 
@@ -1627,7 +1661,10 @@ export class HostRuntimeController {
           void failConnection(new DaemonAuthenticationError(client.authFailureReason));
           return;
         }
-        if (state.status === "connected") this.learnRelaySecurity(client, connection.id);
+        if (state.status === "connected") {
+          this.lastGoodConnectionId = connection.id;
+          this.learnRelaySecurity(client, connection.id);
+        }
         this.applyConnectionEvent({ type: "client_state", state, lastError: client.lastError });
         this.updateSnapshot({
           ...toSnapshotConnectionPatch(this.connectionMachineState, this.connectionEpoch),
@@ -2480,6 +2517,7 @@ export class HostRuntimeStore {
     await this.revokePushNotifications({ client: this.getClient(serverId), serverId });
     // Unsent dictation audio is private to the host it was recorded for.
     await getDeviceDictationRecordingStore().deleteForServer(serverId);
+    removeCachedHostFeatures(serverId);
     const remaining = this.hosts.filter((daemon) => daemon.serverId !== serverId);
     this.setHostsAndSync(remaining);
     await this.persistHosts();
@@ -2944,7 +2982,7 @@ export class HostRuntimeStore {
     return earliestServerId;
   }
 
-  ensureConnectedAll(options?: { verify?: boolean }): void {
+  ensureConnectedAll(options?: { verify?: boolean; foreground?: boolean }): void {
     for (const controller of this.controllers.values()) {
       controller.ensureConnected(options);
     }
@@ -2954,11 +2992,14 @@ export class HostRuntimeStore {
     // Keep normal reconnect backoff running while hidden, for as long as the OS
     // lets us execute. Foregrounding bypasses that backoff without closing healthy sockets.
     if (!visible) {
+      for (const controller of this.controllers.values()) {
+        controller.notifyBackgrounded();
+      }
       void this.replicaCache.flush();
       return;
     }
 
-    this.ensureConnectedAll({ verify: true });
+    this.ensureConnectedAll({ verify: true, foreground: true });
   }
 
   runProbeCycleNow(serverId?: string): Promise<void> {

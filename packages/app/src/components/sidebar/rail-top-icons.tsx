@@ -237,7 +237,7 @@ function renderPinnedRailTrigger(props: {
   return (
     <RailTopIconButton
       active={props.active}
-      state={props.state}
+      state={null}
       label={props.label}
       onPress={props.onPress}
       tooltipDisabled={props.tooltipDisabled}
@@ -253,8 +253,8 @@ function renderPinnedRailTrigger(props: {
  * Questions (always immediately under Search, using the squared speech-bubble count icon when
  * questions are waiting and the rounder checkmark icon at zero),
  * then Pinned (immediately under Questions when items are pinned, opening a floating switcher),
- * then Graphs, then Build queue, Live previews, and Dashboard, each carrying its subtle
- * colored state circle when attention or active status applies.
+ * then Graphs, then Build queue, Live previews, and Dashboard. Only Questions and Build queue
+ * draw status circles on the rail; Pinned, Graphs/Factories, and Live previews stay quiet.
  */
 export function SidebarRailTopIcons({
   includeDashboard = true,
@@ -308,7 +308,6 @@ export function SidebarRailTopIcons({
       key: "graphs",
       icon: Workflow,
       active: graphs.selected,
-      state: graphs.state,
       label: graphs.label,
       onPress: graphs.open,
       testID: "sidebar-rail-graphs",
@@ -329,7 +328,6 @@ export function SidebarRailTopIcons({
     optionalIcons.push({
       key: "live-previews",
       icon: Globe,
-      state: livePreviews.state,
       label: livePreviewsLabel,
       onPress: openLivePreviews,
       testID: "sidebar-rail-live-previews",
