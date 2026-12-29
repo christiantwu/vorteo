@@ -1625,14 +1625,6 @@ export async function createPaseoDaemon(
     holdProviderStart: (provider) => accountSessionHooks.holdProviderStart(provider),
     logger,
   });
-  agentManager.setProseQuestionExtractor(
-    createProseQuestionExtractor({
-      agentManager,
-      providerSnapshotManager,
-      readDaemonConfig: () => daemonConfigStore.get(),
-      logger,
-    }),
-  );
   const syncPluginProviders = () => {
     agentManager.updateProviderRegistry(
       providerSnapshotManager.replacePluginProviders(pluginRuntime.getProviderRegistrations()),
@@ -1724,6 +1716,15 @@ export async function createPaseoDaemon(
     lastGoodFile: path.join(config.paseoHome, "provider-usage-last-good.json"),
   });
   providerUsageService.startHistorySampling();
+  agentManager.setProseQuestionExtractor(
+    createProseQuestionExtractor({
+      agentManager,
+      providerSnapshotManager,
+      readDaemonConfig: () => daemonConfigStore.get(),
+      readUsage: () => providerUsageService.peekCachedUsage(),
+      logger,
+    }),
+  );
   let notifyScheduleQuotaRecovered: ((provider: string) => void) | null = null;
   // The owner's one account order: the Settings order and the shared "Move threads in this
   // order" setting.
