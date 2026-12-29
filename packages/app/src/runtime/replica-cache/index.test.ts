@@ -1471,7 +1471,7 @@ it.each<{ saved: string; detail: Partial<Agent> }>([
   },
   { saved: "had gone quiet", detail: { quietSince: "2026-07-18T08:05:00.000Z" } },
 ])(
-  "fetches the whole thread list after a reload while a saved thread $saved",
+  "preserves the agents delta cursor and marks the specific row stale when a saved thread $saved",
   async ({ detail }) => {
     const storage = new MemoryStorage();
     const checkpoint = {
@@ -1486,24 +1486,30 @@ it.each<{ saved: string; detail: Partial<Agent> }>([
     });
     await writer.flush();
 
-    // The saved copy has neither to show, so only the Host's full answer can bring it back.
+    // The saved copy omits ephemeral fields, so the specific row is reported in staleAgentIds
+    // while keeping the agents incremental sync cursor intact.
     const reader = createCache(storage);
     const restored = await reader.readDirectory(SERVER_ID);
     expect([...restored.agents.keys()]).toEqual(["agent-1"]);
-    expect(restored.checkpoint).toEqual({ workspaces: checkpoint.workspaces });
+    expect(restored.checkpoint).toEqual(checkpoint);
+    expect(restored.staleAgentIds).toEqual(["agent-1"]);
 
-    // A restored thread saved again before that answer still leads to a full fetch.
+    // A restored thread saved again before live refresh confirms it still stays marked stale.
     reader.commitDirectoryMutations(SERVER_ID, [
       { kind: "agent", type: "upsert", id: "agent-1", value: restored.agents.get("agent-1")! },
     ]);
     await reader.flush();
     const reloaded = await createCache(storage).readDirectory(SERVER_ID);
-    expect(reloaded.checkpoint).toEqual({ workspaces: checkpoint.workspaces });
+    expect(reloaded.checkpoint).toEqual(checkpoint);
+    expect(reloaded.staleAgentIds).toEqual(["agent-1"]);
 
+    // Once live refresh clears the mark or replaces the baseline, staleAgentIds is empty.
+    reader.clearStaleAgentMarks(SERVER_ID, ["agent-1"]);
     commitDirectory(reader, SERVER_ID, directory(checkpoint));
     await reader.flush();
     const answered = await createCache(storage).readDirectory(SERVER_ID);
     expect(answered.checkpoint).toEqual(checkpoint);
+    expect(answered.staleAgentIds).toBeUndefined();
   },
 );
 

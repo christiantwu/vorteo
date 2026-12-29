@@ -1054,6 +1054,139 @@ describe("DirectorySync session readiness", () => {
     directory.dispose();
   });
 
+  it("refreshes only stale cached approval/quiet agents after a delta sync without discarding the cursor", async () => {
+    const serverId = "stale-agent-delta-refresh";
+    serverIds.add(serverId);
+    const client = new FakeDirectoryClient();
+    const staleAgent = createAgent(serverId, "agent-stale");
+    const updatedAgent = createAgent(serverId, "agent-updated");
+    const makePayload = (
+      id: string,
+      overrides: Record<string, unknown> = {},
+    ): Awaited<ReturnType<DaemonClient["fetchAgents"]>>["entries"][number]["agent"] => ({
+      id,
+      provider: "codex",
+      cwd: "/repo",
+      model: null,
+      createdAt: "2026-08-26T00:00:00.000Z",
+      updatedAt: "2026-08-26T00:08:00.000Z",
+      lastUserMessageAt: null,
+      status: "idle",
+      capabilities: {
+        supportsStreaming: true,
+        supportsSessionPersistence: true,
+        supportsDynamicModes: true,
+        supportsMcpServers: true,
+        supportsReasoningStream: true,
+        supportsToolInvocations: true,
+      },
+      currentModeId: null,
+      availableModes: [],
+      pendingPermissions: [],
+      persistence: null,
+      title: "Updated",
+      labels: {},
+      ...overrides,
+    });
+    const fetchedIds: string[] = [];
+    const clearedMarkBatches: Array<readonly string[] | undefined> = [];
+    (
+      client as unknown as {
+        fetchAgent: (agentId: string) => Promise<{
+          agent: ReturnType<typeof makePayload>;
+        } | null>;
+      }
+    ).fetchAgent = async (agentId: string) => {
+      fetchedIds.push(agentId);
+      return {
+        agent: makePayload(agentId, {
+          updatedAt: "2026-08-26T00:10:00.000Z",
+          quietSince: "2026-08-26T00:09:00.000Z",
+        }),
+      };
+    };
+
+    const releaseNetwork = client.holdAgentFetch();
+    const directory = new DirectorySync(
+      serverId,
+      {
+        onAgentStoppedRunning: () => undefined,
+        markAgentLoading: () => undefined,
+        markAgentReady: () => undefined,
+        markAgentError: () => undefined,
+      },
+      {
+        readAgent: async () => undefined,
+        readWorkspace: async () => undefined,
+        readDirectory: async () => ({
+          agents: new Map([
+            [staleAgent.id, staleAgent],
+            [updatedAgent.id, updatedAgent],
+          ]),
+          workspaces: new Map(),
+          projects: new Map(),
+          checkpoint: { agents: { generation: "g", afterSeq: 12 } },
+          staleAgentIds: [staleAgent.id, updatedAgent.id],
+        }),
+        commitDirectoryMutations: () => undefined,
+        clearStaleAgentMarks: (_serverId, agentIds) => {
+          clearedMarkBatches.push(agentIds);
+        },
+      },
+    );
+    directory.connectionChanged({
+      client: client as unknown as DaemonClient,
+      status: "online",
+      source: { clientGeneration: 1, connectionEpoch: 1 },
+    });
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, client as unknown as DaemonClient, 1);
+    store.updateSessionServerInfo(serverId, {
+      serverId,
+      hostname: null,
+      version: "test",
+      features: { workspaceMultiplicity: true, directorySync: true },
+    });
+
+    const refresh = directory.refreshAgents();
+    await expect.poll(() => client.fetchAgentsCalls).toBe(1);
+    releaseNetwork({
+      requestId: "agents",
+      entries: [
+        {
+          agent: makePayload(updatedAgent.id),
+          project: {
+            projectKey: "dir:/repo",
+            projectName: "repo",
+            checkout: {
+              cwd: "/repo",
+              isGit: false,
+              currentBranch: null,
+              remoteUrl: null,
+              isPaseoOwnedWorktree: false,
+              mainRepoRoot: null,
+              worktreeRoot: null,
+            },
+          },
+        },
+      ],
+      pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+      sync: { generation: "g", headSeq: 13, mode: "changes", removals: [] },
+    });
+    await refresh;
+
+    // Cursor preserved for delta sync, and only the uncovered stale agent was individually fetched.
+    expect(client.lastAgentOptions).toMatchObject({
+      sync: { generation: "g", afterSeq: 12 },
+    });
+    await expect.poll(() => fetchedIds).toEqual([staleAgent.id]);
+    expect(
+      useSessionStore.getState().sessions[serverId]?.agents.get(staleAgent.id)?.quietSince,
+    ).toBe("2026-08-26T00:09:00.000Z");
+    expect(clearedMarkBatches).toEqual([[updatedAgent.id], [staleAgent.id]]);
+    directory.dispose();
+  });
+
   it("does not use a cached checkpoint when the corresponding cache read loses its race", async () => {
     const serverId = "late-directory-cache";
     serverIds.add(serverId);
