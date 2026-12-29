@@ -468,12 +468,12 @@ function FolderSidebarRows({
   const plainRows = isWeb && treeDrop !== undefined;
   const { setScrollRef, onScroll } = useSidebarScrollTopController(undefined, !plainRows);
   const showOpenThread = useShowOpenThread({ rows: drawnRows, plainRows, setScrollRef });
-  // The focused folder's own row gives way to the breadcrumb, so its controls trail the crumbs.
+  // The focused folder's own row gives way to the breadcrumb, so its ⋮ menu (with New thread
+  // inside) sits alone on the right.
   const breadcrumb = buildFocusBreadcrumb({
     focus,
     folderMenuFacts,
     renderFolderMenu,
-    renderNewButton,
   });
   const loadingSkeleton = showLoadingBars ? <SidebarAgentListSkeleton /> : null;
   const header =
@@ -520,9 +520,8 @@ function buildFocusBreadcrumb(input: {
   focus: Pick<FolderFocus<FolderSidebarThread>, "trail" | "folder">;
   folderMenuFacts: (folderId: string) => FolderMenuFacts;
   renderFolderMenu?: FolderSidebarRenderers["renderFolderMenu"];
-  renderNewButton?: FolderSidebarRenderers["renderNewButton"];
 }): ReactNode {
-  const { focus, folderMenuFacts, renderFolderMenu, renderNewButton } = input;
+  const { focus, folderMenuFacts, renderFolderMenu } = input;
   if (focus.trail === null) return null;
   const focused = focus.folder;
   return (
@@ -535,11 +534,11 @@ function buildFocusBreadcrumb(input: {
               pinned: focused.pinned,
               collapsed: focused.collapsed,
               hasChildren: focused.children.length > 0,
+              includeNewThread: true,
               ...folderMenuFacts(focused.folder.id),
             })
           : undefined
       }
-      persistentActions={focused ? renderNewButton?.(focused.folder.id) : undefined}
     />
   );
 }
@@ -587,9 +586,8 @@ export function FolderActiveFocusScope({
         focus: { trail, folder },
         folderMenuFacts: controls.folderMenuFacts,
         renderFolderMenu: controls.renderFolderMenu,
-        renderNewButton: controls.renderNewButton,
       }),
-    [controls.folderMenuFacts, controls.renderFolderMenu, controls.renderNewButton, folder, trail],
+    [controls.folderMenuFacts, controls.renderFolderMenu, folder, trail],
   );
   const spaceByFolder = useMemo(
     () => spacesByFolderId(workspaceEntries.values()),

@@ -123,6 +123,7 @@ export interface DirectoryCheckpointStorage {
     checkpoint?: DirectoryCheckpoint,
   ): void;
   replaceDirectoryBaseline?(serverId: string, directory: CachedDirectory): void;
+  clearStaleAgentMarks?(serverId: string, agentIds?: readonly string[]): void;
 }
 
 export interface RefreshAgentDirectoryInput {
@@ -180,6 +181,7 @@ export class DirectorySync {
   private workspaceGenerationReady: Promise<void> | null = null;
   private resolveWorkspaceGenerationReady: (() => void) | null = null;
   private readonly rejectedAgentSyncGenerations = new Set<string>();
+  private readonly staleCachedAgentIds = new Set<string>();
 
   constructor(
     private readonly serverId: string,
@@ -188,6 +190,7 @@ export class DirectorySync {
       markAgentLoading: () => void;
       markAgentReady: () => void;
       markAgentError: (error: string) => void;
+      onCriticalSyncSettled?: () => void;
     },
     private readonly checkpoints?: DirectoryCheckpointStorage,
   ) {
@@ -411,6 +414,7 @@ export class DirectorySync {
         if (this.subscriptionGeneration === subscriptionGeneration) {
           this.satisfiedDemandSource = source;
         }
+        this.callbacks.onCriticalSyncSettled?.();
         return undefined;
       })
       .finally(() => {
@@ -474,6 +478,9 @@ export class DirectorySync {
       if (!useSessionStore.getState().sessions[this.serverId]) return;
       this.agents.commitCached(cached.agents);
       this.workspaces.commitCached(cached);
+      if (cached.staleAgentIds?.length) {
+        for (const agentId of cached.staleAgentIds) this.staleCachedAgentIds.add(agentId);
+      }
       if (this.revision === revision) this.cursors = cached.checkpoint ?? {};
       this.cacheAccepted = true;
     })();
@@ -564,10 +571,17 @@ export class DirectorySync {
         throw new DirectoryRefreshSupersededError("agent completion was superseded");
       }
       this.revision += 1;
+      const staleRefreshIds = this.reconcileStaleCachedAgentIds(
+        completion.snapshot,
+        completion.deltas,
+      );
       const agents = this.commitAgentSnapshot(completion.snapshot, completion.deltas);
       this.persistAgentCursors(completion.snapshot, completion.deltas);
       this.persistCheckpoint();
       this.callbacks.markAgentReady();
+      if (staleRefreshIds.length > 0) {
+        void this.refreshStaleCachedAgents(client, source, staleRefreshIds);
+      }
       return { agents, subscriptionId: completion.snapshot.subscriptionId };
     } catch (error) {
       const deltas = this.agentTransactions.fail(transaction);
@@ -1275,6 +1289,59 @@ export class DirectorySync {
     for (const delta of this.agentTransactions.abort())
       this.agents.applyDelta(delta, { summary: this.agentSubscriptionIsSummary });
     for (const delta of this.workspaceTransactions.abort()) this.applyWorkspaceDelta(delta);
+  }
+
+  private reconcileStaleCachedAgentIds(
+    snapshot: AgentSnapshot,
+    deltas: readonly AgentDirectoryDelta[],
+  ): string[] {
+    if (this.staleCachedAgentIds.size === 0) return [];
+    if (snapshot.syncMode !== "changes") {
+      this.staleCachedAgentIds.clear();
+      this.checkpoints?.clearStaleAgentMarks?.(this.serverId);
+      return [];
+    }
+    const covered: string[] = [];
+    for (const entry of snapshot.entries) covered.push(entry.agent.id);
+    for (const removal of snapshot.syncRemovals) covered.push(removal.id);
+    for (const delta of deltas) {
+      covered.push(delta.kind === "remove" ? delta.agentId : delta.agent.id);
+    }
+    if (covered.length > 0) {
+      for (const id of covered) this.staleCachedAgentIds.delete(id);
+      this.checkpoints?.clearStaleAgentMarks?.(this.serverId, covered);
+    }
+    return [...this.staleCachedAgentIds];
+  }
+
+  private async refreshStaleCachedAgents(
+    client: DaemonClient,
+    source: DirectorySourceToken,
+    agentIds: readonly string[],
+  ): Promise<void> {
+    if (typeof client.fetchAgent !== "function") return;
+    const CONCURRENCY = 4;
+    let cursor = 0;
+    const runWorker = async (): Promise<void> => {
+      while (cursor < agentIds.length) {
+        if (!this.isCurrent(client, source)) return;
+        const agentId = agentIds[cursor]!;
+        cursor += 1;
+        try {
+          const fetched = await client.fetchAgent(agentId);
+          if (!this.isCurrent(client, source)) return;
+          this.staleCachedAgentIds.delete(agentId);
+          this.checkpoints?.clearStaleAgentMarks?.(this.serverId, [agentId]);
+          if (fetched?.agent) {
+            this.agents.acceptFetchedAgentDetail(fetched.agent);
+          }
+        } catch {
+          // Leave in staleCachedAgentIds so a subsequent reconnect can retry.
+        }
+      }
+    };
+    const workerCount = Math.min(CONCURRENCY, agentIds.length);
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   }
 
   private abortPendingSessionWaits(): void {

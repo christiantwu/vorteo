@@ -56,6 +56,11 @@ export interface CachedDirectory {
   workspaces: Map<string, WorkspaceDescriptor>;
   projects: Map<string, ProjectDescriptor>;
   checkpoint?: DirectoryCheckpoint;
+  /**
+   * Agent IDs whose ephemeral fields (open approvals or `quietSince`) were omitted when cached
+   * and need targeted refresh without discarding the `agents` incremental sync cursor.
+   */
+  staleAgentIds?: string[];
 }
 
 export interface CachedWorkspace {
@@ -1100,6 +1105,7 @@ interface DirectoryReadAccumulator {
   workspaces: Map<string, WorkspaceDescriptor>;
   projects: Map<string, ProjectDescriptor>;
   checkpoint?: DirectoryCheckpoint;
+  staleAgentMarks: Map<string, { hasOpenApproval?: true; wasQuiet: boolean }>;
 }
 
 interface PendingReplicaChanges {
@@ -1108,39 +1114,45 @@ interface PendingReplicaChanges {
   baselines: Set<string>;
 }
 
-/** Restores one row. Returns the list whose place cannot be kept, when a restored row says so. */
+/** Restores one row into the accumulator without discarding the agents delta cursor. */
 function applyDirectoryRow(
   serverId: string,
   row: ReplicaRow,
   result: DirectoryReadAccumulator,
-): keyof DirectoryCheckpoint | undefined {
+): void {
   switch (row.kind) {
     case "agent": {
       const stored = parseStoredPayload(StoredAgentSchema, row.payload);
       if (stored.snapshot.id !== row.id) throw new Error("Replica agent row id mismatch");
       result.agents.set(row.id, deserializeAgent(serverId, stored));
-      return stored.hasOpenApproval || stored.wasQuiet ? "agents" : undefined;
+      if (stored.hasOpenApproval || stored.wasQuiet) {
+        result.staleAgentMarks.set(row.id, {
+          ...(stored.hasOpenApproval ? { hasOpenApproval: true as const } : {}),
+          wasQuiet: stored.wasQuiet,
+        });
+      }
+      return;
     }
     case "workspace": {
       const stored = parseStoredPayload(StoredWorkspaceSchema, row.payload);
       if (stored.id !== row.id) throw new Error("Replica workspace row id mismatch");
       result.workspaces.set(row.id, restoreWorkspace(stored));
-      return undefined;
+      return;
     }
     case "project": {
       const stored = parseStoredPayload(StoredProjectSchema, row.payload);
       if (stored.projectId !== row.id) throw new Error("Replica project row id mismatch");
       result.projects.set(row.id, normalizeProjectDescriptor(stored));
-      return undefined;
+      return;
     }
     case "checkpoint":
       if (row.id !== REPLICA_SINGLETON_ROW_ID) {
         throw new Error("Replica checkpoint row id mismatch");
       }
       result.checkpoint = deserializeDirectoryCheckpoint(row.payload);
-      return undefined;
+      return;
     default:
-      return undefined;
+      return;
   }
 }
 
@@ -1175,6 +1187,10 @@ export class ReplicaCache {
   private pendingUpserts = new Map<string, StructuredReplicaUpsert>();
   private pendingDeletes = new Map<string, ReplicaRowKey>();
   private pendingBaselines = new Set<string>();
+  private readonly pendingStaleAgentMarks = new Map<
+    string,
+    Map<string, { hasOpenApproval?: true; wasQuiet: boolean }>
+  >();
   private readonly invalidatedHosts = new Set<string>();
   private readonly maxBytes: number;
   private totalBytes = 0;
@@ -1241,13 +1257,13 @@ export class ReplicaCache {
       agents: new Map(),
       workspaces: new Map(),
       projects: new Map(),
+      staleAgentMarks: new Map(),
     };
     const refetch = new Set<keyof DirectoryCheckpoint>();
     const invalidRows: ReplicaRow[] = [];
     for (const row of rows) {
       try {
-        const entity = applyDirectoryRow(serverId, row, result);
-        if (entity) refetch.add(entity);
+        applyDirectoryRow(serverId, row, result);
       } catch {
         const invalidEntity = directoryEntityForRow(row);
         if (invalidEntity) refetch.add(invalidEntity);
@@ -1258,11 +1274,38 @@ export class ReplicaCache {
       result.checkpoint = { ...result.checkpoint };
       for (const entity of refetch) delete result.checkpoint[entity];
     }
-    // Stored as well: a restored row saved again before the fetch ends no longer has its mark.
+    if (result.staleAgentMarks.size > 0) {
+      this.pendingStaleAgentMarks.set(serverId, new Map(result.staleAgentMarks));
+    } else {
+      this.pendingStaleAgentMarks.delete(serverId);
+    }
     if (invalidRows.length > 0 || refetch.size > 0) {
       await this.repairInvalidDirectoryRows(serverId, invalidRows, result.checkpoint);
     }
-    return result;
+    return {
+      agents: result.agents,
+      workspaces: result.workspaces,
+      projects: result.projects,
+      ...(result.checkpoint ? { checkpoint: result.checkpoint } : {}),
+      ...(result.staleAgentMarks.size > 0
+        ? { staleAgentIds: [...result.staleAgentMarks.keys()] }
+        : {}),
+    };
+  }
+
+  /**
+   * Clears retained ephemeral stale marks once a live delta, full snapshot, or targeted
+   * agent read confirms the current state of those agents.
+   */
+  clearStaleAgentMarks(serverId: string, agentIds?: readonly string[]): void {
+    if (!agentIds) {
+      this.pendingStaleAgentMarks.delete(serverId);
+      return;
+    }
+    const marks = this.pendingStaleAgentMarks.get(serverId);
+    if (!marks) return;
+    for (const agentId of agentIds) marks.delete(agentId);
+    if (marks.size === 0) this.pendingStaleAgentMarks.delete(serverId);
   }
 
   async readTimeline(serverId: string, agentId: string): Promise<CachedTimeline | undefined> {
@@ -1417,6 +1460,7 @@ export class ReplicaCache {
 
   replaceDirectoryBaseline(serverId: string, directory: CachedDirectory): void {
     if (!this.activeServerIds.has(serverId)) return;
+    this.pendingStaleAgentMarks.delete(serverId);
     this.invalidateHostReads(serverId, ["agent", "workspace", "project", "checkpoint"]);
     // Replacing the directory must not discard independently accepted timeline changes.
     for (const [key, row] of this.pendingUpserts) {
@@ -1463,6 +1507,7 @@ export class ReplicaCache {
     for (const serverId of removed) {
       this.removeStoredHost(serverId);
       this.dropPendingHostChanges(serverId);
+      this.pendingStaleAgentMarks.delete(serverId);
       this.invalidatedHosts.delete(serverId);
       this.queueOperation(() => this.rowStore.deleteHost(serverId));
     }
@@ -1471,6 +1516,11 @@ export class ReplicaCache {
   reconcileServerId(oldServerId: string, newServerId: string): void {
     this.invalidateHostReads(oldServerId);
     this.invalidateHostReads(newServerId);
+    const oldMarks = this.pendingStaleAgentMarks.get(oldServerId);
+    if (oldMarks) {
+      this.pendingStaleAgentMarks.delete(oldServerId);
+      this.pendingStaleAgentMarks.set(newServerId, oldMarks);
+    }
     const rows = this.storedRows.get(oldServerId);
     if (rows) {
       const newRows = this.storedRows.get(newServerId) ?? new Map<string, ReplicaRow>();
@@ -1650,9 +1700,19 @@ export class ReplicaCache {
   private materializeUpsert(upsert: StructuredReplicaUpsert): ReplicaRow | null {
     let value: unknown;
     switch (upsert.kind) {
-      case "agent":
-        value = serializeAgent(upsert.value);
+      case "agent": {
+        const serialized = serializeAgent(upsert.value);
+        const pendingMark = this.pendingStaleAgentMarks.get(upsert.serverId)?.get(upsert.id);
+        value = pendingMark
+          ? {
+              ...serialized,
+              hasOpenApproval:
+                serialized.hasOpenApproval || pendingMark.hasOpenApproval || undefined,
+              wasQuiet: serialized.wasQuiet || pendingMark.wasQuiet,
+            }
+          : serialized;
         break;
+      }
       case "workspace":
         value = serializeWorkspace(upsert.value);
         break;

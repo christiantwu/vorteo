@@ -157,6 +157,23 @@ export class AgentDirectoryReplica {
     return accepted;
   }
 
+  acceptFetchedAgentDetail(payload: AgentSnapshotPayload): Agent {
+    const normalized = applyLegacyDaemonWorkspaceOwnership({
+      serverId: this.serverId,
+      agent: normalizeAgentSnapshot(payload, this.serverId),
+    });
+    const accepted = this.storeProjection.accept(normalized);
+    this.members.add(accepted.id);
+    this.directoryRevisions.set(accepted.id, Symbol());
+    this.storeProjection.replacePendingPermissions(accepted);
+    this.storeProjection.publishActivity(accepted);
+    if (accepted.archivedAt) {
+      clearArchiveAgentPending({ queryClient, serverId: this.serverId, agentId: accepted.id });
+    }
+    this.persist([this.agentUpsert(accepted)]);
+    return accepted;
+  }
+
   commitSnapshot(
     entries: FetchAgentsEntry[],
     deltas: readonly AgentDirectoryDelta[],

@@ -1,4 +1,5 @@
 import { removeCachedHostFeatures } from "@/runtime/host-feature-cache";
+import { reconnectPriority } from "@/runtime/reconnect-priority";
 import { observeOpenWorkspaceAgentIds } from "@/stores/workspace-layout-store";
 import { storeFetchedAgentDetail } from "@/utils/fetched-agent-detail";
 import {
@@ -2141,6 +2142,7 @@ export class HostRuntimeStore {
         markAgentLoading: () => controller.markAgentDirectorySyncLoading(),
         markAgentReady: () => controller.markAgentDirectorySyncReady(),
         markAgentError: (error) => controller.markAgentDirectorySyncError(error),
+        onCriticalSyncSettled: () => reconnectPriority.markCriticalDirectoryReady(newServerId),
       },
       this.replicaCache,
     );
@@ -2518,6 +2520,7 @@ export class HostRuntimeStore {
     // Unsent dictation audio is private to the host it was recorded for.
     await getDeviceDictationRecordingStore().deleteForServer(serverId);
     removeCachedHostFeatures(serverId);
+    reconnectPriority.clearHost(serverId);
     const remaining = this.hosts.filter((daemon) => daemon.serverId !== serverId);
     this.setHostsAndSync(remaining);
     await this.persistHosts();
@@ -2720,6 +2723,7 @@ export class HostRuntimeStore {
           markAgentLoading: () => controller.markAgentDirectorySyncLoading(),
           markAgentReady: () => controller.markAgentDirectorySyncReady(),
           markAgentError: (error) => controller.markAgentDirectorySyncError(error),
+          onCriticalSyncSettled: () => reconnectPriority.markCriticalDirectoryReady(host.serverId),
         },
         this.replicaCache,
       );
@@ -2866,16 +2870,27 @@ export class HostRuntimeStore {
       this.connectionStatusStartedAtByServer.set(serverId, Date.now());
     }
     this.lastConnectionStatusByServer.set(serverId, snapshot.connectionStatus);
+    if (snapshot.connectionStatus !== "online") {
+      reconnectPriority.markHostDisconnected(serverId);
+    }
     const didTransitionOnline =
       snapshot.connectionStatus === "online" && previousStatus !== "online";
     if (didTransitionOnline) {
+      const epoch = `${snapshot.clientGeneration}:${snapshot.connectionEpoch}`;
+      reconnectPriority.beginCriticalHydration(serverId, epoch);
       useSessionStore.getState().bumpHistorySyncGeneration(serverId);
-      // Checkout git data is push-driven; pushes emitted while disconnected are gone for
-      // good (the daemon dedupes by snapshot fingerprint). Mark the caches stale so active
-      // queries refetch now and evicted ones on their next mount.
-      void invalidateCheckoutGitQueriesForServer(queryClient, serverId);
-      invalidateServerDataQueriesAfterReconnect({ queryClient, serverId });
-      void queryClient.invalidateQueries({ queryKey: schedulesQueryBaseKey });
+      // Critical path runs immediately (directory deltas, active timeline, active diff/terminals).
+      invalidateServerDataQueriesAfterReconnect({ queryClient, serverId, priority: "critical" });
+      // Heavy git, provider snapshot, pairing offer, and schedule refreshes run after critical
+      // directory hydration settles (or after the bounded 1.2s ceiling) so reconnect never stalls.
+      reconnectPriority.scheduleAfterCriticalHydration(serverId, () => {
+        // Checkout git data is push-driven; pushes emitted while disconnected are gone for
+        // good (the daemon dedupes by snapshot fingerprint). Mark the caches stale so active
+        // queries refetch now and evicted ones on their next mount.
+        void invalidateCheckoutGitQueriesForServer(queryClient, serverId);
+        invalidateServerDataQueriesAfterReconnect({ queryClient, serverId, priority: "deferred" });
+        void queryClient.invalidateQueries({ queryKey: schedulesQueryBaseKey });
+      });
     }
   }
 
