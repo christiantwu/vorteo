@@ -152,6 +152,7 @@ import { NotificationOpenRouter } from "@/notification-open/react";
 import { RequestedQuestionModal } from "@/open-questions/global-card";
 import { ModelReleaseNotices } from "@/agent-profiles/model-release-notices";
 import { ensureOsNotificationPermission } from "@/utils/os-notifications";
+import { hydrateCachedHostFeatures } from "@/runtime/host-feature-cache";
 
 polyfillCrypto();
 
@@ -284,6 +285,15 @@ async function shouldStartBuiltInDaemon(): Promise<boolean> {
 }
 
 function HostRuntimeBootstrapProvider({ children }: { children: ReactNode }) {
+  useEffect(() => {
+    void hydrateCachedHostFeatures((entries) => {
+      const store = useSessionStore.getState();
+      for (const [serverId, features] of entries) {
+        store.setCachedServerFeatures(serverId, features);
+      }
+    });
+  }, []);
+
   useEffect(() => {
     const store = getHostRuntimeStore();
     return bindHostRuntimeAppState(store, AppState);
