@@ -468,3 +468,80 @@ test("an in-flight read started before prepare/confirm cannot repopulate stale c
   const afterRace = await service.read("codex");
   expect(afterRace.snapshot).toMatchObject({ availableCount: 0 });
 });
+
+test("a read started after confirm/prepare entry but before the outcome settles cannot overwrite the settled cache", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-reset-mid-confirm-race-"));
+  directories.push(directory);
+  let now = 200_000;
+  let availableCount = 1;
+  let releaseConsume: (() => void) | null = null;
+  let releaseMidRead: (() => void) | null = null;
+  let sessionIndex = 0;
+
+  const service = new ProviderResetService({
+    store: new ResetCreditStore(directory),
+    logger: pino({ level: "silent" }),
+    readCacheTtlMs: 60_000,
+    readStaleTtlMs: 300_000,
+    now: () => now,
+    refreshUsage: async () => {},
+    getClient: () => ({
+      openResetCreditSession: async () => {
+        const mySession = ++sessionIndex;
+        return {
+          canRedeem: true,
+          canSelectCredit: false,
+          read: async () => {
+            const captured = availableCount;
+            // Session 3 is the mid-confirm read that starts after confirm bumped entry generation
+            // but before consume() finishes spending the credit.
+            if (mySession === 3) {
+              await new Promise<void>((resolve) => {
+                releaseMidRead = resolve;
+              });
+            }
+            return {
+              status: "available",
+              accountId: "acc",
+              accountLabel: null,
+              availableCount: captured,
+              credits: null,
+            };
+          },
+          consume: async () => {
+            await new Promise<void>((resolve) => {
+              releaseConsume = resolve;
+            });
+            availableCount = 0;
+            return "reset";
+          },
+          dispose: async () => {},
+        };
+      },
+    }),
+  });
+
+  // Session 1: prepare the reset.
+  const prepared = await service.prepare("codex", "acc");
+
+  // Session 2: start confirm (bumps entry generation, pauses inside consume before credit is spent).
+  const confirmPromise = service.confirm("codex", "acc", prepared.operation!.operationId);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(releaseConsume).not.toBeNull();
+
+  // Session 3: start a concurrent read right after confirm's entry invalidation while credit is still 1.
+  const midReadPromise = service.read("codex");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(releaseMidRead).not.toBeNull();
+
+  // Let confirm spend the credit and write the post-confirm view (0 credits) with settled generation.
+  releaseConsume!();
+  await confirmPromise;
+
+  // Now let the mid-confirm read finish; it must NOT put the spent credit (1) back in cache.
+  releaseMidRead!();
+  await midReadPromise;
+
+  const cachedAfter = await service.read("codex");
+  expect(cachedAfter.snapshot).toMatchObject({ availableCount: 0 });
+});

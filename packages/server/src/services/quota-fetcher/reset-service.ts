@@ -179,7 +179,6 @@ export class ProviderResetService {
 
   prepare(providerId: string, accountId: string, creditId?: string): Promise<ProviderResetView> {
     this.invalidateReadCache(providerId);
-    const mutationGeneration = this.generationFor(providerId);
     return this.withSession(providerId, async (session) => {
       const snapshot = await this.requireAccount(session, accountId);
       const existing = await this.options.store.read(accountId);
@@ -208,8 +207,12 @@ export class ProviderResetService {
         }
         await this.options.store.prepare({ accountId, providerId, creditId, credit });
       }
+      // Invalidate again once prepare has settled so any read that started mid-prepare
+      // carries an older generation and cannot overwrite the post-prepare view.
+      this.invalidateReadCache(providerId);
+      const settledGeneration = this.generationFor(providerId);
       const view = await this.view(providerId, session, snapshot);
-      this.writeCachedRead(providerId, view, mutationGeneration);
+      this.writeCachedRead(providerId, view, settledGeneration);
       return view;
     });
   }
@@ -220,7 +223,6 @@ export class ProviderResetService {
     operationId: string,
   ): Promise<ProviderResetResult> {
     this.invalidateReadCache(providerId);
-    const mutationGeneration = this.generationFor(providerId);
     return this.withSession(providerId, async (session) => {
       const snapshot = await this.requireAccount(session, accountId);
       const operation = await this.options.store.read(accountId);
@@ -251,6 +253,11 @@ export class ProviderResetService {
           this.options.logger.warn("usage could not be read after a provider reset");
         });
       }
+      // Invalidate again once the consume outcome is known so any read that started after
+      // confirm entry but before the credit was spent carries an older generation and cannot
+      // write the pre-reset credit back into the cache.
+      this.invalidateReadCache(providerId);
+      const settledGeneration = this.generationFor(providerId);
       const view = await this.view(providerId, session).catch(() =>
         this.view(
           providerId,
@@ -258,7 +265,7 @@ export class ProviderResetService {
           claimed && applied ? withoutSpentCredit(snapshot, operation?.creditId) : snapshot,
         ).catch(() => null),
       );
-      this.writeCachedRead(providerId, view, mutationGeneration);
+      this.writeCachedRead(providerId, view, settledGeneration);
       const unlocked = applied
         ? await this.unlockThreads(providerId, accountId, credited)
         : { refreshError: null };
