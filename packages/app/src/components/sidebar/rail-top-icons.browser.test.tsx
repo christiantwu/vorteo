@@ -149,6 +149,14 @@ describe("SidebarRailTopIcons", () => {
           .querySelector('[data-testid="sidebar-rail-build-queue"]')
           ?.getAttribute("aria-label"),
       ).toContain("needs attention");
+      // Only Questions and Build queue show status dots on the collapsed rail; Graphs/Factories
+      // and Live previews stay quiet so running previews and factories never distract.
+      expect(container.querySelector('[data-testid="sidebar-rail-questions-dot"]')).not.toBeNull();
+      expect(
+        container.querySelector('[data-testid="sidebar-rail-build-queue-dot"]'),
+      ).not.toBeNull();
+      expect(container.querySelector('[data-testid="sidebar-rail-graphs-dot"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sidebar-rail-live-previews-dot"]')).toBeNull();
 
       // Short window under EXCLUSIVE_HEIGHT (720px) still fitting 3 optional icons: even while
       // SidebarGlobalCards is unmounted in rail mode, opening Live previews closes earlier open
@@ -274,6 +282,7 @@ describe("SidebarRailTopIcons", () => {
         '[data-testid="sidebar-rail-pinned"]',
       );
       expect(pinnedTrigger?.getAttribute("aria-label")).toBe("Pinned · 1 item");
+      expect(container.querySelector('[data-testid="sidebar-rail-pinned-dot"]')).toBeNull();
 
       act(() => {
         pinnedTrigger?.click();
