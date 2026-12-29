@@ -11,7 +11,6 @@ import { DEFAULT_CLIENT_SETTINGS } from "@/hooks/use-settings";
 import { APP_SETTINGS_QUERY_KEY } from "@/hooks/use-settings/storage";
 import {
   reportSidebarScrollOffsetFromNode,
-  reportSidebarStickyShortcutsLead,
   reportSidebarTopBlockEnd,
   useSidebarScrollTop,
 } from "@/components/sidebar/list-reach";
@@ -359,29 +358,20 @@ it("indents folder and thread background highlight surfaces at their indent leve
   }
 });
 
-it("triggers sticky shortcuts as soon as scrolling reaches the Active / All heading lead", () => {
+it("tracks when scrolling passes the top block boundary", () => {
   const panel = { isConnected: true, offsetTop: 0, offsetHeight: 280 } as HTMLElement;
   try {
-    reportSidebarStickyShortcutsLead(48);
     reportSidebarTopBlockEnd(280);
 
     reportSidebarScrollOffsetFromNode({ scrollTop: 0 } as HTMLElement, panel);
-    expect(useSidebarScrollTop.getState().stickyShortcutsVisible).toBe(false);
     expect(useSidebarScrollTop.getState().pastTopBlock).toBe(false);
 
-    reportSidebarScrollOffsetFromNode({ scrollTop: 231 } as HTMLElement, panel);
-    expect(useSidebarScrollTop.getState().stickyShortcutsVisible).toBe(false);
-    expect(useSidebarScrollTop.getState().pastTopBlock).toBe(false);
-
-    reportSidebarScrollOffsetFromNode({ scrollTop: 232 } as HTMLElement, panel);
-    expect(useSidebarScrollTop.getState().stickyShortcutsVisible).toBe(true);
+    reportSidebarScrollOffsetFromNode({ scrollTop: 279 } as HTMLElement, panel);
     expect(useSidebarScrollTop.getState().pastTopBlock).toBe(false);
 
     reportSidebarScrollOffsetFromNode({ scrollTop: 280 } as HTMLElement, panel);
-    expect(useSidebarScrollTop.getState().stickyShortcutsVisible).toBe(true);
     expect(useSidebarScrollTop.getState().pastTopBlock).toBe(true);
   } finally {
     reportSidebarTopBlockEnd(0);
-    reportSidebarStickyShortcutsLead(40);
   }
 });
