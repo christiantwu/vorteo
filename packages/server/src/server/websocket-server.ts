@@ -665,6 +665,7 @@ interface SessionConnectionBase {
   principalId: string;
   sessionKey: string;
   clientId: string;
+  clientType?: WSHelloMessage["clientType"];
   appVersion: string | null;
   clientCapabilities: Record<string, unknown> | null;
   connectionLogger: pino.Logger;
@@ -713,7 +714,25 @@ interface ClosePhysicalSocketParams {
 }
 
 const SLOW_REQUEST_THRESHOLD_MS = 500;
-const EXTERNAL_SESSION_DISCONNECT_GRACE_MS = 90_000;
+export const EXTERNAL_SESSION_DISCONNECT_GRACE_MS = 90_000;
+// Owner interactive app sessions (mobile PWA / browser) stay resumable across typical 10-30
+// minute pocket or lid-close absences so returns land as `resumed: true` instead of rebuilding
+// session state from scratch.
+export const OWNER_INTERACTIVE_DISCONNECT_GRACE_MS = 30 * 60_000;
+
+export function resolveDisconnectGraceMs(params: {
+  principalId: string;
+  clientType?: WSHelloMessage["clientType"];
+}): number {
+  if (
+    !isSharingRestrictedPrincipal(params.principalId) &&
+    !params.principalId.startsWith("service:") &&
+    (params.clientType === "mobile" || params.clientType === "browser")
+  ) {
+    return OWNER_INTERACTIVE_DISCONNECT_GRACE_MS;
+  }
+  return EXTERNAL_SESSION_DISCONNECT_GRACE_MS;
+}
 const HELLO_TIMEOUT_MS = 15_000;
 const WS_CLOSE_HELLO_TIMEOUT = 4001;
 const WS_CLOSE_INVALID_HELLO = 4002;
@@ -2674,6 +2693,7 @@ export class VoiceAssistantWebSocketServer {
       hubExecutionAgents: admission.hubExecutionAgents,
       sessionKey: params.sessionKey,
       clientId,
+      clientType: params.clientType,
       appVersion,
       clientCapabilities,
       connectionLogger,
@@ -3274,6 +3294,7 @@ export class VoiceAssistantWebSocketServer {
     existing.session.setSourceCredential(ws, pending.admission!.credential ?? null);
     existing.session.setSourceDirectLocal(ws, pending.identity.directLocal);
     // The resuming socket's own declared type, not the type of the socket that opened the session.
+    existing.clientType = message.clientType;
     existing.session.setSourceClientType(ws, message.clientType);
     existing.session.setSourceRouted(ws, message.routed === true);
     existing.session.setSourceHostLink(ws, hostLinkOf(ws, message));
@@ -4091,13 +4112,17 @@ export class VoiceAssistantWebSocketServer {
       if (connection.externalDisconnectCleanupTimeout) {
         clearTimeout(connection.externalDisconnectCleanupTimeout);
       }
+      const reconnectGraceMs = resolveDisconnectGraceMs({
+        principalId: connection.principalId,
+        clientType: connection.clientType,
+      });
       const timeout = setTimeout(() => {
         if (connection.externalDisconnectCleanupTimeout !== timeout) {
           return;
         }
         connection.externalDisconnectCleanupTimeout = null;
         void this.cleanupConnection(connection, "Client disconnected (grace timeout)");
-      }, EXTERNAL_SESSION_DISCONNECT_GRACE_MS);
+      }, reconnectGraceMs);
       connection.externalDisconnectCleanupTimeout = timeout;
 
       connection.connectionLogger.info(
@@ -4105,7 +4130,7 @@ export class VoiceAssistantWebSocketServer {
           ...identityFields,
           code: details.code,
           reason: stringifyCloseReason(details.reason),
-          reconnectGraceMs: EXTERNAL_SESSION_DISCONNECT_GRACE_MS,
+          reconnectGraceMs,
         },
         "Client disconnected; waiting for reconnect",
       );

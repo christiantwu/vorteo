@@ -11,6 +11,9 @@ import type {
 } from "../../server/agent/agent-sdk-types.js";
 import { resetTimeMs, type ResetCreditStore } from "./reset-store.js";
 
+export const DEFAULT_RESET_READ_CACHE_TTL_MS = 60_000;
+export const DEFAULT_RESET_READ_STALE_TTL_MS = 5 * 60_000;
+
 interface ResetServiceOptions {
   store: ResetCreditStore;
   getClient(providerId: string): Pick<AgentClient, "openResetCreditSession"> | null;
@@ -23,6 +26,9 @@ interface ResetServiceOptions {
     clears: ResetClears | null,
   ): Promise<ProviderResetResult["threads"] | void>;
   logger: Logger;
+  readCacheTtlMs?: number;
+  readStaleTtlMs?: number;
+  now?: () => number;
 }
 
 export class ProviderResetServiceError extends Error {
@@ -61,11 +67,89 @@ function withoutSpentCredit(
 
 /** Human-facing account operations only. This service never resumes agent work. */
 export class ProviderResetService {
+  private readonly readCache = new Map<string, { view: ProviderResetView; cachedAt: number }>();
+  private readonly inFlightReads = new Map<string, Promise<ProviderResetView>>();
+  private readonly readCacheGeneration = new Map<string, number>();
+
   constructor(private readonly options: ResetServiceOptions) {}
+
+  private now(): number {
+    return this.options.now ? this.options.now() : Date.now();
+  }
+
+  private get readCacheTtlMs(): number {
+    return this.options.readCacheTtlMs ?? DEFAULT_RESET_READ_CACHE_TTL_MS;
+  }
+
+  private get readStaleTtlMs(): number {
+    return Math.max(
+      this.readCacheTtlMs,
+      this.options.readStaleTtlMs ?? DEFAULT_RESET_READ_STALE_TTL_MS,
+    );
+  }
+
+  private generationFor(providerId: string): number {
+    return this.readCacheGeneration.get(providerId) ?? 0;
+  }
+
+  private bumpGeneration(providerId: string): number {
+    const next = this.generationFor(providerId) + 1;
+    this.readCacheGeneration.set(providerId, next);
+    return next;
+  }
+
+  invalidateReadCache(providerId?: string): void {
+    if (providerId === undefined) {
+      const providers = new Set([
+        ...this.readCache.keys(),
+        ...this.inFlightReads.keys(),
+        ...this.readCacheGeneration.keys(),
+      ]);
+      for (const id of providers) this.bumpGeneration(id);
+      this.readCache.clear();
+      this.inFlightReads.clear();
+      return;
+    }
+    this.bumpGeneration(providerId);
+    this.readCache.delete(providerId);
+    this.inFlightReads.delete(providerId);
+  }
+
+  private writeCachedRead(
+    providerId: string,
+    view: ProviderResetView | null,
+    expectedGeneration: number,
+  ): void {
+    if (!view || this.readCacheTtlMs <= 0) return;
+    if (this.generationFor(providerId) !== expectedGeneration) return;
+    this.readCache.set(providerId, { view, cachedAt: this.now() });
+  }
+
+  private fetchAndCacheRead(providerId: string): Promise<ProviderResetView> {
+    const existing = this.inFlightReads.get(providerId);
+    if (existing) return existing;
+    const startedGeneration = this.generationFor(providerId);
+    const request = this.withSession(providerId, (session) => this.view(providerId, session))
+      .then((view) => {
+        this.writeCachedRead(providerId, view, startedGeneration);
+        return view;
+      })
+      .finally(() => {
+        if (this.inFlightReads.get(providerId) === request) {
+          this.inFlightReads.delete(providerId);
+        }
+      });
+    this.inFlightReads.set(providerId, request);
+    return request;
+  }
 
   read(providerId: string): Promise<ProviderResetView> {
     const client = this.options.getClient(providerId);
-    if (client && !client.openResetCreditSession) {
+    if (!client) {
+      this.readCache.delete(providerId);
+      return this.withSession(providerId, (session) => this.view(providerId, session));
+    }
+    if (!client.openResetCreditSession) {
       // Unsupported providers are normal in a mixed-provider picker. Their
       // read-only refresh must not turn another account's reset into a warning.
       return Promise.resolve({
@@ -79,10 +163,23 @@ export class ProviderResetService {
         operation: null,
       });
     }
-    return this.withSession(providerId, (session) => this.view(providerId, session));
+    const cached = this.readCache.get(providerId);
+    if (cached && this.readCacheTtlMs > 0) {
+      const age = this.now() - cached.cachedAt;
+      if (age < this.readCacheTtlMs) {
+        return Promise.resolve(cached.view);
+      }
+      if (age < this.readStaleTtlMs) {
+        void this.fetchAndCacheRead(providerId).catch(() => undefined);
+        return Promise.resolve(cached.view);
+      }
+    }
+    return this.fetchAndCacheRead(providerId);
   }
 
   prepare(providerId: string, accountId: string, creditId?: string): Promise<ProviderResetView> {
+    this.invalidateReadCache(providerId);
+    const mutationGeneration = this.generationFor(providerId);
     return this.withSession(providerId, async (session) => {
       const snapshot = await this.requireAccount(session, accountId);
       const existing = await this.options.store.read(accountId);
@@ -111,7 +208,9 @@ export class ProviderResetService {
         }
         await this.options.store.prepare({ accountId, providerId, creditId, credit });
       }
-      return this.view(providerId, session, snapshot);
+      const view = await this.view(providerId, session, snapshot);
+      this.writeCachedRead(providerId, view, mutationGeneration);
+      return view;
     });
   }
 
@@ -120,6 +219,8 @@ export class ProviderResetService {
     accountId: string,
     operationId: string,
   ): Promise<ProviderResetResult> {
+    this.invalidateReadCache(providerId);
+    const mutationGeneration = this.generationFor(providerId);
     return this.withSession(providerId, async (session) => {
       const snapshot = await this.requireAccount(session, accountId);
       const operation = await this.options.store.read(accountId);
@@ -157,6 +258,7 @@ export class ProviderResetService {
           claimed && applied ? withoutSpentCredit(snapshot, operation?.creditId) : snapshot,
         ).catch(() => null),
       );
+      this.writeCachedRead(providerId, view, mutationGeneration);
       const unlocked = applied
         ? await this.unlockThreads(providerId, accountId, credited)
         : { refreshError: null };
