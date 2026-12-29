@@ -296,6 +296,7 @@ const LeftSidebarBase = memo(function LeftSidebarBase({
     isInitialLoad,
     hasPendingHostLoad,
     hasAnyHydratedHost,
+    hasAnyCachedSnapshot,
     isRevalidating,
     refreshAll,
     workspaceGroups,
@@ -375,7 +376,8 @@ const LeftSidebarBase = memo(function LeftSidebarBase({
   );
 
   const showInitialSkeleton =
-    isInitialLoad || (hasPendingHostLoad === true && hasAnyHydratedHost === false);
+    isInitialLoad ||
+    (hasPendingHostLoad === true && hasAnyHydratedHost === false && hasAnyCachedSnapshot !== true);
 
   const sharedProps = {
     theme,

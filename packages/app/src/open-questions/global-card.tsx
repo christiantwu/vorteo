@@ -26,6 +26,7 @@ import { i18n } from "@/i18n/i18next";
 import { isNative, isWeb } from "@/constants/platform";
 import { selectPendingArchiveAgentIds, usePendingArchiveState } from "@/hooks/use-archive-agent";
 import { useReportActionError } from "@/hooks/use-action-error";
+import { hostSupportsEffectiveFeature } from "@/runtime/host-features";
 import { useHosts } from "@/runtime/host-runtime";
 import { useShallow } from "zustand/shallow";
 import { usePanelStore } from "@/stores/panel-store";
@@ -213,7 +214,7 @@ type HostQuestionSources = Array<string | HostSession["agents"] | HostSession["w
 function selectQuestionSources(state: SessionState): HostQuestionSources {
   const sources: HostQuestionSources = [];
   for (const [serverId, session] of Object.entries(state.sessions)) {
-    if (!session?.serverInfo?.features?.agentQuestions) continue;
+    if (!hostSupportsEffectiveFeature(session, "agentQuestions")) continue;
     sources.push(serverId, session.agents, session.workspaces);
   }
   return sources;
@@ -245,7 +246,7 @@ export function useThreadQuestions(): ThreadQuestions[] {
 function selectApprovalSources(state: SessionState): HostQuestionSources {
   const sources: HostQuestionSources = [];
   for (const [serverId, session] of Object.entries(state.sessions)) {
-    if (!session?.serverInfo?.features?.agentCreatedBy) continue;
+    if (!hostSupportsEffectiveFeature(session, "agentCreatedBy")) continue;
     sources.push(serverId, session.agents, session.workspaces);
   }
   return sources;
