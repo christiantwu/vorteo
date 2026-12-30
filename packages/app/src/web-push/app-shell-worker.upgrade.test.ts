@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { chromium } from "@playwright/test";
+import { chromium, type Page } from "@playwright/test";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { WEB_PUSH_WORKER_URL } from "./browser";
 
@@ -12,10 +12,7 @@ import { WEB_PUSH_WORKER_URL } from "./browser";
  * interface redirects (`?interface=safe`, `?interface=live`, `/moved`), on-demand lazy
  * script chunks, and Live Dev responses from docs/development.md ("App web deploys").
  */
-function loadLazyChunkOnPage(
-  page: import("@playwright/test").Page,
-  suffix: string,
-): Promise<string> {
+function loadLazyChunkOnPage(page: Page, suffix: string): Promise<string> {
   return page.evaluate((chunkSuffix) => {
     const w = window as unknown as { v?: string; lazy?: string };
     w.lazy = undefined;
@@ -28,6 +25,32 @@ function loadLazyChunkOnPage(
       document.head.append(script);
     });
   }, suffix);
+}
+
+function fetchTypes(page: Page, paths: string[]) {
+  return page.evaluate(async (urls) => {
+    return Promise.all(
+      urls.map(async (url) => {
+        // Bypass Chromium's own immutable HTTP cache to isolate Cache Storage.
+        const response = await fetch(url, { cache: "reload" }).catch(() => null);
+        return response?.headers.get("content-type") ?? null;
+      }),
+    );
+  }, paths);
+}
+
+function cachedResources(page: Page, paths: string[]) {
+  return page.evaluate(
+    async (urls) => Promise.all(urls.map(async (url) => Boolean(await caches.match(url)))),
+    paths,
+  );
+}
+
+function cachedImages(page: Page) {
+  return page.evaluate(async () => {
+    const cache = await caches.open("vorteo-media-v1");
+    return (await cache.keys()).map((key) => new URL(key.url).pathname);
+  });
 }
 
 describe("app-shell service worker upgrade safety", () => {
@@ -44,14 +67,26 @@ describe("app-shell service worker upgrade safety", () => {
 
   let server: Server;
   let origin: string;
-  let state = {
+  const initialState = {
     version: "v1",
     liveDev: false,
     liveDevViaMeta: false,
     availableScripts: new Set<string>(["v1"]),
     includeStyle: false,
     serveWorkerUnmodified: false,
+    redirectRoot: false,
   };
+  let state = { ...initialState };
+  const resources = new Map<string, string>();
+
+  async function registerWorker(page: Page) {
+    await page.goto(origin);
+    await page.evaluate(async (workerUrl) => {
+      await navigator.serviceWorker.register(workerUrl, { scope: "/" });
+      await navigator.serviceWorker.ready;
+    }, WEB_PUSH_WORKER_URL);
+    await page.waitForFunction(() => navigator.serviceWorker.controller?.state === "activated");
+  }
 
   function renderHtml(options: { wantsHtml: boolean; safeCookie: boolean }): string {
     // Mirrors live-dev/proxy.ts `wantsPage`: only requests with `Accept: text/html` receive
@@ -71,6 +106,30 @@ describe("app-shell service worker upgrade safety", () => {
     return `<!doctype html><html><head>${styleTag}</head><body><div id="root"></div>${safeMarker}<script src="/_expo/static/js/web/${state.version}.js" defer></script></body></html>`;
   }
 
+  function serveResource(url: URL, res: ServerResponse) {
+    if (url.pathname === "/moved" || (url.pathname === "/" && state.redirectRoot)) {
+      res.writeHead(302, { location: "/settings" }).end();
+      return true;
+    }
+    const errorStatus = url.pathname.match(
+      /^\/_expo\/static\/js\/web\/v\d+-(404|502|503|504)\.js$/,
+    )?.[1];
+    if (errorStatus) {
+      res.writeHead(Number(errorStatus), { "content-type": "text/html" }).end("Unavailable");
+      return true;
+    }
+    const resourceType = resources.get(url.pathname + url.search);
+    if (!resourceType) return false;
+    const immutable = /^\/api\/previews\/(question-media|thumb)\//.test(url.pathname);
+    res
+      .writeHead(200, {
+        "content-type": resourceType,
+        "cache-control": immutable ? "private, max-age=31536000, immutable" : "no-cache",
+      })
+      .end("fixture");
+    return true;
+  }
+
   beforeAll(async () => {
     expect(testableWorkerSource).not.toBe(rawWorkerSource);
     server = createServer((req, res) => {
@@ -86,10 +145,7 @@ describe("app-shell service worker upgrade safety", () => {
         return;
       }
 
-      if (url.pathname === "/moved") {
-        res.writeHead(302, { location: "/settings" }).end();
-        return;
-      }
+      if (serveResource(url, res)) return;
 
       const interfaceChoice = url.searchParams.get("interface");
       if (interfaceChoice === "safe" || interfaceChoice === "live") {
@@ -142,15 +198,136 @@ describe("app-shell service worker upgrade safety", () => {
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   });
 
+  test("the second open runs offline after activation on the first visit", async () => {
+    state = { ...initialState, includeStyle: true };
+    const browser = await chromium.launch();
+    try {
+      const context = await browser.newContext();
+      const first = await context.newPage();
+      await registerWorker(first);
+      await first.close();
+      await context.setOffline(true);
+      const second = await context.newPage();
+      const response = await second.goto(origin);
+      expect(response?.fromServiceWorker()).toBe(true);
+      expect(await second.evaluate(() => Reflect.get(window, "v"))).toBe("v1");
+      expect(await second.evaluate(() => document.styleSheets.length)).toBe(1);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test("transient HTML gateway errors retain the page and a missing script recovers once", async () => {
+    state = { ...initialState };
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await registerWorker(page);
+      let navigations = 0;
+      page.on("framenavigated", () => navigations++);
+      for (const status of [502, 503, 504]) {
+        const response = page.waitForResponse((res) => res.url().endsWith(`-${status}.js`));
+        expect(await loadLazyChunkOnPage(page, `-${status}`)).toBe("NOT LOADED");
+        expect((await response).status()).toBe(status);
+      }
+      await page.context().setOffline(true);
+      expect(await loadLazyChunkOnPage(page, "-offline")).toBe("NOT LOADED");
+      await page.context().setOffline(false);
+      expect(navigations).toBe(0);
+      state.version = "v2";
+      state.availableScripts = new Set(["v2"]);
+      const recovered = page.waitForNavigation({ waitUntil: "load", timeout: 8_000 });
+      void loadLazyChunkOnPage(page, "-404");
+      await recovered;
+      expect(await page.evaluate(() => Reflect.get(window, "v"))).toBe("v2");
+      expect(await loadLazyChunkOnPage(page, "-404")).toBe("NOT LOADED");
+      expect(await loadLazyChunkOnPage(page, "-lazy")).toBe("v2-lazy");
+      expect(navigations).toBe(1);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  test("only matching public assets and frozen images survive offline", async () => {
+    state = { ...initialState };
+    const css = "/appearance-fonts/vorton-fonts-6e84901.css";
+    const id = "fixture_media_123456";
+    const valid = [
+      [css, "text/css; charset=utf-8"],
+      ["/appearance-fonts/fonts/barlow-1020c1bc.woff2", "font/woff2"],
+      ["/manifest-vorteo-815c90d1cfc4.json", "application/json"],
+      ["/vorteo-favicon-fa002b83cde0.png", "image/png"],
+      ["/vorteo-apple-touch-1024-fa002b83cde0.png", "image/png"],
+      ["/vorteo-pinned-tab-fa002b83cde0.svg", "image/svg+xml"],
+      [`/api/previews/question-media/${id}`, "image/jpeg"],
+      [`/api/previews/thumb/${id}`, "image/webp"],
+      [`/api/previews/snap/${id}/plot.gif`, "image/gif"],
+    ];
+    const bypass = [
+      [`${css}?startup-required`, "text/css"],
+      ["/appearance-fonts/fonts/barlow-a656f3a2.woff2", "text/html"],
+      ["/appearance-fonts/vorton-fonts-123abcd.css", "text/html"],
+      ["/manifest-vorteo-111111111111.json", "text/html"],
+      ["/vorteo-favicon-111111111111.png", "image/jpeg"],
+      [`/api/previews/question-media/${id}2`, "text/html"],
+      [`/api/previews/thumb/${id}2`, "application/json"],
+      ["/api/previews/review/context", "image/png"],
+    ];
+    const all = [...valid, ...bypass];
+    for (const [path, mime] of all) resources.set(path, mime);
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await registerWorker(page);
+      const paths = all.map(([path]) => path);
+      expect(await fetchTypes(page, paths)).toEqual(all.map(([, mime]) => mime));
+      await expect
+        .poll(() => cachedResources(page, paths))
+        .toEqual([...valid.map(() => true), ...bypass.map(() => false)]);
+      await page.context().setOffline(true);
+      expect(await fetchTypes(page, paths)).toEqual([
+        ...valid.map(([, mime]) => mime),
+        ...bypass.map(() => null),
+      ]);
+    } finally {
+      resources.clear();
+      await browser.close();
+    }
+  });
+
+  test("pruning keeps recently viewed images within the 80 entry bound", async () => {
+    state = { ...initialState };
+    const paths = Array.from({ length: 81 }, (_, i) => `/api/previews/thumb/fixture_version_${i}`);
+    for (const path of paths) resources.set(path, "image/png");
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await registerWorker(page);
+      const cachedPaths = () => cachedImages(page);
+      await page.evaluate(
+        async (initial) => {
+          for (const path of initial) await fetch(path);
+        },
+        paths.slice(0, 80),
+      );
+      await expect.poll(cachedPaths, { timeout: 5_000 }).toHaveLength(80);
+      const initial = await cachedPaths();
+      await page.evaluate(
+        async ([oldest, newest]) => {
+          await fetch(oldest);
+          await fetch(newest);
+        },
+        [initial[0], paths[80]],
+      );
+      await expect.poll(cachedPaths).toEqual([initial[0], ...initial.slice(2), paths[80]]);
+    } finally {
+      resources.clear();
+      await browser.close();
+    }
+  });
+
   test("handles redirects, Accept-gated Live Dev, lazy chunks, Host installs, reloads, and SPA HTML fallbacks", async () => {
-    state = {
-      version: "v1",
-      liveDev: false,
-      liveDevViaMeta: false,
-      availableScripts: new Set(["v1"]),
-      includeStyle: true,
-      serveWorkerUnmodified: false,
-    };
+    state = { ...initialState, includeStyle: true, redirectRoot: true };
 
     const browser = await chromium.launch();
     try {
@@ -164,13 +341,11 @@ describe("app-shell service worker upgrade safety", () => {
 
       const loadLazyChunk = (suffix: string) => loadLazyChunkOnPage(page, suffix);
 
-      // 1. Register worker, verify Accept-gated non-root route and 302 redirect with no cached shell.
-      await page.goto(`${origin}/`, { waitUntil: "load" });
+      // 1. The root redirects during activation. No redirected shell should mask the next 302.
+      await registerWorker(page);
       expect(await readVersion()).toBe("v1");
-      await page.evaluate(async (workerUrl) => {
-        await navigator.serviceWorker.register(workerUrl, { scope: "/" });
-        await navigator.serviceWorker.ready;
-      }, WEB_PUSH_WORKER_URL);
+      state.redirectRoot = false;
+      expect(await page.evaluate(async () => Boolean(await caches.match("/")))).toBe(false);
 
       const movedRes = await page.goto(`${origin}/moved`, { waitUntil: "load" });
       expect(movedRes?.status()).toBe(200);
@@ -299,25 +474,14 @@ describe("app-shell service worker upgrade safety", () => {
   }, 30_000);
 
   test("unmodified worker bypasses app-shell caching on localhost origins", async () => {
-    state = {
-      version: "v1",
-      liveDev: false,
-      liveDevViaMeta: false,
-      availableScripts: new Set(["v1"]),
-      includeStyle: false,
-      serveWorkerUnmodified: true,
-    };
+    state = { ...initialState, serveWorkerUnmodified: true };
 
     const browser = await chromium.launch();
     try {
       const context = await browser.newContext();
       const page = await context.newPage();
 
-      await page.goto(`${origin}/`, { waitUntil: "load" });
-      await page.evaluate(async (workerUrl) => {
-        await navigator.serviceWorker.register(workerUrl, { scope: "/" });
-        await navigator.serviceWorker.ready;
-      }, WEB_PUSH_WORKER_URL);
+      await registerWorker(page);
 
       await page.goto(`${origin}/`, { waitUntil: "load" });
       const cacheNames = await page.evaluate(() => caches.keys());

@@ -9,7 +9,24 @@
 const FALLBACK = { title: "Vorteo", body: "A thread has a question for you.", data: {} };
 const SHELL_CACHE_NAME = "vorteo-app-shell-v2";
 const STATIC_ASSET_CACHE_NAME = "vorteo-static-assets-v2";
-const ACTIVE_CACHES = new Set([SHELL_CACHE_NAME, STATIC_ASSET_CACHE_NAME]);
+const PUBLIC_CACHE_NAME = "vorteo-public-v1";
+const MEDIA_CACHE_NAME = "vorteo-media-v1";
+const ACTIVE_CACHES = new Set([
+  SHELL_CACHE_NAME,
+  STATIC_ASSET_CACHE_NAME,
+  PUBLIC_CACHE_NAME,
+  MEDIA_CACHE_NAME,
+]);
+const MAX_MEDIA_ENTRIES = 80;
+const recentMedia = new Set();
+const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml"];
+const PUBLIC_ASSETS = [
+  [/^\/appearance-fonts\/[\w-]+-[0-9a-f]{7,64}\.css$/, ["text/css"]],
+  [/^\/appearance-fonts\/fonts\/[\w-]+-[0-9a-f]{8,64}\.woff2$/, ["font/woff2"]],
+  [/^\/manifest-vorteo-[0-9a-f]{12}\.json$/, ["application/json", "application/manifest+json"]],
+  [/^\/vorteo-(?:favicon|apple-touch(?:-\d+)?|icon-\d+)-[0-9a-f]{12}\.png$/, ["image/png"]],
+  [/^\/vorteo-pinned-tab-[0-9a-f]{12}\.svg$/, ["image/svg+xml"]],
+];
 const STATIC_ASSET_PREFIX = "/_expo/static/";
 const SHELL_CACHE_PATH = "/";
 const BYPASS_PREFIXES = ["/api/", "/ws", "/rpc", "/health", "/__", "/live-dev", "/preview"];
@@ -90,15 +107,23 @@ function isRedirectResponse(response) {
   );
 }
 
+function mimeType(response) {
+  return response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+}
+
+function isCompleteResponse(response) {
+  return response?.status === 200 && response.type === "basic" && !response.redirected;
+}
+
 function isValidStaticAssetResponse(pathname, response) {
-  if (!response || !response.ok || response.type !== "basic" || response.redirected) return false;
-  const contentType = (response.headers.get("content-type") || "").toLowerCase();
-  if (!contentType || contentType.includes("text/html")) return false;
+  if (!isCompleteResponse(response)) return false;
+  const contentType = mimeType(response);
+  if (!contentType || contentType === "text/html") return false;
   if (pathname.startsWith("/_expo/static/js/") || /\.m?js$/i.test(pathname)) {
-    return contentType.includes("javascript") || contentType.includes("ecmascript");
+    return /^(application|text)\/(javascript|ecmascript)$/.test(contentType);
   }
   if (pathname.startsWith("/_expo/static/css/") || /\.css$/i.test(pathname)) {
-    return contentType.includes("text/css");
+    return contentType === "text/css";
   }
   return true;
 }
@@ -139,32 +164,21 @@ async function trimStaticAssetCacheIfOversized(assetCache, protectedPaths) {
   await Promise.all(deletions);
 }
 
-async function fetchMissingStaticAssets(assetCache, assetPaths) {
+async function fetchMissingStaticAssets(assetCache, assetPaths, signal) {
   const fetched = [];
   for (const pathname of assetPaths) {
     const url = assetCacheUrl(pathname);
     const existing = await assetCache.match(url);
     if (existing && isValidStaticAssetResponse(pathname, existing)) continue;
-    const response = await fetch(new Request(url, { credentials: "same-origin" }));
+    const response = await fetch(url, { credentials: "same-origin", redirect: "manual", signal });
     if (!isValidStaticAssetResponse(pathname, response)) return null;
     fetched.push({ url, response });
   }
   return fetched;
 }
 
-async function stageAndCommitShell(response, keepAssetPaths) {
-  if (
-    !response ||
-    isRedirectResponse(response) ||
-    !response.ok ||
-    response.type !== "basic" ||
-    response.status < 200 ||
-    response.status >= 300
-  ) {
-    return false;
-  }
-  const contentType = (response.headers.get("content-type") || "").toLowerCase();
-  if (!contentType.includes("text/html")) return false;
+async function stageAndCommitShell(response, keepAssetPaths, signal) {
+  if (!isCompleteResponse(response) || mimeType(response) !== "text/html") return false;
   const html = await response.clone().text();
   if (hasLiveDevMarker(html)) {
     await clearCachedShell();
@@ -175,7 +189,7 @@ async function stageAndCommitShell(response, keepAssetPaths) {
   if (!hasPublishedScriptAsset(assetPaths)) return false;
 
   const assetCache = await caches.open(STATIC_ASSET_CACHE_NAME);
-  const fetchedAssets = await fetchMissingStaticAssets(assetCache, assetPaths);
+  const fetchedAssets = await fetchMissingStaticAssets(assetCache, assetPaths, signal);
   if (!fetchedAssets) return false;
 
   await Promise.all(
@@ -215,13 +229,14 @@ async function getCompleteCachedShell() {
   return { response: cached, assetPaths };
 }
 
-function fetchFreshNavigation(request) {
+function fetchFreshNavigation(request, signal) {
   const accept = request.headers.get("accept") || DEFAULT_HTML_ACCEPT;
   return fetch(
     new Request(request.url, {
       cache: "no-store",
       credentials: "same-origin",
       redirect: "manual",
+      signal,
       headers: { accept },
     }),
   );
@@ -311,7 +326,10 @@ async function handleStaticAsset(event, pathname) {
     return networkResponse;
   }
   const destination = event.request.destination;
-  if (destination === "script" || destination === "style") {
+  const stale =
+    networkResponse.status === 404 ||
+    (networkResponse.status === 200 && mimeType(networkResponse) === "text/html");
+  if (stale && (destination === "script" || destination === "style")) {
     event.waitUntil(recoverFromStaleStaticAsset(event.clientId, pathname).catch(() => undefined));
     return new Response("Stale static asset", {
       status: 404,
@@ -321,9 +339,56 @@ async function handleStaticAsset(event, pathname) {
   return networkResponse;
 }
 
+// Remember hits without rewriting large images. After a worker restart, untouched entries
+// fall back to Cache Storage insertion order until they are read again.
+function touchMedia(url) {
+  recentMedia.delete(url);
+  recentMedia.add(url);
+  if (recentMedia.size > MAX_MEDIA_ENTRIES) recentMedia.delete(recentMedia.values().next().value);
+}
+
+async function saveResource(cache, request, response, media) {
+  await cache.put(request, response);
+  if (media) touchMedia(request.url);
+  const keys = await cache.keys();
+  const limit = media ? MAX_MEDIA_ENTRIES : MAX_STATIC_ASSET_CACHE_ENTRIES;
+  if (keys.length <= limit) return;
+  if (media) {
+    const recent = [...recentMedia];
+    keys.sort((a, b) => recent.indexOf(a.url) - recent.indexOf(b.url));
+  }
+  await Promise.all(keys.slice(0, keys.length - limit).map((key) => cache.delete(key)));
+}
+
+async function handleResource(event, { types, media = false, requireImmutable = false }) {
+  const { request } = event;
+  const cache = await caches.open(media ? MEDIA_CACHE_NAME : PUBLIC_CACHE_NAME).catch(() => null);
+  if (!cache) return fetch(request);
+  const cached = await cache.match(request).catch(() => null);
+  if (isCompleteResponse(cached) && types.includes(mimeType(cached))) {
+    if (media) touchMedia(request.url);
+    return cached;
+  }
+  const response = await fetch(request);
+  if (!isCompleteResponse(response) || !types.includes(mimeType(response))) return response;
+  const policy = response.headers.get("cache-control") ?? "";
+  if (/\bno-store\b/i.test(policy) || (requireImmutable && !/\bimmutable\b/i.test(policy)))
+    return response;
+  event.waitUntil(saveResource(cache, request, response.clone(), media).catch(() => undefined));
+  return response;
+}
+
 self.addEventListener("install", () => {
   self.skipWaiting();
 });
+
+async function warmShell() {
+  if (isLocalDevHostname(self.location.hostname)) return;
+  // Fetch events wait for activation. Bound the whole attempt, including the bundle downloads.
+  const signal = AbortSignal.timeout(10_000);
+  const response = await fetchFreshNavigation(new Request(shellCacheUrl()), signal);
+  await stageAndCommitShell(response, [], signal);
+}
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
@@ -332,7 +397,8 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(keys.filter((key) => !ACTIVE_CACHES.has(key)).map((key) => caches.delete(key))),
       )
-      .then(() => self.clients.claim()),
+      .then(() => self.clients.claim())
+      .then(() => warmShell().catch(() => undefined)),
   );
 });
 
@@ -356,6 +422,32 @@ self.addEventListener("fetch", (event) => {
 
   if (url.pathname.startsWith(STATIC_ASSET_PREFIX)) {
     event.respondWith(handleStaticAsset(event, url.pathname));
+    return;
+  }
+
+  // Query variants (including ?startup-required) have their own network semantics.
+  if (
+    url.search ||
+    request.mode === "navigate" ||
+    request.cache === "no-store" ||
+    request.headers.has("range") ||
+    request.headers.has("authorization")
+  )
+    return;
+  const asset = PUBLIC_ASSETS.find(([pattern]) => pattern.test(url.pathname));
+  if (asset) {
+    event.respondWith(handleResource(event, { types: asset[1] }));
+    return;
+  }
+  // Only frozen version paths and immutable thumbnails or question images qualify.
+  const immutable = /^\/api\/previews\/(?:question-media|thumb)\/[\w-]{16,64}$/.test(url.pathname);
+  const snapshot = /^\/api\/previews\/snap\/[\w-]{16,64}\/.+\.(?:png|jpe?g|webp|gif|svg)$/i.test(
+    url.pathname,
+  );
+  if (immutable || snapshot) {
+    event.respondWith(
+      handleResource(event, { types: IMAGE_TYPES, media: true, requireImmutable: immutable }),
+    );
   }
 });
 
