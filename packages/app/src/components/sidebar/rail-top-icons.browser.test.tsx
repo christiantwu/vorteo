@@ -15,7 +15,13 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   openGraphs: vi.fn(),
   openBuildQueue: vi.fn(),
-  questions: { count: 0, fault: false, postponed: 0, state: null as "warning" | "error" | null },
+  questions: {
+    count: 0,
+    unreadCount: 0,
+    fault: false,
+    postponed: 0,
+    state: null as "success" | "error" | null,
+  },
   pinned: {
     folders: [] as Array<{ id: string; name: string; parentId: string | null; createdAt: string }>,
     workspaces: [] as SidebarWorkspaceEntry[],
@@ -95,7 +101,7 @@ beforeEach(() => {
   mocks.openGraphs.mockReset();
   mocks.openBuildQueue.mockReset();
   clearQuestionFocusRequest();
-  mocks.questions = { count: 105, fault: true, postponed: 1, state: "error" };
+  mocks.questions = { count: 105, unreadCount: 105, fault: true, postponed: 1, state: "error" };
   mocks.pinned = { folders: [], workspaces: [], threads: [], count: 0, state: null };
 });
 
@@ -196,8 +202,27 @@ describe("SidebarRailTopIcons", () => {
       expect(useQuestionFocusRequest.getState()).toEqual({ open: true, requestedKey: null });
       expect(mocks.navigate).not.toHaveBeenCalledWith("/questions");
 
+      // Unread open questions show the green status dot; once read (state: null), the dot clears while the count stays.
+      mocks.questions = { count: 4, unreadCount: 2, fault: false, postponed: 0, state: "success" };
+      act(() => {
+        root.render(<SidebarRailTopIcons onExpand={onExpand} />);
+      });
+      expect(container.querySelector('[data-testid="questions-bubble-count"]')?.textContent).toBe(
+        "4",
+      );
+      expect(container.querySelector('[data-testid="sidebar-rail-questions-dot"]')).not.toBeNull();
+
+      mocks.questions = { count: 4, unreadCount: 0, fault: false, postponed: 0, state: null };
+      act(() => {
+        root.render(<SidebarRailTopIcons onExpand={onExpand} />);
+      });
+      expect(container.querySelector('[data-testid="questions-bubble-count"]')?.textContent).toBe(
+        "4",
+      );
+      expect(container.querySelector('[data-testid="sidebar-rail-questions-dot"]')).toBeNull();
+
       // Zero open questions swaps the count bubble for the rounder checkmark icon.
-      mocks.questions = { count: 0, fault: false, postponed: 2, state: null };
+      mocks.questions = { count: 0, unreadCount: 0, fault: false, postponed: 2, state: null };
       act(() => {
         root.render(<SidebarRailTopIcons onExpand={onExpand} />);
       });
