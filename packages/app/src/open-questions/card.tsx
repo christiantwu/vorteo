@@ -104,7 +104,12 @@ import { PostponeButton } from "./postponed-ui";
 import { QuestionDescription } from "./question-description";
 import { QuestionMetaStrip, type QuestionPositionBadge } from "./question-meta";
 import { markQuestionsRead, questionReadKey, questionReadStamp } from "./read-store";
-import { deleteQuestion, sendQuestionAnswer, type AnswerTarget } from "./send-answer";
+import {
+  deleteQuestion,
+  queueOfflineQuestionAnswer,
+  sendQuestionAnswer,
+  type AnswerTarget,
+} from "./send-answer";
 import { collapseThreadOpenQuestions } from "./single-slot";
 import type { SubThreadQuestions, ThreadApproval } from "./global-model";
 import {
@@ -912,18 +917,24 @@ function clearAnsweredMarks(serverId: string, agentId: string, questionId: strin
  */
 export function useQuestionAnswer(serverId: string, agentId: string, readOnly: boolean) {
   const { target, reportError } = useAnswerTarget(serverId, agentId, readOnly);
+  const canQueueOffline = !readOnly && serverId.length > 0 && agentId.length > 0;
   const answer = useCallback(
     (input: AnswerInput) => {
       if (!target) {
+        if (canQueueOffline && !input.attachments?.length) {
+          clearAnsweredMarks(serverId, agentId, input.questionId);
+          void queueOfflineQuestionAnswer({ serverId, agentId, onFailed: reportError }, input);
+          return;
+        }
         reportError(new Error("Reconnect to an active thread before answering."));
         return;
       }
       clearAnsweredMarks(serverId, agentId, input.questionId);
       void sendQuestionAnswer(target, input);
     },
-    [agentId, reportError, serverId, target],
+    [agentId, canQueueOffline, reportError, serverId, target],
   );
-  return { canAnswer: target !== null, answer };
+  return { canAnswer: target !== null || canQueueOffline, answer };
 }
 
 /**

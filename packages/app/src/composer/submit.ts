@@ -18,6 +18,10 @@ export interface AgentInputSubmitActionInput<TAttachment> {
   canSubmit: boolean;
   queueMessage: (input: { message: string; attachments: TAttachment[] }) => void | Promise<void>;
   queueHeldMessage?: (input: { message: string; attachments: TAttachment[] }) => Promise<void>;
+  /** When true, plain-text messages with queueOfflineMessage skip live RPC and queue directly. */
+  isHostOffline?: boolean;
+  /** Persists a plain-text message in the offline outbox when the host connection is down. */
+  queueOfflineMessage?: (input: { message: string }) => void | Promise<void>;
   submitMessage: (input: {
     message: string;
     attachments: TAttachment[];
@@ -103,10 +107,30 @@ async function sendOrQueueHeldMessage<TAttachment>(
   message: string,
 ): Promise<"submitted" | "queued" | "noop"> {
   const payload = { message, attachments: input.attachments };
+  if (
+    input.isHostOffline &&
+    input.queueOfflineMessage &&
+    payload.attachments.length === 0 &&
+    message.length > 0
+  ) {
+    await input.queueOfflineMessage({ message });
+    return "queued";
+  }
   try {
     if ((await input.submitMessage(payload)) === "deferred") return "noop";
     return "submitted";
   } catch (error) {
+    const isDroppedConnection =
+      isConnectionError(error) || (error instanceof Error && isConnectionError(error.cause));
+    if (
+      isDroppedConnection &&
+      input.queueOfflineMessage &&
+      payload.attachments.length === 0 &&
+      message.length > 0
+    ) {
+      await input.queueOfflineMessage({ message });
+      return "queued";
+    }
     if (!input.queueHeldMessage || !(error instanceof Error)) throw error;
     const held =
       "code" in error ? error.code === "restart_hold" : isRestartHoldRefusal(error.message);

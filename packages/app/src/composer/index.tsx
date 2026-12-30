@@ -129,6 +129,7 @@ import {
   executePluginClientSlashCommand,
   resolvePluginClientSlashCommand,
 } from "@/plugins/client-slash-commands/model";
+import { useOfflineOutboxStore } from "@/offline-outbox/store";
 import {
   useHostRuntimeAgentDirectoryStatus,
   useHostRuntimeClient,
@@ -1797,6 +1798,18 @@ function ComposerContentImpl({
                 clearSentAttachments(heldAttachments);
               }
             : undefined,
+        isHostOffline: !isConnected,
+        queueOfflineMessage:
+          !isParentManagedSubmit && agentId
+            ? ({ message }) => {
+                useOfflineOutboxStore.getState().enqueueComposerMessage({
+                  serverId,
+                  agentId,
+                  text: message,
+                });
+                clearDraft("sent");
+              }
+            : undefined,
         submitMessage: async ({ message: submitText, attachments: submitAttachments }) => {
           if (submitBehavior !== "preserve-and-lock") {
             beginSubmit(submitAttachments);
@@ -1841,6 +1854,7 @@ function ComposerContentImpl({
       supportsMessageQueue,
       hasExternalContent,
       isAgentRunning,
+      isConnected,
       onMessageSent,
       queueMessage,
       reportActionError,
