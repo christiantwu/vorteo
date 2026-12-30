@@ -1,7 +1,9 @@
 import type { Agent } from "@/stores/session-store";
+import { TIMELINE_FETCH_PAGE_SIZE } from "@/timeline/timeline-fetch-policy";
 
 export const IDLE_PREFETCH_MAX_THREADS = 5;
-export const IDLE_PREFETCH_TIMELINE_LIMIT = 20;
+/** A prefetched thread opens straight from this page, so it matches a normal first page. */
+export const IDLE_PREFETCH_TIMELINE_LIMIT = TIMELINE_FETCH_PAGE_SIZE;
 export const IDLE_PREFETCH_COOLDOWN_MS = 3 * 60_000;
 const IDLE_PREFETCH_SPACING_MS = 450;
 const IDLE_PREFETCH_INITIAL_DELAY_MS = 600;

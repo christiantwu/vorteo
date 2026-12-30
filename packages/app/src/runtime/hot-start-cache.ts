@@ -429,6 +429,16 @@ function hydrateEntityMap<Stored, Hydrated>(
   return result;
 }
 
+const hotStartTimelineItems = new WeakSet<StreamItem>();
+
+/**
+ * True for a message painted from the startup copy that nothing live has changed since: a live
+ * update replaces the item. The fuller saved copy may drop these; live messages it must keep.
+ */
+export function isHotStartTimelineItem(item: StreamItem): boolean {
+  return hotStartTimelineItems.has(item);
+}
+
 function hydrateHotStartTimeline(rawTimeline: unknown): HotStartHostSnapshot["activeTimeline"] {
   if (
     !isPlainObject(rawTimeline) ||
@@ -442,7 +452,9 @@ function hydrateHotStartTimeline(rawTimeline: unknown): HotStartHostSnapshot["ac
   for (const candidate of rawTimeline.items) {
     if (!isTrustedStoredTimelineItem(candidate)) continue;
     try {
-      items.push(deserializeTimelineItem(candidate));
+      const item = deserializeTimelineItem(candidate);
+      hotStartTimelineItems.add(item);
+      items.push(item);
     } catch {
       // Skip corrupt timeline entry.
     }
