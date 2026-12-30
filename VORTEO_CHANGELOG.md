@@ -1,5 +1,144 @@
 # Vorteo changelog
 
+## 26.12.2900 - 2026-12-29
+
+### Maintenance
+
+- The browser test of the update question loads again now that offline sending reads whether a thread is running.
+- The secret scan accepts the literal word `SECRET_TOKEN` in the first-paint snapshot test, which uses it to prove that credentials are never saved.
+- Merge `main` with the saved-files change into release 26.12.2900.
+- Browser tests now prepare the QR code package up front, so the scrolled toolbar test no longer fails on a first run.
+- Added the tooltip fix for touch devices with a trackpad to the same interface release.
+- Combined faster reconnecting with the sidebar menu, toolbar and breadcrumb changes for one interface release.
+- Brought the quieter Graphs and Previews icons and unread Questions marker up to date with main.
+- Combined faster phone startup and offline sending with the saved-files change.
+- Brought the saved app files change up to date with main for its own interface release.
+- Combined the faster phone resume with the simpler collapsed sidebar for one interface release.
+- Added the cheaper timeline row counts to the Host responsiveness changes.
+- Brought the Host log limit, file watching, reset cache and reconnect changes up to date with main.
+- Updated three settings tests so they load with the new saved Host feature helpers.
+- Merge the graph run shutdown fix with the session host follow-ups.
+- Merge `main` into the graph run shutdown fix and indented sidebar highlights.
+- Tightened sharing ahead of switching it on: only the owner's own app can manage sharing, and a guest no longer receives the text of plain text tool results, which providers use for tools they have no mapping for. Sharing is still off by default.
+- Managing sharing now needs the owner's app signed in with the Host's password, so a Host with no password cannot manage sharing. Sharing is still off by default.
+- Brought the sharing branch up to date with `main`. Every daemon message added since is refused for guests. Sharing is still off by default.
+- Bring the sharing security follow-up up to date with `main` after beta 26.12.2800 and the session host change merged.
+- Bring the session host delivery branch up to date with `main` after beta 26.12.2800 merged.
+- Document that full maintenance delegation approves Host-agent session host operations (`request-session-host --install`, `--remove`, `--restart`) after the 30-second cancellation window, matching `delegated-admission.ts`.
+- Remove the `session-host/release.json` retention receipt after verified session host removal so release pruning does not fail closed on a leftover receipt without a lock.
+- Add direct tests covering installer `upgrade` `hostStep`, source-upgrade `rollbackBlocker`, Lab `releaseChangeBlocker` and `pointHostLink` session host release guards, and non-stubbed `pruneLabReleases` receipt retention.
+- Merge `main` into the durable session host follow-ups.
+- Merge the durable session host support for installer Hosts with beta 26.12.2800 and the read-only sharing foundation, so one install carries all three. The session host service stays off until it is added separately.
+- The installation update and Pinned sidebar tests now open Questions from its tile at the top of the sidebar, where the standard themes show it.
+- Merge `main` into pinned reordering, the collapsed sidebar's Pinned shortcut and resizable sidebar sections.
+- Describe the All open questions header's single filter button in the customizations guide.
+- Close the first menu before opening the second in the Live Previews phone-width test.
+- Merge the indented sidebar highlights with the graph run shutdown fix.
+- The command center search test waits until its list has stopped adding rows instead of a fixed 600 ms, so a slow test runner no longer reports rows drawn for the first time as needless redraws.
+- Merge `main` into beta 26.12.2800, so the new sidebar order and the read-only sharing foundation, which stays switched off, ship together.
+- Merge `main` into the artifact link fix, so opening a Vorteo artifact link no longer fails with a cancelled request.
+- A guest's copy of a tool call no longer carries worktree setup commands and logs, a sub-agent's session ID, or the raw input and output of a tool with no mapping. Sharing is still off by default.
+- A guest's copy of a thread now carries only the shared content: message text, reasoning and tool calls. Model and account names, error and notice text, task owners and plugin data no longer reach a guest's browser. Sharing is still off by default.
+- Fixed the fifth security review's findings: connection attempts and list requests are rate limited, a guest holds one subscription per kind and at most eight sessions, refused opens no longer end every guest session, a sign-in starts only from the gateway's own page, invitation tokens stay out of request addresses, and live events no longer carry provider or usage details.
+- Fixed the sixth security review's findings in the sharing gateway, which is still off by default: the sign-in and sign-out buttons now work in Chrome and Safari, a flood of forged connection attempts no longer locks out honest guests or fills the daemon log, and the gateway refuses to start behind a local proxy unless it is told which header carries the visitor's address.
+- Hardened the unused sharing core after an independent security review: grants can be changed only by the owner or their issuer, only an invitation creates a person, issuer spellings share one identity, and path confinement no longer trusts a path checked earlier.
+- A session whose principal is not the owner, a Hub or a service is now refused every operation, and the daemon's owner-only paths no longer treat a guest session as the owner.
+- Added the table that classifies every daemon operation and message for a guest session. Nothing reads it yet.
+- The daemon's sharing file accepts an optional `publicOrigin`, reported to the owner's interface so it can write invitation links.
+- The guest's reading page draws its own sentence for the fixed codes the daemon now sends in place of an error's text and a switch of account or model, and draws nothing for a hidden notice.
+- Wired the guest session guard into the daemon's session and socket paths, with per-person rate limits, a frame size cap and lists served from each guest's own view. Nothing issues a guest session yet, so existing sessions behave as before.
+- Added the unconnected pieces of read-only sharing: the admission step for a verified Google sign-in, the sign-in gateway and the daemon end of its link, and the owner's sharing management requests.
+- Recorded in the sharing contract that a tool-less agent on the Host is not a sandbox.
+- Added the guest session guard and the Google sign-in verifier for sharing. Nothing calls them yet.
+- Closed the second security review's follow-ups: timeline reads and list operations are held or constrained for guests, repeat grants replace instead of piling up, look-alike issuers are refused, and the move preview reports a change in who vouches for execution access.
+- Added the sharing policy engine, the store for people, groups, grants and invitations, and workspace path confinement. Nothing calls them yet.
+- Added the design contract and schemas for sharing folders and workspaces with people signed in through Google. Nothing is reachable yet.
+- A session whose principal starts with `person:` or `gateway:` is refused every operation until the sharing session guard exists.
+
+### Improved
+
+- Published PWA builds now cache the app shell and its referenced `/_expo/static/` scripts and stylesheets atomically in the content-hashed service worker (`/push-worker-1ad68553ff0e1489.js`) so Android PWA resumes paint immediately even after Chrome evicts the background tab.
+- Service worker updates forward `Accept: text/html` and `redirect: "manual"` on navigation fetches (preserving coordinator `wantsPage` and 302 redirects like `?interface=safe` and `?interface=live`), commit a new shell only after every referenced `/_expo/static/` asset passes strict JS/CSS MIME validation, retain cached on-demand lazy chunks across refreshes, recover once via reload if an uncached chunk is removed by a newer Host install, delete the cached shell on Live Dev pages, and bypass localhost origins.
+- Replaced `timelineStore.getItems(agent.id).length` in `AgentManager.getMetricsSnapshot()` with an O(1) zero-allocation `getRowCount()` lookup, avoiding full timeline array cloning on every 30-second runtime metrics snapshot, and added `closedRetainedAgents` / `closedRetainedItems` counts so Host metrics show how many rows closed threads hold in memory.
+- Yielded long `fileObserver` directory scans and reconciliation diffs back to the event loop every 8ms so WebSocket pings and mobile resume RPCs do not stall behind large filesystem trees.
+- Added safe bounded tail-preserving rotation for supervisor stdio log files (`<root>/logs/host.log`, 50 MiB cap with `.1`/`.2` backups, configurable via `PASEO_HOST_LOG_MAX_BYTES`) that resolves the installed `<root>/state/host/daemon.log` layout directly and never truncates unless the descriptor matches a known log path and its backup succeeds.
+- Added a 60-second fresh / 5-minute stale-while-revalidate server cache with in-flight deduplication and generation-gated invalidation for `provider.reset.read` so reconnects do not burn seconds re-fetching reset state and concurrent reads cannot repopulate stale credits across `prepare`/`confirm`.
+- Extended the WebSocket disconnect grace window for owner interactive sessions (`mobile` and `browser`) from 90 seconds to 30 minutes while keeping 90 seconds for CLI, MCP, hub, service, and sharing-restricted principals.
+- Post-connect mobile hydration now prioritizes critical directory delta sync, sidebar state, and active thread timelines while deferring heavy background RPCs (`provider.reset.read`, `checkout_status`, `checkout_pr_status`, `providersSnapshot`, `daemonPairingOffer`, `schedules`, `plugin.catalog`, and background quota polling) until critical hydration settles (or a 1.2s ceiling).
+- `ReplicaCache.readDirectory` now preserves the `agents` incremental delta cursor even when cached threads had open approvals or `quietSince`, refreshing only those specific agents individually instead of discarding the cursor and forcing full agent directory snapshots.
+- Mobile resume now paints cached sidebar workspaces, threads, open questions, and approvals immediately instead of blocking behind skeletons until WebSocket `hello` completes, and foreground resume aborts stale half-open sockets and verifies zombie sockets in 750ms with zero reconnect backoff.
+- Added a persisted offline outbox (`@vorteo:offline-outbox:v1`) so plain-text Open Question answers and composer messages submitted while offline or during brief connection drops stay queued optimistically and replay automatically on reconnect (with question-fingerprint checks and idempotent message IDs).
+- Added low-priority idle background prefetching of up to 5 pinned and recently active thread timelines (20 items each) after reconnect hydration finishes, skipping automatically on Data Saver, hidden tabs, or offline hosts so tapping active threads works instantly offline.
+- Added a synchronous web `localStorage` hot-start snapshot (`@vorteo:hot-start-snapshot:v1`, capped at 48 KB and debounced to 1.5s) storing the top active workspaces, projects, prioritized non-archived threads (including open questions, pending approvals, and running threads), and the active thread's last 10 sanitized timeline items so first paint renders immediately before IndexedDB resolves.
+- Added schema-versioned trusted IndexedDB reads in `ReplicaCache` so current-version cached rows that pass fast structural checks hydrate directly without running deep Zod parsing on cold boot, while legacy, mismatched, or malformed rows still fall back to full Zod validation and repair.
+- Reduced cold-boot web JavaScript by 2.64 MB uncompressed (16.65 MB to 14.02 MB, a 15.8% reduction in total boot JS and 20.9% reduction in `__common`) by consolidating web lazy boundaries so Metro no longer hoists Settings routes, Factory overview routes, CodeMirror, the 20+ Lezer syntax parsers, Git diff views, or the file explorer into the startup `__common` chunk.
+
+### Fixed
+
+- Re-invalidated the provider reset read cache after `prepare` and `confirm` settle so a concurrent read started after mutation entry cannot write stale pre-reset credits back into the cache.
+- Provider reset `prepare` and `confirm` now invalidate the reset read cache on entry and in `finally` without caching post-mutation views, so a read immediately after `confirm` queries the provider live and surfaces provider errors right away instead of returning a cached or synthetic fallback view.
+- Supervisor `host.log` rotation now uses bigint file identity checks, falls back to verified path truncation when Windows `O_APPEND` file descriptors reject `ftruncateSync`, and disables further rotation for the process with a single logged warning if truncation fails.
+- Fixed tooltips sticking open or flashing on replacement buttons after clicks on touch-capable devices paired with a trackpad or mouse (such as toggling the sidebar on Android with a Magic Trackpad). Hover-opening is now suppressed at the clicked coordinates until the pointer moves, and open hover tooltips dismiss when a hover pointer moves outside the trigger even if the browser drops `pointerleave`.
+- Cleaned up the Open Questions modal top row across portrait, foldable, landscape, and desktop widths: the header now shows only waiting and postponed counts (dropping preview, timed, and answered totals) and replaces inline filter radio pills with a single header filter icon button that opens a dropdown menu.
+- Sidebar rows in the Threads, Workspace, Status, and Factory sections now indent their hover and selected background highlights at each row's hierarchy level to match Pinned rows, with aligned folder expand targets and drag-into folder drop highlights.
+- The share gateway refuses to start when a client address header is configured and it does not listen on a loopback address, where the header would be ignored without a word. It accepts a forwarded address with a port or in brackets, and logs one warning the first time the header is missing or unusable.
+- The guest's page stops retrying after five failed connections in a row and offers the sign-in link, and a mangled thread address shows the list.
+
+### Changed
+
+- Add consistent 14px leading icons across sidebar row action menus and submenus (folder, project, workspace, factory, new button, and display preferences).
+- Remove the second-layer sticky shortcut bar and keep Search, Scroll to top, and Questions in the first-layer top sidebar toolbar when scrolled, dropping New, Questions, then Scroll to top when narrow.
+- Keep the focused sidebar breadcrumb strictly single-row on narrow phone widths with its Home/Top icon unindented at level 0, and move New thread (+) inside the single trailing ⋮ menu.
+- Removed counts and status circles from Graphs and Previews in the expanded sidebar so both render quiet static line-art icons (`Workflow` and `Globe`), matching the collapsed sidebar rail.
+- Added on-device read/unread tracking for open Questions (`read-store.ts`): the Questions bubble icon now displays a green dot only while unread waiting questions remain (or red on a system fault), removing the neutral yellow dot across the expanded sidebar, collapsed rail, scrolled toolbar, and compact mobile header.
+- Replaced the static `?` icon in the All open questions modal header with the intelligent `QuestionsBubbleIcon` displaying the live waiting count (capped cleanly at `99+` for 100+ questions, switching to the checkmark icon at zero).
+- Simplified the collapsed vertical sidebar rail by replacing individual folder and project icons with a single Threads icon that opens an anchored floating popover showing the full Threads list, matching the Pinned rail switcher.
+- Removed status circles from the Live previews, Graphs/Factories, and Pinned icons in the collapsed sidebar rail so running previews and background factories no longer add visual noise.
+
+### Fixes
+
+- Pinned each offline outbox composer entry's delivery route (`direct` vs `queue`) before sending so retries after a lost live or flush response never cross from direct send (`messageReceipts`) to the shared message queue and start a duplicate turn. Older persisted entries without the route flag default to `direct`.
+- Hardened the offline outbox against Builds' review findings: carried the original `clientMessageId` across lost live sends so the Host deduplicates retries, routed delayed messages for running threads into the shared message queue (and passed `activeTurnBehavior: "steer"` on idle replay) so running turns are never interrupted, preserved restart-hold failures for retry, retained refused or expired message text visibly as failed instead of silently deleting it, rejected inserts past the 50-entry cap instead of evicting older unsent text, added visible Edit/Retry/Cancel banners above the composer and inside Open Questions, scheduled bounded online retries after request timeouts, and cleared or rekeyed outbox entries on Host removal and serverId reconciliation.
+- The installed web app can start offline on its second open once the worker saves the shell and its scripts. The themed logo appears before startup diagnostics finish loading.
+- Temporary server errors no longer trigger a page reload. Repeat visits reuse cached fonts, install assets and up to 80 frozen question and artifact images.
+- Any Host thread can propose shared instructions for the owner to approve in Installation controls.
+- Finding questions in replies skips accounts that have reached their usage limit or floor. If a provider rejects the request, Vorteo can try one other account.
+- Enforce session host release-selection guards across installer Host upgrades (`host-release` and `upgrade`), source-upgrade rollbacks, and Lab self-updates so Host releases without `session-host-entrypoint.js` cannot be selected while the session host job is installed.
+- Protect the release directory currently running inside the session host during Lab release pruning, failing closed when the live session host release cannot be verified.
+- Add `RunDriver.close()` and call it inside `RunService.close()` (alongside gating `mayWork()` on `!closed` and stopping `advance()` after an `end`-only round) so shutdown stops further background rounds and drains in-flight store/graph reads without waiting on hung external ports. Eliminates the ~16% Stage 2 teardown race in `packages/server/src/server/runs/delivery/delivery.test.ts`.
+- Recheck `closing()` inside `createHostWorkClaims` (`packages/server/src/server/runs/locks/host-claims.ts`) after `checkIssueAllowed()` resolves and immediately before `base.take()` (removing any pending `inFlight` token on refusal), preventing a closed service paused in its initial Lean check from acquiring a new orphaned remote issue claim after shutdown.
+- Fence `createHostWorkClaims` late-refusal cleanup in `packages/server/src/server/runs/locks/host-claims.ts` against daemon shutdown (`isClosing: () => closed` wired from `RunService`), so a delayed issue-claim acquisition whose post-close `isLeanOn()` check fails or throws refuses cleanly without calling `base.release()` on a claim already adopted by a replacement service. Normal non-shutdown Lean conflict handling remains unchanged.
+- Preserve replacement-daemon claim ownership during shutdown in `packages/server/src/server/runs/locks/run-locks.ts` and `packages/server/src/server/runs/service.ts`:
+  - Enforce the shutdown invariant ("a daemon shutdown gives nothing back") inside `RunLocks` (`release()` is a no-op once closed, and delayed `take()`/`resume()` completions after `close()` never start new renewal timers) and `RunService.takeAndStart()` (refuse delayed post-close starts without releasing the remote claim).
+  - Prevents a stale closing service whose `claims.take()` resolves past the 5-second shutdown timeout from releasing a deterministic claim already adopted by a replacement service retrying the same `runKey`.
+- Close remaining Round-2 shutdown races in `packages/server/src/server/runs/engine/driver.ts` and `packages/server/src/server/runs/service.ts`:
+  - Recheck `driverClosed` between the second `readRecord()` and `stopOf()` inside `stopOnce()` so a close arriving in between cannot launch a late `loadGraph` lookup.
+  - Refuse `startRun()` / `takeAndStart()` cleanly when `service.close()` completes while a work-item claim acquisition is pending, releasing the acquired claim and throwing `DRIVER_CLOSING` if `driver.start()` is entered after close.
+  - Track `step-queue` storage reads (`placesInQueue`, `readKnown`, `placesOf`) in `activeStorage`, guard `queue.recheck()` and `queue` error reporting on `!closed`, and suppress post-close `run-failed` reporting from late recovery retries (`failed()`) and background effects (`follow()`).
+- Harden `RunDriver.close()` and `RunService.close()` shutdown draining in `packages/server/src/server/runs/engine/driver.ts` and `packages/server/src/server/runs/service.ts`:
+  - Track and drain `graphOf()` (`ports.loadGraph`) and `store.create()` reads alongside `store.read()` during `driver.close()` without waiting on hung external ports.
+  - Fence all driver entry points (`start`, `finish`, `trouble`, `briefReceived`, `answer`, `pause`, `resume`, `stop`, `loseClaim`, `recover`) and release pending `finish()` / `stopOnce()` waits on `starting.done` cleanly via `closedSignal` so resumed continuations cannot read deleted storage after shutdown.
+  - Track and drain service-owned recovery storage reads (`records.list`, `records.read`, `graphs.load`) in `RunService.close()` and prevent `recover()` / `tryAgain()` from reentering the driver or reporting late `run-failed` errors after shutdown.
+  - Return the exact post-append terminal `Decision` (`ended: endEffect.end`) from `advance()` and `recover()` on terminal `end`-only rounds without an extra disk read.
+- Clicking an image or saved-page `vorteo-artifact:` link in conversation Markdown no longer fails with a `CancelledError` toast when background gallery invalidations or rapid clicks overlap the link lookup.
+
+### Security
+
+- Cleared the `vorteo-media-v1` preview and question image cache automatically when a Host is removed, when Host authentication is rejected, or on `POST /auth/sign-out` so signed-out visitors on the same browser cannot read previously cached images.
+
+### Features
+
+- Enable drag-and-drop reordering for pinned items in both the flat floating sidebar Pinned list (`PinnedRows`) and pinned threads inside docked Pinned groups (`PinnedGroups`), persisting order through `pinnedWorkspaceOrder`.
+- Add a Pinned shortcut immediately underneath Questions in the collapsed sidebar rail that opens an anchored floating panel so pinned threads, workspaces, and folders can be switched (or reordered) without expanding the whole sidebar.
+- Make all expanded sidebar accordion sections resizable down to a single row from their bottom edge and remove visible resting grab handles on touch and desktop so users touch or drag the edge directly.
+- Enable the coordinator-managed macOS durable session host job on installer-layout Hosts (`deployment.hostReleaseLink`), matching legacy Host source-update installations.
+
+### Added
+
+- Read-only sharing can be switched on by an operator with a private configuration file: the daemon then accepts a sign-in gateway on a private socket and answers the owner's sharing management requests. It is off by default and has no interface yet.
+- Settings gains a Sharing section on a host whose owner switched sharing on: see who can read each workspace, invite a Google account read-only and copy the invitation link, revoke access or an unused invitation, and mark a workspace Private. Nothing new appears on a host with sharing off.
+- A person who signed in through the share gateway now gets a read-only page: the workspaces and threads shared with them, and one thread's timeline as it grows. It has no composer and nothing beyond reading. Sharing stays off by default.
+
 ## 26.12.2800 - 2026-12-28
 
 The notes below on graph runs, Storage and finished helpers describe work that first shipped in 26.12.2702; its own entry was written before that work joined it.

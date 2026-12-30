@@ -1,7 +1,0 @@
-### Fixes
-
-- Hardened the offline outbox against Builds' review findings: carried the original `clientMessageId` across lost live sends so the Host deduplicates retries, routed delayed messages for running threads into the shared message queue (and passed `activeTurnBehavior: "steer"` on idle replay) so running turns are never interrupted, preserved restart-hold failures for retry, retained refused or expired message text visibly as failed instead of silently deleting it, rejected inserts past the 50-entry cap instead of evicting older unsent text, added visible Edit/Retry/Cancel banners above the composer and inside Open Questions, scheduled bounded online retries after request timeouts, and cleared or rekeyed outbox entries on Host removal and serverId reconciliation.
-
-## Maintenance review
-
-Scope: `packages/app/src/offline-outbox/store.ts`, `packages/app/src/offline-outbox/flush.ts`, `packages/app/src/offline-outbox/outbox-banner.tsx`, `packages/app/src/offline-outbox/outbox.test.ts`, `packages/app/src/composer/actions.ts`, `packages/app/src/composer/submit.ts`, `packages/app/src/composer/index.tsx`, `packages/app/src/open-questions/send-answer.ts`, `packages/app/src/open-questions/card.tsx`, `packages/app/src/open-questions/global-card.tsx`, and `packages/app/src/runtime/host-runtime.ts`. Verified with `outbox.test.ts`, `composer/submit.test.ts`, `open-questions/open-questions-selection.browser.test.tsx`, `open-questions/cached-features.browser.test.tsx`, `host-runtime.test.ts`, `oxfmt`, `oxlint`, and full monorepo `typecheck`. README unchanged.
