@@ -9,6 +9,7 @@ export const MAX_OFFLINE_OUTBOX_ATTEMPTS = 5;
 export const OFFLINE_OUTBOX_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export type OfflineOutboxEntryStatus = "pending" | "failed";
+export type OfflineComposerDeliveryRoute = "unset" | "direct" | "queue";
 
 export class OfflineOutboxFullError extends Error {
   constructor() {
@@ -48,6 +49,12 @@ export interface OfflineComposerMessageEntry {
   attempts: number;
   status: OfflineOutboxEntryStatus;
   failureReason?: string | null;
+  /**
+   * Pins the delivery path once attempted so retries never cross between direct send
+   * (`messageReceipts`) and the shared message queue. Older stored entries without this field
+   * normalize to `"direct"` so they cannot be double-delivered through the queue.
+   */
+  deliveryRoute: OfflineComposerDeliveryRoute;
 }
 
 export type OfflineOutboxEntry = OfflineQuestionAnswerEntry | OfflineComposerMessageEntry;
@@ -64,11 +71,16 @@ interface OfflineOutboxState {
   enqueueComposerMessage: (
     entry: Omit<
       OfflineComposerMessageEntry,
-      "id" | "kind" | "createdAt" | "attempts" | "status" | "failureReason"
-    > & { id?: string },
+      "id" | "kind" | "createdAt" | "attempts" | "status" | "failureReason" | "deliveryRoute"
+    > & {
+      id?: string;
+      directSendAttempted?: boolean;
+      deliveryRoute?: OfflineComposerDeliveryRoute;
+    },
     now?: number,
   ) => OfflineComposerMessageEntry;
   removeEntry: (id: string) => void;
+  setDeliveryRoute: (id: string, route: Exclude<OfflineComposerDeliveryRoute, "unset">) => void;
   markFailed: (id: string, reason: string) => void;
   retryEntry: (id: string, now?: number) => void;
   recordAttempt: (id: string, reason?: string) => void;
@@ -85,10 +97,16 @@ function generateEntryId(): string {
   return `offline-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function normalizePersistedEntry(entry: OfflineOutboxEntry): OfflineOutboxEntry {
-  return entry.status === "pending" || entry.status === "failed"
-    ? entry
-    : { ...entry, status: "pending", failureReason: null };
+export function normalizePersistedOutboxEntry(entry: OfflineOutboxEntry): OfflineOutboxEntry {
+  const withStatus =
+    entry.status === "pending" || entry.status === "failed"
+      ? entry
+      : { ...entry, status: "pending" as const, failureReason: null };
+  if (withStatus.kind !== "composer_message") return withStatus;
+  const route = withStatus.deliveryRoute;
+  if (route === "unset" || route === "direct" || route === "queue") return withStatus;
+  // Older persisted entries predating deliveryRoute must count as already attempted directly.
+  return { ...withStatus, deliveryRoute: "direct" };
 }
 
 function isEntryExpired(entry: OfflineOutboxEntry, now: number): boolean {
@@ -133,14 +151,18 @@ export const useOfflineOutboxStore = create<OfflineOutboxState>()(
         if (filtered.length >= MAX_OFFLINE_OUTBOX_ENTRIES) {
           throw new OfflineOutboxFullError();
         }
+        const { directSendAttempted, deliveryRoute: explicitRoute, ...rest } = input;
+        const deliveryRoute: OfflineComposerDeliveryRoute =
+          explicitRoute ?? (directSendAttempted ? "direct" : "unset");
         const created: OfflineComposerMessageEntry = {
-          ...input,
+          ...rest,
           id,
           kind: "composer_message",
           createdAt: now,
           attempts: 0,
           status: "pending",
           failureReason: null,
+          deliveryRoute,
         };
         set({ entries: [...filtered, created] });
         return created;
@@ -149,6 +171,18 @@ export const useOfflineOutboxStore = create<OfflineOutboxState>()(
         set((state) => {
           const next = state.entries.filter((entry) => entry.id !== id);
           return next.length === state.entries.length ? state : { entries: next };
+        });
+      },
+      setDeliveryRoute: (id, route) => {
+        set((state) => {
+          let changed = false;
+          const next = state.entries.map((entry) => {
+            if (entry.id !== id || entry.kind !== "composer_message") return entry;
+            if (entry.deliveryRoute === route) return entry;
+            changed = true;
+            return { ...entry, deliveryRoute: route };
+          });
+          return changed ? { entries: next } : state;
         });
       },
       markFailed: (id, reason) => {
@@ -235,7 +269,7 @@ export const useOfflineOutboxStore = create<OfflineOutboxState>()(
       merge: (persisted, current) => {
         const raw = persisted as Partial<OfflineOutboxState> | undefined;
         const entries = Array.isArray(raw?.entries)
-          ? raw.entries.map((entry) => normalizePersistedEntry(entry))
+          ? raw.entries.map((entry) => normalizePersistedOutboxEntry(entry))
           : current.entries;
         return { ...current, entries };
       },

@@ -217,7 +217,17 @@ async function flushComposerMessage(
     const isRunning = isAgentRunningAtFlush(entry.serverId, entry.agentId);
     const supportsSharedQueue =
       client.getLastServerInfoMessage?.()?.features?.durableMessageQueue === true;
-    if (isRunning && (enqueueRunningMessage || supportsSharedQueue)) {
+    const canUseQueue = Boolean(enqueueRunningMessage || supportsSharedQueue);
+    let route: "direct" | "queue";
+    if (entry.deliveryRoute === "direct" || entry.deliveryRoute === "queue") {
+      route = entry.deliveryRoute;
+    } else {
+      route = isRunning && canUseQueue ? "queue" : "direct";
+    }
+    // Persist the chosen route before sending so a lost answer never crosses between
+    // direct send (`messageReceipts`) and the shared message queue on a later retry.
+    store.setDeliveryRoute(entry.id, route);
+    if (route === "queue") {
       const enqueue =
         enqueueRunningMessage ??
         (async ({ serverId, agentId, cwd, text, messageId }) => {
@@ -238,8 +248,8 @@ async function flushComposerMessage(
         messageId: entry.id,
       });
     } else {
-      // Pass activeTurnBehavior: "steer" so even if a turn started mid-flight, a delayed offline
-      // message never cancels running work or clears pending permissions.
+      // Pass activeTurnBehavior: "steer" so a delayed message does not interrupt an active turn;
+      // owner messages still clear pending permissions on the Host, matching the live composer.
       await client.sendAgentMessage(entry.agentId, entry.text, {
         messageId: entry.id,
         activeTurnBehavior: "steer",

@@ -1811,12 +1811,13 @@ function ComposerContentImpl({
         isHostOffline: !isConnected,
         queueOfflineMessage:
           !isParentManagedSubmit && agentId
-            ? ({ message, clientMessageId }) => {
+            ? ({ message, clientMessageId, directSendAttempted }) => {
                 useOfflineOutboxStore.getState().enqueueComposerMessage({
                   id: clientMessageId,
                   serverId,
                   agentId,
                   text: message,
+                  directSendAttempted,
                 });
                 clearDraft("sent");
                 if (isConnected) {

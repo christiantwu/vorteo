@@ -14,7 +14,9 @@ import {
   OfflineOutboxFullError,
   listOfflineEntriesForServer,
   listPendingOfflineEntriesForServer,
+  normalizePersistedOutboxEntry,
   useOfflineOutboxStore,
+  type OfflineComposerMessageEntry,
 } from "./store";
 
 function makeQuestion(overrides: Partial<AgentQuestion> = {}): AgentQuestion {
@@ -205,12 +207,13 @@ describe("offline-outbox", () => {
       canSubmit: true,
       isHostOffline: false,
       queueMessage: vi.fn(),
-      queueOfflineMessage: ({ message, clientMessageId }) => {
+      queueOfflineMessage: ({ message, clientMessageId, directSendAttempted }) => {
         useOfflineOutboxStore.getState().enqueueComposerMessage({
           id: clientMessageId,
           serverId: "srv-1",
           agentId: "agent-1",
           text: message,
+          directSendAttempted,
         });
       },
       submitMessage,
@@ -227,7 +230,15 @@ describe("offline-outbox", () => {
     const queued = listOfflineEntriesForServer("srv-1");
     expect(queued).toHaveLength(1);
     expect(queued[0]?.id).toBe(attemptedClientMessageId);
+    expect(queued[0]).toMatchObject({ deliveryRoute: "direct" });
 
+    // Even if the thread is now running on reconnect (because that first direct send started it),
+    // retry stays on the direct route so Host messageReceipts deduplicates it instead of starting
+    // a second turn via the message queue.
+    useSessionStore
+      .getState()
+      .setAgents("srv-1", new Map([["agent-1", makeAgent("agent-1", [], { status: "running" })]]));
+    const enqueueRunningMessage = vi.fn(async () => {});
     const client: OfflineOutboxClient = {
       answerAgentQuestion: vi.fn(async () => []),
       sendAgentMessage: vi.fn(async () => ({})),
@@ -236,25 +247,48 @@ describe("offline-outbox", () => {
       serverId: "srv-1",
       client,
       isOnline: () => true,
+      enqueueRunningMessage,
     });
     expect(flush).toEqual({ sent: 1, dropped: 0, deferred: 0 });
+    expect(enqueueRunningMessage).not.toHaveBeenCalled();
     expect(client.sendAgentMessage).toHaveBeenCalledWith("agent-1", "Deploy once green", {
       messageId: attemptedClientMessageId,
       activeTurnBehavior: "steer",
     });
   });
 
-  it("queues a delayed message into the shared message queue when the thread is running at flush time", async () => {
+  it("queues a never-sent offline message into the shared queue when the thread is running at flush time", async () => {
+    const { submitAgentInput } = await import("@/composer/submit");
+    await submitAgentInput({
+      message: "Check logs when this turn finishes",
+      attachments: [],
+      isAgentRunning: false,
+      canSubmit: true,
+      isHostOffline: true,
+      queueMessage: vi.fn(),
+      queueOfflineMessage: ({ message, clientMessageId, directSendAttempted }) => {
+        useOfflineOutboxStore.getState().enqueueComposerMessage({
+          id: clientMessageId,
+          serverId: "srv-1",
+          agentId: "agent-1",
+          text: message,
+          directSendAttempted,
+        });
+      },
+      submitMessage: vi.fn(async () => {}),
+      clearDraft: vi.fn(),
+      setUserInput: vi.fn(),
+      setAttachments: vi.fn(),
+      setSendError: vi.fn(),
+      reportConnectionError: vi.fn(),
+      setIsProcessing: vi.fn(),
+    });
+    const entry = listOfflineEntriesForServer("srv-1")[0]!;
+    expect(entry).toMatchObject({ deliveryRoute: "unset" });
+
     useSessionStore
       .getState()
       .setAgents("srv-1", new Map([["agent-1", makeAgent("agent-1", [], { status: "running" })]]));
-
-    const entry = useOfflineOutboxStore.getState().enqueueComposerMessage({
-      id: "msg-running-1",
-      serverId: "srv-1",
-      agentId: "agent-1",
-      text: "Check logs when this turn finishes",
-    });
 
     const enqueueRunningMessage = vi.fn(async () => {});
     const client: OfflineOutboxClient = {
@@ -279,6 +313,112 @@ describe("offline-outbox", () => {
       messageId: entry.id,
     });
     expect(listOfflineEntriesForServer("srv-1")).toHaveLength(0);
+  });
+
+  it("keeps the same route across retries when a flush loses its answer and the thread later runs", async () => {
+    // 1. Direct flush loses its answer while thread is idle -> stays on direct route even if running next time.
+    const directEntry = useOfflineOutboxStore.getState().enqueueComposerMessage({
+      id: "msg-flush-drop",
+      serverId: "srv-1",
+      agentId: "agent-1",
+      text: "First attempt drops during flush",
+      directSendAttempted: false,
+    });
+    const enqueueRunningMessage = vi.fn(async () => {});
+    const failingDirectClient: OfflineOutboxClient = {
+      answerAgentQuestion: vi.fn(async () => []),
+      sendAgentMessage: vi.fn(async () => {
+        throw new Error("Transport closed");
+      }),
+    };
+
+    const first = await flushOfflineOutboxForServer({
+      serverId: "srv-1",
+      client: failingDirectClient,
+      isOnline: () => true,
+      enqueueRunningMessage,
+    });
+    expect(first).toEqual({ sent: 0, dropped: 0, deferred: 1 });
+    expect(listOfflineEntriesForServer("srv-1")[0]).toMatchObject({
+      id: directEntry.id,
+      deliveryRoute: "direct",
+    });
+
+    // Thread is now running on the next reconnect, yet retry MUST stay direct.
+    useSessionStore
+      .getState()
+      .setAgents("srv-1", new Map([["agent-1", makeAgent("agent-1", [], { status: "running" })]]));
+    const succeedingClient: OfflineOutboxClient = {
+      answerAgentQuestion: vi.fn(async () => []),
+      sendAgentMessage: vi.fn(async () => ({})),
+    };
+    const second = await flushOfflineOutboxForServer({
+      serverId: "srv-1",
+      client: succeedingClient,
+      isOnline: () => true,
+      enqueueRunningMessage,
+    });
+    expect(second).toEqual({ sent: 1, dropped: 0, deferred: 0 });
+    expect(enqueueRunningMessage).not.toHaveBeenCalled();
+    expect(succeedingClient.sendAgentMessage).toHaveBeenCalledWith(
+      "agent-1",
+      "First attempt drops during flush",
+      { messageId: directEntry.id, activeTurnBehavior: "steer" },
+    );
+
+    // 2. Queue commit that drops stays on the queue route even if the thread is idle on retry.
+    const queueEntry = useOfflineOutboxStore.getState().enqueueComposerMessage({
+      id: "msg-queue-drop",
+      serverId: "srv-1",
+      agentId: "agent-1",
+      text: "Stay on queue route",
+      directSendAttempted: false,
+    });
+    const failingQueue = vi.fn(async () => {
+      throw new Error("Transport closed");
+    });
+    const third = await flushOfflineOutboxForServer({
+      serverId: "srv-1",
+      client: succeedingClient,
+      isOnline: () => true,
+      enqueueRunningMessage: failingQueue,
+    });
+    expect(third).toEqual({ sent: 0, dropped: 0, deferred: 1 });
+    expect(listOfflineEntriesForServer("srv-1")[0]).toMatchObject({
+      id: queueEntry.id,
+      deliveryRoute: "queue",
+    });
+
+    // Thread goes idle before retry, yet entry MUST stay on the queue route.
+    useSessionStore
+      .getState()
+      .setAgents("srv-1", new Map([["agent-1", makeAgent("agent-1", [], { status: "idle" })]]));
+    const succeedingQueue = vi.fn(async () => {});
+    const directCallsBefore = vi.mocked(succeedingClient.sendAgentMessage).mock.calls.length;
+    const fourth = await flushOfflineOutboxForServer({
+      serverId: "srv-1",
+      client: succeedingClient,
+      isOnline: () => true,
+      enqueueRunningMessage: succeedingQueue,
+    });
+    expect(fourth).toEqual({ sent: 1, dropped: 0, deferred: 0 });
+    expect(succeedingQueue).toHaveBeenCalledWith(
+      expect.objectContaining({ messageId: queueEntry.id }),
+    );
+    expect(vi.mocked(succeedingClient.sendAgentMessage).mock.calls.length).toBe(directCallsBefore);
+
+    // 3. Legacy persisted entries without deliveryRoute default to "direct".
+    const legacy = normalizePersistedOutboxEntry({
+      id: "legacy-1",
+      kind: "composer_message",
+      serverId: "srv-1",
+      agentId: "agent-1",
+      text: "From older storage",
+      createdAt: 1,
+      attempts: 0,
+      status: "pending",
+    } as unknown as OfflineComposerMessageEntry);
+    expect(legacy).toMatchObject({ deliveryRoute: "direct" });
   });
 
   it("keeps a message pending for retry when the Host rejects with a restart hold", async () => {

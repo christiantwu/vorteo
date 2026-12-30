@@ -25,6 +25,7 @@ export interface AgentInputSubmitActionInput<TAttachment> {
   queueOfflineMessage?: (input: {
     message: string;
     clientMessageId: string;
+    directSendAttempted: boolean;
   }) => void | Promise<void>;
   submitMessage: (input: {
     message: string;
@@ -114,10 +115,11 @@ function isDroppedConnectionFailure(error: unknown): boolean {
 function resolveOfflineQueueHandler<TAttachment>(
   input: AgentInputSubmitActionInput<TAttachment>,
   message: string,
-): ((clientMessageId: string) => void | Promise<void>) | null {
+): ((clientMessageId: string, directSendAttempted: boolean) => void | Promise<void>) | null {
   const queueOfflineMessage = input.queueOfflineMessage;
   if (!queueOfflineMessage || input.attachments.length > 0 || message.length === 0) return null;
-  return (clientMessageId) => queueOfflineMessage({ message, clientMessageId });
+  return (clientMessageId, directSendAttempted) =>
+    queueOfflineMessage({ message, clientMessageId, directSendAttempted });
 }
 
 async function sendOrQueueHeldMessage<TAttachment>(
@@ -130,7 +132,7 @@ async function sendOrQueueHeldMessage<TAttachment>(
     ? { message, attachments: input.attachments, clientMessageId }
     : { message, attachments: input.attachments };
   if (input.isHostOffline && queueOffline && clientMessageId) {
-    await queueOffline(clientMessageId);
+    await queueOffline(clientMessageId, false);
     return "queued";
   }
   try {
@@ -138,7 +140,7 @@ async function sendOrQueueHeldMessage<TAttachment>(
     return "submitted";
   } catch (error) {
     if (isDroppedConnectionFailure(error) && queueOffline && clientMessageId) {
-      await queueOffline(clientMessageId);
+      await queueOffline(clientMessageId, true);
       return "queued";
     }
     if (!input.queueHeldMessage || !(error instanceof Error)) throw error;
