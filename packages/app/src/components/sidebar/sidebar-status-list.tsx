@@ -428,10 +428,12 @@ function StatusGroupRows({
   const depthLimit = useWorkspaceRowDepthLimit();
   const rowLevel = docked ? Math.min(1, depthLimit) : Math.min(2, depthLimit);
   const expandedStyle = docked ? styles.statusGroupBlockExpanded : styles.activeGroupExpanded;
-  // Only Idle hides its rows past the limit; every other group asks to be seen whole.
-  const { bucket } = group.leading;
+  // Of the statuses only Idle hides its rows past the limit; the others ask to be seen whole. A
+  // period holds quiet and busy threads alike, so it takes the longer limit that asks no status.
+  const bucket = group.leading.kind === "status" ? group.leading.bucket : null;
   const policy = useMemo(
-    () => ({ kind: "workspaces" as const, getStatusBucket: () => bucket }),
+    () =>
+      bucket === null ? undefined : { kind: "workspaces" as const, getStatusBucket: () => bucket },
     [bucket],
   );
   const {
@@ -587,7 +589,10 @@ function StatusGroupHeader({
   );
 }
 
-/** Both glyphs stay mounted; CSS swaps the status icon for the disclosure arrow on hover. */
+/**
+ * Both glyphs stay mounted; CSS swaps the status icon for the disclosure arrow on hover. A period
+ * has no icon of its own, so its arrow always shows.
+ */
 function StatusGroupLeadingVisual({
   leading,
   collapsed,
@@ -595,18 +600,15 @@ function StatusGroupLeadingVisual({
   leading: SidebarWorkspaceGroup["leading"];
   collapsed: boolean;
 }) {
+  const Chevron = collapsed ? ThemedChevronRight : ThemedChevronDown;
+  const chevron = <Chevron uniProps={mutedGroupIconProps} />;
+  if (leading.kind === "period") return chevron;
   return (
     <>
       <View style={styles.statusGroupIconHideOnHover}>
         <StatusGroupIcon bucket={leading.bucket} />
       </View>
-      <View style={styles.statusGroupChevronShowOnHover}>
-        {collapsed ? (
-          <ThemedChevronRight uniProps={mutedGroupIconProps} />
-        ) : (
-          <ThemedChevronDown uniProps={mutedGroupIconProps} />
-        )}
-      </View>
+      <View style={styles.statusGroupChevronShowOnHover}>{chevron}</View>
     </>
   );
 }

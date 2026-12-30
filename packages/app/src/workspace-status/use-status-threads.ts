@@ -55,7 +55,7 @@ function statusThreadsSelector(input: StatusThreadsSelectorInput) {
   };
 }
 
-/** The threads the status view lists, by the key of the workspace they run in. */
+/** The threads the status and recent views list, by the key of the workspace they run in. */
 export function useStatusThreads(
   workspaces: ReadonlyMap<string, SidebarWorkspaceEntry>,
   enabled: boolean,

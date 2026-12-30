@@ -6,10 +6,13 @@ import {
   type WorkspaceThreadRow,
 } from "@/utils/workspace-agent-activity";
 
-/** A thread as the status view lists it: its line, and the time that orders it in its group. */
+/** A thread as the status and recent views list it: its line, and the times that order it. */
 export interface StatusThread {
   row: WorkspaceThreadRow;
+  /** Orders it in its status group. */
   recentAt: Date;
+  /** When the owner last wrote in it, or its start where they never did. */
+  writtenAt: Date;
 }
 
 interface StatusThreadsInput {
@@ -62,7 +65,13 @@ export function workspaceStatusThreads({
       // A Factory issue worker's finished turn is not news for the owner.
       const quiet = workspace.factoryIssue !== undefined && row.state === "attention";
       const shown: WorkspaceThreadRow = quiet ? { ...row, state: "done" } : row;
-      return [{ row: shown, recentAt: threadRecentAt(shown, agent) }];
+      return [
+        {
+          row: shown,
+          recentAt: threadRecentAt(shown, agent),
+          writtenAt: agent.lastUserMessageAt ?? agent.createdAt,
+        },
+      ];
     })
     .sort(compareRecentFirst);
   // A terminal has no row, so the newest thread beside it carries its result while it is idle.
@@ -80,7 +89,11 @@ export function sameStatusThreads(
 ): boolean {
   return (
     left.length === right.length &&
-    left.every(({ recentAt }, index) => recentAt.getTime() === right[index]?.recentAt.getTime()) &&
+    left.every(
+      ({ recentAt, writtenAt }, index) =>
+        recentAt.getTime() === right[index]?.recentAt.getTime() &&
+        writtenAt.getTime() === right[index]?.writtenAt.getTime(),
+    ) &&
     sameWorkspaceThreadRows(
       left.map(({ row }) => row),
       right.map(({ row }) => row),

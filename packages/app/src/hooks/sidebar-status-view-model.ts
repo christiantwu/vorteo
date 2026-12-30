@@ -71,7 +71,7 @@ export interface StatusGroup {
   rows: StatusGroupRow[];
 }
 
-function statusGroupRow(
+export function statusGroupRow(
   workspace: SidebarWorkspaceEntry,
   thread: StatusThread | null,
 ): StatusGroupRow {
