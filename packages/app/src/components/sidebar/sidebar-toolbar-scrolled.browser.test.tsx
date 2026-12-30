@@ -163,3 +163,30 @@ it("drops Questions then Scroll to top on narrow scrolled sidebars (170, 200, 26
   });
   assertToolbarFitsWithoutOverlap(beside260);
 });
+
+it("fades Scroll to top and Questions in with opacity transition when scrolling down instead of appearing instantly", async () => {
+  await page.viewport(1280, 800);
+  useSidebarScrollTop.setState({ scrolled: false, scrollToTop: noop, pastTopBlock: false });
+  const container = renderToolbar(260);
+
+  expect(container.querySelector('[data-testid="sidebar-scroll-to-top"]')).toBeNull();
+  expect(container.querySelector('[data-testid="sidebar-toolbar-questions"]')).toBeNull();
+
+  act(() => {
+    useSidebarScrollTop.setState({ scrolled: true, scrollToTop: noop, pastTopBlock: true });
+  });
+
+  const scrollSlot = container.querySelector('[data-testid="sidebar-scroll-to-top-fade"]');
+  const questionsSlot = container.querySelector('[data-testid="sidebar-toolbar-questions-fade"]');
+  expect(scrollSlot).not.toBeNull();
+  expect(questionsSlot).not.toBeNull();
+  expect(getComputedStyle(scrollSlot!).transitionProperty).toContain("opacity");
+  expect(getComputedStyle(questionsSlot!).transitionProperty).toContain("opacity");
+  expect(getComputedStyle(scrollSlot!).transitionDuration).not.toBe("0s");
+  expect(getComputedStyle(questionsSlot!).transitionDuration).not.toBe("0s");
+
+  await vi.waitFor(() => {
+    expect(Number(getComputedStyle(scrollSlot!).opacity)).toBe(1);
+    expect(Number(getComputedStyle(questionsSlot!).opacity)).toBe(1);
+  });
+});
