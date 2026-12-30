@@ -74,7 +74,10 @@ vi.mock("@/runtime/host-runtime", () => ({
   useHostRuntimeSnapshot: () => undefined,
   useHosts: () => [],
 }));
-vi.mock("@/stores/session-store", () => ({ useSessionStore: () => [] }));
+vi.mock("@/stores/session-store", () => ({
+  useSessionStore: () => [],
+  selectAgentTurnPresentation: () => ({ isActive: false }),
+}));
 vi.mock("@/hooks/use-archive-agent", () => ({
   ARCHIVE_AGENT_PENDING_QUERY_KEY: ["archive-agent-pending"],
   selectPendingArchiveAgentIds: () => [],
