@@ -1,4 +1,18 @@
 import { removeCachedHostFeatures } from "@/runtime/host-feature-cache";
+import {
+  cancelIdleThreadPrefetch,
+  IDLE_PREFETCH_TIMELINE_LIMIT,
+  scheduleIdleThreadPrefetch,
+  selectIdlePrefetchAgentIds,
+} from "@/runtime/idle-prefetch";
+import {
+  cancelOfflineOutboxRetry,
+  flushOfflineOutboxForServer,
+  scheduleOfflineOutboxRetry,
+} from "@/offline-outbox/flush";
+import { useOfflineOutboxStore } from "@/offline-outbox/store";
+import { readDataSaver } from "@/network-preferences";
+import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import { reconnectPriority } from "@/runtime/reconnect-priority";
 import { observeOpenWorkspaceAgentIds } from "@/stores/workspace-layout-store";
 import { storeFetchedAgentDetail } from "@/utils/fetched-agent-detail";
@@ -1830,6 +1844,7 @@ export class HostRuntimeStore {
   private directorySyncByServer = new Map<string, DirectorySync>();
   private nextCancellationRequestId = 0;
   private timelineReplicaByServer = new Map<string, TimelineReplica>();
+  private appVisible = true;
   private configuredOverrideBootstrapInFlight: Promise<void> | null = null;
   private bootPromise: Promise<void> | null = null;
   private registryLoad: Promise<void> | null = null;
@@ -2137,6 +2152,7 @@ export class HostRuntimeStore {
     rekeyMap(this.lastConnectionStatusByServer, oldServerId, newServerId);
     rekeyMap(this.connectionStatusStartedAtByServer, oldServerId, newServerId);
     this.replicaCache.reconcileServerId(oldServerId, newServerId);
+    useOfflineOutboxStore.getState().rekeyServerEntries(oldServerId, newServerId);
     projectIconCache.reconcileServerId(oldServerId, newServerId);
     this.directorySyncByServer.get(oldServerId)?.dispose();
     this.directorySyncByServer.delete(oldServerId);
@@ -2526,6 +2542,8 @@ export class HostRuntimeStore {
     // Unsent dictation audio is private to the host it was recorded for.
     await getDeviceDictationRecordingStore().deleteForServer(serverId);
     removeCachedHostFeatures(serverId);
+    useOfflineOutboxStore.getState().clearServerEntries(serverId);
+    cancelOfflineOutboxRetry(serverId);
     reconnectPriority.clearHost(serverId);
     const remaining = this.hosts.filter((daemon) => daemon.serverId !== serverId);
     this.setHostsAndSync(remaining);
@@ -2896,8 +2914,62 @@ export class HostRuntimeStore {
         void invalidateCheckoutGitQueriesForServer(queryClient, serverId);
         invalidateServerDataQueriesAfterReconnect({ queryClient, serverId, priority: "deferred" });
         void queryClient.invalidateQueries({ queryKey: schedulesQueryBaseKey });
+        this.flushOfflineOutbox(serverId);
+        scheduleIdleThreadPrefetch({
+          serverId,
+          isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
+          isVisible: () => this.appVisible,
+          isDataSaver: () => readDataSaver(),
+          selectCandidates: (recentlyPrefetchedAt, now) => {
+            const session = useSessionStore.getState().sessions[serverId];
+            if (!session) return [];
+            const loadedTimelineAgentIds = new Set<string>();
+            for (const [agentId, items] of session.agentStreamTail) {
+              if (items.length > 0) loadedTimelineAgentIds.add(agentId);
+            }
+            for (const [agentId, items] of session.agentStreamHead) {
+              if (items.length > 0) loadedTimelineAgentIds.add(agentId);
+            }
+            return selectIdlePrefetchAgentIds({
+              serverId,
+              agents: session.agents,
+              pinnedWorkspaceOrder: useSidebarOrderStore.getState().pinnedWorkspaceOrder,
+              loadedTimelineAgentIds,
+              recentlyPrefetchedAt,
+              now,
+            });
+          },
+          prefetchAgent: async (agentId) => {
+            await this.fetchAgentTimeline(serverId, agentId, {
+              limit: IDLE_PREFETCH_TIMELINE_LIMIT,
+            });
+          },
+        });
       });
     }
+  }
+
+  flushOfflineOutbox(serverId: string): void {
+    const onlineClient = this.getSnapshot(serverId)?.client ?? null;
+    if (!onlineClient || this.getSnapshot(serverId)?.connectionStatus !== "online") return;
+    void flushOfflineOutboxForServer({
+      serverId,
+      client: onlineClient,
+      isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
+    });
+  }
+
+  scheduleOfflineOutboxRetry(serverId: string): void {
+    if (this.getSnapshot(serverId)?.connectionStatus !== "online") return;
+    scheduleOfflineOutboxRetry(serverId, () => {
+      const onlineClient = this.getSnapshot(serverId)?.client ?? null;
+      if (!onlineClient || this.getSnapshot(serverId)?.connectionStatus !== "online") return;
+      return flushOfflineOutboxForServer({
+        serverId,
+        client: onlineClient,
+        isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
+      });
+    });
   }
 
   applyAgentTurnLiveness(
@@ -3010,9 +3082,13 @@ export class HostRuntimeStore {
   }
 
   setAppVisible(visible: boolean): void {
+    this.appVisible = visible;
     // Keep normal reconnect backoff running while hidden, for as long as the OS
     // lets us execute. Foregrounding bypasses that backoff without closing healthy sockets.
     if (!visible) {
+      for (const serverId of this.controllers.keys()) {
+        cancelIdleThreadPrefetch(serverId);
+      }
       for (const controller of this.controllers.values()) {
         controller.notifyBackgrounded();
       }

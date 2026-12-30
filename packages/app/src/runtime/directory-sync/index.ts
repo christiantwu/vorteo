@@ -8,11 +8,13 @@ import { fetchAgentTimelineOnce } from "@/timeline/fetch-agent-timeline-once";
 import {
   normalizeProjectDescriptor,
   normalizeWorkspaceDescriptor,
+  selectAgentTimelineState,
   useSessionStore,
   type Agent,
   type ProjectDescriptor,
   type WorkspaceDescriptor,
 } from "@/stores/session-store";
+import { hotStartCache, type HotStartCaptureInput } from "@/runtime/hot-start-cache";
 import type { AgentDirectoryDelta } from "@/utils/agent-directory-sync";
 import { AgentDirectoryReplica, type AgentLifecycleToken } from "./agent-replica";
 import {
@@ -165,6 +167,9 @@ export class DirectorySync {
   private readonly abortSessionWaits = new Set<() => void>();
   private cacheLoad: Promise<void> | null = null;
   private cacheAccepted = false;
+  private hotStartApplied = false;
+  private readonly hotStartCapture: () => HotStartCaptureInput | null;
+  private focusedAgentUnsubscribe: (() => void) | null = null;
   private revision = 0;
   private workspaceRevision = 0;
   private readonly routeDemandIds = new Set<string>();
@@ -194,10 +199,27 @@ export class DirectorySync {
     },
     private readonly checkpoints?: DirectoryCheckpointStorage,
   ) {
-    const persist = (mutations: readonly DirectoryReplicaMutation[]) =>
+    const persist = (mutations: readonly DirectoryReplicaMutation[]) => {
       this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+      this.scheduleHotStartWrite();
+    };
     this.agents = new AgentDirectoryReplica(serverId, callbacks.onAgentStoppedRunning, persist);
     this.workspaces = new WorkspaceDirectoryReplica(serverId);
+    this.hotStartCapture = () => this.captureHotStartInput();
+    if (this.checkpoints) {
+      hotStartCache.registerHostCapture(this.serverId, this.hotStartCapture);
+      this.focusedAgentUnsubscribe = useSessionStore.subscribe(
+        (state) => state.sessions[this.serverId]?.focusedAgentId ?? null,
+        (focusedAgentId, previousFocusedAgentId) => {
+          if (focusedAgentId && focusedAgentId !== previousFocusedAgentId) {
+            this.scheduleHotStartWrite();
+          }
+        },
+      );
+      // Seed synchronously at construction time when the session already exists so first render
+      // paints cached workspaces, threads, open questions, and active timeline at t=0ms.
+      this.seedHotStartSync();
+    }
   }
 
   connectionChanged(connection: DirectoryConnection): boolean {
@@ -278,6 +300,9 @@ export class DirectorySync {
     this.flushAbortedTransactions();
     this.abortPendingSessionWaits();
     this.finishWorkspaceGenerationWait();
+    this.focusedAgentUnsubscribe?.();
+    this.focusedAgentUnsubscribe = null;
+    hotStartCache.unregisterHostCapture(this.serverId, this.hotStartCapture);
     this.scriptStatusDemand.clear();
     this.releaseSubscriptions();
     this.releaseScriptStatusEvents();
@@ -468,9 +493,98 @@ export class DirectorySync {
     this.workspaces.commitCachedWorkspace(cached.workspace, cached.project);
   }
 
+  private seedHotStartSync(): void {
+    if (this.hotStartApplied || this.cacheAccepted || !this.checkpoints) return;
+    const session = useSessionStore.getState().sessions[this.serverId];
+    if (!session) return;
+    this.hotStartApplied = true;
+    if (session.hasHydratedAgents && session.hasHydratedWorkspaces) return;
+    const snapshot = hotStartCache.readHostSync(this.serverId);
+    if (!snapshot) return;
+    if (!session.hasHydratedAgents && snapshot.agents.size > 0) {
+      this.agents.commitHotStart(snapshot.agents);
+    }
+    if (
+      !session.hasHydratedWorkspaces &&
+      (snapshot.workspaces.size > 0 || snapshot.projects.size > 0)
+    ) {
+      this.workspaces.commitHotStart({
+        workspaces: snapshot.workspaces,
+        projects: snapshot.projects,
+      });
+    }
+    if (snapshot.activeTimeline && snapshot.activeTimeline.items.length > 0) {
+      const latest = useSessionStore.getState().sessions[this.serverId];
+      const { agentId, items } = snapshot.activeTimeline;
+      const timelineState = selectAgentTimelineState(latest, agentId);
+      const hasHead = (latest?.agentStreamHead.get(agentId)?.length ?? 0) > 0;
+      if (timelineState.status === "cold" && !hasHead) {
+        useSessionStore.getState().applyAgentTimelineResponseState(this.serverId, agentId, {
+          items,
+          head: [],
+          range: null,
+          older: "none",
+          newer: false,
+          synchronized: false,
+          acknowledgedClientMessageIds: [],
+        });
+      }
+    }
+  }
+
+  private captureHotStartInput(): HotStartCaptureInput | null {
+    const session = useSessionStore.getState().sessions[this.serverId];
+    if (!session) return null;
+    let activeTimeline: HotStartCaptureInput["activeTimeline"] = null;
+    const candidateAgentId = session.focusedAgentId;
+    if (candidateAgentId) {
+      const tail = session.agentStreamTail.get(candidateAgentId) ?? [];
+      const head = session.agentStreamHead.get(candidateAgentId) ?? [];
+      const combined = head.length > 0 ? [...tail, ...head] : tail;
+      if (combined.length > 0) {
+        activeTimeline = { agentId: candidateAgentId, items: combined };
+      }
+    }
+    if (!activeTimeline && session.agentStreamTail.size > 0) {
+      let bestAgentId: string | null = null;
+      let bestActivity = -1;
+      for (const [agentId, tail] of session.agentStreamTail) {
+        if (tail.length === 0) continue;
+        const agent = session.agents.get(agentId);
+        if (agent?.archivedAt) continue;
+        const activity = agent?.lastActivityAt.getTime() ?? 0;
+        if (activity >= bestActivity) {
+          bestActivity = activity;
+          bestAgentId = agentId;
+        }
+      }
+      if (bestAgentId) {
+        const tail = session.agentStreamTail.get(bestAgentId) ?? [];
+        const head = session.agentStreamHead.get(bestAgentId) ?? [];
+        activeTimeline = {
+          agentId: bestAgentId,
+          items: head.length > 0 ? [...tail, ...head] : tail,
+        };
+      }
+    }
+    return {
+      workspaces: session.workspaces,
+      projects: session.projects,
+      agents: session.agents,
+      focusedAgentId: session.focusedAgentId,
+      activeTimeline,
+    };
+  }
+
+  private scheduleHotStartWrite(): void {
+    if (!this.checkpoints) return;
+    hotStartCache.scheduleWrite(this.serverId, this.hotStartCapture);
+  }
+
   private loadCachedDirectory(): Promise<void> {
     const checkpoints = this.checkpoints;
     if (!checkpoints) return Promise.resolve();
+    this.seedHotStartSync();
     this.cacheLoad ??= (async () => {
       const revision = this.revision;
       const cached = await checkpoints.readDirectory(this.serverId);
@@ -754,6 +868,7 @@ export class DirectorySync {
       ...this.workspaces.snapshot(),
       checkpoint: this.cursors,
     });
+    this.scheduleHotStartWrite();
     if (this.getOnlineConnection()) await this.connectWorkspaceLabels();
   }
 
@@ -770,6 +885,7 @@ export class DirectorySync {
   acceptWorkspaces(workspaces: readonly WorkspaceDescriptor[]): void {
     const mutations = this.workspaces.acceptWorkspaces(workspaces);
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+    if (mutations.length > 0) this.scheduleHotStartWrite();
   }
 
   archiveAgent(agentId: string, archivedAt: string): void {
@@ -783,11 +899,13 @@ export class DirectorySync {
   acceptProject(project: ProjectDescriptor): void {
     const mutations = this.workspaces.acceptProject(project);
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+    if (mutations.length > 0) this.scheduleHotStartWrite();
   }
 
   removeWorkspace(workspaceId: string): void {
     const mutations = this.workspaces.removeWorkspaceSnapshot(workspaceId);
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+    if (mutations.length > 0) this.scheduleHotStartWrite();
   }
 
   markWorkspacesHydrated(hydrated: boolean): void {
@@ -1168,6 +1286,7 @@ export class DirectorySync {
   private applyWorkspaceDelta(delta: WorkspaceDirectoryDelta): void {
     const mutations = this.workspaces.applyDelta(delta);
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+    if (mutations.length > 0) this.scheduleHotStartWrite();
   }
 
   private persistWorkspaceChanges(
@@ -1189,6 +1308,7 @@ export class DirectorySync {
       else if (previous.projects.has(id)) mutations.push({ kind: "project", type: "delete", id });
     }
     this.checkpoints?.commitDirectoryMutations(this.serverId, mutations);
+    if (mutations.length > 0) this.scheduleHotStartWrite();
   }
 
   private recordAgentSync(
