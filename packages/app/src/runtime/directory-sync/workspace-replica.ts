@@ -74,12 +74,21 @@ export class WorkspaceDirectoryReplica {
     }
   }
 
+  /**
+   * Returns which directories still show rows that only the startup copy listed. The saved
+   * checkpoint does not describe those rows, so the caller must ask the Host for a full list.
+   */
   commitCached(input: {
     workspaces: Map<string, WorkspaceDescriptor>;
     projects: Map<string, ProjectDescriptor>;
-  }): void {
+  }): { workspaces: boolean; projects: boolean } {
     // Only a live snapshot can confirm an empty directory.
-    if (input.workspaces.size === 0 && input.projects.size === 0) return;
+    if (input.workspaces.size === 0 && input.projects.size === 0) {
+      return {
+        workspaces: this.hotStartWorkspaceIds.size > 0,
+        projects: this.hotStartProjectIds.size > 0,
+      };
+    }
     const nextWorkspaces = new Map<string, WorkspaceDescriptor>();
     for (const [id, workspace] of input.workspaces) {
       if (this.liveRemovedWorkspaceIds.has(id)) continue;
@@ -101,6 +110,10 @@ export class WorkspaceDirectoryReplica {
       if (incomingProjectsNonEmpty && this.hotStartProjectIds.has(id)) continue;
       nextProjects.set(id, project);
     }
+    const startupOnly = {
+      workspaces: !incomingWorkspacesNonEmpty && this.hotStartWorkspaceIds.size > 0,
+      projects: !incomingProjectsNonEmpty && this.hotStartProjectIds.size > 0,
+    };
     this.hotStartWorkspaceIds.clear();
     this.hotStartProjectIds.clear();
     this.liveRemovedWorkspaceIds.clear();
@@ -110,6 +123,7 @@ export class WorkspaceDirectoryReplica {
       projects: nextProjects,
     });
     useSessionStore.getState().setHasWorkspaceDirectorySnapshot(this.serverId, true);
+    return startupOnly;
   }
 
   commitCachedWorkspace(

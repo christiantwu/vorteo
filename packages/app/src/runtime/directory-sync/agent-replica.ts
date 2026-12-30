@@ -84,17 +84,20 @@ export class AgentDirectoryReplica {
     }
   }
 
-  commitCached(agents: Map<string, Agent>): void {
+  /** Returns whether threads that only the startup copy listed are still shown. */
+  commitCached(agents: Map<string, Agent>): boolean {
     const merged = this.storeProjection.commitCached(agents, {
       replaceableIds: this.hotStartIds,
       excludedIds: this.liveRemovedIds,
     });
+    const startupOnly = [...this.hotStartIds].some((id) => merged.has(id) && !agents.has(id));
     this.hotStartIds.clear();
     this.liveRemovedIds.clear();
     this.members.clear();
     for (const agentId of merged.keys()) {
       this.members.add(agentId);
     }
+    return startupOnly;
   }
 
   commitCachedAgent(token: AgentLifecycleToken, agent: Agent): boolean {

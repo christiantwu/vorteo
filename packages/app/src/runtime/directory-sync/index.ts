@@ -590,12 +590,21 @@ export class DirectorySync {
       const cached = await checkpoints.readDirectory(this.serverId);
       if (this.cacheAccepted) return;
       if (!useSessionStore.getState().sessions[this.serverId]) return;
-      this.agents.commitCached(cached.agents);
-      this.workspaces.commitCached(cached);
+      const startupOnly = {
+        agents: this.agents.commitCached(cached.agents),
+        ...this.workspaces.commitCached(cached),
+      };
       if (cached.staleAgentIds?.length) {
         for (const agentId of cached.staleAgentIds) this.staleCachedAgentIds.add(agentId);
       }
-      if (this.revision === revision) this.cursors = cached.checkpoint ?? {};
+      if (this.revision === revision) {
+        // A row archived just before the app closed can remain in the startup copy after the saved
+        // checkpoint moved past it. Changes since then would never remove it; a full list does.
+        this.cursors = { ...cached.checkpoint };
+        if (startupOnly.agents) delete this.cursors.agents;
+        if (startupOnly.workspaces) delete this.cursors.workspaces;
+        if (startupOnly.projects) delete this.cursors.projects;
+      }
       this.cacheAccepted = true;
     })();
     return this.cacheLoad;
