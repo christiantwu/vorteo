@@ -113,6 +113,7 @@ import {
 } from "@/timeline/viewed-timeline-sync";
 import { projectIconCache } from "@/projects/icon-cache";
 import { createPerformanceTrace } from "@/performance/native-trace";
+import { clearCachedMedia } from "@/web-push/browser";
 import { revokePushNotifications } from "@/push-notifications";
 import { getDeviceDictationRecordingStore } from "@/dictation/device-recording-store";
 import { createAppWebSocketFactory } from "./websocket-factory";
@@ -1630,6 +1631,11 @@ export class HostRuntimeController {
           : {}),
       });
       if (authFailure) {
+        try {
+          await clearCachedMedia();
+        } catch {
+          /* Best-effort media cache purge on sign-out/auth rejection. */
+        }
         const probes = new Map(this.snapshot.probeByConnectionId);
         probes.set(connection.id, { status: "unavailable", latencyMs: null });
         this.updateSnapshot({ probeByConnectionId: probes });

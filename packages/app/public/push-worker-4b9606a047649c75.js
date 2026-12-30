@@ -402,18 +402,31 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+async function clearMediaCache() {
+  recentMedia.clear();
+  await caches.delete(MEDIA_CACHE_NAME).catch(() => undefined);
+}
+
 self.addEventListener("message", (event) => {
   if (event.data && event.data.type === "vorteo:bypass-shell-once") {
     bypassShellOnce = true;
+    return;
+  }
+  if (event.data && event.data.type === "vorteo:clear-media-cache") {
+    event.waitUntil(clearMediaCache());
   }
 });
 
 self.addEventListener("fetch", (event) => {
   const { request } = event;
-  if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (isLocalDevHostname(url.hostname)) return;
+  if (request.method === "POST" && url.pathname === "/auth/sign-out") {
+    event.waitUntil(clearMediaCache());
+    return;
+  }
+  if (request.method !== "GET") return;
 
   if (request.mode === "navigate" && isShellNavigablePath(url.pathname)) {
     event.respondWith(handleNavigate(event, url));

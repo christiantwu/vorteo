@@ -2,7 +2,7 @@ import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { getIsElectron, isWeb } from "@/constants/platform";
 
 /** Served from `public/`; the name is a hash of the file, checked by browser.test.ts. */
-export const WEB_PUSH_WORKER_URL = "/push-worker-b9698a3a3fc2dd18.js";
+export const WEB_PUSH_WORKER_URL = "/push-worker-4b9606a047649c75.js";
 const QUESTION_TAG_PREFIX = "question:";
 
 /**
@@ -144,6 +144,23 @@ export async function syncWebPush(client: WebPushClient): Promise<void> {
   if (workerUrl && new URL(workerUrl).pathname !== WEB_PUSH_WORKER_URL)
     await navigator.serviceWorker.register(WEB_PUSH_WORKER_URL, { scope: "/" });
   await client.subscribeWebPush(toWire(subscription));
+}
+
+/** Clears cached question and preview images on Host removal or sign-out. */
+export async function clearCachedMedia(): Promise<void> {
+  if (!isWeb || getIsElectron()) return;
+  if (typeof caches !== "undefined") {
+    await caches.delete("vorteo-media-v1").catch(() => {});
+  }
+  if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+    try {
+      navigator.serviceWorker.controller?.postMessage({ type: "vorteo:clear-media-cache" });
+      const registration = await navigator.serviceWorker.getRegistration("/");
+      registration?.active?.postMessage({ type: "vorteo:clear-media-cache" });
+    } catch {
+      /* Cache Storage was already deleted directly above when available. */
+    }
+  }
 }
 
 /** Clears question notifications once the app is on screen, where the questions are listed. */

@@ -106,7 +106,11 @@ describe("app-shell service worker upgrade safety", () => {
     return `<!doctype html><html><head>${styleTag}</head><body><div id="root"></div>${safeMarker}<script src="/_expo/static/js/web/${state.version}.js" defer></script></body></html>`;
   }
 
-  function serveResource(url: URL, res: ServerResponse) {
+  function serveResource(url: URL, res: ServerResponse, method?: string) {
+    if (method === "POST" && url.pathname === "/auth/sign-out") {
+      res.writeHead(204).end();
+      return true;
+    }
     if (url.pathname === "/moved" || (url.pathname === "/" && state.redirectRoot)) {
       res.writeHead(302, { location: "/settings" }).end();
       return true;
@@ -145,7 +149,7 @@ describe("app-shell service worker upgrade safety", () => {
         return;
       }
 
-      if (serveResource(url, res)) return;
+      if (serveResource(url, res, req.method)) return;
 
       const interfaceChoice = url.searchParams.get("interface");
       if (interfaceChoice === "safe" || interfaceChoice === "live") {
@@ -490,6 +494,49 @@ describe("app-shell service worker upgrade safety", () => {
 
       await context.close();
     } finally {
+      await browser.close();
+    }
+  }, 30_000);
+
+  test("clears cached question and preview media on clear-media-cache message and POST /auth/sign-out", async () => {
+    state = { ...initialState };
+    const mediaPaths = [
+      "/api/previews/question-media/fixture_secret_img_1",
+      "/api/previews/thumb/fixture_secret_img_2",
+    ];
+    for (const path of mediaPaths) resources.set(path, "image/png");
+
+    const browser = await chromium.launch();
+    try {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await registerWorker(page);
+
+      expect(await fetchTypes(page, mediaPaths)).toEqual(["image/png", "image/png"]);
+      await expect.poll(() => cachedResources(page, mediaPaths)).toEqual([true, true]);
+
+      // Clearing via worker message (Host removal / auth failure) purges vorteo-media-v1.
+      await page.evaluate(() => {
+        navigator.serviceWorker.controller?.postMessage({ type: "vorteo:clear-media-cache" });
+      });
+      await expect.poll(() => cachedResources(page, mediaPaths)).toEqual([false, false]);
+      await context.setOffline(true);
+      expect(await fetchTypes(page, mediaPaths)).toEqual([null, null]);
+
+      // Re-populate while online, then POST /auth/sign-out also purges vorteo-media-v1.
+      await context.setOffline(false);
+      expect(await fetchTypes(page, mediaPaths)).toEqual(["image/png", "image/png"]);
+      await expect.poll(() => cachedResources(page, mediaPaths)).toEqual([true, true]);
+      await page.evaluate(async () => {
+        await fetch("/auth/sign-out", { method: "POST" });
+      });
+      await expect.poll(() => cachedResources(page, mediaPaths)).toEqual([false, false]);
+      await context.setOffline(true);
+      expect(await fetchTypes(page, mediaPaths)).toEqual([null, null]);
+
+      await context.close();
+    } finally {
+      resources.clear();
       await browser.close();
     }
   }, 30_000);
