@@ -1,4 +1,4 @@
-import { Fragment, useCallback, type ReactNode } from "react";
+import { Fragment, useCallback, useId, useLayoutEffect, type ReactNode } from "react";
 import { Pressable, Text, View, type PressableStateCallbackType } from "react-native";
 import { useTranslation } from "react-i18next";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -14,6 +14,7 @@ import { groupHoverStyle, hoverGroup, hoverStyle } from "@/styles/hover";
 import { LIST_ROW_TOUCH_ACTION_SIZE } from "@/styles/list-row-metrics";
 import { useVortonTouch } from "@/vorton-touch";
 import { useSidebarFocus } from "./context";
+import { reportThreadHeadingFocus, type ThreadHeadingMenuState } from "./heading-focus-store";
 import type { SidebarFocusCrumb, SidebarFocusTarget } from "./model";
 
 const ThemedChevronRight = withUnistyles(ChevronRight);
@@ -75,27 +76,54 @@ function Crumb({
 }
 
 /**
- * The path from Top / All projects to the focused item, kept strictly on one row with an
- * unindented home glyph and a single trailing ⋮ menu on the right.
+ * The path from Top / All projects to the focused item. On standard themes (unless rendered
+ * standalone), publishes the trail into `ThreadSectionHeading` so `Threads` itself serves as the
+ * root crumb with `>` immediately after it and no separate `Top` row. On Strata (docked), keeps
+ * its own single-row breadcrumb with an unindented home glyph and trailing ⋮ menu.
  */
 export function SidebarFocusBreadcrumb({
   trail,
   actions,
+  renderActions,
+  standalone = false,
 }: {
   trail: readonly SidebarFocusCrumb[];
   /** Single trailing actions menu (⋮), which includes New thread (+). */
   actions?: ReactNode;
+  /** Controlled actions renderer so the merged Threads heading keeps ⋮ visible while open. */
+  renderActions?: (menuState: ThreadHeadingMenuState) => ReactNode;
+  /** Force standalone rendering (used by docked themes and isolated breadcrumb tests). */
+  standalone?: boolean;
 }) {
   const { t } = useTranslation();
   const controller = useSidebarFocus();
   const touch = useVortonTouch();
   const docked = useIsDockedChrome();
+  const reporterId = useId();
   const last = trail[trail.length - 1];
   const density = useSidebarRowDensity();
+  const mergedIntoHeading = !docked && !standalone;
 
-  if (!controller || !last) return null;
+  useLayoutEffect(() => {
+    if (!mergedIntoHeading || !controller || !last) {
+      reportThreadHeadingFocus(reporterId, null);
+      return;
+    }
+    reportThreadHeadingFocus(reporterId, {
+      trail,
+      focusOn: controller.focusOn,
+      actions,
+      renderActions,
+    });
+    return () => reportThreadHeadingFocus(reporterId, null);
+  }, [actions, controller, last, mergedIntoHeading, renderActions, reporterId, trail]);
+
+  if (!controller || !last || mergedIntoHeading) return null;
+  const resolvedActions = renderActions
+    ? renderActions({ open: false, onOpenChange: NOOP })
+    : actions;
   const ancestors = trail.slice(0, -1);
-  const fillActions = !touch && !docked && Boolean(actions);
+  const fillActions = !touch && !docked && Boolean(resolvedActions);
   return (
     <View
       role="navigation"
@@ -127,21 +155,23 @@ export function SidebarFocusBreadcrumb({
           {last.label}
         </Text>
       </View>
-      {actions ? (
+      {resolvedActions ? (
         <View
           style={[styles.actions, fillActions && styles.actionsFullHeight]}
           testID="sidebar-focus-actions"
         >
           {fillActions ? (
-            <SidebarRowFullHeightActions>{actions}</SidebarRowFullHeightActions>
+            <SidebarRowFullHeightActions>{resolvedActions}</SidebarRowFullHeightActions>
           ) : (
-            actions
+            resolvedActions
           )}
         </View>
       ) : null}
     </View>
   );
 }
+
+const NOOP = () => {};
 
 const styles = StyleSheet.create((theme) => ({
   // Always flush at level 0 (never indented), keeping the home glyph on the unindented rail.

@@ -1632,6 +1632,8 @@ export interface AgentMetricsSnapshot {
   timelineStats: {
     totalItems: number;
     maxItemsPerAgent: number;
+    closedRetainedAgents?: number;
+    closedRetainedItems?: number;
   };
 }
 
@@ -6180,11 +6182,16 @@ export class AgentManager {
         continue;
       }
 
-      const len = this.timelineStore.getItems(agent.id).length;
+      const len = this.timelineStore.getRowCount(agent.id);
       totalItems += len;
       if (len > maxItemsPerAgent) {
         maxItemsPerAgent = len;
       }
+    }
+
+    let closedRetainedItems = 0;
+    for (const closedId of this.completeRetainedTimelines) {
+      closedRetainedItems += this.timelineStore.getRowCount(closedId);
     }
 
     return {
@@ -6195,6 +6202,8 @@ export class AgentManager {
       timelineStats: {
         totalItems,
         maxItemsPerAgent,
+        closedRetainedAgents: this.completeRetainedTimelines.size,
+        closedRetainedItems,
       },
     };
   }

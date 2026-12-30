@@ -8,6 +8,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1124,9 +1125,12 @@ test("pruneLabReleases with real readSessionHostRelease keeps live releases, fai
     "lab-20261228T030000Z-33333333",
     "lab-20261228T040000Z-44444444",
     "lab-20261228T050000Z-55555555",
-  ].map((name) => {
+  ].map((name, index) => {
     const dir = path.join(releasesDir, name);
     mkdirSync(dir, { recursive: true });
+    // Pruning goes by age, and folders made in the same instant would tie.
+    const builtAt = new Date(Date.UTC(2026, 11, 28, index + 1));
+    utimesSync(dir, builtAt, builtAt);
     return realpathSync(dir);
   });
   const home = path.join(directory, "host-home");

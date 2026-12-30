@@ -13,6 +13,7 @@ import {
   type ExpandedQuestionEntry,
 } from "./expanded-modal";
 import { collectGlobalAnsweredQuestions } from "./global-model";
+import { useQuestionsReadStore } from "./read-store";
 
 vi.mock("expo-router", () => ({
   usePathname: () => "/",
@@ -1007,6 +1008,66 @@ describe("ExpandedOpenQuestionsWorkspace symmetric Postponed and Answered accord
           triggerRect.top + triggerRect.height / 2 - (searchRect.top + searchRect.height / 2),
         ),
       ).toBeLessThan(12);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("renders the intelligent count bubble icon in the modal header and marks waiting questions read on open", async () => {
+    await page.viewport(1280, 900);
+    useQuestionsReadStore.setState({ entries: {} });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsModal
+              visible
+              onClose={NOOP}
+              title="All open questions"
+              compactTitle="All questions"
+              entries={[makeEntry(WAITING_QUESTION), makeEntry(POSTPONED_QUESTION)]}
+              testID="bubble-header-modal"
+            />
+          </QueryClientProvider>,
+        );
+      });
+
+      const bubbleCount = document.body.querySelector(
+        '[data-testid="bubble-header-modal-icon-count"]',
+      );
+      expect(bubbleCount?.textContent).toBe("1");
+      // Opening the modal marks active waiting entries read while leaving postponed entries untouched.
+      expect(useQuestionsReadStore.getState().entries["srv-1:agent-1:q-waiting-1"]?.stamp).toBe(
+        WAITING_QUESTION.askedAt,
+      );
+      expect(
+        useQuestionsReadStore.getState().entries["srv-1:agent-1:q-postponed-1"],
+      ).toBeUndefined();
+
+      // Zero waiting entries switches the modal header icon to the answered checkmark icon.
+      act(() => {
+        root.render(
+          <QueryClientProvider client={new QueryClient()}>
+            <ExpandedOpenQuestionsModal
+              visible
+              onClose={NOOP}
+              title="All open questions"
+              compactTitle="All questions"
+              entries={[makeEntry(POSTPONED_QUESTION)]}
+              testID="bubble-header-modal"
+            />
+          </QueryClientProvider>,
+        );
+      });
+      expect(
+        document.body.querySelector('[data-testid="bubble-header-modal-icon-count"]'),
+      ).toBeNull();
+      expect(
+        document.body.querySelector('[data-testid="task-card-icon-questionsAnswered"]'),
+      ).not.toBeNull();
     } finally {
       act(() => root.unmount());
     }

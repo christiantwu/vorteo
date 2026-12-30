@@ -519,29 +519,42 @@ function FolderSidebarRows({
   );
 }
 
-function buildFocusBreadcrumb(input: {
+function FolderFocusBreadcrumb({
+  focus,
+  folderMenuFacts,
+  renderFolderMenu,
+}: {
   focus: Pick<FolderFocus<FolderSidebarThread>, "trail" | "folder">;
   folderMenuFacts: (folderId: string) => FolderMenuFacts;
   renderFolderMenu?: FolderSidebarRenderers["renderFolderMenu"];
-}): ReactNode {
-  const { focus, folderMenuFacts, renderFolderMenu } = input;
-  if (focus.trail === null) return null;
+}) {
   const focused = focus.folder;
-  return (
-    <SidebarFocusBreadcrumb
-      trail={focus.trail}
-      actions={
-        focused
-          ? renderFolderMenu?.({
+  const renderActions = useCallback(
+    (menuState: { open: boolean; onOpenChange: (open: boolean) => void }) =>
+      focused && renderFolderMenu
+        ? renderFolderMenu(
+            {
               folder: focused.folder,
               pinned: focused.pinned,
               collapsed: focused.collapsed,
               hasChildren: focused.children.length > 0,
               includeNewThread: true,
               ...folderMenuFacts(focused.folder.id),
-            })
-          : undefined
-      }
+            },
+            {
+              open: menuState.open,
+              anchorRect: null,
+              onOpenChange: menuState.onOpenChange,
+            },
+          )
+        : null,
+    [focused, folderMenuFacts, renderFolderMenu],
+  );
+  if (focus.trail === null) return null;
+  return (
+    <SidebarFocusBreadcrumb
+      trail={focus.trail}
+      renderActions={focused && renderFolderMenu ? renderActions : undefined}
     />
   );
 }
@@ -569,6 +582,15 @@ function useFocusedArea({
     }),
     [folder, target, thread, workspaceEntries],
   );
+}
+
+function buildFocusBreadcrumb(input: {
+  focus: Pick<FolderFocus<FolderSidebarThread>, "trail" | "folder">;
+  folderMenuFacts: (folderId: string) => FolderMenuFacts;
+  renderFolderMenu?: FolderSidebarRenderers["renderFolderMenu"];
+}): ReactNode {
+  if (input.focus.trail === null) return null;
+  return <FolderFocusBreadcrumb {...input} />;
 }
 
 /**

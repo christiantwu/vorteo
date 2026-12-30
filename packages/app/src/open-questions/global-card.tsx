@@ -27,7 +27,9 @@ import { isNative, isWeb } from "@/constants/platform";
 import { selectPendingArchiveAgentIds, usePendingArchiveState } from "@/hooks/use-archive-agent";
 import { useReportActionError } from "@/hooks/use-action-error";
 import { hostSupportsEffectiveFeature } from "@/runtime/host-features";
-import { useHosts } from "@/runtime/host-runtime";
+import { OfflineQuestionOutboxBanner } from "@/offline-outbox/outbox-banner";
+import { useOfflineOutboxStore } from "@/offline-outbox/store";
+import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
 import { useShallow } from "zustand/shallow";
 import { usePanelStore } from "@/stores/panel-store";
 import { SUPPORTING_CARD_DEFAULTS } from "@/stores/panel-store/state";
@@ -85,6 +87,13 @@ import {
   postponedCountLabel,
 } from "./postponed-ui";
 import { usePromptRows, type PromptRow } from "./prompt-rows";
+import {
+  countUnreadQuestions,
+  globalListMemberReadMark,
+  markQuestionsRead,
+  useQuestionsReadStore,
+  type ReadQuestionMark,
+} from "./read-store";
 import { onGlobalQuestionsExpanded, onGoToThreadFromGlobal } from "./single-slot";
 import { isSystemFaultRow, systemRowLine, type SystemRow } from "./system-rows";
 import { useOpenSystemRow, useSystemRows } from "./use-system-rows";
@@ -329,21 +338,31 @@ function ModalQuestionContext({
 }
 
 const NOOP_NAVIGATE = () => {};
+const flushServerOfflineOutbox = (targetServerId: string) => {
+  getHostRuntimeStore().flushOfflineOutbox(targetServerId);
+};
 
-/** Compact open-question count and attention state for the minimized sidebar rail icon. */
+/** Compact open-question count and unread attention state for the minimized sidebar rail and toolbars. */
 export function useGlobalQuestionsSummary(): {
   count: number;
+  unreadCount: number;
   fault: boolean;
   postponed: number;
-  state: "error" | "warning" | null;
+  state: "error" | "success" | null;
 } {
   const threads = useThreadQuestions();
   const approvals = useThreadApprovals();
-  const { count, fault, postponed } = useGlobalQuestionList(threads, approvals, NOOP_NAVIGATE);
-  let state: "error" | "warning" | null = null;
+  const readEntries = useQuestionsReadStore((state) => state.entries);
+  const { list, count, fault, postponed } = useGlobalQuestionList(
+    threads,
+    approvals,
+    NOOP_NAVIGATE,
+  );
+  const unreadCount = useMemo(() => countUnreadQuestions(readEntries, list), [list, readEntries]);
+  let state: "error" | "success" | null = null;
   if (fault) state = "error";
-  else if (count > 0) state = "warning";
-  return { count, fault, postponed, state };
+  else if (unreadCount > 0) state = "success";
+  return { count, unreadCount, fault, postponed, state };
 }
 
 /**
@@ -812,6 +831,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
   const isCompact = useIsCompactFormFactor();
   const docked = useIsDockedChrome();
   const touch = useVortonTouch();
+  const readEntries = useQuestionsReadStore((state) => state.entries);
   const globalExpanded = usePanelStore(
     (state) =>
       state.supportingCardExpanded.globalQuestions ?? SUPPORTING_CARD_DEFAULTS.globalQuestions,
@@ -825,6 +845,16 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
       onGlobalQuestionsExpanded({ isCompact });
     }
   }, [globalExpanded, isCompact]);
+  // Expanding the inline global list (Strata) shows the waiting questions, marking them read.
+  useEffect(() => {
+    if (!docked || !globalExpanded) return;
+    const marks: ReadQuestionMark[] = [];
+    for (const member of list) {
+      const mark = globalListMemberReadMark(member);
+      if (mark) marks.push(mark);
+    }
+    markQuestionsRead(marks);
+  }, [docked, globalExpanded, list]);
   const hasMembers = list.length > 0;
   const active = list.filter((member) => !isPostponedMember(member));
   const openNext = next?.open;
@@ -846,9 +876,10 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
   useEffect(() => {
     if (!hasMembers) setModal(null);
   }, [hasMembers]);
-  let gridState: "error" | "warning" | null = null;
+  const unreadCount = useMemo(() => countUnreadQuestions(readEntries, list), [list, readEntries]);
+  let gridState: "error" | "success" | null = null;
   if (fault) gridState = "error";
-  else if (count > 0) gridState = "warning";
+  else if (unreadCount > 0) gridState = "success";
   const leadingIcon = useMemo(() => {
     if (docked) return HEADING_ICON;
     if (count <= 0) return ANSWERED_ICON;
@@ -862,7 +893,13 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
       />
     );
   }, [count, docked, gridState]);
-  if (!hasMembers) return null;
+  const hasOfflineAnswers = useOfflineOutboxStore((state) =>
+    state.entries.some((entry) => entry.kind === "question_answer"),
+  );
+  if (!hasMembers && !hasOfflineAnswers) return null;
+  if (!hasMembers && hasOfflineAnswers) {
+    return <OfflineQuestionOutboxBanner onRetry={flushServerOfflineOutbox} />;
+  }
   return (
     <>
       <GlobalCard
@@ -880,6 +917,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
         gridState={gridState}
         testID="global-open-questions-card"
       >
+        <OfflineQuestionOutboxBanner onRetry={flushServerOfflineOutbox} />
         {active.map((member) => (
           <ActiveMemberRow
             key={member.key}

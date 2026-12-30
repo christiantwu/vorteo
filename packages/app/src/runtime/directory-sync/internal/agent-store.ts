@@ -55,9 +55,27 @@ export class AgentStoreProjection {
     return session?.agents.get(agentId) ?? session?.agentDetails.get(agentId);
   }
 
-  commitCached(agents: Map<string, Agent>): Map<string, Agent> {
-    const merged = new Map(agents);
-    for (const [agentId, agent] of this.snapshot()) merged.set(agentId, agent);
+  commitCached(
+    agents: Map<string, Agent>,
+    options?: {
+      replaceableIds?: ReadonlySet<string>;
+      excludedIds?: ReadonlySet<string>;
+    },
+  ): Map<string, Agent> {
+    const merged = new Map<string, Agent>();
+    const excluded = options?.excludedIds;
+    for (const [agentId, agent] of agents) {
+      if (excluded?.has(agentId)) continue;
+      merged.set(agentId, agent);
+    }
+    const replaceable = options?.replaceableIds;
+    const incomingNonEmpty = merged.size > 0;
+    for (const [agentId, agent] of this.snapshot()) {
+      // Allow a fuller IndexedDB baseline to replace/enrich hot-start-only entries that no live
+      // update has touched, while always preserving live entries.
+      if (incomingNonEmpty && replaceable?.has(agentId)) continue;
+      merged.set(agentId, agent);
+    }
     for (const agent of merged.values()) this.publishActivity(agent);
     const store = useSessionStore.getState();
     store.setAgents(this.serverId, merged);
