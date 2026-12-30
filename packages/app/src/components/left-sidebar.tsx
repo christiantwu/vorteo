@@ -80,6 +80,7 @@ import {
   type RefObject,
 } from "react";
 import {
+  Animated as RNAnimated,
   Pressable,
   type LayoutChangeEvent,
   StyleSheet as RNStyleSheet,
@@ -705,7 +706,9 @@ function sidebarNavigationVisibility(input: {
     return {
       showNew: false,
       showScrollToTop: false,
+      scrollToTopFits: false,
       showQuestions: false,
+      questionsFits: false,
       ...dockedNavigationVisibility(input),
     };
   }
@@ -719,7 +722,9 @@ function sidebarNavigationVisibility(input: {
   return {
     showNew: !input.rail && floatingFit.showNew,
     showScrollToTop: !input.rail && floatingFit.showScrollToTop,
+    scrollToTopFits: !input.rail && input.fit >= 1,
     showQuestions: !input.rail && floatingFit.showQuestions,
+    questionsFits: !input.rail && input.fit >= 2,
     searchLeads: !input.rail,
     showHistory: input.rail,
     showSchedules: input.rail,
@@ -1027,15 +1032,112 @@ function RailExpandButton({ onExpand, theme }: { onExpand: () => void; theme: Si
   );
 }
 
+const TOOLBAR_SCROLL_FADE_MS = 180;
+const SCROLLED_FADE_WEB_STYLE = inlineUnistylesStyle({
+  transitionProperty: "opacity",
+  transitionDuration: `${TOOLBAR_SCROLL_FADE_MS}ms`,
+  transitionTimingFunction: "ease-out",
+} as unknown as Record<string, unknown>);
+
 /**
- * Returns a scrolled floating sidebar to its top; null while already at the top or docked.
+ * Smoothly fades scrolled-only toolbar buttons (Scroll to top, Questions) in on scroll and back
+ * out at the top. Drops immediately when `fits` is false so narrow sidebars never overlap.
  */
-function useScrollToTopButton(floating: boolean, theme: SidebarTheme) {
-  const scrolled = useSidebarScrollTop((state) => state.scrolled);
+function ScrolledToolbarFadeSlot({
+  fits,
+  shown,
+  testID,
+  children,
+}: {
+  fits: boolean;
+  shown: boolean;
+  testID?: string;
+  children: ReactNode;
+}) {
+  const [mounted, setMounted] = useState(fits && shown);
+  const [revealed, setRevealed] = useState(false);
+  const opacityRef = useRef<RNAnimated.Value | null>(null);
+  if (opacityRef.current === null) opacityRef.current = new RNAnimated.Value(0);
+  const opacity = opacityRef.current;
+
+  useEffect(() => {
+    if (!fits) {
+      setRevealed(false);
+      setMounted(false);
+      opacity.setValue(0);
+      return;
+    }
+    if (shown) {
+      setMounted(true);
+      if (isWeb) {
+        let innerFrame = 0;
+        const outerFrame = requestAnimationFrame(() => {
+          innerFrame = requestAnimationFrame(() => setRevealed(true));
+        });
+        return () => {
+          cancelAnimationFrame(outerFrame);
+          if (innerFrame) cancelAnimationFrame(innerFrame);
+        };
+      }
+      RNAnimated.timing(opacity, {
+        toValue: 1,
+        duration: TOOLBAR_SCROLL_FADE_MS,
+        useNativeDriver: true,
+      }).start();
+      return;
+    }
+    if (!mounted) return;
+    if (isWeb) {
+      setRevealed(false);
+      const timer = setTimeout(() => setMounted(false), TOOLBAR_SCROLL_FADE_MS);
+      return () => clearTimeout(timer);
+    }
+    RNAnimated.timing(opacity, {
+      toValue: 0,
+      duration: TOOLBAR_SCROLL_FADE_MS,
+      useNativeDriver: true,
+    }).start(({ finished }) => {
+      if (finished) setMounted(false);
+    });
+  }, [fits, mounted, opacity, shown]);
+
+  if (!fits || !mounted) return null;
+  if (isWeb) {
+    return (
+      <View
+        testID={testID}
+        pointerEvents={shown ? "auto" : "none"}
+        aria-hidden={!shown || undefined}
+        style={[
+          styles.scrolledFadeSlot,
+          SCROLLED_FADE_WEB_STYLE,
+          revealed ? styles.scrolledFadeVisible : styles.scrolledFadeHidden,
+        ]}
+      >
+        {children}
+      </View>
+    );
+  }
+  return (
+    <RNAnimated.View
+      testID={testID}
+      pointerEvents={shown ? "auto" : "none"}
+      style={[styles.scrolledFadeSlot, { opacity }]}
+    >
+      {children}
+    </RNAnimated.View>
+  );
+}
+
+/**
+ * Returns a scrolled floating sidebar to its top; fades in on scroll and drops cleanly when narrow.
+ */
+function useScrollToTopButton(fits: boolean, scrolled: boolean, theme: SidebarTheme) {
   const scrollToTop = useSidebarScrollTop((state) => state.scrollToTop);
-  return useMemo(
+  const shown = scrolled && Boolean(scrollToTop);
+  const button = useMemo(
     () =>
-      floating && scrolled && scrollToTop ? (
+      scrollToTop ? (
         <FooterIconButton
           icon={ChevronsUp}
           onPress={scrollToTop}
@@ -1044,7 +1146,16 @@ function useScrollToTopButton(floating: boolean, theme: SidebarTheme) {
           theme={theme}
         />
       ) : null,
-    [floating, scrollToTop, scrolled, theme],
+    [scrollToTop, theme],
+  );
+  return (
+    <ScrolledToolbarFadeSlot
+      fits={fits && Boolean(scrollToTop)}
+      shown={shown}
+      testID="sidebar-scroll-to-top-fade"
+    >
+      {button}
+    </ScrolledToolbarFadeSlot>
   );
 }
 
@@ -1058,10 +1169,9 @@ function formatToolbarQuestionsLabel(count: number, postponed: number, fault: bo
 
 /**
  * Keeps Questions one click away in the top toolbar once a floating sidebar scrolls down,
- * replacing the old second-layer sticky shortcut bar without hiding or scrolling the list.
+ * fading in smoothly without hiding or scrolling the list.
  */
-function useToolbarQuestionsButton(floating: boolean, theme: SidebarTheme) {
-  const scrolled = useSidebarScrollTop((state) => state.scrolled);
+function useToolbarQuestionsButton(fits: boolean, scrolled: boolean, theme: SidebarTheme) {
   const questions = useGlobalQuestionsSummary();
   const active = useQuestionFocusRequest((state) => state.open);
   const isCompact = useIsCompactFormFactor();
@@ -1086,21 +1196,25 @@ function useToolbarQuestionsButton(floating: boolean, theme: SidebarTheme) {
       />
     );
   }, [iconColor, iconSize, questions.count]);
-  return useMemo(
-    () =>
-      floating && scrolled ? (
-        <FooterIconButton
-          icon={MessageCircleCheck}
-          customIcon={customIcon}
-          active={active}
-          state={questions.state}
-          onPress={openQuestions}
-          label={label}
-          testID="sidebar-toolbar-questions"
-          theme={theme}
-        />
-      ) : null,
-    [active, customIcon, floating, label, openQuestions, questions.state, scrolled, theme],
+  const button = useMemo(
+    () => (
+      <FooterIconButton
+        icon={MessageCircleCheck}
+        customIcon={customIcon}
+        active={active}
+        state={questions.state}
+        onPress={openQuestions}
+        label={label}
+        testID="sidebar-toolbar-questions"
+        theme={theme}
+      />
+    ),
+    [active, customIcon, label, openQuestions, questions.state, theme],
+  );
+  return (
+    <ScrolledToolbarFadeSlot fits={fits} shown={scrolled} testID="sidebar-toolbar-questions-fade">
+      {button}
+    </ScrolledToolbarFadeSlot>
   );
 }
 
@@ -1297,7 +1411,9 @@ export function SidebarToolbar({
   const {
     showNew,
     showScrollToTop,
+    scrollToTopFits,
     showQuestions,
+    questionsFits,
     searchLeads,
     showHistory,
     showSchedules,
@@ -1592,8 +1708,8 @@ export function SidebarToolbar({
     () => <SidebarMenuToggle insideSidebar testID="sidebar-collapse" style={toggleStyle} />,
     [toggleStyle],
   );
-  const scrollToTopButton = useScrollToTopButton(showScrollToTop, theme);
-  const questionsButton = useToolbarQuestionsButton(showQuestions, theme);
+  const scrollToTopButton = useScrollToTopButton(scrollToTopFits, showScrollToTop, theme);
+  const questionsButton = useToolbarQuestionsButton(questionsFits, showQuestions, theme);
   if (railFooter) return more;
   return (
     <>
@@ -2622,6 +2738,18 @@ const styles = StyleSheet.create((theme) => ({
     position: "relative",
     alignItems: "center",
     justifyContent: "center",
+  },
+  scrolledFadeSlot: {
+    flexShrink: 0,
+    _web: {
+      transition: `opacity ${TOOLBAR_SCROLL_FADE_MS}ms ease-out`,
+    },
+  },
+  scrolledFadeHidden: {
+    opacity: 0,
+  },
+  scrolledFadeVisible: {
+    opacity: 1,
   },
   toolbarStateCutout: {
     position: "absolute",

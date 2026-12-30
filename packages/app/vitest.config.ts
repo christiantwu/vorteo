@@ -228,6 +228,7 @@ export default defineConfig({
       "tiny-invariant",
       // Reached through the whole sidebar; found late, it reloads the page mid-run.
       "qrcode",
+      "use-sync-external-store/shim/with-selector",
       "react/jsx-dev-runtime",
       "react-native-web/dist/exports/StyleSheet/compiler/createReactDOMStyle",
       "react-native-web/dist/exports/StyleSheet/preprocess",
