@@ -103,6 +103,7 @@ import { isPostponedRequest } from "./postponed-store";
 import { PostponeButton } from "./postponed-ui";
 import { QuestionDescription } from "./question-description";
 import { QuestionMetaStrip, type QuestionPositionBadge } from "./question-meta";
+import { markQuestionsRead, questionReadKey, questionReadStamp } from "./read-store";
 import { deleteQuestion, sendQuestionAnswer, type AnswerTarget } from "./send-answer";
 import { collapseThreadOpenQuestions } from "./single-slot";
 import type { SubThreadQuestions, ThreadApproval } from "./global-model";
@@ -717,6 +718,16 @@ function OpenQuestionsContent({
   const hasBodyContent = hasUnanswered || postponedCount > 0 || allAnswered.length > 0;
   const isExpanded = hiddenInlineOnly ? openedWhileHiddenInline : expanded;
   const bodyVisible = isExpanded && hasBodyContent;
+  // Seeing a thread's open questions inline marks them read in the global unread tracker.
+  useEffect(() => {
+    if (!bodyVisible || !serverId || !agentId || open.length === 0) return;
+    markQuestionsRead(
+      open.map((question) => ({
+        key: questionReadKey(serverId, agentId, question.id),
+        stamp: questionReadStamp(question),
+      })),
+    );
+  }, [agentId, bodyVisible, open, serverId]);
   const toggle = useCallback(() => {
     if (hiddenInlineOnly) setOpenedWhileHiddenInline((value) => !value);
     else setExpanded(!expanded);

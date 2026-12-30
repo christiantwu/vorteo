@@ -19,6 +19,7 @@ import {
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
 import { TaskCardIcon } from "@/agent-stream/task-card-icon";
 import { AdaptiveModalSheet, FULL_SHEET_SNAP_POINTS } from "@/components/adaptive-modal-sheet";
+import { QuestionsBubbleIcon } from "@/components/sidebar/questions-bubble-icon";
 import type { ContextBridge } from "@/components/ui/isolated-bottom-sheet-modal";
 import { useIsInsideFullScreenSheet } from "@/components/ui/bottom-sheet-scope";
 import { Button } from "@/components/ui/button";
@@ -67,6 +68,7 @@ import {
   questionKindLabel,
   questionMediaCount,
 } from "./question-meta";
+import { expandedEntryReadMark, markQuestionsRead, type ReadQuestionMark } from "./read-store";
 
 /**
  * Width of the desktop outline rail, plus the minimum window width (laptop-class >= 1080, keeping
@@ -78,7 +80,12 @@ export const QUESTIONS_LAPTOP_WINDOW_MIN_WIDTH = 1080;
 export const QUESTIONS_RAIL_MIN_WIDTH = 800;
 
 const MODAL_ICON_DOCKED = <TaskCardIcon kind="question" />;
-const MODAL_ICON_STANDARD = <TaskCardIcon kind="question" size={20} />;
+const MODAL_ANSWERED_ICON = <TaskCardIcon kind="questionsAnswered" size={20} />;
+const ThemedModalQuestionsBubble = withUnistyles(QuestionsBubbleIcon);
+const modalQuestionsBubbleProps = (theme: Theme) => ({
+  color: theme.colors.foregroundMuted,
+  strokeColor: theme.colors.foregroundMuted,
+});
 const ThemedImageIcon = withUnistyles(ImageIcon);
 const ThemedListFilter = withUnistyles(ListFilter);
 const ThemedClockIcon = withUnistyles(Clock);
@@ -1863,6 +1870,18 @@ export function ExpandedOpenQuestionsModal({
     if (!visible) resetFilterText();
   }, [resetFilterText, visible]);
 
+  // Opening the modal (or receiving a new waiting question while it stays open) marks those
+  // waiting questions read so the sidebar's green unread indicator clears immediately.
+  useEffect(() => {
+    if (!visible) return;
+    const marks: ReadQuestionMark[] = [];
+    for (const entry of entries) {
+      const mark = expandedEntryReadMark(entry);
+      if (mark) marks.push(mark);
+    }
+    markQuestionsRead(marks);
+  }, [entries, visible]);
+
   const handleModalEscape = useCallback(() => {
     if (filterText === "") return false;
     setFilterText("");
@@ -1940,10 +1959,26 @@ export function ExpandedOpenQuestionsModal({
       </>
     );
   }, [docked, filter.button, filterText, headerActions, searchable, testID]);
+  const openWaitingCount = useMemo(
+    () => waitingCount(entries) + leadingCount,
+    [entries, leadingCount],
+  );
+  const modalLeadingIcon = useMemo(() => {
+    if (docked) return MODAL_ICON_DOCKED;
+    if (openWaitingCount <= 0) return MODAL_ANSWERED_ICON;
+    return (
+      <ThemedModalQuestionsBubble
+        count={openWaitingCount}
+        size={22}
+        countTestID={`${testID}-icon-count`}
+        uniProps={modalQuestionsBubbleProps}
+      />
+    );
+  }, [docked, openWaitingCount, testID]);
   const header = useMemo(
     () => ({
       layout: "compact" as const,
-      leading: docked ? MODAL_ICON_DOCKED : MODAL_ICON_STANDARD,
+      leading: modalLeadingIcon,
       // Thread modals show the thread name under Questions; global modals keep "All questions"
       // on narrow headers so thread-specific and global views are always distinct.
       title: threadTitle ? `${title} · ${threadTitle}` : resolvedTitle,
@@ -1964,6 +1999,7 @@ export function ExpandedOpenQuestionsModal({
     [
       docked,
       filterResetKey,
+      modalLeadingIcon,
       modalTitleContent,
       resolvedHeaderActions,
       resolvedSubtitle,
