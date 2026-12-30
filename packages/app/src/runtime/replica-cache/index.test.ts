@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
 import {
   normalizeProjectDescriptor,
@@ -7,7 +7,7 @@ import {
 } from "@/stores/session-store";
 import type { StreamItem } from "@/types/stream";
 import { normalizeAgentSnapshot } from "@/utils/agent-snapshots";
-import { ReplicaCache } from ".";
+import { REPLICA_ROW_SCHEMA_VERSION, ReplicaCache, replicaRowSchemasForTest } from ".";
 import type { DirectoryCheckpoint } from "@/runtime/replica-cache";
 import type { ReplicaHostRows, ReplicaRow, ReplicaRowChanges, ReplicaRowStore } from "./row-store";
 
@@ -1561,4 +1561,177 @@ it("persists projectColor across reload and invalidates legacy lossy rows withou
   // Only workspace/project cursors invalidate so fresh daemon colours refetch; agents stay cached.
   expect(repaired.checkpoint).toEqual({ agents: { generation: "g", afterSeq: 12 } });
   expect(repaired.agents.size).toBe(1);
+});
+
+describe("ReplicaCache schema-versioned trusted reads", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("hydrates current-version trusted rows identically via the fast path without invoking Zod safeParse", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const baseline = directory({
+      agents: { generation: "g", afterSeq: 12 },
+      workspaces: { generation: "w", afterSeq: 8 },
+      projects: { generation: "p", afterSeq: 4 },
+    });
+    commitDirectory(writer, SERVER_ID, baseline);
+    writer.commitTimeline(SERVER_ID, "agent-1", timeline("Trusted fast-path reply"));
+    await writer.flush();
+
+    // Every persisted row carries the current schema version stamp.
+    for (const row of storage.rows.values()) {
+      expect(JSON.parse(row.payload).v).toBe(REPLICA_ROW_SCHEMA_VERSION);
+    }
+
+    const agentSpy = vi.spyOn(replicaRowSchemasForTest.agent, "safeParse");
+    const workspaceSpy = vi.spyOn(replicaRowSchemasForTest.workspace, "safeParse");
+    const projectSpy = vi.spyOn(replicaRowSchemasForTest.project, "safeParse");
+    const timelineSpy = vi.spyOn(replicaRowSchemasForTest.timeline, "safeParse");
+    const checkpointSpy = vi.spyOn(replicaRowSchemasForTest.checkpoint, "safeParse");
+
+    const reader = createCache(storage);
+    const restoredDirectory = await reader.readDirectory(SERVER_ID);
+    const restoredAgent = await reader.readAgent(SERVER_ID, "agent-1");
+    const restoredWorkspace = await reader.readWorkspace(SERVER_ID, "workspace-1");
+    const restoredTimeline = await reader.readTimeline(SERVER_ID, "agent-1");
+
+    expect(restoredDirectory).toEqual(baseline);
+    expect(restoredAgent).toEqual(baseline.agents.get("agent-1"));
+    expect(restoredWorkspace).toEqual({
+      workspace: baseline.workspaces.get("workspace-1"),
+      project: baseline.projects.get("project-1"),
+    });
+    expect(restoredTimeline).toEqual(timeline("Trusted fast-path reply"));
+
+    expect(agentSpy).not.toHaveBeenCalled();
+    expect(workspaceSpy).not.toHaveBeenCalled();
+    expect(projectSpy).not.toHaveBeenCalled();
+    expect(timelineSpy).not.toHaveBeenCalled();
+    expect(checkpointSpy).not.toHaveBeenCalled();
+  });
+
+  it("falls back to full Zod validation for legacy unversioned and mismatched-version rows", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const baseline = directory({
+      agents: { generation: "g", afterSeq: 12 },
+      workspaces: { generation: "w", afterSeq: 8 },
+      projects: { generation: "p", afterSeq: 4 },
+    });
+    commitDirectory(writer, SERVER_ID, baseline);
+    writer.commitTimeline(SERVER_ID, "agent-1", timeline("Legacy reply"));
+    await writer.flush();
+
+    // Strip `v` from agent/workspace/checkpoint to simulate legacy rows, and stamp a wrong version
+    // on project/timeline to simulate cross-version rows.
+    for (const [key, row] of storage.rows) {
+      const parsed = JSON.parse(row.payload) as Record<string, unknown>;
+      if (row.kind === "project" || row.kind === "timeline") {
+        parsed.v = REPLICA_ROW_SCHEMA_VERSION + 99;
+      } else {
+        delete parsed.v;
+      }
+      storage.rows.set(key, { ...row, payload: JSON.stringify(parsed) });
+    }
+
+    const agentSpy = vi.spyOn(replicaRowSchemasForTest.agent, "safeParse");
+    const workspaceSpy = vi.spyOn(replicaRowSchemasForTest.workspace, "safeParse");
+    const projectSpy = vi.spyOn(replicaRowSchemasForTest.project, "safeParse");
+    const timelineSpy = vi.spyOn(replicaRowSchemasForTest.timeline, "safeParse");
+    const checkpointSpy = vi.spyOn(replicaRowSchemasForTest.checkpoint, "safeParse");
+
+    const reader = createCache(storage);
+    const restoredDirectory = await reader.readDirectory(SERVER_ID);
+    const restoredTimeline = await reader.readTimeline(SERVER_ID, "agent-1");
+
+    expect(restoredDirectory).toEqual(baseline);
+    expect(restoredTimeline).toEqual(timeline("Legacy reply"));
+    expect(agentSpy).toHaveBeenCalledTimes(1);
+    expect(workspaceSpy).toHaveBeenCalledTimes(1);
+    expect(projectSpy).toHaveBeenCalledTimes(1);
+    expect(timelineSpy).toHaveBeenCalledTimes(1);
+    expect(checkpointSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back and rejects corrupted trusted-version rows without crashing or dropping valid siblings", async () => {
+    const storage = new MemoryStorage();
+    const writer = createCache(storage);
+    const baseline = directory({
+      agents: { generation: "g", afterSeq: 12 },
+      workspaces: { generation: "w", afterSeq: 8 },
+      projects: { generation: "p", afterSeq: 4 },
+    });
+    baseline.agents.set("agent-corrupt", agent("agent-corrupt"));
+    commitDirectory(writer, SERVER_ID, baseline);
+    writer.commitTimeline(SERVER_ID, "agent-1", timeline("Bad timeline"));
+    await writer.flush();
+
+    // Corrupt trusted-version agent (missing snapshot.id), workspace (scripts not an array),
+    // and timeline (items not an array) while preserving `v: REPLICA_ROW_SCHEMA_VERSION`.
+    const corruptAgentKey = `${SERVER_ID}:agent:agent-corrupt`;
+    const corruptAgentRow = storage.rows.get(corruptAgentKey)!;
+    const corruptAgentPayload = JSON.parse(corruptAgentRow.payload) as {
+      v: number;
+      snapshot: Record<string, unknown>;
+    };
+    delete corruptAgentPayload.snapshot.id;
+    storage.rows.set(corruptAgentKey, {
+      ...corruptAgentRow,
+      payload: JSON.stringify(corruptAgentPayload),
+    });
+
+    const corruptWorkspaceKey = `${SERVER_ID}:workspace:workspace-1`;
+    const corruptWorkspaceRow = storage.rows.get(corruptWorkspaceKey)!;
+    const corruptWorkspacePayload = JSON.parse(corruptWorkspaceRow.payload) as Record<
+      string,
+      unknown
+    >;
+    corruptWorkspacePayload.scripts = "not-an-array";
+    storage.rows.set(corruptWorkspaceKey, {
+      ...corruptWorkspaceRow,
+      payload: JSON.stringify(corruptWorkspacePayload),
+    });
+
+    const corruptTimelineKey = `${SERVER_ID}:timeline:agent-1`;
+    const corruptTimelineRow = storage.rows.get(corruptTimelineKey)!;
+    const corruptTimelinePayload = JSON.parse(corruptTimelineRow.payload) as Record<
+      string,
+      unknown
+    >;
+    corruptTimelinePayload.items = "not-an-array";
+    storage.rows.set(corruptTimelineKey, {
+      ...corruptTimelineRow,
+      payload: JSON.stringify(corruptTimelinePayload),
+    });
+
+    const agentSpy = vi.spyOn(replicaRowSchemasForTest.agent, "safeParse");
+    const workspaceSpy = vi.spyOn(replicaRowSchemasForTest.workspace, "safeParse");
+    const projectSpy = vi.spyOn(replicaRowSchemasForTest.project, "safeParse");
+    const timelineSpy = vi.spyOn(replicaRowSchemasForTest.timeline, "safeParse");
+
+    const reader = createCache(storage);
+    const restoredDirectory = await reader.readDirectory(SERVER_ID);
+    const restoredTimeline = await reader.readTimeline(SERVER_ID, "agent-1");
+
+    // Valid sibling agent and project stayed on the fast path and hydrated cleanly.
+    expect([...restoredDirectory.agents.keys()]).toEqual(["agent-1"]);
+    expect([...restoredDirectory.projects.keys()]).toEqual(["project-1"]);
+    // Corrupted trusted-version rows fell back to Zod, were rejected, and were pruned.
+    expect(restoredDirectory.workspaces.size).toBe(0);
+    expect(restoredDirectory.checkpoint).toEqual({
+      projects: { generation: "p", afterSeq: 4 },
+    });
+    expect(restoredTimeline).toBeUndefined();
+    expect(storage.rows.has(corruptAgentKey)).toBe(false);
+    expect(storage.rows.has(corruptWorkspaceKey)).toBe(false);
+    expect(storage.rows.has(corruptTimelineKey)).toBe(false);
+
+    // Zod was only called for the corrupted rows, NOT for the valid agent-1 or project-1.
+    expect(agentSpy).toHaveBeenCalledTimes(1);
+    expect(workspaceSpy).toHaveBeenCalledTimes(1);
+    expect(projectSpy).not.toHaveBeenCalled();
+    expect(timelineSpy).toHaveBeenCalledTimes(1);
+  });
 });
