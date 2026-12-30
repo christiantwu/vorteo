@@ -1,6 +1,7 @@
 import type { NativeSessionRefusal } from "@getpaseo/protocol/messages";
 import { NativeSessionRefusalSchema } from "@getpaseo/protocol/validation/client";
 import { i18n } from "@/i18n/i18next";
+import { generateMessageId } from "@/types/stream";
 import { isConnectionError, toErrorMessage } from "@/utils/error-messages";
 
 export type AgentInputSubmitResult = "noop" | "queued" | "submitted" | "failed";
@@ -21,10 +22,14 @@ export interface AgentInputSubmitActionInput<TAttachment> {
   /** When true, plain-text messages with queueOfflineMessage skip live RPC and queue directly. */
   isHostOffline?: boolean;
   /** Persists a plain-text message in the offline outbox when the host connection is down. */
-  queueOfflineMessage?: (input: { message: string }) => void | Promise<void>;
+  queueOfflineMessage?: (input: {
+    message: string;
+    clientMessageId: string;
+  }) => void | Promise<void>;
   submitMessage: (input: {
     message: string;
     attachments: TAttachment[];
+    clientMessageId?: string;
   }) => Promise<void | "deferred">;
   clearDraft: (lifecycle: "sent" | "abandoned") => void;
   setUserInput: (text: string) => void;
@@ -102,33 +107,38 @@ function restoreFailedDraft<TAttachment>(
   input.setAttachments([...input.attachments, ...(input.getAttachments?.() ?? [])]);
 }
 
+function isDroppedConnectionFailure(error: unknown): boolean {
+  return isConnectionError(error) || (error instanceof Error && isConnectionError(error.cause));
+}
+
+function resolveOfflineQueueHandler<TAttachment>(
+  input: AgentInputSubmitActionInput<TAttachment>,
+  message: string,
+): ((clientMessageId: string) => void | Promise<void>) | null {
+  const queueOfflineMessage = input.queueOfflineMessage;
+  if (!queueOfflineMessage || input.attachments.length > 0 || message.length === 0) return null;
+  return (clientMessageId) => queueOfflineMessage({ message, clientMessageId });
+}
+
 async function sendOrQueueHeldMessage<TAttachment>(
   input: AgentInputSubmitActionInput<TAttachment>,
   message: string,
 ): Promise<"submitted" | "queued" | "noop"> {
-  const payload = { message, attachments: input.attachments };
-  if (
-    input.isHostOffline &&
-    input.queueOfflineMessage &&
-    payload.attachments.length === 0 &&
-    message.length > 0
-  ) {
-    await input.queueOfflineMessage({ message });
+  const queueOffline = resolveOfflineQueueHandler(input, message);
+  const clientMessageId = queueOffline ? generateMessageId() : undefined;
+  const payload = clientMessageId
+    ? { message, attachments: input.attachments, clientMessageId }
+    : { message, attachments: input.attachments };
+  if (input.isHostOffline && queueOffline && clientMessageId) {
+    await queueOffline(clientMessageId);
     return "queued";
   }
   try {
     if ((await input.submitMessage(payload)) === "deferred") return "noop";
     return "submitted";
   } catch (error) {
-    const isDroppedConnection =
-      isConnectionError(error) || (error instanceof Error && isConnectionError(error.cause));
-    if (
-      isDroppedConnection &&
-      input.queueOfflineMessage &&
-      payload.attachments.length === 0 &&
-      message.length > 0
-    ) {
-      await input.queueOfflineMessage({ message });
+    if (isDroppedConnectionFailure(error) && queueOffline && clientMessageId) {
+      await queueOffline(clientMessageId);
       return "queued";
     }
     if (!input.queueHeldMessage || !(error instanceof Error)) throw error;

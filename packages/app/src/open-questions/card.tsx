@@ -103,6 +103,8 @@ import { isPostponedRequest } from "./postponed-store";
 import { PostponeButton } from "./postponed-ui";
 import { QuestionDescription } from "./question-description";
 import { QuestionMetaStrip, type QuestionPositionBadge } from "./question-meta";
+import { OfflineQuestionOutboxBanner } from "@/offline-outbox/outbox-banner";
+import { useOfflineOutboxStore } from "@/offline-outbox/store";
 import { markQuestionsRead, questionReadKey, questionReadStamp } from "./read-store";
 import {
   deleteQuestion,
@@ -124,6 +126,9 @@ import {
 
 const EMPTY_QUESTIONS: AgentQuestion[] = [];
 const EMPTY_TASKS: TodoEntry[] = [];
+const flushServerOfflineOutbox = (targetServerId: string) => {
+  getHostRuntimeStore().flushOfflineOutbox(targetServerId);
+};
 const HEADING_ICON = <TaskCardIcon kind="question" />;
 /** Shown once every question on the thread has its answer. */
 const ANSWERED_ICON = <TaskCardIcon kind="questionsAnswered" />;
@@ -270,10 +275,33 @@ export function OpenQuestionsCard({ serverId, agentId }: { serverId: string; age
     setExpanded,
     supported,
   ]);
+  const isHostOnline = useHostRuntimeIsConnected(serverId);
+  const offlineQuestionCount = useOfflineOutboxStore(
+    (state) =>
+      state.entries.filter(
+        (entry) =>
+          entry.kind === "question_answer" &&
+          entry.serverId === serverId &&
+          entry.agentId === agentId,
+      ).length,
+  );
   const ownCount = groups.open.length + visibleTriage.length + groups.answered.length;
   const totalCount = ownCount + subThreads.length + subApprovals.length;
-  if ((!supported && subApprovals.length === 0) || totalCount === 0) {
+  if (
+    (!supported && subApprovals.length === 0 && offlineQuestionCount === 0) ||
+    (totalCount === 0 && offlineQuestionCount === 0)
+  ) {
     return null;
+  }
+  if (totalCount === 0 && offlineQuestionCount > 0) {
+    return (
+      <OfflineQuestionOutboxBanner
+        serverId={serverId}
+        agentId={agentId}
+        isOnline={isHostOnline}
+        onRetry={flushServerOfflineOutbox}
+      />
+    );
   }
   const hiddenInline =
     visibleTriage.length < triageQuestions.length || open.length < waiting.length;
@@ -774,6 +802,12 @@ function OpenQuestionsContent({
             />
             {headingAction ? <TaskCardActions>{headingAction}</TaskCardActions> : null}
           </TaskCardHeader>
+          <OfflineQuestionOutboxBanner
+            serverId={serverId}
+            agentId={agentId}
+            isOnline={canAnswer}
+            onRetry={flushServerOfflineOutbox}
+          />
           {bodyVisible ? (
             <View>
               {open.map((question, index) => (

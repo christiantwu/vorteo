@@ -27,7 +27,9 @@ import { isNative, isWeb } from "@/constants/platform";
 import { selectPendingArchiveAgentIds, usePendingArchiveState } from "@/hooks/use-archive-agent";
 import { useReportActionError } from "@/hooks/use-action-error";
 import { hostSupportsEffectiveFeature } from "@/runtime/host-features";
-import { useHosts } from "@/runtime/host-runtime";
+import { OfflineQuestionOutboxBanner } from "@/offline-outbox/outbox-banner";
+import { useOfflineOutboxStore } from "@/offline-outbox/store";
+import { getHostRuntimeStore, useHosts } from "@/runtime/host-runtime";
 import { useShallow } from "zustand/shallow";
 import { usePanelStore } from "@/stores/panel-store";
 import { SUPPORTING_CARD_DEFAULTS } from "@/stores/panel-store/state";
@@ -336,6 +338,9 @@ function ModalQuestionContext({
 }
 
 const NOOP_NAVIGATE = () => {};
+const flushServerOfflineOutbox = (targetServerId: string) => {
+  getHostRuntimeStore().flushOfflineOutbox(targetServerId);
+};
 
 /** Compact open-question count and unread attention state for the minimized sidebar rail and toolbars. */
 export function useGlobalQuestionsSummary(): {
@@ -888,7 +893,13 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
       />
     );
   }, [count, docked, gridState]);
-  if (!hasMembers) return null;
+  const hasOfflineAnswers = useOfflineOutboxStore((state) =>
+    state.entries.some((entry) => entry.kind === "question_answer"),
+  );
+  if (!hasMembers && !hasOfflineAnswers) return null;
+  if (!hasMembers && hasOfflineAnswers) {
+    return <OfflineQuestionOutboxBanner onRetry={flushServerOfflineOutbox} />;
+  }
   return (
     <>
       <GlobalCard
@@ -906,6 +917,7 @@ export function GlobalOpenQuestionsCard({ onBeforeNavigate }: { onBeforeNavigate
         gridState={gridState}
         testID="global-open-questions-card"
       >
+        <OfflineQuestionOutboxBanner onRetry={flushServerOfflineOutbox} />
         {active.map((member) => (
           <ActiveMemberRow
             key={member.key}

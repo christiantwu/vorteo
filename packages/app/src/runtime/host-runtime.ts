@@ -5,7 +5,12 @@ import {
   scheduleIdleThreadPrefetch,
   selectIdlePrefetchAgentIds,
 } from "@/runtime/idle-prefetch";
-import { flushOfflineOutboxForServer } from "@/offline-outbox/flush";
+import {
+  cancelOfflineOutboxRetry,
+  flushOfflineOutboxForServer,
+  scheduleOfflineOutboxRetry,
+} from "@/offline-outbox/flush";
+import { useOfflineOutboxStore } from "@/offline-outbox/store";
 import { readDataSaver } from "@/network-preferences";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import { reconnectPriority } from "@/runtime/reconnect-priority";
@@ -2141,6 +2146,7 @@ export class HostRuntimeStore {
     rekeyMap(this.lastConnectionStatusByServer, oldServerId, newServerId);
     rekeyMap(this.connectionStatusStartedAtByServer, oldServerId, newServerId);
     this.replicaCache.reconcileServerId(oldServerId, newServerId);
+    useOfflineOutboxStore.getState().rekeyServerEntries(oldServerId, newServerId);
     projectIconCache.reconcileServerId(oldServerId, newServerId);
     this.directorySyncByServer.get(oldServerId)?.dispose();
     this.directorySyncByServer.delete(oldServerId);
@@ -2530,6 +2536,8 @@ export class HostRuntimeStore {
     // Unsent dictation audio is private to the host it was recorded for.
     await getDeviceDictationRecordingStore().deleteForServer(serverId);
     removeCachedHostFeatures(serverId);
+    useOfflineOutboxStore.getState().clearServerEntries(serverId);
+    cancelOfflineOutboxRetry(serverId);
     reconnectPriority.clearHost(serverId);
     const remaining = this.hosts.filter((daemon) => daemon.serverId !== serverId);
     this.setHostsAndSync(remaining);
@@ -2900,14 +2908,7 @@ export class HostRuntimeStore {
         void invalidateCheckoutGitQueriesForServer(queryClient, serverId);
         invalidateServerDataQueriesAfterReconnect({ queryClient, serverId, priority: "deferred" });
         void queryClient.invalidateQueries({ queryKey: schedulesQueryBaseKey });
-        const onlineClient = this.getSnapshot(serverId)?.client ?? null;
-        if (onlineClient) {
-          void flushOfflineOutboxForServer({
-            serverId,
-            client: onlineClient,
-            isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
-          });
-        }
+        this.flushOfflineOutbox(serverId);
         scheduleIdleThreadPrefetch({
           serverId,
           isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
@@ -2940,6 +2941,29 @@ export class HostRuntimeStore {
         });
       });
     }
+  }
+
+  flushOfflineOutbox(serverId: string): void {
+    const onlineClient = this.getSnapshot(serverId)?.client ?? null;
+    if (!onlineClient || this.getSnapshot(serverId)?.connectionStatus !== "online") return;
+    void flushOfflineOutboxForServer({
+      serverId,
+      client: onlineClient,
+      isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
+    });
+  }
+
+  scheduleOfflineOutboxRetry(serverId: string): void {
+    if (this.getSnapshot(serverId)?.connectionStatus !== "online") return;
+    scheduleOfflineOutboxRetry(serverId, () => {
+      const onlineClient = this.getSnapshot(serverId)?.client ?? null;
+      if (!onlineClient || this.getSnapshot(serverId)?.connectionStatus !== "online") return;
+      return flushOfflineOutboxForServer({
+        serverId,
+        client: onlineClient,
+        isOnline: () => this.getSnapshot(serverId)?.connectionStatus === "online",
+      });
+    });
   }
 
   applyAgentTurnLiveness(

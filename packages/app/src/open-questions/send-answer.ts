@@ -242,6 +242,7 @@ export async function queueOfflineQuestionAnswer(
       serverId: address.serverId,
       agentId: address.agentId,
       questionId: input.questionId,
+      questionText: question.question,
       answer: input.answer,
       source: input.source,
       optionIds: input.optionIds,
